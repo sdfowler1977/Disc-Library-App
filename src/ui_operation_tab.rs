@@ -16771,7 +16771,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let silence_output = self.operation.kind == "silence_splitting" && field == "output";
+            let folder = silence_output || color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16780,7 +16781,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if silence_output {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16788,7 +16791,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if silence_output {
+                    path = crate::silence_splitting::suggested_output(
+                        std::path::Path::new(&self.operation.source), path, &self.operation.action,
+                    );
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -17240,7 +17248,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "silence_splitting")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -28910,11 +28918,18 @@ mod operation_tests {
             if action == "split" {
                 app.draw(&mut canvas);
                 snapshot(&mut canvas, "tracks");
-                app.action("op:fields:1").unwrap();
+                for control in [
+                    "op:field:source", "op:pick:source", "op:field:output", "op:pick:output",
+                    "op:field:threshold_db", "op:field:min_silence_ms", "op:field:keep_silence_ms",
+                    "op:field:min_segment_ms", "op:field:audio_track", "op:field:workers",
+                    "op:toggle:overwrite", "op:execute",
+                ] {
+                    assert!(app.hits.iter().any(|h| h.action == control), "{control}");
+                }
+                app.action("op:toggle:overwrite").unwrap();
+                assert!(app.operation.effective_bool("overwrite"));
                 app.draw(&mut canvas);
                 snapshot(&mut canvas, "options");
-                assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
-                app.action("op:toggle:overwrite").unwrap();
             }
             execute(&mut app, &mut canvas);
             assert!(path.exists(), "{}", app.operation.result);

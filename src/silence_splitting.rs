@@ -9,7 +9,7 @@ use crate::audio_track_splitter::{
     stream::{self, InputFormat},
 };
 use crate::memory_budget::{self, BudgetLease};
-use detection::{frames, scan, segments, Span};
+use detection::{frames, scan, segments, Analysis, Span};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -47,7 +47,7 @@ fn scan_pcm(
     channels: usize,
     options: &Options,
     cancel: &AtomicBool,
-) -> R<Vec<Span>> {
+) -> R<Analysis> {
     if channels == 0 || rate == 0 || samples.is_empty() || samples.len() % channels != 0 {
         return Err("Incomplete decoded audio".into());
     }
@@ -78,6 +78,36 @@ fn extension(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+fn movie_extension(source: &Path) -> Option<String> {
+    let ext = extension(source);
+    matches!(ext.as_str(), "mp4" | "mov" | "m4a" | "m4v" | "m4b").then_some(ext)
+}
+
+pub(crate) fn suggested_output(source: &Path, folder: PathBuf, action: &str) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Recording");
+    match action {
+        "trim" => {
+            let ext = movie_extension(source).unwrap_or_else(|| "wav".into());
+            folder.join(format!("{stem}-trim.{ext}"))
+        }
+        "chapters" => folder.join(format!("{stem}.xml")),
+        _ => folder,
+    }
+}
+
+#[test]
+fn silence_splitting_output_suggestions_follow_the_selected_action() {
+    let folder = PathBuf::from("Recordings");
+    let choose = |source: &str, action| suggested_output(Path::new(source), folder.clone(), action);
+    assert_eq!(choose("Voice.mp3", "trim"), folder.join("Voice-trim.wav"));
+    assert_eq!(choose("Video.MOV", "trim"), folder.join("Video-trim.mov"));
+    assert_eq!(choose("Talk.mp4", "chapters"), folder.join("Talk.xml"));
+    assert_eq!(choose("Music.wav", "split"), folder);
 }
 
 fn open(source: &Path, options: &Options, cancel: &AtomicBool) -> R<Media> {
@@ -202,7 +232,7 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     };
     let media = open(source, &options, cancel)?;
     let chunk = limits.io_chunk_bytes;
-    let (rate, channels, count, geometry, ext, gaps) = match &media {
+    let (rate, channels, count, geometry, ext, analysis) = match &media {
         Media::Wave(w) => {
             let gaps = scan(w.frames, w.rate, &options, cancel, |span, d| {
                 w.analyze(source, span, chunk, cancel, d)
@@ -210,10 +240,7 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
             (w.rate, w.channels, w.frames, None, "wav".into(), gaps)
         }
         Media::Movie(m) => {
-            let mut ext = extension(source);
-            if !matches!(ext.as_str(), "mp4" | "mov" | "m4a" | "m4v" | "m4b") {
-                ext = "mp4".into();
-            }
+            let ext = movie_extension(source).unwrap_or_else(|| "mp4".into());
             (
                 m.rate,
                 m.channels,
@@ -233,13 +260,22 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         ),
     };
     check(cancel)?;
-    let spans = segments(
-        count,
-        &gaps,
-        frames(options.keep_silence_ms, rate, false),
-        frames(options.min_segment_ms, rate, true),
-        action == "trim",
-    );
+    let gaps = analysis.gaps;
+    let cuts = match &media {
+        Media::Movie(m) => m.cut_gaps(&gaps),
+        _ => &gaps,
+    };
+    let spans = if analysis.audible {
+        segments(
+            count,
+            cuts,
+            frames(options.keep_silence_ms, rate, false),
+            frames(options.min_segment_ms, rate, true),
+            action == "trim",
+        )
+    } else {
+        Vec::new()
+    };
     let mut rows: Vec<_> = spans
         .iter()
         .enumerate()

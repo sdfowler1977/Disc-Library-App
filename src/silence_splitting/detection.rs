@@ -6,6 +6,11 @@ use std::thread;
 
 pub(super) type Span = Range<u64>;
 
+pub(super) struct Analysis {
+    pub gaps: Vec<Span>,
+    pub audible: bool,
+}
+
 pub(super) fn frames(ms: u64, rate: u32, minimum: bool) -> u64 {
     let ticks = u128::from(ms) * u128::from(rate);
     let n = if minimum {
@@ -55,7 +60,7 @@ pub(super) fn scan(
     options: &Options,
     cancel: &AtomicBool,
     read: impl Fn(Span, &mut Detector) -> R<()> + Sync,
-) -> R<Vec<Span>> {
+) -> R<Analysis> {
     let workers = options.workers;
     let minimum = frames(options.min_silence_ms, rate, true);
     let ceiling = 10f64.powf(options.threshold_db / 20.0);
@@ -102,8 +107,11 @@ pub(super) fn scan(
                 }
             }
         }
+        // A completely quiet source has no program to export even if the
+        // recording itself is shorter than the minimum qualifying pause.
+        let audible = !gaps.first().is_some_and(|g| g.start == 0 && g.end == count);
         gaps.retain(|g| g.end - g.start >= minimum);
-        Ok(gaps)
+        Ok(Analysis { gaps, audible })
     })
 }
 
@@ -187,7 +195,7 @@ mod tests {
                 for i in part {
                     let frame = match i {
                         4..=8 => [0.1, -0.1],
-                        9 => [0., -0.101],
+                        3 | 9 => [0., -0.101],
                         14.. => [0.5, -0.5],
                         _ => [0., 0.],
                     };
@@ -196,7 +204,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(gaps, [4..9]);
+            assert!(gaps.audible);
+            assert_eq!(gaps.gaps, [4..9]);
+
+            let silent = scan(4, 1000, &opts, &AtomicBool::new(false), |part, d| {
+                for _ in part {
+                    d.frame([0.0].into_iter())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(!silent.audible);
+            assert!(silent.gaps.is_empty());
         }
     }
 }

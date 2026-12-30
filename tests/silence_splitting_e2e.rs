@@ -110,6 +110,16 @@ fn stereo_tracks_exact_samples_padding_and_worker_counts() {
     let merged = job.ok("analyze", json!({"source":source,"min_segment_ms":6000}));
     assert_eq!(merged["segment_count"], 1);
     assert_eq!(merged["segments"][0]["frames"], 176000);
+    assert!(job
+        .run(&["--settings-set", "memory_budget.mode=yolo"])
+        .status
+        .success());
+    let auto = job.ok("analyze", json!({"source":source}));
+    assert_eq!(auto["workers"], result["workers"]);
+    assert_eq!(auto["silences"], single["silences"]);
+    let specified = job.ok("analyze", json!({"source":source,"workers":explicit}));
+    assert_eq!(specified["workers"], explicit);
+    assert_eq!(specified["segments"], single["segments"]);
 }
 
 #[test]
@@ -237,7 +247,7 @@ fn settings_and_chapters_keep_source_clock() {
     assert_eq!(doc["chapters"][2]["end_frame"], 176000);
 }
 
-fn movie(path: &Path, compressed: bool) {
+fn movie(path: &Path, compressed: bool, delayed: bool) {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut encoder = RealH264Encoder::new(64, 48, 10, 500);
     let mut writer = Mp4Writer::create(path, 64, 48, 10, &MediaTags::default(), &[]).unwrap();
@@ -287,6 +297,10 @@ fn movie(path: &Path, compressed: bool) {
         let alt = writer.add_audio(AudioTrackSpec::pcm("Commentary", *b"fra", 48000, 1, 16u16));
         writer.write_pcm_samples(alt, &vec![0.125; 192000]).unwrap();
         let id = writer.add_audio(AudioTrackSpec::pcm("Dialog", *b"eng", 48000, 1, 24u16));
+        if delayed {
+            writer.set_audio_media_start(id, 9600).unwrap();
+            writer.set_audio_lead_ms(id, 125);
+        }
         writer.write_pcm_samples(id, &pcm).unwrap();
     }
     writer.finish().unwrap();
@@ -309,7 +323,7 @@ fn decode_video(path: &Path, track: &mp4::Mp4Track) -> Vec<Vec<u8>> {
 fn mov_multi_track_exact_pcm_and_inter_picture_preroll() {
     let job = Job::new();
     let source = job.0.join("conversation.mov");
-    movie(&source, false);
+    movie(&source, false, false);
     let original = mp4::read_tracks(&source).unwrap();
     let pictures = decode_video(&source, &original[0]);
     let output = job.0.join("parts");
@@ -334,6 +348,9 @@ fn mov_multi_track_exact_pcm_and_inter_picture_preroll() {
                 .unwrap();
         assert_eq!(lengths, vec![Some(64800); 3]);
         let video = &tracks[0];
+        assert_eq!(video.timescale, 48000);
+        assert!(video.sample_durations.iter().all(|&d| d == 4800));
+        assert_eq!(video.media_start % 4800, start as u64 % 4800);
         let visible = (video.media_start * 10 / u64::from(video.timescale)) as usize;
         assert_eq!(frames[visible], pictures[start / 4800]);
         assert_eq!(
@@ -357,10 +374,49 @@ fn mov_multi_track_exact_pcm_and_inter_picture_preroll() {
 }
 
 #[test]
+fn delayed_dialog_and_unscored_picture_edges_stay_on_the_movie_clock() {
+    let job = Job::new();
+    let source = job.0.join("offset.mov");
+    movie(&source, false, true);
+    let split = job.ok(
+        "split",
+        json!({"source":source,"output":job.0.join("parts"),
+        "audio_track":2, "min_segment_ms":0,"min_silence_ms":150,"keep_silence_ms":0}),
+    );
+    assert_eq!(split["segment_count"], 2, "{split}");
+    assert_eq!(split["silences"][0]["start_frame"], 6000);
+    assert_eq!(split["silences"][0]["end_frame"], 15600);
+    assert_eq!(split["segments"][0]["start_frame"], 0);
+    assert_eq!(split["segments"][0]["end_frame"], 73200);
+    assert_eq!(split["segments"][1]["start_frame"], 111600);
+    assert_eq!(split["segments"][1]["end_frame"], 192000);
+    let original = mp4::read_tracks(&source).unwrap()[2]
+        .read_pcm_samples_f64(&mut File::open(&source).unwrap())
+        .unwrap();
+    for (i, range) in [9600..76800, 115200..192000].into_iter().enumerate() {
+        let path = Path::new(split["files"][i].as_str().unwrap());
+        let tracks = mp4::read_tracks(path).unwrap();
+        assert_eq!(tracks[2].edit_delay_ticks, if i == 0 { 6000 } else { 0 });
+        let pcm = tracks[2]
+            .read_pcm_samples_f64(&mut File::open(path).unwrap())
+            .unwrap();
+        assert!(pcm.iter().eq(&original[range]));
+        assert!(!decode_video(path, &tracks[0]).is_empty());
+        let preview = job.ok(
+            "analyze",
+            json!({"source":path,"audio_track":2,
+            "min_segment_ms":0,"min_silence_ms":150,"keep_silence_ms":0}),
+        );
+        assert_eq!(preview["segment_count"], 1);
+        assert_eq!(preview["source_frames"], split["segments"][i]["frames"]);
+    }
+}
+
+#[test]
 fn served_rpc_real_aac_video_and_missing_source_recovery() {
     let job = Job::new();
     let source = job.0.join("speech.mp4");
-    movie(&source, true);
+    movie(&source, true, false);
     rpc::enable_mcp_settings(&job.0);
     let (_server, port, key) = rpc::start_serve(&job.0);
     let listed = rpc::rpc_call(port, &key, "tools/list", json!({}));
@@ -379,11 +435,7 @@ fn served_rpc_real_aac_video_and_missing_source_recovery() {
     let split = rpc::tool_call(port, &key, "silence_splitting", json!({"input":args}));
     assert_eq!(split["segment_count"], 2, "{split}");
     assert_eq!(split["workers"], 3);
-    for path in split["files"].as_array().unwrap() {
-        let path = Path::new(path.as_str().unwrap());
-        let tracks = mp4::read_tracks(path).unwrap();
-        assert!(!decode_video(path, &tracks[0]).is_empty());
-        let audio = &tracks[1];
+    let decode = |path: &Path, audio: &mp4::Mp4Track| {
         assert_eq!(audio.codec, "mp4a");
         let mut decoder = AacLcStreamDecoder::new(1, 48000).unwrap();
         let mut samples = Vec::new();
@@ -396,10 +448,73 @@ fn served_rpc_real_aac_video_and_missing_source_recovery() {
                 )
                 .unwrap();
         }
-        assert!(samples.iter().any(|s| s.abs() > 0.1));
+        samples
+    };
+    let reference = decode(&source, &mp4::read_tracks(&source).unwrap()[1]);
+    // The encoder emitted only complete transform blocks. The final 512
+    // frames of the original picture have no audio and must stay that way.
+    assert_eq!(reference.len(), 192000 - 512);
+    for (i, path) in split["files"].as_array().unwrap().iter().enumerate() {
+        let path = Path::new(path.as_str().unwrap());
+        let tracks = mp4::read_tracks(path).unwrap();
+        assert!(!decode_video(path, &tracks[0]).is_empty());
+        let audio = &tracks[1];
+        let samples = decode(path, audio);
+        let offset = audio.media_start as usize;
+        let row = &split["segments"][i];
+        let start = row["start_frame"].as_u64().unwrap() as usize;
+        let frames = row["frames"].as_u64().unwrap();
+        let lengths =
+            mp4::sample_edits::presentation_lengths(&mp4::top_level_box(path, b"moov").unwrap())
+                .unwrap();
+        let audio_frames = (frames as usize).min(reference.len() - start);
+        assert_eq!(lengths, [Some(frames), Some(audio_frames as u64)]);
+        let presented = &samples[offset..offset + audio_frames];
+        assert!(presented.iter().any(|s| s.abs() > 0.1));
+        assert!(presented.iter().eq(&reference[start..start + audio_frames]));
     }
     let saved = Path::new(split["files"][0].as_str().unwrap());
     let original = fs::read(saved).unwrap();
+    // The RPC helper uses request id 1. Keep cancelling this request until
+    // it returns, including when the notification races initial registration.
+    std::thread::scope(|scope| {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+        let call = scope.spawn(|| {
+            rpc::rpc_call(
+                port,
+                &key,
+                "tools/call",
+                json!({"name":"silence_splitting",
+                "arguments":{"action":"trim","source":source,"output":saved,"overwrite":true}}),
+            )
+        });
+        let message =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+                .to_string();
+        while !call.is_finished() {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}", message.len()).unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply.split_whitespace().nth(1), Some("202"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let response = call.join().unwrap();
+        assert_eq!(response["isError"], true, "{response}");
+        assert!(
+            response["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"),
+            "{response}"
+        );
+    });
+    assert_eq!(fs::read(saved).unwrap(), original);
     let failure = rpc::rpc_call(
         port,
         &key,
@@ -413,6 +528,7 @@ fn served_rpc_real_aac_video_and_missing_source_recovery() {
         .unwrap()
         .contains("Cannot open"));
     assert_eq!(fs::read(saved).unwrap(), original);
+    assert_eq!(rpc::rpc_call(port, &key, "ping", json!({})), json!({}));
     let again = rpc::tool_call(
         port,
         &key,
@@ -476,6 +592,7 @@ fn float64_edge_trim_retains_low_bits_and_interior_pause() {
         fs::write(&source, &wave).unwrap();
         let mut next = request.clone();
         next["overwrite"] = json!(true);
+        next["min_silence_ms"] = json!(1500);
         job.bad("trim", next);
         assert_eq!(fs::read(&output).unwrap(), out);
     }

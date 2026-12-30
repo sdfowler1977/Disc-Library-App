@@ -88,10 +88,12 @@ track is 1. Padding is kept on each side, dividing a short gap at its midpoint.
 If a cut would create a segment shorter than the selected minimum, the two
 sides remain together with their original pause. Frame positions in the result
 are exact audio sample frames, with the end excluded. Milliseconds are rounded
-down for display.
+down for display. An entirely quiet recording produces no tracks. When the
+selected audio starts late or finishes early, unrecorded picture time stays
+with the adjacent segment.
 
-PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV and
-M4A recordings use sample copying and edit lists, so a decoder can start at
+PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV,
+M4V, M4A and M4B recordings use sample copying and edit lists, so a decoder can start at
 the preceding keyframe while playback starts at the cut. A player must honor
 edit lists for accurate seeking and playback. For MP3, FLAC, Ogg, AIFF and
 single-track Matroska audio, use a .wav destination for decoded float audio.

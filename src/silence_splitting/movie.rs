@@ -1,6 +1,6 @@
-//! Finalized movie tracks stay on their native media clocks. The movie clock
-//! is the detection sample rate, so an edit need not round to a millisecond.
-use super::detection::{scan, Span};
+//! The movie clock is the detection sample rate. Picture clocks may be
+//! multiplied to represent sub-frame edits while keeping every original PTS.
+use super::detection::{scan, Analysis, Span};
 use super::{check, io, scan_pcm, Options, R};
 use crate::media_pipeline::mp4::{
     self,
@@ -135,7 +135,11 @@ impl Clock {
             samples.start = samples.start.saturating_sub(1);
         }
         edit.delay_movie = start - span.start;
-        let pcm = t.pcm.filter(|_| t.timescale == t.sample_rate);
+        // Only a one-tick-per-frame, unshifted packet can be physically
+        // sliced by decode time. Other tracks use presentation edits.
+        let pcm = t.pcm.filter(|_| {
+            t.timescale == t.sample_rate && self.min_offset == 0 && self.max_offset == 0
+        });
         if pcm.is_none() {
             edit.media_start = window
                 .start
@@ -183,9 +187,23 @@ pub(super) struct Movie {
 }
 
 impl Movie {
+    /// Only split a pause between two recorded sections. If the audio starts
+    /// late or ends early, keep the unscored video with the adjacent section.
+    pub fn cut_gaps<'a>(&self, gaps: &'a [Span]) -> &'a [Span] {
+        let active = &self.clocks[self.selected].active;
+        let mut cuts = gaps;
+        if active.start > 0 && cuts.first().is_some_and(|g| g.start == active.start) {
+            cuts = &cuts[1..];
+        }
+        if active.end < self.frames && cuts.last().is_some_and(|g| g.end == active.end) {
+            cuts = &cuts[..cuts.len() - 1];
+        }
+        cuts
+    }
+
     pub fn open(source: &Path, audio_track: usize, len: u64) -> R<Self> {
         let moov = mp4::top_level_box_budgeted(source, b"moov", false)?;
-        let tracks = mp4::tracks_from_header_budgeted(moov.as_slice(), false)?;
+        let mut tracks = mp4::tracks_from_header_budgeted(moov.as_slice(), false)?;
         let lengths = sample_edits::presentation_lengths(moov.as_slice())?;
         if tracks.len() != lengths.len() || mp4::find_box(moov.as_slice(), b"mvex").is_some() {
             return Err("Expected a finalized movie with complete tracks".into());
@@ -203,6 +221,7 @@ impl Movie {
         if rate == 0 || channels == 0 || audio.composition_offsets.iter().any(|&n| n != 0) {
             return Err("Invalid or non-contiguous detection audio clock".into());
         }
+        sample_edits::align_presentation_clocks(&mut tracks, rate)?;
         let index = BudgetLease::reserve(
             "silence clocks",
             tracks.iter().map(|t| (t.sizes.len() as u64 + 1) * 8).sum(),
@@ -239,12 +258,12 @@ impl Movie {
         })
     }
 
-    pub fn analyze(&self, source: &Path, options: &Options, cancel: &AtomicBool) -> R<Vec<Span>> {
+    pub fn analyze(&self, source: &Path, options: &Options, cancel: &AtomicBool) -> R<Analysis> {
         let t = &self.tracks[self.selected];
         let clock = &self.clocks[self.selected];
         let count = clock.active.end - clock.active.start;
         let skip = scale(t.media_start, t.timescale, self.rate)?;
-        let mut gaps = if let Some(fmt) = t.pcm.filter(|_| t.timescale == self.rate) {
+        let mut analysis = if let Some(fmt) = t.pcm.filter(|_| t.timescale == self.rate) {
             scan(count, self.rate, options, cancel, |range, d| {
                 let mut file = File::open(source).map_err(io)?;
                 let span = range.start + skip..range.end + skip;
@@ -313,11 +332,11 @@ impl Movie {
         };
         // Unrecorded lead-in or tail is not evidence of silence. Preserve
         // video there, and apply cuts on the actual movie presentation clock.
-        for g in &mut gaps {
+        for g in &mut analysis.gaps {
             g.start += clock.active.start;
             g.end += clock.active.start;
         }
-        Ok(gaps)
+        Ok(analysis)
     }
 
     pub fn write(
