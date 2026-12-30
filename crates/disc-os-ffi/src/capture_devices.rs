@@ -1376,7 +1376,19 @@ mod platform {
         }
         let monitors = enumerate_monitors();
         for window in &mut list {
-            window.monitor_index = super::owning_monitor(&monitors, &window.bounds);
+            window.monitor_index = super::owning_monitor(&monitors, &window.bounds)
+                .or_else(|| {
+                    // Minimized windows can have off-screen bounds. Associate them
+                    // with the nearest physical display, as the desktop does.
+                    monitors.iter().enumerate().min_by_key(|(_, monitor)| {
+                        let distance = |p: i32, left: i32, size: u32| {
+                            let delta = i64::from(p) - i64::from(left);
+                            delta.abs_diff(delta.clamp(0, i64::from(size))).saturating_pow(2)
+                        };
+                        distance(window.bounds.x, monitor.bounds.x, monitor.bounds.width)
+                            .saturating_add(distance(window.bounds.y, monitor.bounds.y, monitor.bounds.height))
+                    }).map(|(index, _)| index)
+                });
         }
         list
     }
@@ -5279,7 +5291,14 @@ mod capture_runtime {
             if self.stopped {
                 return Ok(None);
             }
-            let (sample, timestamp, _flags) = self.reader.read(mf::V)?;
+            let (sample, timestamp, flags) = self.reader.read(mf::V)?;
+            if sample.is_null() {
+                // Stream ticks and media-type notifications do not carry pixels.
+                if flags & 2 != 0 {
+                    return Err("Camera stream ended".into());
+                }
+                return Ok(None);
+            }
             let data = sample.pixels(|bytes| Ok(bytes.to_vec()))?;
             let pts_ms = if timestamp > 0 {
                 (timestamp / 10_000) as u64
@@ -5289,7 +5308,11 @@ mod capture_runtime {
             Ok(Some(CaptureFrame {
                 width: self.width,
                 height: self.height,
-                stride: self.width * 2,
+                stride: match self.fourcc {
+                    super::fourcc::NV12 | super::fourcc::NV21 | super::fourcc::YU12
+                    | super::fourcc::YV12 => self.width,
+                    _ => self.width * 2,
+                },
                 fourcc: self.fourcc,
                 pts_ms,
                 data,

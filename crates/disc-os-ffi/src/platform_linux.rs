@@ -952,6 +952,18 @@ pub fn safe_XRaiseWindow(d: P, w: H) -> i32 {
     .unwrap_or(0)
 }
 
+/// Reset the server's idle timer and restore the visible root drawable.
+pub fn reset_screen_saver(d: P) -> bool {
+    with_conn(d, |c| {
+        // Core ForceScreenSaver, mode Reset, one four-byte request unit.
+        if c.send(&[115, 0, 1, 0]).is_err() {
+            return false;
+        }
+        c.sync(false);
+        true
+    }).unwrap_or(false)
+}
+
 pub fn safe_XSync(d: P, discard: i32) -> i32 {
     with_conn(d, |c| {
         c.sync(discard != 0);
