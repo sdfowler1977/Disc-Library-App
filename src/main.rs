@@ -46,6 +46,7 @@ mod audio_reverb;
 mod audio_tempo_stretch;
 mod surround_upmix;
 mod clip_color_match;
+mod audio_fingerprint;
 mod command;
 mod conversion_resources;
 pub use disc_library::content_match;

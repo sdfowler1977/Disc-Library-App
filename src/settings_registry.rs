@@ -685,6 +685,40 @@ pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The primary track follows the product's language preference. Explicit
+/// numbers always identify the one-based position in the container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FingerprintTrack {
+    Primary,
+    All,
+    Number(usize),
+}
+
+impl FingerprintTrack {
+    pub fn parse(raw: &Value) -> Result<Self, String> {
+        let number = match raw.as_str() {
+            Some("primary") => return Ok(Self::Primary),
+            Some("all") => return Ok(Self::All),
+            Some(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<usize>().ok()
+            }
+            Some(_) => None,
+            None => raw.as_u64().and_then(|n| usize::try_from(n).ok()),
+        };
+        number.filter(|n| *n > 0).map(Self::Number).ok_or_else(|| {
+            "audio_track must be primary, all or a track number starting at 1".to_owned()
+        })
+    }
+
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Primary => json!("primary"),
+            Self::All => json!("all"),
+            Self::Number(n) => json!(n),
+        }
+    }
+}
+
 /// Parse and validate `stream.whip_audio_tracks` (empty follows primary track `[1]`;
 /// otherwise comma-separated unique track indices in `1..=6`).
 pub fn parse_whip_audio_tracks(raw: &str) -> Result<Vec<u64>, String> {
@@ -1224,6 +1258,10 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A fraction strictly greater than zero and at most one.
+    PositiveFraction,
+    /// A non-empty comma-separated list of positive whole numbers.
+    PositiveIntList,
     /// A percentage between 0 and 100 inclusive.
     Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
@@ -1461,6 +1499,36 @@ impl Rule {
                     Err("the fraction must be between zero and one".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::PositiveFraction => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1.0 => {
+                    Err("the fraction must be greater than zero and at most one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveIntList => match value.as_text() {
+                Some(text) => {
+                    let mut count = 0usize;
+                    for token in text.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+                        let trimmed = token.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = trimmed.parse::<i64>().map_err(|_| {
+                            format!("invalid whole number {trimmed:?} in positive integer list")
+                        })?;
+                        if parsed < 1 {
+                            return Err("every value in the list must be at least 1".to_owned());
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Err("the list must contain at least one positive whole number".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err("the value must be a comma-separated list of positive whole numbers".to_owned()),
             },
             Rule::Percentage => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
@@ -2140,7 +2208,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(65535),
             protocol: "the transport's port range",
         },
-        Rule::Fraction => UpperBound::PhysicalMaximum {
+        Rule::Fraction | Rule::PositiveFraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
@@ -6213,6 +6281,23 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    match descriptor.key {
+        "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
+            disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
+        }
+        "job_notifications.bus_timeout_ms" if value.as_u64().is_none() => {
+            return Err("Desktop bus timeout must fit in an unsigned millisecond count".into());
+        }
+        "job_notifications" => {
+            let raw = value.as_text().ok_or("Expected notification settings")?;
+            let settings = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            disc_library::job_notifications::Preferences::parse(settings)?;
+        }
+        _ => {}
+    }
+    if descriptor.key == "audio_fingerprint.audio_track" {
+        FingerprintTrack::parse(&value.to_json())?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6675,6 +6760,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "job_notifications",
+        "Local job notifications and history (history, configure, clear with confirm_clear). Quiet hours use local HH:MM. Equal times mute the full day.",
+        "{}",
+    ),
+    (
         "contact_sheet",
         "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
         "{}",
@@ -6969,6 +7059,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "spectral_audio_editor",
         "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, spectrogram_columns, spectrogram_rows, hardware, output, format, bitrate_kbps)",
         r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
+    ),
+    (
+        "audio_fingerprint",
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, audio_track (primary, all or a one-based track number), index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
+        r#"{"audio_track":"primary","threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -8158,6 +8253,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
+    let notices = disc_library::job_notifications::Preferences::default();
+    for (key, label, enabled) in [
+        ("job_notifications.success", "Notifications for successful jobs", notices.success),
+        ("job_notifications.failure", "Notifications for failed jobs", notices.failure),
+        ("job_notifications.desktop", "Local desktop notifications in addition to history", notices.desktop),
+        ("job_notifications.sound", "Request the desktop notification sound", notices.sound),
+        ("job_notifications.quiet_enabled", "Quiet hours for desktop notifications and sound", notices.quiet_enabled),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(enabled), Rule::Boolean, BOTH_MODES, 2));
+    }
+    for (key, label, value) in [
+        ("job_notifications.quiet_start", "Quiet hours start (local HH:MM, inclusive)", notices.quiet_start),
+        ("job_notifications.quiet_end", "Quiet hours end (local HH:MM, exclusive, equal for all day)", notices.quiet_end),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(value), Rule::Text, BOTH_MODES, 2));
+    }
+    entries.push(descriptor("job_notifications.bus_timeout_ms", "Local notification bus timeout in milliseconds (Linux)",
+        ValueType::Int, Unit::Milliseconds, SettingValue::Int(notices.bus_timeout_ms.into()), Rule::Positive, BOTH_MODES, 2));
+    for (key, label, unit, value) in [
+        ("job_notifications.shortcut_path_units", "Shortcut path initial UTF-16 units (0 for automatic growth)", Unit::Count, notices.shortcut_path_units),
+        ("job_notifications.shortcut_retries", "Shortcut write retries after the first attempt (0 for none)", Unit::Count, notices.shortcut_retries),
+        ("job_notifications.shortcut_retry_delay_ms", "Delay between shortcut write attempts (0 for immediate retry)", Unit::Milliseconds, notices.shortcut_retry_delay_ms),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value.into()), Rule::NonNegativeU64, BOTH_MODES, 2));
+    }
     entries.push(descriptor(
         "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
         SettingValue::Text("interval".into()),
@@ -10801,6 +10924,230 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(32),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // Acoustic fingerprint matching: the agreement and the overlap a match
+    // must reach, the index the fingerprints persist in, the transform
+    // geometry they run at, the workers batch work spreads across, and the
+    // folder depth a scan follows.
+    entries.push(descriptor(
+        "audio_fingerprint.audio_track",
+        "Audio track (primary, all or a number from 1)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("primary".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.threshold_percent",
+        "Agreement percentage a fingerprint match must reach",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(40.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_match_seconds",
+        "Overlap seconds a fingerprint match must keep",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(3.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.index_path",
+        "File the fingerprints persist in",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text("audio-fingerprint-index.jsonl".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.analysis_sample_rate",
+        "Sample rate in Hz audio is resampled to for fingerprint analysis",
+        ValueType::Int,
+        Unit::Hertz,
+        SettingValue::Int(16_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.fft_size",
+        "Fingerprint analysis window in samples (a power of two)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hop_samples",
+        "Fingerprint analysis hop in samples",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_peaks_per_frame",
+        "Maximum spectral peaks kept per frame, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_times_per_hash",
+        "Maximum anchor occurrences kept per hash during alignment, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_freq_hz",
+        "Lowest frequency in Hz the fingerprint peak picker considers",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(70.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_freq_fraction",
+        "Highest frequency the fingerprint peak picker considers as a fraction of the Nyquist rate",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.92),
+        Rule::PositiveFraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.relative_floor",
+        "Relative floor multiplier above the local average magnitude required for a spectral peak",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.30),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frame_dynamic_floor",
+        "Minimum peak magnitude as a fraction of each frame's strongest spectral bin",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.001),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.peak_neighbours",
+        "Half-width in spectral bins of the local-maximum peak neighbourhood",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.floor_window_bins",
+        "Half-width in spectral bins of the local average magnitude floor window",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.pair_frame_distances",
+        "Comma-separated positive frame lookahead distances used to pair spectral peaks",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("1,2,4".into()),
+        Rule::PositiveIntList,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_pair_frame_distance",
+        "Maximum frame distance ahead a peak is paired, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        "Spectral bins grouped into one normalized frequency bucket",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hash_dt_hz",
+        "Time-distance quantization grid in Hz encoded inside each fingerprint hash",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(16.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.offset_hz",
+        "Time-offset histogram voting grid in Hz used during fingerprint alignment",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(64.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.workers",
+        "Worker threads fingerprinting and alignment run on, zero for automatic/all available cores",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.recursive",
+        "Folder scans follow subfolders",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ));
@@ -14230,6 +14577,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key == "autopilot"
+        || key == "job_notifications"
+        || key.starts_with("job_notifications.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
