@@ -638,3 +638,90 @@ fn automatic_and_explicit_workers_follow_the_active_budget() {
         assert_eq!(fs::read(&output).unwrap(), bytes);
     }
 }
+
+#[test]
+fn matroska_video_intervals_chapters_and_audio_reach_the_movie() {
+    use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+    let work = Work::new("matroska");
+    let original = work.0.join("source.mp4");
+    let source = work.0.join("source.mkv");
+    let output = work.0.join("larger.mov");
+    movie(&original, false);
+    let tracks = mp4::read_tracks(&original).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let audio = tracks.iter().find(|t| t.codec == "mp4a").unwrap();
+    let specs = [
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: video.avcc_record.clone(),
+            language: *b"und",
+            name: "Picture".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: 32,
+                height: 16,
+                default_duration_ns: 40_000_000,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_AAC".into(),
+            codec_private: audio.aac_config().to_vec(),
+            language: *b"eng",
+            name: "Sound".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48000,
+                channels: 1,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&source, "", &specs).unwrap();
+    let mut file = File::open(&original).unwrap();
+    let mut packets = Vec::new();
+    for (i, t) in [0, 41, 74, 119, 160].into_iter().enumerate() {
+        packets.push((t, 1, mp4::read_sample(&mut file, video, i).unwrap()));
+    }
+    for i in 0..audio.sizes.len() {
+        packets.push((
+            7 + i as u64 * 1024 / 48,
+            2,
+            mp4::read_sample(&mut file, audio, i).unwrap(),
+        ));
+    }
+    packets.sort_by_key(|packet| packet.0);
+    for (t, number, sample) in packets {
+        writer.write_block(number, t, true, &sample).unwrap();
+    }
+    let chapters = [MarkerSpan {
+        start_ms: 0,
+        end_ms: 200,
+        kind: MarkerKind::Chapter,
+        label: "Opening".into(),
+    }];
+    writer.finish_with_chapters(Some(200), &chapters).unwrap();
+    work.cli(json!({"source":source,"output":output,"width":47,"height":29,"workers":3}));
+    let dest = mp4::read_tracks(&output).unwrap();
+    let picture = dest.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(picture.timescale, 1_000_000_000);
+    assert_eq!(
+        picture.sample_durations,
+        [41, 33, 45, 41, 40].map(|v| v * 1_000_000)
+    );
+    assert_eq!(mp4::read_chapters(&output).unwrap()[0].label, "Opening");
+    let sound = dest.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!((sound.language, sound.start_delay_ms), (*b"eng", 7));
+    assert_eq!(sound.sample_durations, audio.sample_durations);
+    let mut larger = File::open(&output).unwrap();
+    for i in 0..audio.sizes.len() {
+        assert_eq!(
+            mp4::read_sample(&mut file, audio, i).unwrap(),
+            mp4::read_sample(&mut larger, sound, i).unwrap()
+        );
+    }
+    let levels: Vec<_> = (0..5).map(|n| read(&output, n).rgba16[0]).collect();
+    assert!(levels.windows(2).all(|p| p[0] < p[1]));
+}

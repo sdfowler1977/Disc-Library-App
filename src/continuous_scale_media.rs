@@ -598,10 +598,10 @@ fn movie(
         stop,
     )?;
     let yolo = policy.mode.is_yolo();
-    let chapters = if kind == SourceKind::Mp4 {
-        mp4::read_chapters(source)?
-    } else {
-        vec![]
+    let chapters = match kind {
+        SourceKind::Mp4 => mp4::read_chapters(source)?,
+        SourceKind::Matroska => crate::media_pipeline::containers::read_matroska_chapters(source)?,
+        _ => vec![],
     };
     let mut writer = Mp4Writer::create_with_file(
         stage,
@@ -776,4 +776,61 @@ fn movie(
         "audio_preserved":audio>0,"timescale":out.timescale,"duration_ticks":out.duration_ticks,
         "fps_numerator":num,"fps_denominator":den}),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn continuous_scale_streams_avi_with_alpha_and_pcm() {
+    use crate::legacy_footage::{write_avi, AviVideoCodec};
+    let _lock = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("scale-avi");
+    let source = dir.path.join("coverage.avi");
+    let output = dir.path.join("coverage.mov");
+    let sound = crate::audio_mastering::Soundtrack::new(
+        48000,
+        1,
+        (0..4800)
+            .map(|i| if i % 40 < 20 { 0.25 } else { -0.25 })
+            .collect(),
+    );
+    let pictures = [[35, 75, 105, 128], [64, 100, 200, 239], [78, 99, 188, 255]]
+        .map(|pixel| pixel.repeat(16 * 12));
+    write_avi(
+        &source,
+        16,
+        12,
+        (30, 1),
+        AviVideoCodec::Rgba32,
+        &pictures,
+        &[(&sound, 24)],
+    )
+    .unwrap();
+    let request = json!({"source":source,"output":output,"width":29,"height":21,"workers":3});
+    let result =
+        crate::engine_cli::operation("continuous_scale_upscaling", &request.to_string()).unwrap();
+    assert_eq!(result["audio_tracks"], 1);
+    assert_eq!(result["frames"], 3);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.timescale, 30);
+    assert_eq!(video.sample_durations, [1, 1, 1]);
+    let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+    let samples = audio
+        .read_pcm_samples(&mut File::open(&output).unwrap())
+        .unwrap();
+    assert_eq!(samples.len(), sound.samples.len());
+    assert!(samples
+        .iter()
+        .zip(sound.samples)
+        .all(|(a, b)| (a - b).abs() < 0.000001));
+    for (index, picture) in pictures.iter().enumerate() {
+        let selector = preview_media_io::FrameSelector {
+            frame: Some(index as u64),
+            ..Default::default()
+        };
+        let frame = preview_media_io::read_source_frame(&output, &selector, 0).unwrap();
+        assert_eq!((frame.width, frame.height, frame.has_alpha), (29, 21, true));
+        let rgba = [2, 1, 0, 3].map(|i| u16::from(picture[i]) * 257);
+        assert!(frame.rgba16.chunks_exact(4).all(|p| p == rgba));
+    }
 }
