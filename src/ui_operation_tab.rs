@@ -37501,6 +37501,81 @@ mod operation_tests {
     }
 
     #[test]
+    fn dts_decoder_operations_panel_wires_widget_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dts-decoder-widget-ui");
+        let source = data.path.join("stereo.dts");
+        let output = data.path.join("decoded.wav");
+        let stream = crate::media_pipeline::dts_encoder::encode_tone_stream(
+            48_000, 2, false, 16, 4, 100.0, 1.0, false,
+        )
+        .unwrap();
+        std::fs::write(&source, stream).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 820);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dts_decode").unwrap();
+        let (initial_lines, title) = operation_result_lines("dts_decode", None, "")
+            .expect("the DTS widget must render its initial readout");
+        assert_eq!(title, "Readout");
+        assert!(initial_lines.join("\n").contains("State: undecoded"));
+
+        app.draw(&mut canvas);
+        for command in crate::dts_widgets::DTS_WIDGET_COMMANDS {
+            let expected = format!("op:dts_decode:{command}");
+            assert!(
+                app.hits.iter().any(|hit| hit.action == expected),
+                "Operations panel missing declared DTS widget button {expected}"
+            );
+        }
+        if let Some(directory) = std::env::var_os("DISC_DTS_SNAPSHOTS") {
+            let directory = PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("operations.png"),
+                crate::snapshot_png::encode(1280, 820, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+
+        app.operation.source = data.path.join("missing.dts").to_string_lossy().into_owned();
+        app.action("op:dts_decode:probe_stream").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "inspect");
+        let (error_lines, _) = operation_result_lines("dts_decode", None, &app.operation.result)
+            .expect("a probe error must use the DTS widget readout");
+        assert!(
+            error_lines.join("\n").contains("State: unavailable"),
+            "a missing source must remain a scoped widget error: {}",
+            app.operation.result
+        );
+
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.action("op:dts_decode:probe_stream").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("State: undecoded"),
+            "probing a valid source must restore the widget readout: {}",
+            app.operation.result
+        );
+
+        app.operation.output = output.to_string_lossy().into_owned();
+        app.operation.workers = "7".to_owned();
+        app.action("op:dts_decode:decode_stream").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("State: decoded"),
+            "the decode button must publish decoded sound: {}",
+            app.operation.result
+        );
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["workers_requested"], 7);
+        assert_eq!(response["workers"], 7, "the UI request was clamped");
+        assert!(output.is_file(), "the GUI decode must write its wave output");
+    }
+
+    #[test]
     fn alpha_channel_export_gui_writes_an_alpha_carrying_export_and_formats_details() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("alpha-channel-export-gui");

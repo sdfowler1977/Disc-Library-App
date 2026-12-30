@@ -99,19 +99,18 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
             ));
         }
     }
-    if let Some(channels) = fields.get("channels").and_then(Value::as_i64) {
-        if !(0..=8).contains(&channels) {
+    if let Some(value) = fields.get("channels") {
+        let channels = value.as_u64().ok_or_else(|| {
+            "invalid dts_decode channels (expected a whole number from 0 to 8)".to_owned()
+        })?;
+        if channels > 8 {
             return Err(format!(
                 "invalid dts_decode channels '{channels}' (expected 0 to 8)"
             ));
         }
     }
-    if let Some(workers) = fields.get("workers").and_then(Value::as_i64) {
-        if workers < 0 {
-            return Err(format!(
-                "invalid dts_decode workers '{workers}' (expected 0 or more)"
-            ));
-        }
+    if let Some(value) = fields.get("workers") {
+        requested_worker_count(value)?;
     }
     match action {
         "status" => {}
@@ -139,6 +138,15 @@ fn require_path_field<'a>(fields: &'a Map<String, Value>, key: &str) -> R<&'a st
     Ok(value)
 }
 
+/// Convert an explicitly requested worker count without changing its value.
+fn requested_worker_count(value: &Value) -> R<usize> {
+    let workers = value
+        .as_u64()
+        .ok_or("dts_decode workers must be a non-negative whole number")?;
+    usize::try_from(workers)
+        .map_err(|_| "dts_decode workers do not fit the host worker index type".into())
+}
+
 /// The operation itself.
 ///
 /// The `status` action reports what the decoder can do, the `inspect` action
@@ -158,16 +166,17 @@ pub fn operation(request: &Value, config: &DtsDecodeConfig) -> R<Value> {
         .and_then(Value::as_str)
         .and_then(DtsMode::from_name)
         .unwrap_or(config.mode);
-    let channels = fields
-        .get("channels")
-        .and_then(Value::as_i64)
-        .map(|value| value.max(0) as usize)
-        .unwrap_or(config.channels);
-    let workers = fields
-        .get("workers")
-        .and_then(Value::as_i64)
-        .map(|value| value.max(0) as usize)
-        .unwrap_or(config.workers);
+    let channels = match fields.get("channels") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("dts_decode channels do not fit the host channel index type")?,
+        None => config.channels,
+    };
+    let workers = match fields.get("workers") {
+        Some(value) => requested_worker_count(value)?,
+        None => config.workers,
+    };
     match action {
         "status" => Ok(status()),
         "inspect" => {
@@ -186,6 +195,7 @@ pub fn operation(request: &Value, config: &DtsDecodeConfig) -> R<Value> {
 /// What the decoder can do.
 fn status() -> Value {
     json!({
+        "action": "status",
         "codec": "dts",
         "specification": "ETSI TS 102 114 Coherent Acoustics core",
         "actions": ACTIONS,
@@ -205,6 +215,7 @@ fn inspect(source: &Path) -> R<Value> {
     let info = dts::inspect_stream(&data)?;
     let speakers = dts::speakers(info.amode, info.has_lfe);
     Ok(json!({
+        "action": "inspect",
         "source": source.display().to_string(),
         "bytes": data.len(),
         "frames": info.frames,
@@ -272,12 +283,15 @@ fn decode(
     let info = dts::inspect_stream(&data)?;
     if mode == DtsMode::Passthrough {
         return Ok(json!({
+            "action": "decode",
             "source": source.display().to_string(),
             "mode": mode.name(),
             "frames": info.frames,
             "bytes": data.len(),
             "sample_rate": info.sample_rate,
             "channels": info.channels + usize::from(info.has_lfe),
+            "speakers": dts::speakers(info.amode, info.has_lfe),
+            "has_lfe": info.has_lfe,
             "extension": info.extension.name(),
             "note": "The stream was passed through unchanged",
         }));
@@ -304,6 +318,7 @@ fn decode(
         .max()
         .unwrap_or(0);
     Ok(json!({
+        "action": "decode",
         "source": source.display().to_string(),
         "output": output.display().to_string(),
         "mode": mode.name(),

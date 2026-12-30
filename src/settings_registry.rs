@@ -3534,7 +3534,7 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             ValueType::Int,
             Unit::Count,
             DefaultSpec::Int(0),
-            Rule::NonNegativeU32,
+            Rule::NonNegativeU64,
             BOTH_MODES,
             1,
         ),

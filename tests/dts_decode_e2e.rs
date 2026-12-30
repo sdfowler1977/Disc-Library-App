@@ -30,7 +30,10 @@ impl WorkDir {
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat/tmp")
-            .join(format!("dts-e2e-{tag}-{}-{seq}-{stamp}", std::process::id()));
+            .join(format!(
+                "dts-e2e-{tag}-{}-{seq}-{stamp}",
+                std::process::id()
+            ));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
         settings[9] = "true";
@@ -118,14 +121,14 @@ impl RpcServer {
         Self { child, port, token }
     }
 
-    fn call_tool(&self, name: &str, input: Value) -> Value {
+    fn call_tool_arguments(&self, name: &str, arguments: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {
                 "name": name,
-                "arguments": { "input": input.to_string() }
+                "arguments": arguments
             }
         })
         .to_string();
@@ -145,8 +148,17 @@ impl RpcServer {
             .split_once("\r\n\r\n")
             .expect("HTTP body separator");
         let rpc: Value = serde_json::from_str(payload).expect("valid RPC JSON");
-        assert_eq!(rpc["result"]["isError"], false, "RPC error: {rpc}");
-        let text = rpc["result"]["content"][0]["text"]
+        rpc["result"].clone()
+    }
+
+    fn call_tool_reply(&self, name: &str, input: Value) -> Value {
+        self.call_tool_arguments(name, json!({"input": input.to_string()}))
+    }
+
+    fn call_tool(&self, name: &str, input: Value) -> Value {
+        let reply = self.call_tool_reply(name, input);
+        assert_eq!(reply["isError"], false, "RPC error: {reply}");
+        let text = reply["content"][0]["text"]
             .as_str()
             .expect("tool content text");
         serde_json::from_str(text).expect("tool JSON result")
@@ -177,10 +189,9 @@ const TONE: f64 = 100.0;
 /// Every channel of the stream carries the same tone, so the sound of the
 /// stream can be measured against the tone that was written into it.
 fn make_core(path: &Path, channels: usize, has_lfe: bool, frames: usize) -> Vec<u8> {
-    let stream = dts_encoder::encode_tone_stream(
-        RATE, channels, has_lfe, BLOCKS, frames, TONE, 1.0, false,
-    )
-    .expect("the fixture must encode");
+    let stream =
+        dts_encoder::encode_tone_stream(RATE, channels, has_lfe, BLOCKS, frames, TONE, 1.0, false)
+            .expect("the fixture must encode");
     fs::write(path, &stream).expect("the fixture must be written");
     stream
 }
@@ -254,6 +265,32 @@ fn wave_pcm(path: &Path) -> Vec<i16> {
     panic!("the wave file carries no data chunk");
 }
 
+/// Read the WAVEFORMATEXTENSIBLE speaker mask of a decoded multichannel file.
+fn wave_channel_mask(path: &Path) -> u32 {
+    let bytes = fs::read(path).expect("the wave file must exist");
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let body = offset + 8;
+        if id == b"fmt " && size >= 40 {
+            return u32::from_le_bytes([
+                bytes[body + 20],
+                bytes[body + 21],
+                bytes[body + 22],
+                bytes[body + 23],
+            ]);
+        }
+        offset = body + size + (size % 2);
+    }
+    0
+}
+
 /// The channel of an interleaved sound.
 fn channel(samples: &[i16], index: usize, channels: usize) -> Vec<i16> {
     samples
@@ -288,7 +325,11 @@ fn energy(samples: &[i16]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    samples.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / samples.len() as f64
+    samples
+        .iter()
+        .map(|s| f64::from(*s) * f64::from(*s))
+        .sum::<f64>()
+        / samples.len() as f64
 }
 
 /// The share of the sound that the tone of the frequency explains.
@@ -304,6 +345,7 @@ fn tone_share(samples: &[i16], frequency: f64, rate: u32) -> f64 {
 fn the_status_reports_the_core_and_the_extension() {
     let work = WorkDir::new("status");
     let report = work.run_cli_json(&["--dts-decode", "status"]);
+    assert_eq!(report["action"], "status");
     assert_eq!(report["codec"], "dts");
     assert_eq!(
         report["specification"],
@@ -322,11 +364,32 @@ fn the_status_reports_the_core_and_the_extension() {
 }
 
 #[test]
+fn the_shipped_dts_widget_and_merged_operations_declaration_validate() {
+    let work = WorkDir::new("widgets");
+    let output = work
+        .bin()
+        .arg("--widget-diagnostics")
+        .output()
+        .expect("run widget diagnostics");
+    assert!(
+        output.status.success(),
+        "widget diagnostics failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Widget declarations verified"),
+        "widget diagnostics did not report verification: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn the_inspect_reports_the_layout_of_a_core_stream() {
     let work = WorkDir::new("inspect");
     let source = work.path("stereo.dts");
     make_core(&source, 2, false, 4);
     let report = work.run_cli_json(&["--dts-decode", "inspect", &source.display().to_string()]);
+    assert_eq!(report["action"], "inspect");
     assert_eq!(report["sample_rate"], 48_000);
     assert_eq!(report["channels"], 2);
     assert_eq!(report["speakers"], json!(["L", "R"]));
@@ -350,6 +413,7 @@ fn the_decode_writes_the_sound_of_the_core() {
         &source.display().to_string(),
         &output.display().to_string(),
     ]);
+    assert_eq!(report["action"], "decode");
     assert_eq!(report["mode"], "decode");
     assert_eq!(report["sample_rate"], 48_000);
     assert_eq!(report["channels"], 2);
@@ -367,6 +431,62 @@ fn the_decode_writes_the_sound_of_the_core() {
             "the channel {index} does not carry the tone of the fixture"
         );
     }
+}
+
+#[test]
+fn pmode_reconstructs_the_source_band_through_the_decoder_operation() {
+    let work = WorkDir::new("pmode");
+    let plan = dts_encoder::tone_plan(RATE, 1, false, BLOCKS, TONE, 1.0, 0.0);
+    let plain_source = work.path("plain.dts");
+    let predicted_source = work.path("predicted.dts");
+    fs::write(
+        &plain_source,
+        dts_encoder::encode_core_frame(&plan).expect("the plain frame encodes"),
+    )
+    .unwrap();
+    fs::write(
+        &predicted_source,
+        dts_encoder::encode_core_frame_with_options(
+            &plan,
+            &dts_encoder::DtsEncodeOptions {
+                adpcm_pvq: vec![vec![Some(0)]],
+                ..dts_encoder::DtsEncodeOptions::default()
+            },
+        )
+        .expect("the predicted frame encodes"),
+    )
+    .unwrap();
+
+    let plain_output = work.path("plain.wav");
+    let predicted_output = work.path("predicted.wav");
+    for (source, output) in [
+        (&plain_source, &plain_output),
+        (&predicted_source, &predicted_output),
+    ] {
+        work.run_cli_json(&[
+            "--dts-decode",
+            "decode",
+            &source.display().to_string(),
+            &output.display().to_string(),
+        ]);
+    }
+    let plain = wave_pcm(&plain_output);
+    let predicted = wave_pcm(&predicted_output);
+    let reference_rms = energy(&plain).sqrt();
+    let error_rms = (plain
+        .iter()
+        .zip(&predicted)
+        .map(|(reference, decoded)| {
+            let difference = f64::from(*reference) - f64::from(*decoded);
+            difference * difference
+        })
+        .sum::<f64>()
+        / plain.len() as f64)
+        .sqrt();
+    assert!(
+        error_rms / reference_rms < 0.25,
+        "PMODE reconstruction drifted from the unpredicted source: reference RMS {reference_rms}, error RMS {error_rms}"
+    );
 }
 
 #[test]
@@ -489,7 +609,10 @@ fn a_surround_stream_is_decoded_into_six_channels() {
         &output.display().to_string(),
     ]);
     assert_eq!(report["channels"], 6);
-    assert_eq!(report["speakers"], json!(["L", "R", "C", "Lfe", "Ls", "Rs"]));
+    assert_eq!(
+        report["speakers"],
+        json!(["L", "R", "C", "Lfe", "Ls", "Rs"])
+    );
     assert_eq!(report["has_lfe"], true);
 
     let decoded = wave_pcm(&output);
@@ -551,15 +674,78 @@ fn the_sound_is_mixed_down_to_the_channels_the_user_asks_for() {
 }
 
 #[test]
+fn the_center_channel_is_kept_in_both_stereo_downmix_outputs() {
+    let work = WorkDir::new("center-downmix");
+    let source = work.path("center.dts");
+    let mut stream = Vec::new();
+    for frame in 0..4 {
+        let phase = dts_encoder::tone_phase(RATE, TONE, frame * BLOCKS as usize);
+        let mut plan = dts_encoder::tone_plan(RATE, 3, false, BLOCKS, TONE, 1.0, phase);
+        plan.bands[1].clear();
+        plan.bands[2].clear();
+        stream.extend_from_slice(
+            &dts_encoder::encode_core_frame(&plan).expect("the center-only frame encodes"),
+        );
+    }
+    fs::write(&source, stream).unwrap();
+    let output = work.path("stereo.wav");
+    let report = work.run_cli_json(&[
+        "--dts-decode",
+        &json!({
+            "action": "decode",
+            "source": source.display().to_string(),
+            "output": output.display().to_string(),
+            "channels": 2
+        })
+        .to_string(),
+    ]);
+    assert_eq!(report["channels"], 2);
+    let samples = wave_pcm(&output);
+    for index in 0..2 {
+        let plane = channel(&samples, index, 2);
+        assert!(
+            tone_share(&plane, TONE, RATE) > 0.6,
+            "the center tone is missing from stereo output {index}"
+        );
+    }
+}
+
+#[test]
+fn six_channel_wave_masks_follow_the_decoded_speaker_layout() {
+    let work = WorkDir::new("channel-mask");
+    let standard_source = work.path("standard-51.dts");
+    make_core(&standard_source, 5, true, 4);
+    let standard_output = work.path("standard-51.wav");
+    work.run_cli_json(&[
+        "--dts-decode",
+        "decode",
+        &standard_source.display().to_string(),
+        &standard_output.display().to_string(),
+    ]);
+    assert_eq!(wave_channel_mask(&standard_output), 0x003f);
+
+    let custom_source = work.path("custom-six.dts");
+    make_core(&custom_source, 6, false, 4);
+    let custom_output = work.path("custom-six.wav");
+    let report = work.run_cli_json(&[
+        "--dts-decode",
+        "decode",
+        &custom_source.display().to_string(),
+        &custom_output.display().to_string(),
+    ]);
+    assert_eq!(report["channels"], 6);
+    assert_eq!(wave_channel_mask(&custom_output), 0);
+}
+
+#[test]
 fn the_worker_count_the_user_asks_for_is_used_and_the_sound_is_the_same() {
     let work = WorkDir::new("workers");
     let source = work.path("surround.dts");
     make_core(&source, 5, true, 4);
 
     let mut sounds = Vec::new();
-    // More workers than the channels of the stream divide evenly are a case
-    // of their own, so the count of four is used beside the smaller ones.
-    for workers in [1usize, 3, 4] {
+    // Explicit counts stay exact even when some workers have no channel task.
+    for workers in [1usize, 3, 4, 7] {
         let output = work.path(&format!("decoded-{workers}.wav"));
         let report = work.run_cli_json(&[
             "--dts-decode",
@@ -572,17 +758,17 @@ fn the_worker_count_the_user_asks_for_is_used_and_the_sound_is_the_same() {
             .to_string(),
         ]);
         assert_eq!(report["workers_requested"], workers);
-        // The workers are bound by the channels of the stream, so no more
-        // workers are used than there are channels to decode.
-        assert!(
-            report["workers"].as_u64().unwrap_or(0) >= 1
-                && report["workers"].as_u64().unwrap_or(0) <= 5,
-            "unexpected worker count: {report}"
-        );
+        assert_eq!(report["workers"], workers, "requested workers were clamped");
         sounds.push(wave_pcm(&output));
     }
     // The worker count is a matter of speed, not of sound.
-    assert_eq!(sounds[0], sounds[1], "the worker count changed the sound");
+    for sound in &sounds[1..] {
+        assert_eq!(
+            sounds[0].as_slice(),
+            sound.as_slice(),
+            "the worker count changed the sound"
+        );
+    }
 }
 
 #[test]
@@ -731,6 +917,40 @@ fn the_served_rpc_exposes_the_dts_decoder() {
     assert_eq!(report["channels"], 2);
     assert_eq!(report["speakers"], json!(["L", "R"]));
     assert_eq!(report["frames"], 4);
+
+    let malformed = work.path("malformed.bin");
+    fs::write(&malformed, vec![0x11u8; 4096]).unwrap();
+    let refusal = server.call_tool_reply(
+        "dts_decode",
+        json!({"action": "inspect", "source": malformed.display().to_string()}),
+    );
+    assert_eq!(
+        refusal["isError"], true,
+        "DTS refusal must stay local: {refusal}"
+    );
+    assert!(
+        refusal["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("DTS"),
+        "the scoped failure must name the decoder: {refusal}"
+    );
+
+    let setting = server.call_tool_arguments("settings_get", json!({"key": "dts.mode"}));
+    assert_eq!(
+        setting["isError"], false,
+        "settings workflow stayed available: {setting}"
+    );
+    let setting: Value = serde_json::from_str(setting["content"][0]["text"].as_str().unwrap())
+        .expect("settings result JSON");
+    assert_eq!(setting["key"], "dts.mode");
+    let recovered = server.call_tool("dts_decode", json!({"action": "status"}));
+    assert_eq!(recovered["codec"], "dts");
+    let next = server.call_tool(
+        "dts_decode",
+        json!({"action": "inspect", "source": source.display().to_string()}),
+    );
+    assert_eq!(next["frames"], 4);
 }
 
 #[test]
@@ -749,8 +969,7 @@ fn a_source_that_is_not_a_dts_stream_is_reported_as_such() {
 fn a_source_that_carries_only_an_extension_is_reported_as_such() {
     let work = WorkDir::new("onlyextension");
     let source = work.path("extension.dts");
-    let mut stream =
-        dts_encoder::encode_extension_header(16, 16).expect("the header must encode");
+    let mut stream = dts_encoder::encode_extension_header(16, 16).expect("the header must encode");
     // The substream of an extension carries a body of its own.
     stream.extend_from_slice(&[0u8; 32]);
     fs::write(&source, &stream).unwrap();

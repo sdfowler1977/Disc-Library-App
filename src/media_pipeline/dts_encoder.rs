@@ -355,11 +355,7 @@ pub fn tone_plan(
     for channel in 0..channels {
         let mut band = Vec::with_capacity(times);
         for time in 0..times {
-            let angle = 2.0
-                * std::f64::consts::PI
-                * frequency
-                * (time as f64 / band_rate)
-                + phase;
+            let angle = 2.0 * std::f64::consts::PI * frequency * (time as f64 / band_rate) + phase;
             band.push(amplitude * angle.sin());
         }
         bands[channel] = vec![band];
@@ -457,11 +453,14 @@ fn build_frame(
     // The frame header of clause 5.3.1.
     writer.put(dts::SYNC_WORD, 32);
     writer.put(u32::from(!options.termination), 1);
-    writer.put(if options.termination {
-        u32::from(options.short)
-    } else {
-        31
-    }, 5);
+    writer.put(
+        if options.termination {
+            u32::from(options.short)
+        } else {
+            31
+        },
+        5,
+    );
     writer.put(u32::from(cpf), 1); // the frame carries the optional checksums
     writer.put(blocks - 1, 7);
     writer.put(frame_bytes as u32, 14);
@@ -599,12 +598,7 @@ fn build_frame(
                     } else {
                         ENCODER_SUBSUBFRAME_SAMPLES
                     };
-                    write_quantizers(
-                        &mut writer,
-                        &bands[channel][band],
-                        subframe,
-                        sample_count,
-                    );
+                    write_quantizers(&mut writer, &bands[channel][band], subframe, sample_count);
                 }
             }
             // The sync word of the subframe.
@@ -687,12 +681,7 @@ fn quantize_band(samples: &[f64], blocks: usize, adpcm_pvq: Option<u16>) -> Band
 /// The block code of clause C.2.1 holds four samples in one mixed radix
 /// number, so the number of the samples runs from the least significant
 /// digit upwards.
-fn write_quantizers(
-    writer: &mut BitWriter,
-    band: &BandPlan,
-    subframe: usize,
-    sample_count: usize,
-) {
+fn write_quantizers(writer: &mut BitWriter, band: &BandPlan, subframe: usize, sample_count: usize) {
     if band.abits == 0 {
         return;
     }
@@ -786,29 +775,33 @@ mod tests {
 
     #[test]
     fn a_termination_frame_decodes_its_partial_subsubframe_and_pads_output() {
-        let plan = tone_plan(48_000, 1, false, 9, 100.0, 1.0, 0.0);
-        let options = DtsEncodeOptions {
-            termination: true,
-            short: 3,
-            ..DtsEncodeOptions::default()
-        };
-        let frame = encode_core_frame_with_options(&plan, &options).unwrap();
-        let header = dts::parse_frame_header(&frame).unwrap();
-        assert_eq!(header.frame_type, 0);
-        assert_eq!(header.blocks, 9);
+        for (blocks, short) in [(6, 0), (9, 3), (6, 30)] {
+            let plan = tone_plan(48_000, 1, false, blocks, 100.0, 1.0, 0.0);
+            let options = DtsEncodeOptions {
+                termination: true,
+                short,
+                ..DtsEncodeOptions::default()
+            };
+            let frame = encode_core_frame_with_options(&plan, &options).unwrap();
+            let header = dts::parse_frame_header(&frame).unwrap();
+            assert_eq!(header.frame_type, 0);
+            assert_eq!(header.blocks, blocks);
 
-        let sound = dts::decode_pcm(&frame).unwrap();
-        let samples = &sound.planes[0];
-        assert_eq!(samples.len(), 9 * 32);
-        assert!(samples.iter().any(|sample| *sample != 0));
-        assert!(samples[samples.len() - 4..]
-            .iter()
-            .all(|sample| *sample == samples[samples.len() - 5]));
+            let sound = dts::decode_pcm(&frame).unwrap();
+            let samples = &sound.planes[0];
+            assert_eq!(samples.len(), blocks as usize * 32);
+            assert!(samples.iter().any(|sample| *sample != 0));
+            let padding = usize::from(short) + 1;
+            assert!(samples[samples.len() - padding..]
+                .iter()
+                .all(|sample| *sample == samples[samples.len() - padding - 1]));
+        }
     }
 
     #[test]
     fn a_frame_with_an_adpcm_band_decodes() {
         let plan = tone_plan(48_000, 1, false, 16, 100.0, 1.0, 0.0);
+        let plain_frame = encode_core_frame(&plan).unwrap();
         let options = DtsEncodeOptions {
             adpcm_pvq: vec![vec![Some(0)]],
             ..DtsEncodeOptions::default()
@@ -816,6 +809,27 @@ mod tests {
         let frame = encode_core_frame_with_options(&plan, &options).unwrap();
         let sound = dts::decode_pcm(&frame).unwrap();
         assert!(sound.planes[0].iter().any(|sample| *sample != 0));
+
+        let plain = dts::decode_pcm(&plain_frame).unwrap();
+        let reference = &plain.planes[0];
+        let decoded = &sound.planes[0];
+        let reference_rms = (reference
+            .iter()
+            .map(|sample| f64::from(*sample).powi(2))
+            .sum::<f64>()
+            / reference.len() as f64)
+            .sqrt();
+        let error_rms = (reference
+            .iter()
+            .zip(decoded)
+            .map(|(expected, actual)| (f64::from(*expected) - f64::from(*actual)).powi(2))
+            .sum::<f64>()
+            / reference.len() as f64)
+            .sqrt();
+        assert!(
+            error_rms / reference_rms < 0.25,
+            "the PMODE predictor was not applied: reference RMS {reference_rms}, error RMS {error_rms}"
+        );
     }
 
     #[test]

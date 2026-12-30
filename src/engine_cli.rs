@@ -12322,8 +12322,9 @@ fn dts_decode_operation(input: &Value) -> R<Value> {
     if let Ok(channels) = settings.get_int("dts.channels") {
         cfg.channels = channels.max(0) as usize;
     }
-    if let Ok(workers) = settings.get_int("dts.workers") {
-        cfg.workers = workers.max(0) as usize;
+    if let Ok(workers) = settings.get_u64("dts.workers") {
+        cfg.workers = usize::try_from(workers)
+            .map_err(|_| "DTS worker count does not fit this host's worker index type")?;
     }
     crate::dts_decode::operation(input, &cfg)
 }

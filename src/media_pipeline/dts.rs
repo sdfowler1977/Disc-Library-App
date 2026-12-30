@@ -50,8 +50,8 @@ pub(crate) const MAX_CHANNELS: usize = 8;
 /// The quantizers of ABITS 11 and above carry no code book, their indexes are
 /// transmitted as they are.
 const LEVELS: [u32; 27] = [
-    0, 3, 5, 7, 9, 13, 17, 25, 33, 65, 129, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
-    65536, 131_072, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304, 8_388_608,
+    0, 3, 5, 7, 9, 13, 17, 25, 33, 65, 129, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    131_072, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304, 8_388_608,
 ];
 
 /// The number of Huffman code books of a quantization group (table 5-26).
@@ -441,9 +441,7 @@ pub(crate) fn amode_of(channels: usize) -> Result<u32, String> {
         .iter()
         .position(|count| *count == channels)
         .map(|index| index as u32)
-        .ok_or_else(|| {
-            format!("DTS: no channel arrangement carries {channels} primary channels")
-        })
+        .ok_or_else(|| format!("DTS: no channel arrangement carries {channels} primary channels"))
 }
 
 /// The code of a core audio sampling frequency (table 5-5).
@@ -461,7 +459,9 @@ fn decode_scale_index(shuff: usize, reader: &mut BitReader<'_>) -> Result<i32, S
         0..=4 => dts_tables::BOOKS[dts_tables::SCALE_BOOKS[shuff] as usize].decode(reader),
         5 => Ok(reader.get(6) as i32),
         6 => Ok(reader.get(7) as i32),
-        _ => Err(format!("DTS: invalid scale factor code book selection {shuff}")),
+        _ => Err(format!(
+            "DTS: invalid scale factor code book selection {shuff}"
+        )),
     }
 }
 
@@ -478,7 +478,9 @@ fn decode_quantizers(
 ) -> Result<[i32; SUBSUBFRAME_SAMPLES], String> {
     let mut out = [0i32; SUBSUBFRAME_SAMPLES];
     if sample_count > SUBSUBFRAME_SAMPLES {
-        return Err(format!("DTS: invalid subsubframe sample count {sample_count}"));
+        return Err(format!(
+            "DTS: invalid subsubframe sample count {sample_count}"
+        ));
     }
     if abits as usize > MAX_ABITS {
         return Err(format!("DTS: invalid ABITS value {abits}"));
@@ -656,7 +658,9 @@ fn read_frame_header(reader: &mut BitReader<'_>) -> Result<FrameHeader, String> 
     let cpf = reader.get(1) == 1;
     let nblks = reader.get(7);
     if nblks < 5 {
-        return Err(format!("DTS: the frame carries invalid NBLKS value {nblks}"));
+        return Err(format!(
+            "DTS: the frame carries invalid NBLKS value {nblks}"
+        ));
     }
     let blocks = nblks + 1;
     if frame_type == 1 && !matches!(blocks, 8 | 16 | 32 | 64 | 128) {
@@ -693,7 +697,11 @@ fn read_frame_header(reader: &mut BitReader<'_>) -> Result<FrameHeader, String> 
     let hflag = reader.get(1) == 1;
     // The checksum of the header is extracted but not tested, because the
     // specification says that the test shall not be applied.
-    let hcrc = if cpf { Some(reader.get(16) as u16) } else { None };
+    let hcrc = if cpf {
+        Some(reader.get(16) as u16)
+    } else {
+        None
+    };
     let filts = reader.get(1) == 1;
     let _vernum = reader.get(4);
     let _chist = reader.get(2);
@@ -706,7 +714,11 @@ fn read_frame_header(reader: &mut BitReader<'_>) -> Result<FrameHeader, String> 
     let _dialnorm = reader.get(4);
     Ok(FrameHeader {
         frame_type,
-        pad_samples: if frame_type == 0 { short as usize + 1 } else { 0 },
+        pad_samples: if frame_type == 0 {
+            short as usize + 1
+        } else {
+            0
+        },
         cpf,
         blocks,
         frame_bytes,
@@ -884,9 +896,8 @@ fn parse_side_info(
         let select = header.bhuff[channel];
         for band in 0..header.vqsub[channel] {
             info.abits[channel][band] = match select {
-                0..=4 => {
-                    dts_tables::BOOKS[dts_tables::ABITS_BOOKS[select] as usize].decode(reader)? as u32
-                }
+                0..=4 => dts_tables::BOOKS[dts_tables::ABITS_BOOKS[select] as usize]
+                    .decode(reader)? as u32,
                 5 => reader.get(4),
                 6 => reader.get(5),
                 _ => return Err(format!("DTS: invalid bit allocation code book {select}")),
@@ -904,9 +915,9 @@ fn parse_side_info(
             let select = header.thuff[channel];
             for band in 0..header.vqsub[channel] {
                 if info.abits[channel][band] > 0 {
-                    info.tmode[channel][band] =
-                        dts_tables::BOOKS[dts_tables::TMODE_BOOKS[select] as usize].decode(reader)?
-                            as u32;
+                    info.tmode[channel][band] = dts_tables::BOOKS
+                        [dts_tables::TMODE_BOOKS[select] as usize]
+                        .decode(reader)? as u32;
                 }
             }
         }
@@ -1137,12 +1148,7 @@ impl FilterBank {
 /// The reference decoders hold this channel in a 23 bit fixed point format,
 /// where the full scale is 2^23.  A 16 bit sample is 2^8 times smaller, so
 /// the interpolated channel is scaled down by that factor.
-fn interpolate_lfe(
-    samples: &[f64],
-    lff: u32,
-    history: &mut Vec<f64>,
-    out: &mut Vec<i16>,
-) {
+fn interpolate_lfe(samples: &[f64], lff: u32, history: &mut Vec<f64>, out: &mut Vec<i16>) {
     let factor = if lff == 1 { 128 } else { 64 };
     let column = if lff == 1 { 3 } else { 2 };
     let taps = 512 / factor;
@@ -1265,8 +1271,8 @@ fn dequantize_frame(
                     for m in 0..sample_count {
                         let index = base + subsubframe * SUBSUBFRAME_SAMPLES + m;
                         let residual = factor * quantizers[m] as f64;
-                        let predictor = side.pmode[channel][band]
-                            .then_some(side.pvq[channel][band]);
+                        let predictor =
+                            side.pmode[channel][band].then_some(side.pvq[channel][band]);
                         let value = inverse_adpcm_sample(
                             residual,
                             predictor,
@@ -1391,11 +1397,7 @@ fn dequantize_frame(
 /// PVQ entries are signed Q13 coefficients. Predictor history is maintained
 /// even while prediction is inactive, so a later frame with HFLAG set can
 /// resume from the samples actually reconstructed by the decoder.
-fn inverse_adpcm_sample(
-    residual: f64,
-    pvq: Option<u16>,
-    history: &mut [f64; 4],
-) -> f64 {
+fn inverse_adpcm_sample(residual: f64, pvq: Option<u16>, history: &mut [f64; 4]) -> f64 {
     let sample = if let Some(index) = pvq {
         let coefficients = dts_adpcm_tables::ADPCM_VQ_Q13[index as usize];
         residual
@@ -1442,12 +1444,7 @@ fn read_optional_information(
 /// The filter bank of clause C.2.5 turns the samples of the subbands into
 /// the samples of the channel.  Every channel owns a filter bank of its own,
 /// so the channels are reconstructed beside each other.
-fn synthesize(
-    bank: &mut FilterBank,
-    samples: &[Vec<f64>],
-    bands: usize,
-    total: usize,
-) -> Vec<i16> {
+fn synthesize(bank: &mut FilterBank, samples: &[Vec<f64>], bands: usize, total: usize) -> Vec<i16> {
     let mut input: Vec<Vec<f64>> = Vec::with_capacity(total);
     for index in 0..total {
         let mut sample = vec![0.0f64; SUBBANDS];
@@ -1665,10 +1662,8 @@ pub fn downmix(
                 .map(|index| (index, 1.0))
                 .collect();
             let share = 1.0 / sources.len().max(1) as f64;
-            let equal: Vec<(usize, f64)> = sources
-                .iter()
-                .map(|(index, _)| (*index, share))
-                .collect();
+            let equal: Vec<(usize, f64)> =
+                sources.iter().map(|(index, _)| (*index, share)).collect();
             Ok(vec![mix_planes(planes, &equal)])
         }
         2 => {
@@ -1900,12 +1895,12 @@ pub fn inspect_stream(stream: &[u8]) -> Result<DtsStreamInfo, String> {
     if frames == 0 {
         // A stream that carries no core frame holds nothing this decoder can
         // read, so the reason is named.
-        if stream.len() >= 4 && u32::from_be_bytes([stream[0], stream[1], stream[2], stream[3]])
-            == EXTENSION_SYNC_WORD
+        if stream.len() >= 4
+            && u32::from_be_bytes([stream[0], stream[1], stream[2], stream[3]])
+                == EXTENSION_SYNC_WORD
         {
             return Err(
-                "DTS: the stream carries an extension substream of DTS-HD and no core frame"
-                    .into(),
+                "DTS: the stream carries an extension substream of DTS-HD and no core frame".into(),
             );
         }
         return Err("DTS: no core frames found in the stream".into());
@@ -1926,7 +1921,11 @@ pub fn inspect_stream(stream: &[u8]) -> Result<DtsStreamInfo, String> {
         core_crc,
         // The bytes that follow the last core frame are an extension
         // substream or the rest of a frame that was cut short.
-        truncated_bytes: if extension_header.is_some() { 0 } else { trailing },
+        truncated_bytes: if extension_header.is_some() {
+            0
+        } else {
+            trailing
+        },
     })
 }
 
@@ -2023,15 +2022,24 @@ impl ChannelWorkers {
     /// Start the workers that reconstruct the channels of a stream.
     fn new(channels: usize, requested: usize) -> Result<Self, String> {
         let workers = resolve_workers(requested, channels);
-        let mut senders = Vec::with_capacity(workers);
-        let mut handles = Vec::with_capacity(workers);
+        let mut senders = Vec::new();
+        senders
+            .try_reserve_exact(workers)
+            .map_err(|error| format!("DTS: cannot allocate {workers} worker queues: {error}"))?;
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(workers)
+            .map_err(|error| format!("DTS: cannot allocate {workers} worker handles: {error}"))?;
         for index in 0..workers {
             let (sender, messages) = std::sync::mpsc::sync_channel::<WorkerMessage>(2);
             // The channels are shared out over the workers, so that every
-            // worker holds a block of the channels of the stream.
-            let first = index * channels / workers;
-            let end = (index + 1) * channels / workers;
-            let count = end - first;
+            // worker holds a block of the channels of the stream. An explicit
+            // count may exceed the number of channels, leaving some workers
+            // without a channel while preserving the requested count.
+            let channels_per_worker = channels / workers;
+            let remainder = channels % workers;
+            let first = index * channels_per_worker + index.min(remainder);
+            let count = channels_per_worker + usize::from(index < remainder);
             let handle = std::thread::Builder::new()
                 .name(format!("dts-channel-{index}"))
                 .spawn(move || run_worker(messages, first, count))
@@ -2087,17 +2095,17 @@ impl Drop for ChannelWorkers {
 
 /// The number of workers that reconstruct the channels of a stream.
 ///
-/// The count follows the compute topology of the pipeline: a count the
-/// caller names is honored as the topology does, and a count of zero follows
-/// the resource policy of the host, where the YOLO policy uses every core.
-/// The parallelism of a core stream is bounded by its channels, because the
-/// filter bank of a channel reaches back over the samples of the last frame.
+/// An explicit count is kept exactly as requested. A count of zero follows
+/// the host resource policy and is assigned across the independent channels.
 pub fn resolve_workers(requested: usize, channels: usize) -> usize {
+    if requested > 0 {
+        return requested;
+    }
     // The topology of the pipeline carries the resource mode of the host, so
     // the path is taken through the library itself: the module travels into
     // harnesses that compile it beside the library.
     let topology = disc_library::media_pipeline::active_topology(false);
-    topology.resolve_workers(requested, channels.max(1))
+    topology.resolve_workers(0, channels.max(1)).max(1)
 }
 
 /// Reconstruct the channels of the frames that a worker receives.
@@ -2206,9 +2214,7 @@ impl DtsStreamDecoder {
     ///
     /// The count is known once the first frame of the stream was read.
     pub fn workers(&self) -> usize {
-        self.workers
-            .as_ref()
-            .map_or(0, |workers| workers.workers)
+        self.workers.as_ref().map_or(0, |workers| workers.workers)
     }
 
     pub fn sample_rate(&self) -> Option<u32> {
@@ -2294,7 +2300,10 @@ impl DtsStreamDecoder {
                 self.channels = Some(coding.channels + usize::from(header.lff > 0));
                 self.amode = Some(header.amode);
                 self.has_lfe = Some(header.lff > 0);
-                self.workers = Some(ChannelWorkers::new(coding.channels, self.requested_workers)?);
+                self.workers = Some(ChannelWorkers::new(
+                    coding.channels,
+                    self.requested_workers,
+                )?);
             }
             let sound = dequantize_frame(
                 &mut reader,
@@ -2349,11 +2358,8 @@ impl DtsStreamDecoder {
     /// The state of the reconstruction is kept, so the next chunk continues
     /// the sound where this one stopped.
     pub fn take_wave_planes(&mut self) -> Vec<Vec<i16>> {
-        let mut slots: Vec<Option<Vec<i16>>> = self
-            .collect_planes()
-            .into_iter()
-            .map(Some)
-            .collect();
+        let mut slots: Vec<Option<Vec<i16>>> =
+            self.collect_planes().into_iter().map(Some).collect();
         let lfe = std::mem::take(&mut self.lfe_plane);
         let has_lfe = self.has_lfe() && !lfe.is_empty();
         if has_lfe {
@@ -2362,7 +2368,10 @@ impl DtsStreamDecoder {
         let primary = slots.len() - usize::from(has_lfe);
         self.collected = vec![Vec::new(); primary];
         let Some(amode) = self.amode else {
-            return slots.into_iter().map(|slot| slot.unwrap_or_default()).collect();
+            return slots
+                .into_iter()
+                .map(|slot| slot.unwrap_or_default())
+                .collect();
         };
         let order = wave_order(amode, has_lfe);
         let mut out = Vec::with_capacity(slots.len());
@@ -2416,15 +2425,52 @@ fn find_sync(data: &[u8]) -> Option<usize> {
         return None;
     }
     (0..=data.len() - 4).find(|&index| {
-        u32::from_be_bytes([data[index], data[index + 1], data[index + 2], data[index + 3]])
-            == SYNC_WORD
+        u32::from_be_bytes([
+            data[index],
+            data[index + 1],
+            data[index + 2],
+            data[index + 3],
+        ]) == SYNC_WORD
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::dts_encoder::BitWriter;
+
+    /// Build the few malformed bit fields used by these parser tests without
+    /// depending on the production encoder module. Some integration test
+    /// crates include this decoder module on its own.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_len: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_len: 0,
+            }
+        }
+
+        fn put(&mut self, value: u32, width: usize) {
+            for shift in (0..width).rev() {
+                if self.bit_len % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                if (value >> shift) & 1 != 0 {
+                    let bit = 7 - self.bit_len % 8;
+                    self.bytes[self.bit_len / 8] |= 1 << bit;
+                }
+                self.bit_len += 1;
+            }
+        }
+
+        fn into_bytes(self) -> Vec<u8> {
+            self.bytes
+        }
+    }
 
     fn frame_header(frame_type: u8, amode: u32) -> FrameHeader {
         FrameHeader {
@@ -2534,12 +2580,15 @@ mod tests {
             + coefficients
                 .iter()
                 .zip(history.iter())
-                .map(|(coefficient, previous)| {
-                    f64::from(*coefficient) * *previous / 8192.0
-                })
+                .map(|(coefficient, previous)| f64::from(*coefficient) * *previous / 8192.0)
                 .sum::<f64>();
         let sample = inverse_adpcm_sample(100.0, Some(0), &mut history);
         assert!((sample - expected).abs() < f64::EPSILON);
         assert_eq!(history, [sample, 10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn explicit_worker_counts_are_preserved_above_the_channel_count() {
+        assert_eq!(resolve_workers(64, 2), 64);
     }
 }
