@@ -2231,7 +2231,7 @@ fn read_mp4_frame(
     selector: &FrameSelector,
     resident_bytes: usize,
     color: ColorMetadata,
-    bit_depth: u8,
+    mut bit_depth: u8,
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
@@ -2608,14 +2608,36 @@ fn read_mp4_frame(
             }
         }
         other => {
-            return crate::preview_av_codecs::decode_via_os_media_reader(
-                path,
-                selector,
-                Some(color),
-                "mp4",
-                other,
-                resident_bytes,
-            );
+            let Some(chroma) = crate::planar_video::yuv16_chroma_for_fourcc(other.as_bytes()) else {
+                return crate::preview_av_codecs::decode_via_os_media_reader(
+                    path, selector, Some(color), "mp4", other, resident_bytes,
+                );
+            };
+            // Use the same planar sample layout and transfer metadata as
+            // the precision reader. Narrow only at the display boundary.
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let (w, h) = (video.width as usize, video.height as usize);
+            let pixels = w.checked_mul(h).ok_or("Planar picture size overflow")?;
+            let _workspace = reserve_preview_memory(
+                pixels.checked_mul(20).ok_or("Planar picture size overflow")?,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
+            let metadata = video.color_nclx
+                .map(|(primaries, transfer_characteristics, matrix_coefficients, full_range)| {
+                    crate::time_remap::ColorMetadata {
+                        primaries, transfer_characteristics, matrix_coefficients, full_range,
+                    }
+                })
+                .unwrap_or_else(crate::time_remap::ColorMetadata::bt709);
+            let frame = crate::planar_video::unpack_yuv16(&sample, w, h, chroma, metadata)?;
+            let picture = frame.to_picture16();
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(pixels * 4).map_err(|e| e.to_string())?;
+            for p in picture.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, u16::MAX]);
+            }
+            bit_depth = 16;
+            (video.width, video.height, rgba, other.to_owned())
         }
     };
 
@@ -4334,7 +4356,7 @@ impl HuffTable {
     }
 }
 
-pub(crate) fn inflate_zlib_into_public(
+pub fn inflate_zlib_into_public(
     data: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
