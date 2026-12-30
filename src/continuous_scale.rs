@@ -794,8 +794,8 @@ impl Plan {
         }
         drop(secants);
 
-        // On Linux CUDA GPUs, attempt full separable matrix-multiply reconstruction
-        // when the dense basis matrices fit comfortably in budget.
+        // For Linux GPU devices, attempt full separable matrix-multiply
+        // reconstruction when the dense basis matrices fit comfortably in budget.
         if dev_backend == "gpu"
             && sw <= 2048
             && sh <= 2048
@@ -1575,5 +1575,43 @@ mod tests {
         assert!(!accelerator_route_accepts(AcceleratorMode::Npu, "gpu"));
         assert!(!accelerator_route_accepts(AcceleratorMode::Cpu, "npu"));
         assert!(!accelerator_route_accepts(AcceleratorMode::Simd, "gpu"));
+    }
+
+    #[test]
+    fn cuda_visibility_cannot_suppress_accelerator_discovery() {
+        // Regression: a vendor visibility variable must not short-circuit
+        // discovery of unrelated compute devices; only the driver that owns
+        // the variable interprets it. Reported device memory can differ with
+        // the variable, so the device identity fields are compared.
+        let identity = |devices: Vec<Value>| {
+            devices
+                .iter()
+                .map(|device| {
+                    (
+                        device["kind"].as_str().unwrap_or_default().to_owned(),
+                        device["name"].as_str().unwrap_or_default().to_owned(),
+                        device["path"].as_str().unwrap_or_default().to_owned(),
+                        device["compute"].as_bool().unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let previous = std::env::var_os("CUDA_VISIBLE_DEVICES");
+        let baseline = identity(discover_accelerators_snapshot().1);
+        for masked in [Some(String::new()), Some("-1".to_owned()), None] {
+            match &masked {
+                Some(value) => std::env::set_var("CUDA_VISIBLE_DEVICES", value),
+                None => std::env::remove_var("CUDA_VISIBLE_DEVICES"),
+            }
+            assert_eq!(
+                identity(discover_accelerators_snapshot().1),
+                baseline,
+                "accelerator discovery changed under CUDA_VISIBLE_DEVICES={masked:?}"
+            );
+        }
+        match &previous {
+            Some(value) => std::env::set_var("CUDA_VISIBLE_DEVICES", value),
+            None => std::env::remove_var("CUDA_VISIBLE_DEVICES"),
+        }
     }
 }

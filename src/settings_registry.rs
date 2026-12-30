@@ -7155,6 +7155,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "continuous_scale_upscaling",
+        "Continuous-scale upscaling of images and video (source, output, width, height, detail_strength, antialiasing, workers, accelerator, overwrite)",
+        r#"{"detail_strength":0.5,"antialiasing":true,"workers":0,"accelerator":"auto"}"#,
+    ),
+    (
         "kaleidoscope",
         "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",
