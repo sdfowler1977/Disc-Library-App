@@ -12973,15 +12973,30 @@ mod tests {
         }
 
         // 2. Explicit user override speech_boost.enabled=true on FLV must still carry
-        //    the Enhanced FLV multitrack speech-boost stream.
+        //    the Enhanced FLV multitrack speech-boost stream, while an FLV registry without
+        //    an override must truthfully report speech_boost.enabled=false and an FLV notice.
         let explicit_path = dir.join("explicit_boost.flv");
         let mut reg = SettingsRegistry::default();
+        reg.set(
+            "output.container",
+            SettingValue::Text("flv".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        let default_flv_view = reg.view("speech_boost.enabled").unwrap();
+        assert_eq!(default_flv_view.value, SettingValue::Bool(false));
+        assert_eq!(default_flv_view.default, SettingValue::Bool(false));
+        assert!(default_flv_view.notice.is_some_and(|n| n.contains("FLV")));
         reg.set(
             "speech_boost.enabled",
             SettingValue::Bool(true),
             Origin::UserOverride,
         )
         .unwrap();
+        let explicit_flv_view = reg.view("speech_boost.enabled").unwrap();
+        assert_eq!(explicit_flv_view.value, SettingValue::Bool(true));
+        assert_eq!(explicit_flv_view.default, SettingValue::Bool(false));
+        assert!(explicit_flv_view.notice.is_some_and(|n| n.contains("multitrack")));
         let mut opts = ContainerEncodeOptions::basic_default(
             RecordingContainer::Flv,
             64,

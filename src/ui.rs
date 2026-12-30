@@ -10751,6 +10751,89 @@ audio_mute track=3 mute=true
             crate::moved_media::RecoveryState::Skipped
         );
     }
+
+    #[test]
+    fn settings_ui_reflects_flv_speech_boost_default_and_explicit_toggle() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("flv-speech-boost-ui");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+        let mut canvas = Canvas::new(1440, 900);
+        app.page = Page::Settings;
+        app.settings_tab = 5; // studio.json / all settings
+
+        // Under default MP4, speech_boost.enabled is BuiltInDefault=true with no FLV notice.
+        let mp4_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            mp4_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(mp4_view.notice.is_none());
+
+        // Switch recording container to FLV via the settings UI action.
+        app.action("cfg:set:output.container:flv").unwrap();
+        let flv_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            flv_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.default,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+        assert!(flv_view.notice.is_some_and(|n| n.contains("FLV")));
+
+        // Filter to speech_boost.enabled in the native Settings UI and verify clean layout.
+        app.action("cfg:search").unwrap();
+        app.input("speech_boost.enabled");
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-default-1440x900");
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "cfg:toggle:speech_boost.enabled"),
+            "speech_boost.enabled toggle must be present in Settings UI"
+        );
+
+        // Clicking toggle explicitly opts into Enhanced FLV multitrack (UserOverride=true).
+        app.action("cfg:toggle:speech_boost.enabled").unwrap();
+        let toggled_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            toggled_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert_eq!(
+            toggled_view.origin,
+            crate::settings_registry::Origin::UserOverride
+        );
+        assert!(toggled_view.notice.is_some_and(|n| n.contains("multitrack")));
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-override-1440x900");
+
+        // Resetting restores the truthful FLV built-in default (false).
+        app.action("cfg:clear:speech_boost.enabled").unwrap();
+        let cleared_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            cleared_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            cleared_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+
+        // Switching back to MP4 restores speech_boost.enabled=true with no FLV notice.
+        app.action("cfg:set:output.container:mp4").unwrap();
+        let restored_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            restored_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(restored_view.notice.is_none());
+    }
 }
 
 include!("conversion_controls.rs");

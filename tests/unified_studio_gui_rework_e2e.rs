@@ -1879,9 +1879,66 @@ fn verify_flv_h264_aac_in_house(work: &Work, path: &Path) -> VerifiedFlvReport {
     report
 }
 
+fn run_cli_screen_capture_product_only(
+    work: &Work,
+    out_path: &Path,
+    extra_args: &[&str],
+) -> String {
+    let bin = env!("CARGO_BIN_EXE_disc-library");
+    // Exercise the real CLI `--capture-test` path using only the product's own
+    // native OS display capture (no Xvfb or any other third-party program).
+    // Bound the grab to a small region via `capture.region` so software H.264
+    // encoding stays fast and deterministic across desktop resolutions.
+    work.set_setting("capture.region", "0,0,320,240");
+    let mut cmd = Command::new(bin);
+    cmd.env("DISC_LIBRARY_DATA", &work.0);
+    cmd.env("CUDA_VISIBLE_DEVICES", "");
+    cmd.args(extra_args);
+    cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
+    #[cfg(windows)]
+    let out = capture_window(work, &mut cmd);
+    #[cfg(not(windows))]
+    let out = output_retrying_etxtbsy(&mut cmd);
+    assert!(
+        out.status.success(),
+        "CLI product-only screen capture failed (args={extra_args:?}): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_product_output_audit(work: &Work, path: &Path) -> Value {
+    let out = work
+        .command()
+        .args(["--output-audit", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "--output-audit failed on {}: stdout={} stderr={}",
+        path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 #[test]
 fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     let work = Work::new("flv-aac-no-param-change");
+    // 0. Truthful settings contract before and after selecting FLV:
+    //    default MP4 advertises speech_boost.enabled=true with no FLV notice;
+    //    switching output.container=flv advertises speech_boost.enabled=false
+    //    (built-in default) with an explicit FLV single-track compatibility notice.
+    let mp4_boost = work.get_setting("speech_boost.enabled");
+    assert_eq!(mp4_boost["value"], json!(true), "{mp4_boost}");
+    assert_eq!(mp4_boost["default"], json!(true), "{mp4_boost}");
+    assert!(
+        mp4_boost.get("notice").is_none(),
+        "non-FLV container should not carry FLV single-track notice: {mp4_boost}"
+    );
+
     work.set_setting("capture.mode", "professional");
     work.set_setting("output.container", "flv");
     work.set_setting("output.video_encoder", "h264");
@@ -1889,8 +1946,43 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     work.set_setting("audio.bit_depth", "16");
     work.set_setting("output.keyframe_interval_sec", "1");
 
+    let flv_boost = work.get_setting("speech_boost.enabled");
+    assert_eq!(flv_boost["value"], json!(false), "{flv_boost}");
+    assert_eq!(flv_boost["default"], json!(false), "{flv_boost}");
+    assert_eq!(flv_boost["origin"], json!("built-in default"), "{flv_boost}");
+    assert!(
+        flv_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "FLV default speech_boost.enabled must include truthful FLV notice: {flv_boost}"
+    );
+
     let media_src = work.media_fixture_with_sound("flv_src", 115, 440.0, 660.0);
     let server = Server::start(&work);
+
+    // Served RPC settings_get and studio_status must match the CLI contract truthfully.
+    let rpc_boost = server.call("settings_get", json!({"key": "speech_boost.enabled"}));
+    assert_eq!(rpc_boost["value"], json!(false), "{rpc_boost}");
+    assert_eq!(rpc_boost["default"], json!(false), "{rpc_boost}");
+    assert!(
+        rpc_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "served settings_get must include FLV notice: {rpc_boost}"
+    );
+    let status_before = server.call("studio_status", json!({}));
+    assert_eq!(
+        status_before["capture_settings"]["speech_boost_track_enabled"],
+        json!(false),
+        "{status_before}"
+    );
+    assert!(
+        status_before["capture_settings"]["speech_boost_notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "studio_status must include FLV speech_boost notice: {status_before}"
+    );
+
     server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
     server.call("scene_new", json!({"name": "FlvScene", "width": 96, "height": 64}));
     server.call(
@@ -1899,7 +1991,7 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     );
 
     // 1. Scoped failure: invalid codec selection and missing-scene capture_start must fail
-    //    cleanly via served RPC without wedging or degrading the server.
+    //    cleanly via served RPC without wedging or degrading the server or unrelated workflows.
     let refused_codec = server.call_raw("encode_profile", json!({"codec": "vp8", "preference": "software"}));
     assert_eq!(
         refused_codec["isError"], true,
@@ -1909,6 +2001,12 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     assert_eq!(
         refused_start["isError"], true,
         "capture_start on a nonexistent scene must fail cleanly via served RPC: {refused_start}"
+    );
+    let unrelated_status = server.call("studio_status", json!({}));
+    assert_eq!(
+        unrelated_status["workspace"]["container"],
+        json!("flv"),
+        "scoped failures must leave studio_status healthy: {unrelated_status}"
     );
 
     // 2. Ordinary FLV H.264 + AAC recording immediately after the scoped failures must succeed.
@@ -1926,6 +2024,10 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     let stopped = server.call("capture_stop", json!({}));
     let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
     assert!(out_path.is_file(), "missing FLV output: {stopped}");
+
+    let rpc_audit = run_product_output_audit(&work, &out_path);
+    assert_eq!(rpc_audit["container"], json!("flv"), "{rpc_audit}");
+    assert_eq!(rpc_audit["clean"], json!(true), "{rpc_audit}");
 
     // Verify FLV container, H.264 video, AAC-LC audio, and zero PARAM_CHANGE transitions in-house.
     let flv = verify_flv_h264_aac_in_house(&work, &out_path);
@@ -1988,14 +2090,82 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
         "decoded FLV AAC stereo audio must be real non-silent sound: L={rms_l}, R={rms_r}"
     );
     assert!(flv.total_media_tags >= 24);
+
+    // 2b. Explicit speech_boost.enabled=true over served RPC updates settings_get and
+    //     studio_status truthfully and enables Enhanced FLV multitrack recording when asked.
+    let set_boost = server.call(
+        "settings_set",
+        json!({"key": "speech_boost.enabled", "value": true}),
+    );
+    assert_eq!(set_boost["value"], json!(true), "{set_boost}");
+    assert!(
+        set_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("multitrack")),
+        "explicit FLV speech_boost override must report multitrack notice: {set_boost}"
+    );
+    let rpc_boost_on = server.call("settings_get", json!({"key": "speech_boost.enabled"}));
+    assert_eq!(rpc_boost_on["value"], json!(true), "{rpc_boost_on}");
+    assert_eq!(rpc_boost_on["default"], json!(false), "{rpc_boost_on}");
+    let status_on = server.call("studio_status", json!({}));
+    assert_eq!(
+        status_on["capture_settings"]["speech_boost_track_enabled"],
+        json!(true),
+        "{status_on}"
+    );
+    server.call("capture_start", json!({"name": "explicit_multitrack_flv", "scene": "FlvScene"}));
+    let deadline_multi = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+            break;
+        }
+        assert!(Instant::now() < deadline_multi, "timeout waiting for multitrack FLV frames: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped_multi = server.call("capture_stop", json!({}));
+    let multi_path = PathBuf::from(stopped_multi["output"].as_str().unwrap());
+    let multi_bytes = fs::read(&multi_path).unwrap();
+    assert!(
+        multi_bytes.windows(12).any(|w| w == b"Speech Boost"),
+        "explicit speech_boost.enabled=true on FLV must include the derived Speech Boost track"
+    );
     drop(server);
 
-    // 3. Also verify CLI `--capture-container flv` produces a clean, decodable FLV
-    //    using only in-house Rust FLV/H.264/AAC parsing and decoding.
+    // 3. Verify CLI `--capture-container flv` (both settings inspection and real
+    //    `--capture-test` capture) using ONLY product-owned capabilities — zero Xvfb,
+    //    zero ffmpeg, zero ffprobe.
     let cli_work = Work::new("cli-flv-regression");
+    let cli_boost_out = cli_work
+        .command()
+        .args(["--capture-container", "flv", "--settings-get", "speech_boost.enabled"])
+        .output()
+        .unwrap();
+    assert!(
+        cli_boost_out.status.success(),
+        "--capture-container flv --settings-get failed: {}",
+        String::from_utf8_lossy(&cli_boost_out.stderr)
+    );
+    let cli_boost: Value = serde_json::from_slice(&cli_boost_out.stdout).unwrap();
+    assert_eq!(cli_boost["value"], json!(false), "{cli_boost}");
+    assert_eq!(cli_boost["default"], json!(false), "{cli_boost}");
+    assert!(
+        cli_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "CLI --capture-container flv must report FLV speech_boost notice: {cli_boost}"
+    );
+
     let cli_target = cli_work.file("cli_flv.flv");
-    let receipt = run_cli_screen_capture(&cli_work, &cli_target, &["--capture-container", "flv"]);
+    let receipt = run_cli_screen_capture_product_only(
+        &cli_work,
+        &cli_target,
+        &["--capture-container", "flv"],
+    );
     assert!(cli_target.is_file(), "CLI FLV capture missing: {receipt}");
+    let cli_audit = run_product_output_audit(&cli_work, &cli_target);
+    assert_eq!(cli_audit["container"], json!("flv"), "{cli_audit}");
+    assert_eq!(cli_audit["clean"], json!(true), "{cli_audit}");
     let cli_flv = verify_flv_h264_aac_in_house(&cli_work, &cli_target);
     assert!(cli_flv.has_video_flag, "CLI FLV must declare video: {cli_flv:?}");
     assert!(

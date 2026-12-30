@@ -3472,6 +3472,8 @@ impl Studio {
                 "effective_window_method": effective_window_method.as_str(),
                 "window_method_fallback_reason": window_method_fallback_reason,
                 "capture_cursor": st.limits.get_bool("capture.capture_cursor").unwrap_or(st.settings.basic.capture_cursor),
+                "speech_boost_track_enabled": st.limits.get_bool("speech_boost.enabled").unwrap_or(false),
+                "speech_boost_notice": st.limits.container_notice("speech_boost.enabled"),
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -12555,15 +12557,24 @@ impl App for Desktop {
                 } else {
                     val.to_json()
                 };
-                Ok(json!({
+                let effective_default = reg
+                    .effective_default(desc.key)
+                    .unwrap_or_else(|| desc.default.clone());
+                let mut payload = json!({
                     "key": desc.key,
                     "label": desc.label,
                     "category": crate::settings_registry::setting_category(desc.key),
                     "mode": reg.mode().key(),
                     "origin": format!("{origin:?}"),
-                    "default": desc.default.to_json(),
+                    "default": effective_default.to_json(),
                     "value": rendered_value,
-                }))
+                });
+                if let Some(notice) = reg.container_notice(desc.key) {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("notice".to_owned(), V::String(notice.to_owned()));
+                    }
+                }
+                Ok(payload)
             }
             "settings_set" => {
                 let key = field(x, "key")?;
@@ -12830,6 +12841,9 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "output.container" {
+                    crate::overrides::remove_cli_override("capture_container");
+                }
                 if key == "compute.parallel_encodes" {
                     crate::overrides::remove_cli_override("parallel_encodes");
                 }
@@ -12916,12 +12930,18 @@ impl App for Desktop {
                 } else {
                     applied.to_json()
                 };
-                Ok(json!({
+                let mut response = json!({
                     "key": key,
                     "value": rendered_value,
                     "origin": format!("{origin:?}"),
                     "mode": refreshed.mode().key(),
-                }))
+                });
+                if let Some(notice) = refreshed.container_notice(key) {
+                    if let Some(map) = response.as_object_mut() {
+                        map.insert("notice".to_owned(), V::String(notice.to_owned()));
+                    }
+                }
+                Ok(response)
             }
             "discover_services" => net::discover(),
             "plan_dvd_restoration" => crate::planner::local_plan(x),
