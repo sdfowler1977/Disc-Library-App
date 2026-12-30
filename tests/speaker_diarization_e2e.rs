@@ -118,6 +118,86 @@ fn wave(dir: &Scratch, seconds: usize) -> PathBuf {
     path
 }
 
+fn voice_clip(name: &str) -> Vec<f32> {
+    let bytes = fs::read(format!("tests/fixtures/spoken_language/{name}.mp3")).unwrap();
+    let decoded = decode_mpeg_audio(&bytes).unwrap();
+    assert_eq!((decoded.channels, decoded.sample_rate), (1, RATE as u32));
+    decoded.samples
+}
+
+fn overlapping_wave(dir: &Scratch) -> PathBuf {
+    let a = voice_clip("english_speech");
+    let b = voice_clip("english_speech_alt");
+    let mut channels = Vec::new();
+    for &sample in &a[RATE..5 * RATE] {
+        channels.extend_from_slice(&[sample, 0.0]);
+    }
+    for (&left, &right) in a[5 * RATE..9 * RATE].iter().zip(&b[RATE..5 * RATE]) {
+        channels.extend_from_slice(&[left * 0.5, right * 0.5]);
+    }
+    for &sample in &b[5 * RATE..9 * RATE] {
+        channels.extend_from_slice(&[0.0, sample]);
+    }
+
+    let data_bytes = channels.len() * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&(RATE as u32).to_le_bytes());
+    wav.extend_from_slice(&((RATE * 4) as u32).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for sample in channels {
+        let pcm = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    let path = dir.0.join("overlapping-readers.wav");
+    fs::write(&path, wav).unwrap();
+    path
+}
+
+fn mock_chat_peer(replies: Vec<&'static str>) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let response = json!({"choices":[{"message":{"content":reply}}]}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    (port, peer)
+}
+
 #[test]
 fn recorded_dialogue_labels_cues_and_preserves_every_selected_sample() {
     let dir = Scratch::new("dialogue");
@@ -134,6 +214,19 @@ fn recorded_dialogue_labels_cues_and_preserves_every_selected_sample() {
         "tracks_dir":tracks,"report":report,"workers":3}),
     );
     assert_eq!(response["speaker_count"], 2, "{response}");
+    assert_eq!(response["ai"]["status"], "provider_not_configured");
+    let execution = &response["execution"];
+    assert!(
+        execution["distance_kernels"].as_u64().unwrap() > 0,
+        "{execution}"
+    );
+    assert_eq!(
+        execution["vector_kernels"].as_u64().unwrap()
+            + execution["scalar_kernels"].as_u64().unwrap(),
+        execution["distance_kernels"].as_u64().unwrap(),
+        "{execution}"
+    );
+    assert_ne!(execution["vector_backend"], "not_used");
     assert_eq!(response["workers_used"], 3);
     assert_eq!(response["frames"], RATE * 20);
     assert_eq!(response["selected_speakers"], json!([1, 2]));
@@ -198,6 +291,74 @@ fn recorded_dialogue_labels_cues_and_preserves_every_selected_sample() {
     );
     let cues = parse_vtt(&fs::read_to_string(dir.0.join("other.vtt")).unwrap()).unwrap();
     assert!(!cues.is_empty() && cues.iter().all(|c| c.text == "[Speaker 2]"));
+}
+
+#[test]
+fn overlapping_recorded_speakers_are_returned_as_concurrent_turn_members() {
+    let dir = Scratch::new("overlap");
+    let source = overlapping_wave(&dir);
+    let response = dir.analyze(json!({
+        "source":source,
+        "speaker_count":2,
+        "workers":2
+    }));
+    assert_eq!(response["speaker_count"], 2, "{response}");
+    let overlap_start = 4 * RATE;
+    let overlap_end = 8 * RATE;
+    let turns = response["segments"].as_array().unwrap();
+    assert!(
+        turns.iter().any(|turn| {
+            let start = turn["start_frame"].as_u64().unwrap() as usize;
+            let end = turn["end_frame"].as_u64().unwrap() as usize;
+            start < overlap_end
+                && overlap_start < end
+                && turn["speakers"]
+                    .as_array()
+                    .is_some_and(|speakers| speakers.len() == 2)
+        }),
+        "{response}"
+    );
+}
+
+#[test]
+fn accepted_provider_refinement_reenters_the_deterministic_public_operation() {
+    let dir = Scratch::new("provider");
+    let source = wave(&dir, 4);
+    let (port, peer) = mock_chat_peer(vec![
+        r#"{"sensitivity":0.8}"#,
+        "The proposed sensitivity is consistent with the measured speech activity.",
+        r#"{"sensitivity":0.82,"window_ms":1300}"#,
+    ]);
+    fs::write(
+        dir.0.join("providers.json"),
+        json!({
+            "enabled":true,
+            "providers":[{
+                "id":"local-peer",
+                "kind":"chat",
+                "url":format!("http://127.0.0.1:{port}"),
+                "model":"local",
+                "capabilities":["text"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let result = dir.analyze(json!({
+        "source":source,
+        "speaker_count":1,
+        "workers":2,
+        "ai_assist":true,
+        "ai_proposal_acceptance":true
+    }));
+    peer.join().unwrap();
+    assert_eq!(result["ai"]["status"], "accepted", "{result}");
+    assert_eq!(result["ai"]["accepted"], true);
+    assert_eq!(result["ai"]["applied_parameters"]["sensitivity"], 0.82);
+    assert_eq!(result["effective_settings"]["sensitivity"], 0.82);
+    assert_eq!(result["effective_settings"]["window_ms"], 1300);
+    assert_eq!(result["speaker_count"], 1);
 }
 
 fn movie(dir: &Scratch) -> PathBuf {

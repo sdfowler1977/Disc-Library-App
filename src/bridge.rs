@@ -12012,7 +12012,9 @@ fn operation_tool_speaker_diarization(entry: &mut V) {
         "switch_penalty": {"type": "number", "minimum": 0},
         "workers": {"type": "integer", "minimum": 0},
         "resource_mode": {"type": "string", "enum": ["auto", "standard", "performance", "yolo"]},
-        "overwrite": {"type": "boolean"}
+        "overwrite": {"type": "boolean"},
+        "ai_assist": {"type": "boolean"},
+        "ai_proposal_acceptance": {"type": "boolean"}
     });
 }
 

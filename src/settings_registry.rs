@@ -6631,6 +6631,11 @@ pub fn validate_descriptor_value(
     }
     descriptor.rule.check(descriptor.kind, value)?;
     match descriptor.key {
+        "speaker_diarization.speakers" => {
+            crate::speaker_diarization::selection(
+                value.as_text().ok_or("Expected a speaker selection")?,
+            )?;
+        }
         "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
             disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
         }
@@ -7356,6 +7361,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "speech_boost",
         "An extra audio track with speech lifted inside the dialogue band and the noise and music around speech pulled down, held under a true-peak ceiling and written beside the source tracks it was derived from (enabled, name, language, boost_db, band_center_hz, band_width_hz, reduction_db, band_low_hz, band_high_hz, gate_floor_db, gate_ceiling_db, analysis_ms, modulation_window_ms, modulation_floor, modulation_ceiling, attack_ms, release_ms, rumble_cutoff_hz, hum_frequency_hz, hum_harmonics, hum_resonance, presence_frequency_hz, presence_gain_db, trim_db, limit, ceiling_db, limiter_attack_ms, limiter_release_ms, limiter_lookahead_ms, track, format, bitrate_kbps)",
         r#"{"enabled":true,"boost_db":6,"reduction_db":9,"limit":true,"ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
+        "speaker_diarization",
+        "Speaker turns in audio or a video soundtrack. Supply source and optional track, subtitles, output (.srt or .vtt), tracks_dir (aligned WAVs), report (JSON), speakers (all or comma-separated IDs), speaker_count (0 automatic), sensitivity, threshold_db, min_speech_ms, gap_ms, window_ms, cluster_threshold, switch_penalty, workers, resource_mode, overwrite, ai_assist and ai_proposal_acceptance.",
+        r#"{"track":0,"speakers":"all","speaker_count":0,"sensitivity":0.5,"threshold_db":-58,"min_speech_ms":180,"gap_ms":260,"window_ms":1500,"cluster_threshold":1.0,"switch_penalty":0.45,"workers":0,"resource_mode":"auto","overwrite":false,"ai_assist":true,"ai_proposal_acceptance":false}"#,
     ),
     (
         "spoken_language",
