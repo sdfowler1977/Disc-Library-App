@@ -372,6 +372,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
             match item {
                 Value::String(s) => {
                     let p = PathBuf::from(s);
+                    reject_path_traversal(&p, "source")?;
                     raw_sources.push(p.clone());
                     if p.is_dir() {
                         collect_directory_entries(&p, "", &mut entries)?;
@@ -395,6 +396,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| format!("sources[{idx}] requires \"source\" path"))?;
                     let p = PathBuf::from(src_str);
+                    reject_path_traversal(&p, "source")?;
                     raw_sources.push(p.clone());
                     let disc_path = opt_str(m, "disc_path")?.filter(|s| !s.trim().is_empty());
                     if let Some(dp) = disc_path {
@@ -433,6 +435,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
     }
     if let Some(src_str) = opt_str(obj, "source")?.filter(|s| !s.trim().is_empty()) {
         let p = PathBuf::from(src_str);
+        reject_path_traversal(&p, "source")?;
         raw_sources.push(p.clone());
         if p.is_dir() {
             collect_directory_entries(&p, "", &mut entries)?;

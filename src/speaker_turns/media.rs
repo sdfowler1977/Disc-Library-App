@@ -117,6 +117,7 @@ impl Recording {
                 index,
                 Some(policy.system_ceiling()),
                 false,
+                None,
             )?;
             let start = pts - i128::from(codec_delay);
             let ticks =

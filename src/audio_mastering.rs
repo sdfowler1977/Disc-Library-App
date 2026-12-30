@@ -2092,7 +2092,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     Ok((track, bytes_read))
 }
 
-fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+pub(crate) fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     match (code, bits) {
         (1, 8) => Ok(1),
         (1, 16) => Ok(2),
@@ -2171,7 +2171,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
+pub(crate) fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }

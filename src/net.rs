@@ -526,6 +526,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "speaker_diarization"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_phaser"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "library_export"
