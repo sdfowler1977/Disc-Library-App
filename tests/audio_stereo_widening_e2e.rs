@@ -842,9 +842,9 @@ fn matroska_checksums_follow_the_new_audio_and_bad_crc_cannot_replace_output() {
     let mut locations = vec![];
     for (id, added) in [(0x1F43_B675u32, 6u64), (0x1853_8067, 12)] {
         let at = raw.windows(4).position(|v| v == id.to_be_bytes()).unwrap() + 4;
-        let (size, width) = mkv::read_vint_size(&raw, at).unwrap();
+        let (size, start) = mkv::read_vint_size(&raw, at).unwrap();
         let size = size.unwrap() + added;
-        let start = at + width;
+        let width = start - at;
         assert_eq!(start + size as usize, raw.len() + 6);
         let bytes = ((1u64 << (7 * width)) | size).to_be_bytes();
         raw[at..start].copy_from_slice(&bytes[8 - width..]);
