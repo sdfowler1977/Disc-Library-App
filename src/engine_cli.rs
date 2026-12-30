@@ -7271,6 +7271,7 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7325,6 +7326,8 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
+--combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7422,6 +7425,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_phaser" {
+        return crate::audio_phaser::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -7588,6 +7594,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "combing_detection"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -8123,8 +8130,25 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_phaser" {
+        if values.is_empty() {
+            return Err("Provide at least one audio_phaser setting".into());
+        }
+        for key in ["track", "overwrite"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the operation, not as a saved default"));
+            }
+        }
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "audio_tremolo" {
+        for field in ["track", "overwrite"] {
+            if values.contains_key(field) {
+                return Err(format!("Provide {field} with the operation, not as a saved default"));
+            }
+        }
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
@@ -8336,6 +8360,9 @@ fn operation_defaults_inner(
                 return Err(format!("Supply {key} with the moment request"));
             }
         }
+    }
+    if name == "combing_detection" {
+        crate::combing_video::validate_defaults(&values)?;
     }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
@@ -8636,6 +8663,20 @@ pub fn operation_cancellable(
 ) -> R<Value> {
     match name {
         "archive_moment_search" => moment_request(input, false, cancel),
+        "combing_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::combing_video::operation(&x, cancel, None)
+        }
+        "audio_tremolo" => {
+            let x = operation_input(name, input, false)?;
+            crate::tremolo_media::operation(&x, cancel)
+        }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_phaser::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8894,6 +8935,24 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn combing_panel_defaults() -> R<Value> {
+    merged_operation_fields("combing_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("combing_detection", input, true)?;
+    crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
+}
+
+pub(crate) fn tremolo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_tremolo", &json!({}), true, true)
+}
+
+pub(crate) fn phaser_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_phaser", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9308,12 +9367,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "archive_moment_search" | "live_voice_chain"
+            "library_export" | "library_search" | "archive_moment_search" | "live_voice_chain" | "audio_phaser"
+                | "audio_tremolo"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "combing_detection"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9637,6 +9698,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
         "archive_moment_search" => Some("archive_moment_search."),
+        "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -10627,6 +10689,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10664,9 +10727,18 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
         }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::audio_phaser::operation(&x, &stop)
+        }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_tremolo" => {
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::tremolo_media::operation(&x, &stop)
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;
@@ -10914,7 +10986,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
