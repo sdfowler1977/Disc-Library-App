@@ -149,6 +149,8 @@ fn mono_cli_matches_quantization_hold_and_mix_and_protects_output() {
         ("tone.wav", r#""overwrite":true,"track":1"#),
         ("tone.wav", r#""overwrite":true,"rate_divisor":0.5"#),
         ("tone.wav", r#""overwrite":true,"dither":"unknown""#),
+        ("tone.wav", r#""overwrite":true,"action":"invalid""#),
+        ("tone.wav", r#""overwrite":true,"action":"preview""#),
     ] {
         let req = format!(r#"{{"source":"{source}","output":"out.wav",{option}}}"#);
         f.cli(&["--audio-bitcrusher", &req], false);
@@ -162,6 +164,15 @@ fn mono_cli_matches_quantization_hold_and_mix_and_protects_output() {
         false,
     );
     assert_eq!(fs::read(f.path("tone.wav")).unwrap(), original);
+    fs::hard_link(f.path("tone.wav"), f.path("alias.wav")).unwrap();
+    f.cli(
+        &[
+            "--audio-bitcrusher",
+            r#"{"source":"tone.wav","output":"alias.wav","overwrite":true}"#,
+        ],
+        false,
+    );
+    assert_eq!(fs::read(f.path("alias.wav")).unwrap(), original);
     f.render(r#"{"source":"tone.wav","output":"out.wav","overwrite":true,"mix":0}"#);
     assert_eq!(fs::read(f.path("out.wav")).unwrap(), original);
 }
@@ -287,10 +298,7 @@ impl Server {
             .to_owned();
         server
     }
-    fn call(&self, name: &str, args: &str) -> Json {
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
-        );
+    fn post(&self, body: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.1)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
@@ -298,10 +306,68 @@ impl Server {
         write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",self.1,self.2,body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
+        response
+    }
+    fn call(&self, name: &str, args: &str) -> Json {
+        let response = self.post(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+        ));
         let text = response.split_once("\r\n\r\n").unwrap().1;
         let reply = parse_json(text).unwrap_or_else(|e| panic!("{e}: {text}"));
         field(&reply, "result").clone()
     }
+}
+
+#[test]
+fn served_cancellation_during_render_leaves_the_prior_file_and_server_available() {
+    let f = Fixture::new("cancel");
+    let prior = wave(1, 24000);
+    fs::write(f.path("tone.wav"), wave(1, 480000)).unwrap();
+    fs::write(f.path("mix.wav"), &prior).unwrap();
+    let server = Server::start(&f);
+    let body = r#"{"source":"tone.wav","output":"mix.wav","overwrite":true,"buffer_frames":4,"workers":2}"#;
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| server.call("audio_bitcrusher", body));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let staged = fs::read_dir(&f.0).unwrap().flatten().any(|d| {
+                d.file_name().to_string_lossy().starts_with(".bitcrusher-")
+                    && d.path()
+                        .join("mix.wav")
+                        .metadata()
+                        .is_ok_and(|m| m.len() > HEADER as u64)
+            });
+            if staged {
+                break;
+            }
+            assert!(
+                !work.is_finished() && std::time::Instant::now() < deadline,
+                "No active render"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let ack = server.post(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        );
+        assert!(ack.contains(" 202 "), "{ack}");
+        let refusal = work.join().unwrap();
+        assert_eq!(field(&refusal, "isError"), &Json::Bool(true));
+        assert!(
+            canonical_json(&refusal).to_lowercase().contains("cancel"),
+            "{refusal:?}"
+        );
+    });
+    assert_eq!(fs::read(f.path("mix.wav")).unwrap(), prior);
+    assert!(!fs::read_dir(&f.0)
+        .unwrap()
+        .flatten()
+        .any(|d| d.file_name().to_string_lossy().starts_with(".bitcrusher-")));
+    let retry = server.call(
+        "audio_bitcrusher",
+        &body.replace("\"buffer_frames\":4", "\"buffer_frames\":8192"),
+    );
+    assert_eq!(field(&retry, "isError"), &Json::Bool(false), "{retry:?}");
+    assert_ne!(fs::read(f.path("mix.wav")).unwrap(), prior);
 }
 
 #[test]
@@ -489,4 +555,236 @@ fn movie_preserves_video_packets_timing_chapters_and_unselected_audio() {
         false,
     );
     assert!(!f.path("no-video.wav").exists());
+}
+
+#[test]
+fn matroska_preserves_delayed_blocks_and_alternate_audio_on_their_original_clocks() {
+    use disc_library::media_pipeline::mkv::{self, MkvAudioTrack, MkvPacket, MkvVideoTrack};
+    let f = Fixture::new("delayed");
+    let base = f.path("video.mp4");
+    movie(&base);
+    let video = &mp4::read_tracks(&base).unwrap()[0];
+    let picture = MkvVideoTrack {
+        width: video.width,
+        height: video.height,
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private: video.avcc_record.clone(),
+        fps: (25, 1),
+        packets: packets(&base, video)
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| MkvPacket {
+                timestamp_ms: i as u64 * 40,
+                duration_ms: 40,
+                keyframe: i == 0,
+                data,
+            })
+            .collect(),
+    };
+    let mut audio = Vec::new();
+    for (channels, delay) in [(2, 27), (1, 5)] {
+        let (private, blocks) = flac::encode_flac_packets(&tone(channels, 11520)).unwrap();
+        let mut pos = 0u64;
+        let packets = blocks
+            .into_iter()
+            .map(|(data, n)| {
+                let timestamp_ms = delay + pos / 48;
+                pos += u64::from(n);
+                MkvPacket {
+                    timestamp_ms,
+                    duration_ms: u64::from(n) / 48,
+                    keyframe: true,
+                    data,
+                }
+            })
+            .collect();
+        audio.push(MkvAudioTrack {
+            codec_id: "A_FLAC".into(),
+            codec_private: private,
+            sample_rate: 48000,
+            channels,
+            bit_depth: 24,
+            language: if channels == 2 { *b"eng" } else { *b"spa" },
+            name: format!("Sound {channels}"),
+            default_track: channels == 2,
+            codec_delay_ns: 0,
+            packets,
+        });
+    }
+    let source = f.path("delay.mkv");
+    mkv::write_mkv(&source, Some(&picture), &audio).unwrap();
+    let before = mkv::read_mkv_media(&source).unwrap();
+    let reply=f.render(r#"{"source":"delay.mkv","output":"mix.mkv","bit_depth":5,"rate_divisor":3,"track":0,"buffer_frames":127}"#);
+    assert_eq!(field(&reply, "video_preserved"), &Json::Bool(true));
+    if std::thread::available_parallelism().unwrap().get() > 1 {
+        assert!(matches!(field(&reply,"workers_used"), Json::Int(n) if *n>1));
+    }
+    let after = mkv::read_mkv_media(&f.path("mix.mkv")).unwrap();
+    assert_eq!(before.duration_ms, after.duration_ms);
+    assert_eq!(after.tracks.len(), 3);
+    assert_eq!(after.blocks.len(), before.blocks.len());
+    let selected = after.tracks[1].track_number;
+    assert_eq!(after.tracks[1].codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(after.tracks[1].bit_depth, 32);
+    let mut samples = Vec::new();
+    for (old, new) in before.blocks.iter().zip(&after.blocks) {
+        assert_eq!(
+            (old.track_number, old.pts_ms),
+            (new.track_number, new.pts_ms)
+        );
+        if old.track_number == selected {
+            if samples.is_empty() {
+                assert_eq!(new.pts_ms, 27);
+            }
+            samples.extend(
+                new.data
+                    .chunks_exact(4)
+                    .map(|v| f32::from_le_bytes(v.try_into().unwrap())),
+            );
+        } else {
+            assert_eq!(old.data, new.data);
+            assert_eq!(old.duration_ms, new.duration_ms);
+        }
+    }
+    let original = flac::decode_flac_packets(
+        &audio[0].codec_private,
+        &audio[0]
+            .packets
+            .iter()
+            .map(|p| p.data.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(samples.len(), original.samples.len());
+    for (i, s) in samples.into_iter().enumerate() {
+        assert_eq!(
+            s,
+            (original.samples[i / 6 * 6 + i % 2] * 16.0).round() / 16.0
+        );
+    }
+    f.cli(
+        &[
+            "--audio-bitcrusher",
+            "preview",
+            r#"{"source":"mix.mkv","hardware":false,"track":0}"#,
+        ],
+        true,
+    );
+}
+
+#[test]
+fn high_rate_movie_keeps_precise_pcm_and_complete_compressed_access_units() {
+    use disc_library::media_pipeline::{
+        ac3,
+        mp4::{Mp4Brand, PcmDepth},
+    };
+    let f = Fixture::new("high-rate");
+    let base = f.path("base.mp4");
+    movie(&base);
+    let video = &mp4::read_tracks(&base).unwrap()[0];
+    let input = f.path("source.mov");
+    let mut writer = Mp4Writer::create(&input, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_config(video.avcc_record.clone());
+    for (i, packet) in packets(&base, video).iter().enumerate() {
+        writer.write_video_sample(packet, i == 0).unwrap();
+    }
+    let pcm = writer.add_audio(AudioTrackSpec::pcm(
+        "Studio",
+        *b"eng",
+        96000,
+        1,
+        PcmDepth::Float64,
+    ));
+    let alternate = writer.add_audio(AudioTrackSpec::ac3("Alternate", *b"fra", 48000, 2));
+    let samples: Vec<f64> = (0..23040)
+        .map(|i| (i as f64 * 0.015).sin() * 0.26)
+        .collect();
+    for block in samples.chunks(509) {
+        let bytes: Vec<_> = block.iter().flat_map(|x| x.to_be_bytes()).collect();
+        writer
+            .write_audio_sample_with_duration(pcm, &bytes, block.len() as u32)
+            .unwrap();
+    }
+    let packet = ac3::encode_pcm(&tone(2, 1536).samples, 2, 48000, 192).unwrap();
+    for _ in 0..7 {
+        writer.write_audio_sample(alternate, &packet).unwrap();
+    }
+    writer.finish().unwrap();
+    f.render(r#"{"source":"source.mov","output":"effect.mov","bit_depth":32,"mix":0.5,"rate_divisor":1,"workers":2,"buffer_frames":311}"#);
+    let out = f.path("effect.mov");
+    let tracks = mp4::read_tracks(&out).unwrap();
+    assert_eq!(
+        (tracks[1].sample_rate, tracks[1].duration_ticks),
+        (96000, 23040)
+    );
+    assert_eq!(
+        (tracks[2].sample_rate, tracks[2].duration_ticks),
+        (48000, 7 * 1536)
+    );
+    let mut file = File::open(&out).unwrap();
+    let result = tracks[1].read_pcm_samples_f64(&mut file).unwrap();
+    assert_eq!(result.len(), samples.len());
+    for (x, y) in samples.into_iter().zip(result) {
+        assert_eq!(y, 0.5 * (x + (x * 2147483648.0).round() / 2147483648.0));
+    }
+    let alternate = tracks[2].read_pcm_samples_f64(&mut file).unwrap();
+    assert_eq!(alternate.len(), 7 * 1536 * 2);
+    assert!(alternate.iter().any(|v| v.abs() > 0.01));
+}
+
+#[test]
+fn rf64_keeps_the_clock_across_pcm_chunks_and_rejects_truncated_audio() {
+    let f = Fixture::new("rf64");
+    let mut bytes = b"RF64\xff\xff\xff\xffWAVEds64".to_vec();
+    bytes.extend(28u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(1515u64.to_le_bytes());
+    bytes.extend(1000u64.to_le_bytes());
+    bytes.extend(0u32.to_le_bytes());
+    bytes.extend(b"fmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend([1, 0, 1, 0]);
+    bytes.extend(48000u32.to_le_bytes());
+    bytes.extend(144000u32.to_le_bytes());
+    bytes.extend([3, 0, 24, 0]);
+    let pcm: Vec<_> = tone(1, 1000)
+        .samples
+        .into_iter()
+        .map(|x| (x * 8388608.0).round() as i32)
+        .collect();
+    let mut positions = Vec::new();
+    for (start, end) in [(0, 505), (505, 1000)] {
+        bytes.extend(b"data");
+        let size = if start == 0 {
+            u32::MAX
+        } else {
+            ((end - start) * 3) as u32
+        };
+        bytes.extend(size.to_le_bytes());
+        for x in &pcm[start..end] {
+            positions.push(bytes.len());
+            bytes.extend(&x.to_le_bytes()[..3]);
+        }
+        bytes.push(0);
+        bytes.extend(b"JUNK\x04\0\0\0tail");
+    }
+    let size = bytes.len() as u64 - 8;
+    bytes[20..28].copy_from_slice(&size.to_le_bytes());
+    fs::write(f.path("chunks.wav"), &bytes).unwrap();
+    let request = r#"{"source":"chunks.wav","output":"out.wav","overwrite":true,"bit_depth":1,"buffer_frames":31,"rate_divisor":13,"workers":3}"#;
+    f.render(request);
+    let mut expected = bytes.clone();
+    for (i, at) in positions.into_iter().enumerate() {
+        let level = if pcm[i / 13 * 13] < 0 {
+            -4194304i32
+        } else {
+            4194304
+        };
+        expected[at..at + 3].copy_from_slice(&level.to_le_bytes()[..3]);
+    }
+    assert_eq!(fs::read(f.path("out.wav")).unwrap(), expected);
+    fs::write(f.path("chunks.wav"), &bytes[..bytes.len() - 32]).unwrap();
+    f.cli(&["--audio-bitcrusher", request], false);
+    assert_eq!(fs::read(f.path("out.wav")).unwrap(), expected);
 }

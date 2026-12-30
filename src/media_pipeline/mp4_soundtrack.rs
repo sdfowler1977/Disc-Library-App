@@ -67,7 +67,7 @@ fn changed_table(
             old.duration_ticks
         ));
     }
-    let yolo = crate::memory_budget::shared_mode().is_yolo();
+    let yolo = disc_library::memory_budget::shared_mode().is_yolo();
     let mut table = AccountedVec::new("mp4:audio_table", yolo);
     table.extend_from_slice(&audio_description(&audio.spec, &[], audio.bitrate_bps))?;
     write_stts_into(&mut table, &durations, count, 1)?;

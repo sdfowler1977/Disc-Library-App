@@ -798,12 +798,19 @@ impl Mp4Writer {
             }
         }
         let yolo = self.yolo;
+        // An AAC-LC access unit is an entire frame of 1024 PCM samples.
+        // Explicit per-packet durations and set_audio_frame_samples still win.
+        let samples_per_channel = match &spec.codec {
+            AudioCodec::Aac { .. } => 1024,
+            AudioCodec::Ac3 => 1536,
+            _ => 0,
+        };
         self.audio.push(AudioState {
             spec,
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
-            samples_per_channel: 0,
+            samples_per_channel,
             header: Vec::new(),
             len_rel: 0,
             lead_ms: 0,
@@ -2486,7 +2493,7 @@ fn audio_description(spec: &AudioTrackSpec, header: &[u8], avg_bps: u32) -> Vec<
             (fmt.entry, fmt.depth.bits(), cfg)
         }
     };
-     let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+    let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
     entry_body.extend_from_slice(&[0u8; 6]);
     entry_body.extend_from_slice(&1u16.to_be_bytes());
     entry_body.extend_from_slice(&[0u8; 8]);
@@ -2494,10 +2501,11 @@ fn audio_description(spec: &AudioTrackSpec, header: &[u8], avg_bps: u32) -> Vec<
     entry_body.extend_from_slice(&sample_bits.to_be_bytes());
     entry_body.extend_from_slice(&0u16.to_be_bytes());
     entry_body.extend_from_slice(&0u16.to_be_bytes());
-    entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+    // Rates above the 16.16 field's range use the full media clock.
+    entry_body.extend_from_slice(&(u32::from(u16::try_from(sr).unwrap_or(0)) << 16).to_be_bytes());
     entry_body.extend_from_slice(&codec_cfg);
     let sample_entry = box_wrap(fourcc, &entry_body);
-     let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
     stsd_body.extend_from_slice(&1u32.to_be_bytes());
     stsd_body.extend_from_slice(&sample_entry);
     full_box(b"stsd", 0, 0, &stsd_body)

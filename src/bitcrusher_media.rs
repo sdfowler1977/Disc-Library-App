@@ -6,6 +6,7 @@ mod wave;
 use crate::audio_io;
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::compute::ConversionSchedule;
+use crate::media_pipeline::mkv;
 use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
 use disc_library::audio_bitcrusher::{Bitcrusher, Settings};
 use disc_library::audio_codecs::AudioFormat;
@@ -167,12 +168,11 @@ impl Session<'_> {
             && matches!(format, None | Some(AudioFormat::Wav))
         {
             wave::render(self, output, &mut report)?;
+        } else if prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            self.matroska(output, format, &mut report)?;
         } else if matches!(
             &prefix[4..8],
             b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
-        ) && matches!(
-            format,
-            None | Some(AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::M4a | AudioFormat::Alac)
         ) {
             movie::render(self, output, format, &mut report)?;
         } else {
@@ -187,6 +187,78 @@ impl Session<'_> {
             report.bytes = stage.publish(self)?;
         }
         Ok(report)
+    }
+
+    fn matroska(
+        &self,
+        output: Option<&Path>,
+        format: Option<AudioFormat>,
+        report: &mut Report,
+    ) -> R<()> {
+        let source = self.request.source;
+        let meta = mkv::read_mkv_metadata(source)?;
+        let video = meta.tracks.iter().any(|t| t.track_type == 1);
+        if format.is_some_and(|f| f != AudioFormat::Mkv) {
+            if video {
+                return Err("Use an MKV output to retain all video tracks and timing".into());
+            }
+            return self.media(output, format, report);
+        }
+        if output.is_some() && self.request.bitrate_kbps != 0 {
+            return Err("Matroska soundtrack replacement is lossless. Omit bitrate_kbps.".into());
+        }
+        let audio = meta.tracks.iter().filter(|t| t.track_type == 2);
+        report.audio_tracks = audio.clone().count();
+        self.check_tracks(report.audio_tracks)?;
+        let mut replacements = std::collections::BTreeMap::new();
+        let mut leases = Vec::new();
+        for (index, tr) in audio.enumerate() {
+            if !self.selected(index) {
+                continue;
+            }
+            self.check()?;
+            let (mut track, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
+                source,
+                index,
+                Some(self.policy.system_ceiling()),
+                false,
+            )?;
+            leases.push(self.reserve((track.samples.capacity() as u64).saturating_mul(4))?);
+            self.track(index, &mut track, report)?;
+            replacements.insert(
+                tr.track_number,
+                disc_library::audio_codecs::PcmTrack::new(
+                    track.sample_rate,
+                    track.channels,
+                    track.samples,
+                ),
+            );
+        }
+        if let Some(path) = output {
+            if self.bypass(format) {
+                self.copy_source(path)?;
+            } else {
+                mkv::soundtrack::write(source, path, &meta, replacements, || self.cancelled())?;
+            }
+            let after = mkv::read_mkv_metadata(path)?;
+            if after.tracks.len() != meta.tracks.len()
+                || after.duration_ms != meta.duration_ms
+                || after.timestamp_scale != meta.timestamp_scale
+                || after.chapters != meta.chapters
+                || after.tracks.iter().zip(&meta.tracks).any(|(new, old)| {
+                    new.track_number != old.track_number
+                        || new.track_type != old.track_type
+                        || new.language != old.language
+                        || new.name != old.name
+                        || new.width != old.width
+                        || new.height != old.height
+                })
+            {
+                return Err("Matroska playback metadata changed".into());
+            }
+            report.video_preserved = video;
+        }
+        Ok(())
     }
 
     fn media(

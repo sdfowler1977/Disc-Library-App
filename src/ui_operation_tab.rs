@@ -10434,7 +10434,8 @@ fn operation_result_lines(
                 resp["bit_depth"], resp["rate_divisor"], resp["mix"].as_f64().unwrap_or_default() * 100.0,
                 resp["dither"].as_str().unwrap_or_default())];
             if let Some(path) = resp["output"].as_str() {
-                push_wrapped(&mut lines, format!("Saved   {path}"));
+                let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                push_wrapped(&mut lines, format!("Saved   {name}"));
             } else if resp["monitor"]["hardware_active"] == true {
                 lines.push(format!("Preview   {} frames played",resp["monitor"]["frames"]));
             } else {
@@ -10446,7 +10447,7 @@ fn operation_result_lines(
                     track["effective_rate_hz"].as_f64().unwrap_or_default()));
             }
             lines.push(format!("CPU workers used   {} of {}",resp["workers_used"],resp["workers"]));
-            return Some((lines, "Audio bitcrusher"));
+            return Some((lines, "Mix"));
         }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
@@ -17216,13 +17217,22 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_bitcrusher")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
+        };
+        let value = if self.operation.kind == "audio_bitcrusher" && path_field
+            && value.chars().count() > (entry_width / 10).max(1) as usize
+        {
+            let keep = (entry_width / 10 - 2).max(1) as usize;
+            let suffix: String = value.chars().rev().take(keep).collect();
+            format!("…{}", suffix.chars().rev().collect::<String>())
+        } else {
+            value
         };
         self.btn(
             c,
@@ -19501,8 +19511,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_bitcrusher");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19521,7 +19531,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19535,7 +19545,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -31121,7 +31131,8 @@ mod operation_tests {
             }
         }
         for hit in [
-            "op:field:source","op:field:output","op:action:render","op:action:preview",
+            "op:field:source","op:field:output","op:pick:source","op:pick:output",
+            "op:action:render","op:action:preview",
             "op:field:mix","op:field:rate_divisor","op:field:bit_depth","op:field:seed",
             "op:choice:dither:triangular","op:choice:dither:highpass","op:field:track",
             "op:toggle:overwrite","op:toggle:hardware","op:field:workers",
@@ -31139,7 +31150,7 @@ mod operation_tests {
         execute(&mut app,&mut canvas);
         let preview = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(preview["monitor"]["hardware_active"], false);
-        assert!(preview["monitor"]["frames"].as_u64().unwrap() > 0);
+        assert_eq!(preview["monitor"]["frames"], 19 * 1024);
         assert!(!output.exists());
         app.action("op:action:render").unwrap();
         app.action("op:field:output").unwrap();
@@ -31162,10 +31173,12 @@ mod operation_tests {
         assert_eq!(result["rate_divisor"], 3.25);
         assert_eq!(result["seed"], 19);
         assert_eq!(result["bit_depth"], 6);
+        assert_eq!(result["tracks"][0]["frames"], 19 * 1024);
         assert!(result["tracks"][0]["changed_samples"].as_u64().unwrap() > 0);
         let movie = crate::footage::read(&output).unwrap();
         assert_eq!((movie.width,movie.height,movie.frames.len()),(128,96,10));
         assert_eq!(movie.audio.len(),1);
+        assert_eq!(movie.audio[0].frames(), 19 * 1024);
         if let Some(dir) = std::env::var_os("DISC_BITCRUSHER_SNAPSHOTS") {
             for (page,name) in [(0,"effect"),(1,"resources")] {
                 app.action(&format!("op:fields:{page}")).unwrap();

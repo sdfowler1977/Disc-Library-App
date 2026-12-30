@@ -20,6 +20,15 @@ pub(super) fn render(
     if has_video && format.is_some_and(|f| !f.supports_video()) {
         return Err("Choose a movie output to retain the video".into());
     }
+    if !matches!(
+        format,
+        None | Some(AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::M4a | AudioFormat::Alac)
+    ) {
+        if has_video {
+            return Err("Use MP4 or MOV to retain the movie tracks and timing".into());
+        }
+        return session.media(output, format, report);
+    }
     if output.is_some() && request.bitrate_kbps != 0 {
         return Err("Movie soundtrack replacement is lossless. Omit bitrate_kbps.".into());
     }
@@ -75,6 +84,15 @@ pub(super) fn render(
             return Err("Movie audio is shorter than its time table".into());
         }
         // The last compressed access unit can contain codec padding.
+        let unit = match track.codec.as_str() {
+            "mp4a" => 1024,
+            "ac-3" => 1536,
+            ".mp2" | ".mp3" => 1152,
+            _ => 1,
+        };
+        if sound.frames() - count >= unit {
+            return Err("Movie audio length disagrees with its timing table".into());
+        }
         sound.samples.truncate(count * sound.channels);
         if let Some(plane) = &mut sound.source_f64_samples {
             plane.truncate(count * sound.channels);
@@ -124,6 +142,8 @@ pub(super) fn render(
                 || old.name != new.name
                 || old.width != new.width
                 || old.height != new.height
+                || (old.is_audio()
+                    && (old.sample_rate != new.sample_rate || old.channels != new.channels))
                 || (old.is_video()
                     && (old.sizes != new.sizes
                         || old.composition_offsets != new.composition_offsets
