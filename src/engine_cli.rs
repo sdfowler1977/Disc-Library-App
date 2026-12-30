@@ -8128,6 +8128,13 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_tremolo" {
+        for field in ["track", "overwrite"] {
+            if values.contains_key(field) {
+                return Err(format!("Provide {field} with the operation, not as a saved default"));
+            }
+        }
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8638,6 +8645,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::combing_video::operation(&x, cancel, None)
         }
+        "audio_tremolo" => {
+            let x = operation_input(name, input, false)?;
+            crate::tremolo_media::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8814,6 +8825,10 @@ pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video
     sync_memory_budget_settings()?;
     let fields = operation_input("combing_detection", input, true)?;
     crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
+}
+
+pub(crate) fn tremolo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_tremolo", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9221,6 +9236,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "audio_tremolo"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10580,6 +10596,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_tremolo" => {
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::tremolo_media::operation(&x, &stop)
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;

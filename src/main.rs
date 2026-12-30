@@ -45,6 +45,7 @@ mod watercolor_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
+mod tremolo_media;
 mod surround_upmix;
 mod clip_color_match;
 mod audio_fingerprint;

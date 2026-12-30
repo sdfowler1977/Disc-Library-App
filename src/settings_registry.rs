@@ -6298,6 +6298,29 @@ pub fn validate_descriptor_value(
     if descriptor.key == "audio_fingerprint.audio_track" {
         FingerprintTrack::parse(&value.to_json())?;
     }
+    if descriptor.key == "audio_tremolo" {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(value.as_text().ok_or("Expected tremolo preferences")?)
+                .map_err(|e| format!("Invalid tremolo preferences: {e}"))?;
+        for (key, v) in fields {
+            let valid = match key.as_str() {
+                "mode" => matches!(v.as_str(), Some("tremolo" | "auto_pan")),
+                "waveform" => matches!(v.as_str(), Some("sine" | "triangle" | "smoothed_square")),
+                "rate_hz" => v.as_f64().is_some_and(|x| x > 0.0),
+                "phase_deg" | "stereo_offset_deg" => v.as_f64().is_some_and(f64::is_finite),
+                "depth" | "mix" => v.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)),
+                "square_smoothing" => v.as_f64().is_some_and(|x| x > 0.0 && x <= 0.5),
+                "workers" | "buffer_frames" => v.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+                "bitrate_kbps" => v.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+                "format" => v.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)),
+                "resource_mode" => matches!(v.as_str(), Some("auto" | "standard" | "performance" | "yolo")),
+                _ => return Err(format!("Cannot save {key} as a tremolo preference")),
+            };
+            if !valid {
+                return Err(format!("Invalid tremolo preference {key}"));
+            }
+        }
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6949,6 +6972,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_tremolo",
+        "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
+        r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_reverb",

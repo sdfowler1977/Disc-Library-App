@@ -11,6 +11,7 @@ pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
+pub(crate) mod matroska_audio;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -1812,6 +1813,7 @@ pub(crate) fn read_matroska_audio_tracks_in_order(
             idx,
             Some(budget.remaining() as u64),
             false,
+            None,
         )?;
         budget.claim_items::<f32>(track.samples.capacity())?;
         out.push((track, is_default));
@@ -2215,7 +2217,7 @@ pub(crate) fn read_matroska_audio_track(
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
     let (sound, _, bytes_read, decode_peak_bytes) =
-        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true, None)?;
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
@@ -2224,6 +2226,7 @@ fn read_matroska_audio_track_inner(
     track_index: usize,
     budget_bytes: Option<u64>,
     sort_english_first: bool,
+    mut timeline: Option<&mut matroska_audio::Timeline<'_>>,
 ) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
@@ -2296,6 +2299,14 @@ fn read_matroska_audio_track_inner(
         }
         let span = packet.span;
         let len = span.len()?;
+        if let Some(clock) = timeline.as_deref_mut() {
+            let decoded = match &sink {
+                MkvStreamDecode::Aac { pcm, .. } | MkvStreamDecode::Alac { pcm, .. }
+                | MkvStreamDecode::Pcm { pcm } => Some(pcm.len() / track.channels),
+                _ => None,
+            };
+            clock.packet(file, track, packet, decoded)?;
+        }
         bytes_read = bytes_read.checked_add(len as u64).ok_or("Matroska audio size overflow")?;
         let live = match &mut sink {
             MkvStreamDecode::Aac { dec, pcm } => {

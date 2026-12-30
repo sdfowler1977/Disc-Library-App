@@ -5560,6 +5560,39 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = if response["mode"] == "auto_pan" { "Stereo pan" } else { "Tremolo" };
+    let shape = response["waveform"].as_str().unwrap_or_default().replace('_', " ");
+    push_wrapped(&mut lines, format!("{mode}  ·  {shape} at {} Hz  ·  Depth {}  ·  Wet mix {}",
+        response["rate_hz"], response["depth"], response["mix"]));
+    let workers = response["tracks"].as_array().into_iter().flatten()
+        .filter_map(|t| t["workers_used"].as_u64()).max().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Phase {}°  ·  Right offset {}°  ·  CPU workers used {workers}",
+        response["phase_deg"], response["stereo_offset_deg"]));
+    for track in response["tracks"].as_array().into_iter().flatten() {
+        if track["selected"] == false {
+            push_wrapped(&mut lines, format!("Track {}  ·  Unchanged", track["track"]));
+            continue;
+        }
+        let unit = if track["channels"] == 1 { "channel" } else { "channels" };
+        push_wrapped(&mut lines, format!("Track {}  ·  {} Hz  ·  {} {unit}  ·  {} frames",
+            track["track"], track["sample_rate"], track["channels"], track["frames"]));
+    }
+    if response["video_preserved"] == true {
+        lines.push("Video retained".to_owned());
+    }
+    if let Some(path) = response["output"].as_str() {
+        let output = std::path::Path::new(path);
+        let name = output.file_name().and_then(|s| s.to_str()).unwrap_or(path);
+        push_wrapped(&mut lines, format!("Saved {name}"));
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_wrapped(&mut lines, parent.display().to_string());
+        }
+    }
+    lines
+}
+
 /// The lines the room acoustics panel shows after a run.
 fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -11472,6 +11505,9 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_tremolo" {
+            return Some((format_tremolo_lines(resp), "Page"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11902,6 +11938,7 @@ fn operation_result_lines(
                 | "speech_boost"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "audio_tremolo"
                 | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -12497,6 +12534,7 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
+    tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -12507,6 +12545,9 @@ impl Drop for OperationPanel {
         }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.tremolo_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.watch_folder_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
@@ -12618,6 +12659,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             combing: None,
+            tremolo_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13850,6 +13892,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_tremolo" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -13888,7 +13932,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -15482,6 +15526,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-tremolo" {
+            if let Some(stop) = &self.operation.tremolo_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling audio render…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16014,6 +16065,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "audio_tremolo" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::tremolo_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -17530,7 +17586,8 @@ impl App {
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
-            let folder = color_report || timecode_report || analysis_report || movie || matches!(
+            let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
+            let folder = color_report || timecode_report || analysis_report || movie || tremolo || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -17539,7 +17596,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if tremolo {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report || analysis_report {
                 "Choose the report folder".into()
@@ -17552,6 +17611,14 @@ impl App {
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     let ext = if movie { "mp4" } else { "json" };
                     path.push(format!("{stem}-fields.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if tremolo {
+                    use disc_library::audio_codecs::AudioFormat;
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let format = AudioFormat::from_extension(self.operation.display_choice("format"))
+                        .or_else(|| AudioFormat::from_path(source)).unwrap_or(AudioFormat::Wav);
+                    path.push(format!("{stem}-tremolo.{}", format.extension()));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
@@ -17636,7 +17703,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "combing_detection") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "combing_detection") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -17650,6 +17717,15 @@ impl App {
                 self.operation.combing = Some(progress.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_combing_detection(&payload, &progress));
+                });
+            } else if name == "audio_tremolo" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.tremolo_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
                 });
             } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
@@ -17899,7 +17975,16 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "combing_detection" {
+        let hint = if self.operation.kind == "audio_tremolo" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New file path".into(),
+                "track" => "All tracks".into(),
+                "workers" | "bitrate_kbps" | "buffer_frames" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "combing_detection" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -18016,13 +18101,22 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_tremolo" | "combing_detection")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
+        };
+        // Paths often share a long parent. Keep the file name and the
+        // insertion point visible without shortening the underlying value.
+        let value = if self.operation.kind == "audio_tremolo" && path_field {
+            let reversed = value.chars().rev().collect::<String>();
+            disc_library::ui_font::fit_text(&reversed, entry_width - 12, 13, true)
+                .chars().rev().collect::<String>()
+        } else {
+            value
         };
         self.btn(
             c,
@@ -18507,6 +18601,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.quality = None;
                 self.operation.combing = None;
+                self.operation.tremolo_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18559,6 +18654,8 @@ impl App {
                             format_combing_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
+                        } else if self.operation.kind == "audio_tremolo" {
+                            format_tremolo_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
@@ -19821,7 +19918,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "combing_detection" && key == "overwrite" {
+                let label = if self.operation.kind == "audio_tremolo" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "combing_detection" && key == "overwrite" {
                     format!("Replace existing files   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "job_notifications" {
                     let name = match key {
@@ -19937,6 +20036,10 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_tremolo", "resource_mode") => "Resource mode".into(),
+                        ("audio_tremolo", "mode") => "Effect".into(),
+                        ("audio_tremolo", "waveform") => "Waveform".into(),
+                        ("audio_tremolo", "format") => "Output format".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -20075,7 +20178,7 @@ impl App {
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
                         }
-                    } else if self.operation.kind == "live_voice_chain" && key == "format" {
+                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo") && key == "format" {
                         if current.is_empty() || current == "auto" {
                             "From output file".to_owned()
                         } else {
@@ -20124,7 +20227,12 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "combing_detection" {
+                    let choice_label = if self.operation.kind == "audio_tremolo" {
+                        match *choice {
+                            "tremolo" => "Tremolo", "auto_pan" => "Auto pan", "sine" => "Sine",
+                            "triangle" => "Triangle", "smoothed_square" => "Soft square", other => other,
+                        }
+                    } else if self.operation.kind == "combing_detection" {
                         match *choice { "both" => "Both", "combing" => "Combing", _ => "Blends" }
                     } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
@@ -20272,7 +20380,16 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "combing_detection" {
+                let label = if self.operation.kind == "audio_tremolo" {
+                    match key {
+                        "source" => "Source audio or video", "output" => "Output file",
+                        "rate_hz" => "Rate (Hz)", "depth" => "Depth (0–1)",
+                        "phase_deg" => "Starting phase (°)", "stereo_offset_deg" => "Right phase offset (°)",
+                        "mix" => "Mix (0 dry, 1 wet)", "square_smoothing" => "Square edge (cycles, >0 to 0.5)",
+                        "track" => "Audio track (first is 0)", "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "workers" => "CPU workers", "buffer_frames" => "Frames per buffer", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "combing_detection" {
                     match key {
                         "source" => "Source video", "output" => "Annotated preview", "report" => "Analysis report",
                         "sensitivity" => "Sensitivity (0–1)", "motion_threshold" => "Minimum luma change (0–1)",
@@ -20584,7 +20701,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "combing_detection");
+                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -20694,6 +20811,8 @@ impl App {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
                 if self.operation.action == "preview" { "Export preview" } else { "Analyze fields" }
+            } else if self.operation.kind == "audio_tremolo" {
+                "Apply effect"
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -20711,6 +20830,8 @@ impl App {
         );
         if self.operation.combing.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
+        } else if self.operation.tremolo_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-tremolo", "Cancel render", 0);
         } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
@@ -32755,6 +32876,100 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_tremolo_panel_controls_render_cancel_and_recover() {
+        use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tremolo-panel");
+        let source = data.path.join("Tone.wav");
+        let output = data.path.join("Panned.wav");
+        let samples = (0..48_000).map(|n| {
+            (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).cos() as f32 * 0.4
+        }).collect();
+        write_wave(&source, &Soundtrack::new(48_000, 1, samples), WaveFormat::Float32).unwrap();
+        fs::write(data.path.join("studio.json"), json!({
+            "overrides": {"audio_tremolo": r#"{"rate_hz":3.25,"waveform":"triangle","workers":4}"#}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_tremolo").unwrap();
+        assert_eq!(app.operation.remap_defaults["rate_hz"], 3.25);
+        assert_eq!(app.operation.display_choice("waveform"), "triangle");
+        let mut reached = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            audio_panel_snapshot(&mut canvas, if page == 0 { "tremolo-controls" } else { "tremolo-output" });
+        }
+        for spec in widget_list("audio_tremolo", "fields") {
+            let mut parts = spec.split(':');
+            let field = parts.next().unwrap();
+            let action = match parts.next().unwrap() {
+                "choice" => format!("op:choice:{field}:"),
+                "bool" => format!("op:toggle:{field}"),
+                _ => format!("op:field:{field}"),
+            };
+            assert!(reached.iter().any(|h| h.starts_with(&action)), "{action}");
+        }
+        for action in ["op:pick:output", "op:pick:source", "op:execute", "op:fields:1"] {
+            assert!(reached.contains(action), "{action}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (field, text) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("rate_hz", "2"), ("phase_deg", "90"), ("depth", "1"),
+            ("mix", "1"), ("stereo_offset_deg", "0"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:mode:auto_pan").unwrap();
+        app.action("op:choice:waveform:smoothed_square").unwrap();
+        app.action("op:fields:1").unwrap();
+        for (field, text) in [("workers","2"), ("square_smoothing","0.12"), ("buffer_frames","1111")] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:resource_mode:performance").unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["workers"], 2);
+        assert_eq!(report["rate_hz"], 2.0);
+        assert_eq!(report["waveform"], "smoothed_square");
+        assert_eq!(report["square_smoothing"], 0.12);
+        assert_eq!(report["resource_mode"], "performance");
+        assert!(app.operation.result.contains("Stereo pan"));
+        assert!(app.operation.result.contains("Saved Panned.wav"));
+        assert_eq!(app.operation.source, source.to_string_lossy());
+        let rendered = read_wave(&output).unwrap();
+        assert_eq!(rendered.channels, 2);
+        assert_eq!(rendered.frames(), 48_000);
+        assert_eq!(&rendered.samples[..2], &[0.0,0.4]);
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "tremolo-delivery");
+        let before = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.tremolo_stop.is_some());
+        app.action("op:cancel-tremolo").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.tremolo_stop.is_none());
+        assert!(app.operation.result.contains("Cancelled"), "{}", app.operation.result);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.source = data.path.join("missing.wav").to_string_lossy().into_owned();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none() && app.operation.result.contains("missing.wav"));
+        assert_eq!(before, fs::read(&output).unwrap());
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
     }
 
     #[test]

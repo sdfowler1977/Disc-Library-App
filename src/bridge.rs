@@ -12161,6 +12161,10 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::combing_video::operation(&merged, cancel, None);
         }
+        if k == "audio_tremolo" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tremolo_media::operation(&merged, cancel);
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
