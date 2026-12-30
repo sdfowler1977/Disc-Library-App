@@ -5544,7 +5544,7 @@ pub struct ContainerMediaSink {
     chapters_written: usize,
 }
 
-fn reject_symlink_ancestors(path: &Path) -> R<()> {
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> R<()> {
     if let Some(parent) = path.parent() {
         for ancestor in parent.ancestors() {
             if ancestor.as_os_str().is_empty() {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:41cd9243c1b8335b25b5fb4aaea1f459bc9e49acae481fb2ecbae7abceaa684c",
+  "content_digest": "sha256:688c9e5d73602c674d88d1b5f24d63c2654291b83cf616bd31705b17536d61f4",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1825,6 +1825,29 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_stereo_widening": {
+      "label": "Stereo widening",
+      "actions": ["render", "preview", "mono"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "width:float",
+        "mix:float",
+        "bass_mono_hz:float",
+        "low_width:float",
+        "mid_width:float",
+        "high_width:float",
+        "low_crossover_hz:float",
+        "high_crossover_hz:float",
+        "meter_window_ms:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "hardware:bool"
       ]
     },
     "audio_tremolo": {

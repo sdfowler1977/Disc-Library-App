@@ -11,7 +11,8 @@ pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
-pub(crate) mod matroska_audio;
+    pub(crate) mod matroska_sound;
+    pub(crate) mod matroska_audio;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -2740,6 +2741,50 @@ fn scan_avi_headers_streaming(
         Ok(())
     })?;
     Ok((streams, movie))
+}
+
+/// Physical PCM packet locations for edits that keep all AVI indexes intact.
+pub(crate) fn avi_audio_spans(
+    file: &mut File,
+    index: usize,
+) -> Result<(Vec<u8>, usize, bool, Vec<(u64, usize)>), String> {
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(file, &mut budget)?;
+    let audio = streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds");
+    let count = audio.clone().count();
+    let (id, track) = audio.into_iter().nth(index)
+        .ok_or_else(|| format!("AVI audio track {index} does not exist"))?;
+    let mut spans = Vec::new();
+    movie.ok_or("Missing AVI movie")?;
+    // OpenDML recordings may continue in any number of RIFF/AVIX
+    // segments. Keep the original packet offsets and index entries.
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    avi_chunks(file, MediaSpan { start: 0, end }, |file, tag, part| {
+        if tag != b"RIFF" {
+            return Ok(());
+        }
+        let (kind, body) = avi_list(file, part)?;
+        if !matches!(&kind, b"AVI " | b"AVIX") {
+            return Ok(());
+        }
+        avi_chunks(file, body, |file, tag, span| {
+            if tag == b"LIST" {
+                let (kind, movie) = avi_list(file, span)?;
+                if &kind == b"movi" {
+                    avi_movie(file, movie, |_, tag, packet| {
+                        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
+                            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
+                        {
+                            budget.push(&mut spans, (packet.start, packet.len()?))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    })?;
+    Ok((track.format.clone(), count, streams.iter().any(|s| s.kind == *b"vids"), spans))
 }
 
 fn read_avi_audio_track_inner(

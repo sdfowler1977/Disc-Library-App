@@ -3240,6 +3240,25 @@ fn media_metadata_refresh_fields_and_sort_round_trip() {
 }
 
 #[test]
+fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
+    let key = "audio_stereo_widening";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["workers"], 0);
+    assert!(settings["low_crossover_hz"].as_f64() < settings["high_crossover_hz"].as_f64());
+    settings["low_width"] = json!(0.5);
+    settings["mid_width"] = json!(1.375);
+    settings["high_width"] = json!(2.125);
+    settings["bass_mono_hz"] = json!(103.75);
+    settings["resource_mode"] = json!("yolo");
+    settings["workers"] = json!(513);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
