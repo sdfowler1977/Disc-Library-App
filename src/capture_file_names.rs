@@ -81,9 +81,21 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "metadata_read_bytes",
 ];
 
-/// The longest file name the library writes, in bytes. It is the limit the
-/// filesystems the library is read on carry.
-const MAX_NAME_BYTES: usize = 255;
+/// Count one file name in the units the platform's file systems count it
+/// in. Windows file systems (NTFS, FAT32, exFAT, ReFS) carry a name
+/// component in UTF-16 code units; Unix file systems carry it in bytes.
+#[cfg(windows)]
+fn name_units(name: &str) -> (usize, &'static str) {
+    (name.encode_utf16().count(), "UTF-16 code units")
+}
+#[cfg(not(windows))]
+fn name_units(name: &str) -> (usize, &'static str) {
+    (name.len(), "bytes")
+}
+
+/// The longest file name component the platform's file systems carry: 255
+/// UTF-16 code units on Windows, 255 bytes on Unix.
+const MAX_NAME_UNITS: usize = 255;
 
 /// The request the operation runs.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1257,9 +1269,9 @@ fn parse_placeholder_spec(spec: &str) -> R<(&str, Option<(bool, usize)>)> {
     let digits: usize = digits.parse().map_err(|_| {
         format!("{CONTEXT}: the name template placeholder {{{spec}}} needs a numeric width")
     })?;
-    if !(1..=MAX_NAME_BYTES).contains(&digits) {
+    if !(1..=MAX_NAME_UNITS).contains(&digits) {
         return Err(format!(
-            "{CONTEXT}: the name template placeholder {{{spec}}} needs a width between 1 and {MAX_NAME_BYTES}"
+            "{CONTEXT}: the name template placeholder {{{spec}}} needs a width between 1 and {MAX_NAME_UNITS}"
         ));
     }
     Ok((name, Some((zero_padded, digits))))
@@ -1331,10 +1343,10 @@ fn validate_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." {
         return Err("the template gives the item a folder name".to_owned());
     }
-    if name.len() > MAX_NAME_BYTES {
+    let (units, unit_label) = name_units(name);
+    if units > MAX_NAME_UNITS {
         return Err(format!(
-            "the name is {} bytes long, and a file name cannot be longer than {MAX_NAME_BYTES} bytes",
-            name.len()
+            "the name is {units} {unit_label} long, and a file name cannot be longer than {MAX_NAME_UNITS} {unit_label} on this platform"
         ));
     }
     if name.contains('/') || name.contains('\\') {
@@ -1569,8 +1581,97 @@ mod tests {
 
     #[test]
     fn a_long_name_is_refused() {
-        let name = "a".repeat(MAX_NAME_BYTES + 1);
+        let name = "a".repeat(MAX_NAME_UNITS + 1);
         assert!(validate_name(&name).is_err());
+        // The limit is the platform's own component limit: one unit under
+        // it is still carried.
+        assert!(validate_name(&"a".repeat(MAX_NAME_UNITS)).is_ok());
+    }
+
+    /// A 100-character CJK name plus its .wav extension carries 304 UTF-8
+    /// bytes and 104 UTF-16 code units. The Windows file systems count a
+    /// name component in UTF-16 code units, so they accept this name; a
+    /// byte count alone must not refuse it. This is the name Windows
+    /// accepted that the branch once rejected for being longer than 255
+    /// bytes.
+    #[test]
+    fn a_304_byte_cjk_name_is_judged_by_the_platform_component_limit() {
+        let name = format!("{}.wav", "曲".repeat(100));
+        assert_eq!(name.len(), 304, "the name carries 304 UTF-8 bytes");
+        assert_eq!(name.chars().count(), 104);
+        assert_eq!(name.encode_utf16().count(), 104);
+        #[cfg(windows)]
+        {
+            // 104 UTF-16 code units are well within the 255 the Windows
+            // file systems carry, so the name is accepted.
+            assert!(
+                validate_name(&name).is_ok(),
+                "the Windows file systems carry 255 UTF-16 code units and this name is 104"
+            );
+            assert!(validate_name(&"曲".repeat(255)).is_ok());
+            assert!(validate_name(&"曲".repeat(256)).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix file systems count the component in bytes: the same
+            // name stays over the 255 bytes a byte-counting file system
+            // carries, while a name within 255 bytes is carried.
+            assert!(validate_name(&name).is_err());
+            assert!(validate_name(&"曲".repeat(85)).is_ok());
+            assert!(validate_name(&"曲".repeat(86)).is_err());
+        }
+    }
+
+    /// The full planning pipeline judges a CJK title by the platform's
+    /// component limit, not by a byte count alone. A source whose manifest
+    /// title is 83 CJK characters renders a target name of 259 bytes
+    /// through the sequence template: the Windows file systems carry it in
+    /// 93 UTF-16 code units and the plan readies it, while a Unix file
+    /// system counting bytes reports it beyond its own limit.
+    #[test]
+    fn a_cjk_title_is_planned_against_the_platform_component_limit() {
+        let dir = library_with_one_item();
+        let stem = "曲".repeat(83);
+        let source = format!("{stem}.wav");
+        fs::write(dir.join(&source), b"RIFF").expect("the CJK item is written");
+        let manifest = json!({
+            "version": 1,
+            "segments": [{ "path": source, "title": stem }],
+        });
+        fs::write(
+            dir.join(MANIFEST_NAME),
+            serde_json::to_vec_pretty(&manifest).expect("the manifest is written"),
+        )
+        .expect("the manifest is written");
+        let request = FileNameRequest {
+            library_dir: Some(dir.display().to_string()),
+            items: Some(vec![source.clone()]),
+            name_template: Some("{sequence:03} - {title}".to_owned()),
+            sequence_start: Some(1),
+            collision_policy: Some("skip".to_owned()),
+            ..Default::default()
+        };
+        let plan = build_plan(&request, &dir).expect("the plan is built");
+        let rendered = format!("001 - {stem}");
+        assert_eq!(rendered.len(), 255, "the rendered stem carries 255 bytes");
+        assert_eq!(rendered.encode_utf16().count(), 89);
+        let entry = &plan.entries[0];
+        #[cfg(windows)]
+        {
+            // 89 + 4 extension code units are within the 255 the Windows
+            // file systems carry, so the plan readies the name.
+            assert_eq!(entry.status, PlanStatus::Ready, "{:?}", entry.reason);
+            assert_eq!(entry.target_name, format!("{rendered}.wav"));
+        }
+        #[cfg(not(windows))]
+        {
+            // 259 bytes are beyond the 255 a byte-counting file system
+            // carries, so the plan reports the name it cannot write.
+            assert_eq!(entry.status, PlanStatus::Invalid, "{:?}", entry.reason);
+            let reason = entry.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("bytes"), "{reason}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
