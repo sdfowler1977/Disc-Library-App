@@ -1078,3 +1078,120 @@ fn repeated_identical_repair_is_truthful_and_block_size_above_64_mib_works() {
     );
     assert_eq!(preview["block_size"], json!(large_block));
 }
+
+#[test]
+fn explicit_worker_count_above_host_cores_is_honored_over_cli_settings_and_rpc() {
+    let scratch = Scratch::new("explicit-workers-e2e");
+    let root = scratch.path();
+    let data = scratch.data();
+    let cores = disc_library::memory_budget::host_cpu_cores();
+    let requested_standard = cores + 4;
+    let requested_performance = cores + 6;
+    let requested_setting = cores + 5;
+
+    let intact = clip(100);
+    let damaged = zeroed(&intact, &[(intact.len() / 4, intact.len() / 2)]);
+    let source = write(&root.join("source.mpg"), &damaged);
+    let copy = write(&root.join("copy.mpg"), &intact);
+    let frames = decode_mpeg2(&intact).expect("the intact clip decodes").len();
+
+    // 1. CLI repair in Standard mode honours an explicit worker count above host cores.
+    let standard_out = root.join("standard-workers.mpg");
+    let standard = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "repair",
+            "output": standard_out.to_string_lossy(),
+            "resource_mode": "standard",
+            "workers": requested_standard,
+        }),
+    );
+    assert_eq!(standard["resource_mode"], json!("standard"));
+    assert_eq!(standard["workers"], json!(requested_standard));
+    assert_eq!(standard["written"], json!(true));
+    assert_eq!(standard["media"]["playable"], json!(true));
+    assert_eq!(standard["media"]["frames"], json!(frames as u64));
+    assert_eq!(fs::read(&standard_out).unwrap(), intact);
+
+    // 2. CLI preview in Performance mode also honours an explicit worker count above host cores.
+    let performance = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "preview",
+            "resource_mode": "performance",
+            "workers": requested_performance,
+        }),
+    );
+    assert_eq!(performance["resource_mode"], json!("performance"));
+    assert_eq!(performance["workers"], json!(requested_performance));
+
+    // 3. Configured copy_repair.workers setting above host cores is honoured in Standard mode.
+    let set_workers = command(
+        &data,
+        &["--settings-set", &format!("copy_repair.workers={requested_setting}")],
+    )
+    .output()
+    .expect("setting copy_repair.workers succeeds");
+    assert!(
+        set_workers.status.success(),
+        "copy_repair.workers must accept values above host cores: {}",
+        combined(&set_workers)
+    );
+    let from_setting = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "preview",
+            "resource_mode": "standard",
+        }),
+    );
+    assert_eq!(from_setting["resource_mode"], json!("standard"));
+    assert_eq!(from_setting["workers"], json!(requested_setting));
+
+    // Reset copy_repair.workers to 0 so automatic YOLO defaults to all host cores.
+    let reset_workers = command(&data, &["--settings-set", "copy_repair.workers=0"])
+        .output()
+        .expect("resetting copy_repair.workers succeeds");
+    assert!(reset_workers.status.success(), "{}", combined(&reset_workers));
+
+    // 4. Served RPC honours explicit workers above host cores in Standard mode
+    // and defaults YOLO without an explicit worker count to all available cores.
+    let server = Server::start(&data);
+    let rpc_out = root.join("rpc-workers.mpg");
+    let rpc_standard = server.call(
+        "copy_repair",
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "repair",
+            "output": rpc_out.to_string_lossy(),
+            "resource_mode": "standard",
+            "workers": requested_standard,
+        }),
+    );
+    assert_ne!(rpc_standard["isError"], json!(true), "{rpc_standard}");
+    let rpc_standard = answer(&rpc_standard);
+    assert_eq!(rpc_standard["resource_mode"], json!("standard"));
+    assert_eq!(rpc_standard["workers"], json!(requested_standard));
+    assert_eq!(rpc_standard["written"], json!(true));
+    assert_eq!(fs::read(&rpc_out).unwrap(), intact);
+
+    let rpc_yolo_auto = server.call(
+        "copy_repair",
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "preview",
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_ne!(rpc_yolo_auto["isError"], json!(true), "{rpc_yolo_auto}");
+    let rpc_yolo_auto = answer(&rpc_yolo_auto);
+    assert_eq!(rpc_yolo_auto["resource_mode"], json!("yolo"));
+    assert_eq!(rpc_yolo_auto["workers"], json!(cores));
+}

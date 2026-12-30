@@ -30,12 +30,16 @@ pub type R<T> = Result<T, String>;
 /// The registered operation name.
 pub const OPERATION: &str = "copy_repair";
 
-/// The default comparison and repair sector: one DVD sector.
+/// The default comparison and repair sector: one DVD/ISO 9660/UDF logical sector (2048 bytes).
 pub const DEFAULT_BLOCK_SIZE: u64 = 2048;
+/// One 512-byte storage sector: the smallest allowed comparison block.
 pub const MIN_BLOCK_SIZE: u64 = 512;
+/// Majority-agreement default (50%) for judging whether a candidate copy carries the same source.
 pub const DEFAULT_MIN_MATCH_PERCENT: u64 = 50;
 
+/// One 512-byte storage sector: minimum streaming I/O buffer size per worker.
 const MIN_IO_CHUNK: usize = 512;
+/// Preferred 1 MiB streaming buffer, scaled dynamically by `memory_budget::delivery_chunk_bytes`.
 const STANDARD_IO_CHUNK: usize = 1024 * 1024;
 
 /// What the operation does with the planned repair.
@@ -150,23 +154,25 @@ impl Options {
         Ok(options)
     }
 
-    /// The R16 worker count for this run: an explicit count is honoured
-    /// (uncapped in YOLO, capped by the measured cores otherwise), and an
-    /// unset count follows the resource mode.
+    /// The R16 worker count for this run: an explicit non-zero count is
+    /// honoured verbatim without clamping to the host core count, and an
+    /// unset count (zero) defaults from measured host parallelism
+    /// (`std::thread::available_parallelism` via `memory_budget::host_cpu_cores`)
+    /// according to the active resource mode.
     pub fn resolve_workers(&self) -> usize {
-        let cores = memory_budget::host_cpu_cores();
         if self.workers > 0 {
-            if self.resource_mode.is_yolo() {
-                self.workers.max(1) as usize
-            } else {
-                self.workers.min(cores as u64).max(1) as usize
-            }
-        } else {
-            match self.resource_mode {
-                ResourceMode::Standard => (cores / 2).max(2).min(cores),
-                ResourceMode::Performance => cores.saturating_sub(1).max(1),
-                ResourceMode::Yolo => cores,
-            }
+            return usize::try_from(self.workers).unwrap_or(usize::MAX).max(1);
+        }
+        let cores = memory_budget::host_cpu_cores();
+        match self.resource_mode {
+            // R16 Standard default (50% of measured capacity) and R4 multicore
+            // baseline (at least 2 workers when >1 core is available, 1 on 1-core).
+            ResourceMode::Standard => (cores / 2).max(2).min(cores),
+            // R16 Performance default: scale toward measured usable host cores
+            // while reserving one core for OS and UI responsiveness (at least 1).
+            ResourceMode::Performance => cores.saturating_sub(1).max(1),
+            // R16 YOLO default without an explicit count: all available host cores.
+            ResourceMode::Yolo => cores,
         }
     }
 

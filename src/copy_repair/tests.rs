@@ -220,20 +220,42 @@ fn default_output_is_beside_the_source() {
 #[test]
 fn resolve_workers_follows_the_resource_mode() {
     let cores = host_cpu_cores();
-    let explicit = Options {
-        workers: 1000,
-        ..Options::default()
-    };
-    assert_eq!(explicit.resolve_workers(), cores);
-    let yolo = Options {
-        workers: 1000,
-        resource_mode: ResourceMode::Yolo,
-        ..Options::default()
-    };
-    assert_eq!(yolo.resolve_workers(), 1000);
+    let above_cores = (cores + 16) as u64;
+    for mode in [
+        ResourceMode::Standard,
+        ResourceMode::Performance,
+        ResourceMode::Yolo,
+    ] {
+        let explicit = Options {
+            workers: above_cores,
+            resource_mode: mode,
+            ..Options::default()
+        };
+        assert_eq!(
+            explicit.resolve_workers(),
+            above_cores as usize,
+            "explicit worker count above host cores must be honoured in {mode:?} mode"
+        );
+        let explicit_large = Options {
+            workers: 1000,
+            resource_mode: mode,
+            ..Options::default()
+        };
+        assert_eq!(
+            explicit_large.resolve_workers(),
+            1000,
+            "large explicit worker count must not be clamped in {mode:?} mode"
+        );
+        let explicit_one = Options {
+            workers: 1,
+            resource_mode: mode,
+            ..Options::default()
+        };
+        assert_eq!(explicit_one.resolve_workers(), 1);
+    }
+
     let standard = Options::default();
-    let workers = standard.resolve_workers();
-    assert!(workers >= 2 && workers <= cores);
+    assert_eq!(standard.resolve_workers(), (cores / 2).max(2).min(cores));
     let performance = Options {
         resource_mode: ResourceMode::Performance,
         ..Options::default()
@@ -244,6 +266,48 @@ fn resolve_workers_follows_the_resource_mode() {
         ..Options::default()
     };
     assert_eq!(yolo_auto.resolve_workers(), cores);
+}
+
+#[test]
+fn explicit_worker_count_above_host_cores_is_honored_in_non_yolo_modes() {
+    let scratch = Scratch::new("explicit-workers");
+    let cores = host_cpu_cores();
+    let requested = cores + 4;
+    let block_count = requested + 8;
+    let intact = pattern(block_count * 512, 109);
+    let mut damaged = intact.clone();
+    damaged[2 * 512..3 * 512].fill(0);
+    let source = scratch.write("source.bin", &damaged);
+    let copy = scratch.write("copy.bin", &intact);
+
+    for (mode, out_name) in [
+        (ResourceMode::Standard, "repaired-standard.bin"),
+        (ResourceMode::Performance, "repaired-performance.bin"),
+    ] {
+        let policy = memory_budget::system_policy_for(mode);
+        let scan = scan_file_parallel(&copy, 512, requested, false, &policy).unwrap();
+        assert_eq!(
+            scan.workers_used, requested,
+            "block-parallel scan must honour explicit workers above host cores in {mode:?} mode"
+        );
+
+        let output = scratch.path().join(out_name);
+        let answer = run(&Options {
+            source: source.clone(),
+            copies: vec![copy.clone()],
+            output: Some(output.clone()),
+            action: Action::Repair,
+            workers: requested as u64,
+            block_size: 512,
+            resource_mode: mode,
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(answer["workers"], json!(requested));
+        assert_eq!(answer["resource_mode"], json!(mode.key()));
+        assert_eq!(answer["written"], json!(true));
+        assert_eq!(scratch.read(&output), intact);
+    }
 }
 
 // ---------------------------------------------------------------------------
