@@ -438,6 +438,59 @@ fn malformed_persisted_status_is_refused_without_disrupting_other_requests() {
 }
 
 #[test]
+fn malformed_persisted_summary_is_refused_without_disrupting_other_requests() {
+    let scratch = Scratch::new("malformed-summary");
+    let data = scratch.data();
+    let path = data.join("capture_performance.json");
+    // Exact incomplete fabricated summary record: must be refused, never
+    // returned with ok:true.
+    fs::write(
+        &path,
+        br#"{"active":false,"summary":{"ok":true,"operation":"capture_performance","action":"summary","frames":0}}"#,
+    )
+    .unwrap();
+    let error = cp_err(&data, json!({"action": "summary"}));
+    assert!(
+        error.contains("capture_performance") && error.contains("summary"),
+        "{error}"
+    );
+
+    seed_connections(&data);
+    let server = server(&data);
+    let error = rpc_err(&server, "capture_performance", json!({"action": "summary"}));
+    assert!(
+        error.contains("capture_performance") && error.contains("summary"),
+        "{error}"
+    );
+    // Scoped failure isolation: unrelated operations stay healthy.
+    assert!(rpc_ok(&server, "stream_health", json!({"action": "status"})).is_object());
+
+    // After a valid reset, corrupting only the summary must refuse summary
+    // while keeping the valid status and unrelated operations working.
+    rpc_ok(&server, "capture_performance", json!({"action": "reset"}));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["summary"]["measured"]["encoder_ms"] = json!(true);
+    fs::write(&path, record.to_string()).unwrap();
+    let error = rpc_err(&server, "capture_performance", json!({"action": "summary"}));
+    assert!(
+        error.contains("capture_performance") && error.contains("summary"),
+        "{error}"
+    );
+    let status = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
+    assert_eq!(status["frames"], 0);
+    assert_eq!(status["source"], "persisted");
+    assert!(rpc_ok(&server, "stream_health", json!({"action": "status"})).is_object());
+
+    // A fresh reset restores a valid persisted summary.
+    rpc_ok(&server, "capture_performance", json!({"action": "reset"}));
+    let summary = rpc_ok(&server, "capture_performance", json!({"action": "summary"}));
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["active"], false);
+    assert_eq!(summary["source"], "persisted");
+    assert_eq!(summary["frames"], 0);
+}
+
+#[test]
 fn threshold_patches_round_trip_through_flat_and_nested_spellings() {
     let scratch = Scratch::new("patch");
     let data = scratch.data();

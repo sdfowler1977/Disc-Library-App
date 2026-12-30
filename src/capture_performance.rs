@@ -581,16 +581,39 @@ impl PerformanceWarning {
 
     /// Read one warning back from its JSON form.
     pub fn from_json(value: &Value) -> Option<Self> {
-        let metric = value.get("metric")?.as_str()?.to_owned();
+        let metric = value.get("metric")?.as_str()?;
+        let is_percent = matches!(metric, "cpu_load_percent" | "memory_load_percent");
+        if !is_percent
+            && !matches!(
+                metric,
+                "encoder_ms" | "render_ms" | "write_lag_ms" | "dropped_frames" | "audio_underruns"
+            )
+        {
+            return None;
+        }
         let severity = Severity::from_wire(value.get("severity")?.as_str()?)?;
-        let warning = Self {
-            metric,
+        let measured = value.get("value")?.as_f64()?;
+        let threshold = value.get("threshold")?.as_f64()?;
+        if !measured.is_finite()
+            || !threshold.is_finite()
+            || measured < 0.0
+            || threshold < 0.0
+            || measured < threshold
+            || (is_percent && (measured > 100.0 || threshold > 100.0))
+        {
+            return None;
+        }
+        let message = value.get("message")?.as_str()?;
+        if message.is_empty() {
+            return None;
+        }
+        Some(Self {
+            metric: metric.to_owned(),
             severity,
-            value: value.get("value")?.as_f64()?,
-            threshold: value.get("threshold")?.as_f64()?,
-            message: value.get("message")?.as_str()?.to_owned(),
-        };
-        Some(warning)
+            value: measured,
+            threshold,
+            message: message.to_owned(),
+        })
     }
 }
 
@@ -1613,11 +1636,48 @@ pub fn validate_threshold_levels(fields: &Map<String, Value>) -> R<()> {
     apply_threshold_patch(&mut thresholds, &threshold_patch(fields))
 }
 
+fn valid_reading(value: &Value, unit: &str) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|v| v.is_finite() && v >= 0.0 && (unit != "%" || v <= 100.0))
+}
+
+fn valid_metric_totals(
+    metric: &Value,
+    unit: &str,
+    frames: u64,
+    is_measured: bool,
+) -> Option<u64> {
+    let samples = metric.get("samples")?.as_u64()?;
+    if samples > frames || is_measured != (samples > 0) || metric.get("unit")? != unit {
+        return None;
+    }
+    match (samples, metric.get("avg")?, metric.get("max")?) {
+        (0, Value::Null, Value::Null) => Some(0),
+        (1.., avg, max) if valid_reading(avg, unit) && valid_reading(max, unit) => Some(samples),
+        _ => None,
+    }
+}
+
+fn valid_thresholds(value: &Value) -> Option<()> {
+    // A positional list or object with undeclared keys cannot supply the
+    // named thresholds in a persisted snapshot.
+    let object = value.as_object()?;
+    if object.len() != PerformanceThresholds::FIELDS.len() {
+        return None;
+    }
+    PerformanceThresholds::deserialize(value)
+        .ok()?
+        .validate()
+        .ok()
+}
+
 /// Only the nested monitor snapshot describes a status. The envelope's
 /// activity flag accounts for a finished capture or an idle reset.
 fn persisted_status(record: &Value) -> Option<Value> {
-    let active = record["active"].as_bool()?;
+    let active = record.get("active")?.as_bool()?;
     let status = record.get("status")?;
+    status.as_object()?;
     if status["operation"] != OPERATION || status["action"] != "status" || status["ok"] != true {
         return None;
     }
@@ -1627,12 +1687,7 @@ fn persisted_status(record: &Value) -> Option<Value> {
     status["elapsed_ms"].as_u64()?;
     status["dropped_frames"].as_u64()?;
     status["audio_underruns"].as_u64()?;
-    // A positional list cannot supply the named thresholds in a status reply.
-    status["thresholds"].as_object()?;
-    PerformanceThresholds::deserialize(&status["thresholds"])
-        .ok()?
-        .validate()
-        .ok()?;
+    valid_thresholds(status.get("thresholds")?)?;
 
     let frames = status["frames"].as_u64()?;
     let latest = status.get("latest")?;
@@ -1643,8 +1698,8 @@ fn persisted_status(record: &Value) -> Option<Value> {
     } else if PerformanceSample::from_json(latest)?.seq != frames {
         return None;
     }
-    let totals = &status["totals"];
-    let measured = &status["measured"];
+    let totals = status.get("totals")?.as_object()?;
+    let measured = status.get("measured")?.as_object()?;
     for (key, unit) in [
         ("render_ms", "ms"),
         ("encoder_ms", "ms"),
@@ -1652,30 +1707,20 @@ fn persisted_status(record: &Value) -> Option<Value> {
         ("cpu_load_percent", "%"),
         ("memory_load_percent", "%"),
     ] {
-        let metric = &totals[key];
-        let samples = metric["samples"].as_u64()?;
-        if samples > frames || measured[key] != (samples > 0) || metric["unit"] != unit {
-            return None;
-        }
-        let valid_reading = |value: &Value| {
-            value
-                .as_f64()
-                .is_some_and(|v| v >= 0.0 && (unit != "%" || v <= 100.0))
-        };
-        match (samples, metric.get("avg")?, metric.get("max")?) {
-            (0, Value::Null, Value::Null) => {}
-            (1.., avg, max) if valid_reading(avg) && valid_reading(max) => {}
-            _ => return None,
-        }
+        let is_measured = measured.get(key)?.as_bool()?;
+        let samples = valid_metric_totals(totals.get(key)?, unit, frames, is_measured)?;
         if frames > 0 {
             let value = latest.get(key)?;
-            if !value.is_null() && (samples == 0 || !valid_reading(value)) {
+            if !value.is_null() && (samples == 0 || !valid_reading(value, unit)) {
                 return None;
             }
         }
     }
     let memory = totals.get("process_memory_bytes_max")?;
-    if measured["process_memory_bytes"].as_bool()? {
+    if measured.get("process_memory_bytes")?.as_bool()? {
+        if frames == 0 {
+            return None;
+        }
         memory.as_u64()?;
     } else if !memory.is_null() {
         return None;
@@ -1685,9 +1730,9 @@ fn persisted_status(record: &Value) -> Option<Value> {
             return None;
         }
     }
-    let warnings = &status["warnings"];
-    let current = warnings["active"].as_array()?;
-    if current.len() as u64 > warnings["total"].as_u64()? {
+    let warnings = status.get("warnings")?.as_object()?;
+    let current = warnings.get("active")?.as_array()?;
+    if current.len() as u64 > warnings.get("total")?.as_u64()? {
         return None;
     }
     for warning in current {
@@ -1699,30 +1744,99 @@ fn persisted_status(record: &Value) -> Option<Value> {
     Some(view)
 }
 
+/// Only a validated nested monitor summary describes a persisted summary.
+/// Incomplete or fabricated records are refused rather than reported as ok.
+fn persisted_summary(record: &Value) -> Option<Value> {
+    let active = record.get("active")?.as_bool()?;
+    let summary = record.get("summary")?;
+    summary.as_object()?;
+    if summary["operation"] != OPERATION || summary["action"] != "summary" || summary["ok"] != true
+    {
+        return None;
+    }
+    let frames = summary["frames"].as_u64()?;
+    summary["elapsed_ms"].as_u64()?;
+    summary["started_ms"].as_u64()?;
+    summary["finished_ms"].as_u64()?;
+    summary["dropped_frames"].as_u64()?;
+    summary["audio_underruns"].as_u64()?;
+    let samples_kept = summary["samples_kept"].as_u64()?;
+    if samples_kept > frames {
+        return None;
+    }
+    valid_thresholds(summary.get("thresholds")?)?;
+
+    let measured = summary.get("measured")?.as_object()?;
+    for (key, unit) in [
+        ("render_ms", "ms"),
+        ("encoder_ms", "ms"),
+        ("write_lag_ms", "ms"),
+    ] {
+        let is_measured = measured.get(key)?.as_bool()?;
+        valid_metric_totals(summary.get(key)?, unit, frames, is_measured)?;
+    }
+    for (key, unit) in [("cpu_load_percent", "%"), ("memory_load_percent", "%")] {
+        let is_measured = measured.get(key)?.as_bool()?;
+        let metric = summary.get(key)?;
+        if is_measured {
+            valid_metric_totals(metric, unit, frames, true)?;
+        } else if !metric.is_null() {
+            return None;
+        }
+    }
+    let memory = summary.get("process_memory_bytes_max")?;
+    if measured.get("process_memory_bytes")?.as_bool()? {
+        if frames == 0 {
+            return None;
+        }
+        memory.as_u64()?;
+    } else if !memory.is_null() {
+        return None;
+    }
+
+    let warnings = summary.get("warnings")?.as_object()?;
+    let total = warnings.get("total")?.as_u64()?;
+    let current = warnings.get("active")?.as_array()?;
+    let history = warnings.get("history")?.as_array()?;
+    if current.len() as u64 > total || history.len() as u64 > total {
+        return None;
+    }
+    for warning in current {
+        PerformanceWarning::from_json(warning)?;
+    }
+    for warning in history {
+        PerformanceWarning::from_json(warning)?;
+    }
+    if let Some(sidecar_error) = summary.get("sidecar_error") {
+        sidecar_error.as_str()?;
+    }
+
+    let mut view = summary.clone();
+    view["active"] = json!(active);
+    view["source"] = json!("persisted");
+    Some(view)
+}
+
 /// Read the live or persisted view for `status` and `summary`. Returns
 /// `None` when no usable record is available for the requested view.
 pub fn reported_view(action: &str) -> Option<Value> {
     if let Some(monitor) = live() {
         if let Ok(guard) = monitor.lock() {
-            let mut view = if action == "summary" {
-                guard.summary()
-            } else {
-                guard.status()
+            let mut view = match action {
+                "summary" => guard.summary(),
+                "status" => guard.status(),
+                _ => return None,
             };
             view["source"] = json!("live");
             return Some(view);
         }
     }
     let persisted = load_state()?;
-    if action == "summary" {
-        let active = persisted["active"].as_bool().unwrap_or(false);
-        let summary = persisted.get("summary").cloned()?;
-        let mut reported = summary;
-        reported["source"] = json!("persisted");
-        reported["active"] = json!(active);
-        return Some(reported);
+    match action {
+        "summary" => persisted_summary(&persisted),
+        "status" => persisted_status(&persisted),
+        _ => None,
     }
-    persisted_status(&persisted)
 }
 
 /// The idle threshold view: the configured levels with no capture running.
@@ -2112,6 +2226,109 @@ mod tests {
             *malformed.pointer_mut(path).unwrap() = invalid;
             assert!(persisted_status(&malformed).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn persisted_summary_requires_a_monitor_snapshot_with_matching_measurements() {
+        // An empty or freshly reset monitor snapshot validates cleanly.
+        let empty_record = monitor().persist_payload();
+        let empty_summary = persisted_summary(&empty_record).unwrap();
+        assert_eq!(empty_summary["frames"], 0);
+        assert_eq!(empty_summary["source"], "persisted");
+        assert!(empty_summary["cpu_load_percent"].is_null());
+
+        // An incomplete fabricated record must be rejected.
+        let fabricated = json!({
+            "active": false,
+            "summary": {
+                "ok": true,
+                "operation": OPERATION,
+                "action": "summary",
+                "frames": 0
+            }
+        });
+        assert!(persisted_summary(&fabricated).is_none());
+
+        // A populated snapshot with warnings and an optional sidecar_error validates.
+        let mut mon = monitor();
+        mon.thresholds.window_frames = 1;
+        mon.thresholds.encoder_ms_warn = 10.0;
+        mon.observe(
+            FrameMetrics {
+                render_ms: Some(4.0),
+                encoder_ms: Some(12.5),
+                write_ms: Some(2.0),
+                dropped_frames: 0,
+                audio_underruns: 0,
+            },
+            Some(SystemLoad {
+                cpu_load_percent: Some(45.0),
+                memory_load_percent: Some(60.0),
+                process_memory_bytes: Some(8192),
+            }),
+        );
+        let mut record = mon.persist_payload();
+        record["active"] = json!(false);
+        record["summary"]["sidecar_error"] = json!("permission denied");
+        let summary = persisted_summary(&record).unwrap();
+        assert_eq!(summary["active"], false);
+        assert_eq!(summary["source"], "persisted");
+        assert_eq!(summary["encoder_ms"]["max"], 12.5);
+        assert_eq!(summary["cpu_load_percent"]["max"], 45.0);
+        assert_eq!(summary["sidecar_error"], "permission denied");
+
+        for (path, invalid) in [
+            ("/active", json!("no")),
+            ("/summary", json!(false)),
+            ("/summary", json!({"ok": true})),
+            ("/summary/ok", json!(false)),
+            ("/summary/operation", json!("stream_health")),
+            ("/summary/action", json!("status")),
+            ("/summary/frames", json!(-1)),
+            ("/summary/elapsed_ms", json!("ten")),
+            ("/summary/started_ms", Value::Null),
+            ("/summary/finished_ms", Value::Null),
+            ("/summary/dropped_frames", json!(-1)),
+            ("/summary/audio_underruns", json!(-1)),
+            ("/summary/samples_kept", json!(2)),
+            ("/summary/thresholds", json!({})),
+            (
+                "/summary/thresholds",
+                json!(vec![1; PerformanceThresholds::FIELDS.len()]),
+            ),
+            ("/summary/thresholds/window_frames", json!(0)),
+            ("/summary/measured/encoder_ms", json!(false)),
+            ("/summary/encoder_ms/avg", Value::Null),
+            ("/summary/encoder_ms/samples", json!(2)),
+            ("/summary/encoder_ms/unit", json!("%")),
+            ("/summary/cpu_load_percent", Value::Null),
+            ("/summary/cpu_load_percent/max", json!(140.0)),
+            ("/summary/measured/cpu_load_percent", json!(false)),
+            ("/summary/measured/memory_load_percent", json!(false)),
+            ("/summary/process_memory_bytes_max", Value::Null),
+            ("/summary/measured/process_memory_bytes", json!(false)),
+            ("/summary/warnings/total", json!(0)),
+            ("/summary/warnings/active", json!([null])),
+            ("/summary/warnings/history", json!([{"metric": "bogus", "severity": "warning", "value": 1.0, "threshold": 1.0, "message": "x"}])),
+            ("/summary/warnings/history", json!([{"metric": "encoder_ms", "severity": "warning", "value": 5.0, "threshold": 10.0, "message": "below"}])),
+            ("/summary/sidecar_error", json!(42)),
+        ] {
+            let mut malformed = record.clone();
+            *malformed.pointer_mut(path).unwrap() = invalid;
+            assert!(persisted_summary(&malformed).is_none(), "{path}");
+        }
+
+        // Unmeasured CPU/memory must be null (not a metric object), and
+        // process_memory_bytes cannot be marked measured at zero frames.
+        let mut bad_unmeasured = empty_record.clone();
+        bad_unmeasured["summary"]["cpu_load_percent"] =
+            json!({"avg": null, "max": null, "samples": 0, "unit": "%"});
+        assert!(persisted_summary(&bad_unmeasured).is_none());
+
+        let mut bad_zero_mem = empty_record.clone();
+        bad_zero_mem["summary"]["measured"]["process_memory_bytes"] = json!(true);
+        bad_zero_mem["summary"]["process_memory_bytes_max"] = json!(1024);
+        assert!(persisted_summary(&bad_zero_mem).is_none());
     }
 
     static SESSION_LOCK: Mutex<()> = Mutex::new(());
