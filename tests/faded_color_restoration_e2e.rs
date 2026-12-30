@@ -68,6 +68,8 @@ fn recording(path: &Path) {
     )
     .unwrap();
     movie.set_picture_rate(30000, 1001).unwrap();
+    movie.set_video_delay_ms(40).unwrap();
+    movie.set_field_order(2, 9);
     movie.set_color_info(6, 6, 6, false);
     let mut cfg = H264EncoderConfig::new_rational(WIDTH, HEIGHT, 30000, 1001, 0);
     cfg.rate_control = RateControlMode::Lossless;
@@ -188,6 +190,9 @@ fn verify(source: &Path, restored: &Path) {
         assert_eq!(a.enabled, b.enabled);
         assert_eq!(a.language, b.language);
         if a.is_video() {
+            assert!(a.start_delay_ticks > 0);
+            assert_eq!(a.field_order, Some((2, 9)));
+            assert_eq!(a.field_order, b.field_order);
             assert_eq!(a.color_nclx, Some((6, 6, 6, false)));
             assert_eq!(a.color_nclx, b.color_nclx);
             assert_eq!(
@@ -273,6 +278,39 @@ fn cli_restores_three_shots_and_retains_timeline_audio_and_lighting() {
 }
 
 #[test]
+fn separate_balance_contrast_and_color_controls_reach_encoded_pictures() {
+    let dir = scratch("controls");
+    let source = dir.join("transfer.mp4");
+    recording(&source);
+    let before = pictures(&source);
+    let balance = dir.join("balance.mp4");
+    success(cli(
+        &dir,
+        json!({"source":source,"output":balance,"contrast_strength":0,"color_strength":0}),
+    ));
+    let after = pictures(&balance);
+    assert_eq!(before[0].0, after[0].0);
+    assert_ne!(before[0].1, after[0].1);
+    let contrast = dir.join("contrast.mp4");
+    success(cli(
+        &dir,
+        json!({"source":source,"output":contrast,"balance_strength":0,"color_strength":0}),
+    ));
+    let after = pictures(&contrast);
+    assert_ne!(before[0].0, after[0].0);
+    assert_eq!(before[0].1, after[0].1);
+    assert_eq!(before[0].2, after[0].2);
+    let variable = dir.join("variable.mp4");
+    let result = success(cli(
+        &dir,
+        json!({"source":source,"output":variable,"bitrate_kbps":1500,"workers":2}),
+    ));
+    assert_eq!(result["settings"]["bitrate_kbps"], 1500);
+    assert_eq!(pictures(&variable).len(), DELTAS.len());
+    assert_eq!(read_tracks(&variable).unwrap()[0].sample_durations, DELTAS);
+}
+
+#[test]
 fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
     let dir = scratch("rpc");
     let source = dir.join("transfer.mp4");
@@ -312,6 +350,7 @@ fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
     ] {
         assert!(properties[field].is_object(), "missing {field}");
     }
+    assert!(properties["workers"].get("maximum").is_none());
     let result = movie_rpc::tool_call(
         port,
         &key,

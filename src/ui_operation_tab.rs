@@ -10415,6 +10415,13 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+// The two paths often share a very long directory prefix. Keep the
+// distinguishing filename visible without changing the editable value.
+fn restoration_path_label(path: &str, width: i32) -> String {
+    let reversed: String = path.chars().rev().collect();
+    crate::ui_font::fit_text(&reversed, width, 13, true).chars().rev().collect()
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -10427,7 +10434,7 @@ fn operation_result_lines(
                 resp["shot_count"], resp["frames"], resp["audio_tracks"], resp["threads_used"]
             )];
             if let Some(output) = resp["output"].as_str() {
-                push_wrapped(&mut lines, format!("Saved {output}"));
+                lines.push(format!("Saved {}", restoration_path_label(output, 760)));
             }
             for (i, shot) in resp["shots"].as_array().into_iter().flatten().enumerate() {
                 let number = |key: &str| shot[key].as_f64().unwrap_or_default();
@@ -16339,7 +16346,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "faded_color_restoration") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -17254,6 +17261,7 @@ impl App {
         } else {
             w
         };
+        let display_path;
         self.btn(
             c,
             x,
@@ -17271,6 +17279,9 @@ impl App {
                 &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
+            } else if self.operation.kind == "faded_color_restoration" && path_field && !active {
+                display_path = restoration_path_label(&value, entry_width - 12);
+                &display_path
             } else {
                 &value
             },
@@ -18731,7 +18742,10 @@ impl App {
             c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
         }
         let mut fields = self.operation.visible_fields();
-        if self.operation.kind == "render_queue" {
+        if self.operation.kind == "faded_color_restoration" {
+            // Keep replacement consent next to the run button on both pages.
+            fields.retain(|spec| *spec != "overwrite:bool");
+        } else if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
                 match self.operation.action {
@@ -18834,9 +18848,7 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "faded_color_restoration" && key == "overwrite" {
-                    format!("Replace output   ·   {}", if enabled { "On" } else { "Off" })
-                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19658,6 +19670,9 @@ impl App {
         );
         if self.operation.restoration_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-restoration", "Cancel", 0);
+        } else if self.operation.kind == "faded_color_restoration" && self.operation.action == "restore" {
+            let replace = self.operation.effective_bool("overwrite");
+            self.toggle(c, x + 206, submit_y + 5, 212, "op:toggle:overwrite", "Replace output", replace);
         } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
@@ -36967,9 +36982,11 @@ mod operation_tests {
         assert!(!output.exists());
         app.action("op:action:restore").unwrap();
         let mut reached = BTreeSet::new();
-        for page in 0..3 {
+        for page in 0..2 {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
+            assert!(!app.hits.iter().any(|h| h.action == "op:fields:2"));
             reached.extend(app.hits.iter().map(|h| h.action.clone()));
         }
         for spec in widget_list(name, "fields") {
@@ -37007,6 +37024,15 @@ mod operation_tests {
         assert_eq!(result["frames"], 8);
         let lines = operation_result_lines(name, Some(result), "").unwrap().0;
         assert!(lines.iter().any(|line| line.contains("White balance")));
+        assert!(lines[1].ends_with("restored.mov"));
+        let toggle = app.hits.iter().find(|h| h.action == "op:toggle:overwrite").unwrap();
+        assert!(toggle.w - 50 >= crate::ui_font::measure_width("Replace output", 13, true));
+        for (key, filename) in [("source", "family.mov"), ("output", "restored.mov")] {
+            let field = app.hits.iter().find(|h| h.action == format!("op:field:{key}")).unwrap();
+            let label = restoration_path_label(app.operation.field(key), field.w - 12);
+            assert!(label.ends_with(filename), "{label}");
+            assert!(crate::ui_font::measure_width(&label, 13, true) <= field.w - 12);
+        }
         let mut reader = crate::footage::PrecisionVideoReader::open(&output, 2).unwrap();
         let crate::footage::PrecisionFrame::Rgb16(pic) = reader.load_frame(1).unwrap() else { panic!() };
         assert_eq!(pic.alpha_at(20, 0), Some(u16::MAX - 20));

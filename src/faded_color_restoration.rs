@@ -300,13 +300,19 @@ impl Correction {
     }
 }
 
+struct Measurement {
+    seconds: f64,
+    balance: Balance,
+    monochrome: bool,
+}
+
 pub struct Analysis {
     settings: Settings,
     signal: Signal,
     current: Histogram,
     previous: Option<Histogram>,
     shots: Vec<Shot>,
-    frames: Vec<(f64, Balance)>,
+    frames: Vec<Measurement>,
     start: usize,
     cut_score: f64,
     pub threads: usize,
@@ -374,7 +380,7 @@ impl Analysis {
         }
         if !seconds.is_finite()
             || seconds < 0.0
-            || self.frames.last().is_some_and(|f| f.0 >= seconds)
+            || self.frames.last().is_some_and(|f| f.seconds >= seconds)
         {
             return Err("Source presentation times must increase".into());
         }
@@ -403,7 +409,11 @@ impl Analysis {
                 self.cut_score = score;
             }
         }
-        self.frames.push((seconds, histogram.balance(self.signal)));
+        self.frames.push(Measurement {
+            seconds,
+            balance: histogram.balance(self.signal),
+            monochrome: histogram.total.energy == 0,
+        });
         self.current.merge(&histogram);
         self.previous = Some(histogram);
         Ok(())
@@ -478,7 +488,7 @@ impl Analysis {
         let mut previous: Option<&Shot> = None;
         for shot in &self.shots {
             for i in shot.start..shot.end {
-                let (seconds, frame) = self.frames[i];
+                let frame = self.frames[i].balance;
                 let mut cast = shot.balance.axis;
                 for (band, channels) in cast.iter_mut().enumerate() {
                     for (c, v) in channels.iter_mut().enumerate() {
@@ -493,7 +503,8 @@ impl Analysis {
                     chroma_boost: shot.chroma_gain - 1.0,
                 });
                 if i != 0 && cfg.temporal_smoothing > 0.0 {
-                    let decay = (-(seconds - self.frames[i - 1].0) / cfg.temporal_smoothing).exp();
+                    let elapsed = self.frames[i].seconds - self.frames[i - 1].seconds;
+                    let decay = (-elapsed / cfg.temporal_smoothing).exp();
                     links[i] = if i == shot.start {
                         let prior = previous.unwrap();
                         // Uncertain or differently lit shots break the filter.
@@ -522,8 +533,14 @@ impl Analysis {
         for i in (1..reverse.len()).rev() {
             reverse[i - 1] = reverse[i - 1].blend(reverse[i], links[i]);
         }
-        for (out, back) in corrections.iter_mut().zip(reverse) {
+        for ((out, back), frame) in corrections.iter_mut().zip(reverse).zip(&self.frames) {
             *out = out.blend(back, 0.5);
+            // A grayscale insert can have excellent neutral support. Neither
+            // a shared shot estimate nor a neighboring cast may tint it.
+            if frame.monochrome {
+                out.cast = [[0.0; 2]; 2];
+                out.chroma_boost = 0.0;
+            }
         }
         Ok(Plan {
             signal: self.signal,
@@ -815,6 +832,37 @@ mod tests {
         .unwrap();
         let p = plan(Settings::default(), &[frame]);
         assert_eq!(p.corrections[0], Correction::default());
+    }
+
+    #[test]
+    fn grayscale_insert_keeps_neutral_chroma_across_and_within_shots() {
+        let gray = YuvPicture::new(
+            32,
+            32,
+            8,
+            ChromaSubsampling::Yuv420,
+            ColorMetadata::bt601(),
+            bars(0, true).y().to_vec(),
+            vec![128; 256],
+            vec![128; 256],
+            None,
+        )
+        .unwrap();
+        let frames = [bars(6, false), gray, bars(6, false)];
+        for (cut_threshold, count) in [(0.22, 3), (1.0, 1)] {
+            let p = plan(
+                Settings {
+                    cut_threshold,
+                    ..Default::default()
+                },
+                &frames,
+            );
+            assert_eq!(p.shots.len(), count);
+            let out = p.restore(1, &frames[1], &active_topology(false)).unwrap();
+            assert_eq!(out.cb(), frames[1].cb());
+            assert_eq!(out.cr(), frames[1].cr());
+            assert!(out.y()[0] > frames[1].y()[0]);
+        }
     }
 
     #[test]
