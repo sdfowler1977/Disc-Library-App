@@ -2814,6 +2814,9 @@ fn decode_dts_core(
         // A stream the decoder cannot read stays broken, so the next chunk
         // starts from a clean decoder.
         *decoder = None;
+        // The header of the stream still names what it carries, so the
+        // telemetry of the stream is kept while the failure is reported.
+        let bitstream = describe_dts_bitstream(audio_es);
         return AudioDecodeResult {
             codec: Some("dts"),
             decoded: false,
@@ -2823,10 +2826,10 @@ fn decode_dts_core(
             channels: 0,
             bit_depth: 0,
             peak_dbfs: None,
-            bitstream_frames: 0,
-            stream_sample_rate: 0,
-            stream_channels: 0,
-            stream_bit_depth: 0,
+            bitstream_frames: bitstream.bitstream_frames,
+            stream_sample_rate: bitstream.stream_sample_rate,
+            stream_channels: bitstream.stream_channels,
+            stream_bit_depth: bitstream.stream_bit_depth,
             note: Some(format!("DTS decode failed: {err}")),
             pcm_i16: Vec::new(),
         };
@@ -2879,7 +2882,7 @@ fn decode_dts_core(
         channels: if samples > 0 { planes.len() } else { 0 },
         bit_depth: if samples > 0 { 16 } else { 0 },
         peak_dbfs: (samples > 0).then(|| peak_to_dbfs(peak as f32 / 32768.0)),
-        bitstream_frames: 0,
+        bitstream_frames: holder.frames(),
         stream_sample_rate: holder.sample_rate().unwrap_or(0),
         stream_channels: holder.channels().unwrap_or(0),
         stream_bit_depth: 16,

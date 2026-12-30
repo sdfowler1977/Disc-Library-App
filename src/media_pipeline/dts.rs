@@ -1975,6 +1975,8 @@ pub struct DtsStreamDecoder {
     /// Whether the stream carries a low frequency effects channel, once the
     /// first frame was read.
     has_lfe: Option<bool>,
+    /// The number of core frames that were read from the stream.
+    frames: usize,
     /// The number of bytes that were read from the stream.
     bytes_consumed: u64,
     /// The number of workers the caller asked for, where zero leaves the
@@ -2007,6 +2009,7 @@ impl DtsStreamDecoder {
             channels: None,
             amode: None,
             has_lfe: None,
+            frames: 0,
             bytes_consumed: 0,
             requested_workers: requested,
         }
@@ -2032,6 +2035,11 @@ impl DtsStreamDecoder {
     /// The channel arrangement of the stream, once the first frame was read.
     pub fn amode(&self) -> Option<u32> {
         self.amode
+    }
+
+    /// The number of core frames that were read from the stream.
+    pub fn frames(&self) -> usize {
+        self.frames
     }
 
     /// The speakers of the decoded channels.
@@ -2119,6 +2127,7 @@ impl DtsStreamDecoder {
                 ));
             }
             workers.push(Arc::new(sound))?;
+            self.frames += 1;
             offset = start + header.frame_bytes;
         }
         if offset > 0 {

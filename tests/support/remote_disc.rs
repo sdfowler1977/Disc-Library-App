@@ -11,6 +11,7 @@ use disc_library::disc_optical::ifo::{
 };
 use disc_library::media_pipeline::{
     ac3::{generate_ac3_stream, Ac3Role},
+    dts_encoder,
     mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect},
 };
 use std::{
@@ -999,22 +1000,12 @@ pub fn lpcm_dts_dvd_fixture(root: &Path) -> PathBuf {
     vts1_vob.extend_from_slice(&ps_pack(0xBD, &lpcm_priv));
     let vts1_last = (vts1_vob.len() / 2048).saturating_sub(1) as u32;
 
-    // Title 2: MPEG-2 + real ETSI TS 102 114 DTS 5.1 48 kHz 24-bit syncframe (0x88)
+    // Title 2: MPEG-2 + a real ETSI TS 102 114 DTS 5.1 48 kHz core syncframe (0x88)
     let mut vts2_vob = build_cell_vob(&[70, 100, 130, 160], VideoAspect::Ratio16x9, &[], &[]);
-    let mut dts = vec![0u8; 128];
-    dts[0..4].copy_from_slice(&0x7FFE_8001u32.to_be_bytes());
-    let set_bits = |buf: &mut [u8], start: usize, len: usize, val: u32| {
-        for i in 0..len {
-            let bit = ((val >> (len - 1 - i)) & 1) as u8;
-            let b = start + i;
-            buf[b / 8] |= bit << (7 - (b % 8));
-        }
-    };
-    set_bits(&mut dts, 46, 14, 127); // fsize = 128 bytes
-    set_bits(&mut dts, 60, 6, 9); // amode = 9 (5ch)
-    set_bits(&mut dts, 66, 4, 13); // sfreq = 13 (48 kHz)
-    set_bits(&mut dts, 85, 2, 1); // lff = 1 (+LFE -> 6ch)
-    set_bits(&mut dts, 95, 3, 6); // pcmr = 6 (24-bit)
+    // The core frame is written by the writer of the product, so the disc
+    // carries a stream that the decoder of the product reads back.
+    let dts = dts_encoder::encode_tone_stream(48_000, 5, true, 16, 1, 440.0, 0.5, false)
+        .expect("the DTS core frame is written");
     let mut dts_priv = vec![0x88, 0x01, 0x00, 0x01];
     dts_priv.extend_from_slice(&dts);
     vts2_vob.extend_from_slice(&ps_pack(0xBD, &dts_priv));

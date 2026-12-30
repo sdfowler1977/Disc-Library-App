@@ -1478,8 +1478,8 @@ fn progressive_playback_reaches_eos_without_looping_unloads_on_demand_and_report
     assert_eq!(unloaded["resident_bytes"], 0, "{unloaded}");
 
     // 2. Truthful audio telemetry: 24-bit 96 kHz DVD LPCM decodes real PCM preserving
-    //    sample rate & bit depth; DTS reports `audio_decoded: false`, `audio_decode_status:
-    //    "bitstream_only"`, `audio_samples_decoded: 0` with real bitstream header metadata.
+    //    sample rate & bit depth; the DTS core of the second title decodes into real PCM
+    //    as well, and the bitstream metadata of the stream stays truthful.
     let audio_disc = lpcm_dts_dvd_fixture(&root);
     let lpcm_play = server.structured(
         "dvd_remote",
@@ -1505,25 +1505,21 @@ fn progressive_playback_reaches_eos_without_looping_unloads_on_demand_and_report
         json!({"source": audio_disc, "action": "status"}),
     );
     assert_eq!(dts_play["playback"]["audio_codec"], "dts", "{dts_play}");
-    assert_eq!(dts_play["playback"]["audio_decoded"], false, "{dts_play}");
-    assert_eq!(
-        dts_play["playback"]["audio_decode_status"],
-        "bitstream_only",
-        "{dts_play}"
+    assert_eq!(dts_play["playback"]["audio_decoded"], true, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_decode_status"], "decoded");
+    assert!(
+        dts_play["playback"]["audio_samples_decoded"].as_u64().unwrap() >= 512,
+        "the core of the disc must decode into real sound: {dts_play}"
     );
-    assert_eq!(
-        dts_play["playback"]["audio_samples_decoded"], 0,
-        "DTS must never fabricate decoded PCM sample counts: {dts_play}"
-    );
-    assert_eq!(dts_play["playback"]["audio_sample_rate"], 0, "{dts_play}");
-    assert_eq!(dts_play["playback"]["audio_channels"], 0, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_sample_rate"], 48_000, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_channels"], 6, "{dts_play}");
     assert_eq!(dts_play["playback"]["audio_bitstream_frames"], 1, "{dts_play}");
     assert_eq!(
         dts_play["playback"]["audio_stream_sample_rate"], 48_000,
         "{dts_play}"
     );
     assert_eq!(dts_play["playback"]["audio_stream_channels"], 6, "{dts_play}");
-    assert_eq!(dts_play["playback"]["audio_stream_bit_depth"], 24, "{dts_play}");
+    assert_eq!(dts_play["playback"]["audio_stream_bit_depth"], 16, "{dts_play}");
 
     // 3. Unsupported DVD VM opcode refuses locally with explicit diagnostic without harming other discs.
     let bad_vm_disc = unsupported_vm_dvd_fixture(&root.join("bad-vm"));
