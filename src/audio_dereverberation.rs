@@ -90,6 +90,16 @@ impl Settings {
         if self.bands == 0 {
             return Err("bands must be positive".into());
         }
+        // Reject unrepresentable settings before they can be saved to a
+        // studio source. Device-specific memory is checked when it opens.
+        for ms in [self.early_ms, self.analysis_ms] {
+            frame_count(ms, 1)?;
+        }
+        if std::alloc::Layout::array::<Mutex<Band>>(self.bands).is_err()
+            || std::alloc::Layout::array::<std::thread::JoinHandle<()>>(self.workers).is_err()
+        {
+            return Err("Dereverberation working set exceeds address space".into());
+        }
         Ok(())
     }
 
@@ -122,6 +132,8 @@ impl Settings {
 /// A poor fit (music, competing talker, noise floor) leaves the prior intact.
 #[derive(Default)]
 struct Fall {
+    peak: Option<f64>,
+    release: usize,
     first: f64,
     last: f64,
     count: usize,
@@ -132,13 +144,31 @@ struct Fall {
 
 impl Fall {
     fn observe(&mut self, db: f64, seconds: f64, early: f64) -> Option<f64> {
-        if self.count == 0 || db > self.last + 3.0 || db > self.first {
+        if self
+            .peak
+            .is_none_or(|peak| db > peak || (self.release != 0 && db > peak - 3.0))
+            || db > self.last + 3.0
+        {
             *self = Self {
-                first: db,
+                peak: Some(db),
                 ..Self::default()
             };
         }
         self.last = db;
+        // A voice stopping can drop several dB in one analysis window.
+        // That step is the end of the direct sound, not the room slope.
+        // Begin fitting only after the early reflections have passed.
+        if db > self.peak.unwrap() - 3.0 {
+            self.release = 0;
+            return None;
+        }
+        self.release += 1;
+        if (self.release - 1) as f64 * seconds < early {
+            return None;
+        }
+        if self.count == 0 {
+            self.first = db;
+        }
         let t = self.count as f64;
         self.count += 1;
         let n = self.count as f64;
@@ -398,7 +428,9 @@ impl Processor {
                 },
                 strength: settings.strength,
             },
-            schedule: ConversionSchedule::new(workers, io),
+            schedule: ConversionSchedule::current()
+                .filter(|schedule| schedule.workers == workers)
+                .unwrap_or_else(|| ConversionSchedule::new(workers, io)),
             _lease: lease,
         })
     }
@@ -418,6 +450,9 @@ impl Processor {
     pub fn process(&mut self, samples: &mut [f64], cancel: Option<&AtomicBool>) -> R<()> {
         if samples.len() % self.channels != 0 || samples.iter().any(|s| !s.is_finite()) {
             return Err("Invalid interleaved audio".into());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Dereverberation cancelled".into());
         }
         if self.settings.bypass() {
             return Ok(());
@@ -455,6 +490,12 @@ impl Processor {
                 }
                 values
             });
+            if self.settings.workers != 0 && self.workers_used() < width {
+                return Err(format!(
+                    "Unable to start the requested pool of {} workers",
+                    self.settings.workers
+                ));
+            }
             let mut at = 0;
             for stripe in stripes {
                 chunk[at..at + stripe.len()].copy_from_slice(&stripe);
@@ -482,6 +523,23 @@ mod tests {
     }
     fn energy(x: &[f64]) -> f64 {
         x.iter().map(|v| v * v).sum()
+    }
+
+    #[test]
+    fn a_direct_level_step_does_not_bias_the_late_decay_fit() {
+        let mut fall = Fall::default();
+        for level in [15.7, 15.4, 9.9, 5.8] {
+            assert!(fall.observe(level, 0.01, 0.045).is_none());
+        }
+        let mut estimates = Vec::new();
+        for i in 1..40 {
+            let level = 5.8 - 60.0 * i as f64 * 0.01 / 0.7;
+            if let Some(rt) = fall.observe(level, 0.01, 0.045) {
+                estimates.push(rt);
+            }
+        }
+        assert!(!estimates.is_empty());
+        assert!(estimates.iter().all(|rt| (rt - 0.7).abs() < 1e-10));
     }
 
     #[test]
@@ -585,6 +643,7 @@ mod tests {
                 ..Settings::default()
             },
         ] {
+            assert!(settings.validate().is_err());
             assert!(Processor::new(8000, 2, settings).is_err());
         }
         let mut filter = Processor::new(

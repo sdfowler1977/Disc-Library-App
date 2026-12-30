@@ -82,103 +82,68 @@ pub(super) fn render(input: &Value, settings: Settings, cancel: Option<&AtomicBo
     let io = memory_budget::shared_io_chunk_bytes()
         .unwrap_or_else(|| memory_budget::delivery_chunk_bytes(&policy, 1 << 20));
     let schedule = ConversionSchedule::new(settings.worker_count(), io);
-    let mut signature = [0; 64];
-    let n = File::open(source)
-        .and_then(|mut f| f.read(&mut signature))
-        .map_err(|e| e.to_string())?;
-    let kind = probe_magic(&signature[..n]);
     let stage = Stage::new(output)?;
     let staged = stage
         .0
         .join(output.file_name().ok_or("Missing output name")?);
-    let mut report = schedule.run(|| -> R<Value> {
+    let mut report = schedule.run(|| {
         check_cancel(cancel)?;
-        let same_movie = matches!((kind,format),
-            (Some(MediaSignature::IsoBaseMedia),AudioFormat::Mp4|AudioFormat::M4a|AudioFormat::Alac)
-            | (Some(MediaSignature::QuickTime),AudioFormat::Mov));
-        let iso = if same_movie { Some(mp4::read_tracks(source)?) } else { None };
-        let mkv = if kind == Some(MediaSignature::Matroska) && format == AudioFormat::Mkv {
-            Some(crate::media_pipeline::mkv::read_mkv_metadata(source)?)
-        } else { None };
-        let (mut program, defaults) = if let Some(tracks) = &iso {
-            let audio = tracks.iter().filter(|t| t.is_audio()).nth(index)
-                .ok_or_else(||format!("Missing soundtrack {index}"))?;
-            let mut file = File::open(source).map_err(|e|e.to_string())?;
-            let sound = audio_io::decode_movie_audio(source,&mut file,vec![audio])?;
-            (audio_io::MediaProgram::audio_only(sound), Vec::new())
-        } else if mkv.is_some() {
-            let (track,_,_,_) = crate::legacy_footage::read_matroska_audio_track_inner(source,index,Some(policy.system_ceiling()),false)?;
-            (audio_io::MediaProgram::audio_only(vec![track]),Vec::new())
-        } else {
-            audio_io::read_media_container_order(source)?
-        };
-        let video = mkv.as_ref().is_some_and(|m|m.tracks.iter().any(|t|t.track_type==1)) || iso.as_ref().map_or_else(|| program.has_video(), |tracks| tracks.iter().any(|t|t.is_video()));
-        let count = mkv.as_ref().map(|m|m.tracks.iter().filter(|t|t.track_type==2).count()).unwrap_or_else(||iso.as_ref().map_or(program.audio.len(),|tracks| tracks.iter().filter(|t|t.is_audio()).count()));
-        if video && !format.supports_video() {
+        let mut media = Media::open(source, format, index, policy.system_ceiling())?;
+        if media.video && !format.supports_video() {
             return Err("A video source requires a video output (mp4, mov or mkv)".into());
         }
-        let pcm_bytes = program.audio.iter().fold(0u64,|sum,t|sum.saturating_add((t.samples.len() as u64).saturating_mul(32)));
-        lease.resize(&policy, estimate.max(size.saturating_mul(2).saturating_add(pcm_bytes)))?;
-        let track = program.audio.get_mut(if same_movie || mkv.is_some() {0} else {index})
-            .ok_or_else(||format!("Missing soundtrack {index}"))?;
-        if track.frames() == 0 { return Err("The soundtrack is empty".into()); }
-        if bitrate > 0 { format.validate_bitrate_kbps(bitrate,Some(track.channels),false)?; }
+        let pcm_bytes = media.program.audio.iter().fold(0u64, |sum, t| {
+            sum.saturating_add((t.samples.len() as u64).saturating_mul(32))
+        });
+        let working_set = size.saturating_mul(2).saturating_add(pcm_bytes);
+        lease.resize(&policy, estimate.max(working_set))?;
+        let track = media
+            .program
+            .audio
+            .get_mut(media.selected)
+            .ok_or_else(|| format!("Missing soundtrack {index}"))?;
+        if track.frames() == 0 {
+            return Err("The soundtrack is empty".into());
+        }
+        if bitrate > 0 {
+            format.validate_bitrate_kbps(bitrate, Some(track.channels), true)?;
+        }
         let rate = track.sample_rate;
         let channels = track.channels;
         let frames = track.frames();
-        let mut exact = track.source_f64_samples.take().unwrap_or_else(||
-            track.samples.iter().map(|&s|f64::from(s)).collect());
-        // Keep original sample packing and ancillary WAVE playback chunks.
-        let wave = if kind == Some(MediaSignature::Wave) && format == AudioFormat::Wav {
-            let bytes = crate::conversion_resources::read(source)?;
-            let wave = audio_mastering::wave_payload(&bytes)?;
-            let raw = &bytes[wave.sound.clone()];
-            if wave.rate != rate || wave.channels != channels || raw.len() != exact.len()*usize::from(wave.bits/8) {
-                return Err("Invalid or incomplete WAVE frames".into());
-            }
-            if wave.code == 1 && wave.bits == 32 {
-                for (s, word) in exact.iter_mut().zip(raw.chunks_exact(4)) {
-                    *s = f64::from(i32::from_le_bytes(word.try_into().unwrap())) / 2147483648.0;
-                }
-            }
-            Some((bytes,wave))
-        } else { None };
+        let mut exact = track
+            .source_f64_samples
+            .take()
+            .unwrap_or_else(|| track.samples.iter().map(|&s| f64::from(s)).collect());
         check_cancel(cancel)?;
-        let mut processor = Processor::new(rate,channels,settings)?;
+        let mut processor = Processor::new(rate, channels, settings)?;
         let before = energy(&exact);
-        processor.process(&mut exact,cancel)?;
+        processor.process(&mut exact, cancel)?;
         let after = energy(&exact);
         let workers = processor.workers_used();
         let measured = processor.estimate();
         drop(processor);
         check_cancel(cancel)?;
-        for (dst, &x) in track.samples.iter_mut().zip(&exact) {
-            *dst = x as f32;
-            if !dst.is_finite() { return Err("The soundtrack exceeds the working sample range".into()); }
-        }
-        if settings.bypass() && bitrate == 0 && AudioFormat::from_path(source) == Some(format) {
-            fs::copy(source,&staged).map_err(|e| e.to_string())?;
-        } else if let Some((mut bytes,wave)) = wave {
-            pack_wave(&mut bytes, wave, &exact);
-            fs::write(&staged,bytes).map_err(|e|e.to_string())?;
-        } else if let Some(tracks) = iso {
-            let actual = tracks.iter().enumerate().filter(|(_,t)|t.is_audio()).nth(index).unwrap().0;
-            let (spec, packets) = movie_packets(track, bitrate, format, &exact)?;
-            let file = File::create_new(&staged).map_err(|e|e.to_string())?;
-            mp4::sample_edits::replace_soundtrack(source,file,&tracks,actual,&spec,packets,cancel)?;
-        } else if kind == Some(MediaSignature::Matroska) && format == AudioFormat::Mkv {
-            matroska(source,&staged,track,index,cancel)?;
+        let copy =
+            settings.bypass() && bitrate == 0 && AudioFormat::from_path(source) == Some(format);
+        if copy {
+            fs::copy(source, &staged).map_err(|e| e.to_string())?;
         } else {
-            audio_io::write_media_preserving_order(&staged,&program,&defaults,Some(format.extension()),bitrate)?;
+            media.write(source, &staged, format, bitrate, &exact, cancel)?;
         }
         check_cancel(cancel)?;
-        audio_io::verify_output_file(&staged,format,video,count)?;
-        Ok(json!({"action":"render","source":source,"output":output,"format":format.extension(),
-            "track":index,"audio_tracks":count,"video_preserved":video,"sample_rate":rate,
-            "channels":channels,"frames":frames,"settings":settings,
-            "estimated_decay_s":measured,"decay_s":measured.unwrap_or(settings.decay_s),
-            "input_rms":(before / exact.len() as f64).sqrt(),"output_rms":(after / exact.len() as f64).sqrt(),
-            "workers":schedule.workers,"workers_used":workers,"resource_mode":policy.mode.key()}))
+        if copy || !matches!(media.layout, Layout::Conversion(_)) {
+            audio_io::verify_output_file(&staged, format, media.video, media.count)?;
+        }
+        Ok::<_, String>(json!({
+            "action": "render", "source": source, "output": output, "format": format.extension(),
+            "track": index, "audio_tracks": media.count, "video_preserved": media.video,
+            "sample_rate": rate, "channels": channels, "frames": frames, "settings": settings,
+            "estimated_decay_s": measured, "decay_s": measured.unwrap_or(settings.decay_s),
+            "input_rms": (before / exact.len() as f64).sqrt(),
+            "output_rms": (after / exact.len() as f64).sqrt(),
+            "workers": schedule.workers, "workers_used": workers, "resource_mode": policy.mode.key()
+        }))
     })?;
     let file = File::open(&staged).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
@@ -194,13 +159,163 @@ pub(super) fn render(input: &Value, settings: Settings, cancel: Option<&AtomicBo
     Ok(report)
 }
 
+// In a matching movie container only the chosen soundtrack needs decoding.
+// Retain packet tables for copying all other streams on their own clocks.
+enum Layout {
+    Movie(Vec<mp4::Mp4Track>, usize),
+    Matroska(usize),
+    Wave(Vec<u8>, audio_mastering::WavePayload),
+    Conversion(Vec<bool>),
+}
+
+struct Media {
+    program: audio_io::MediaProgram,
+    layout: Layout,
+    selected: usize,
+    count: usize,
+    video: bool,
+}
+
+impl Media {
+    fn open(source: &Path, format: AudioFormat, index: usize, budget: u64) -> R<Self> {
+        let mut file = File::open(source).map_err(|e| e.to_string())?;
+        let mut signature = [0; 64];
+        let n = file.read(&mut signature).map_err(|e| e.to_string())?;
+        let kind = probe_magic(&signature[..n]);
+        match (kind, format) {
+            (
+                Some(MediaSignature::IsoBaseMedia),
+                AudioFormat::Mp4 | AudioFormat::M4a | AudioFormat::Alac,
+            )
+            | (Some(MediaSignature::QuickTime), AudioFormat::Mov) => {
+                let tracks = mp4::read_tracks(source)?;
+                let mut sounds = tracks.iter().enumerate().filter(|(_, t)| t.is_audio());
+                let count = sounds.clone().count();
+                let (actual, audio) = sounds
+                    .nth(index)
+                    .ok_or_else(|| format!("Missing soundtrack {index}"))?;
+                let sound = audio_io::decode_movie_audio(source, &mut file, vec![audio])?;
+                let video = tracks.iter().any(|t| t.is_video());
+                Ok(Self {
+                    program: audio_io::MediaProgram::audio_only(sound),
+                    layout: Layout::Movie(tracks, actual),
+                    selected: 0,
+                    count,
+                    video,
+                })
+            }
+            (Some(MediaSignature::Matroska), AudioFormat::Mkv) => {
+                let meta = crate::media_pipeline::mkv::read_mkv_metadata(source)?;
+                let count = meta.tracks.iter().filter(|t| t.track_type == 2).count();
+                let video = meta.tracks.iter().any(|t| t.track_type == 1);
+                let (track, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
+                    source,
+                    index,
+                    Some(budget),
+                    false,
+                )?;
+                Ok(Self {
+                    program: audio_io::MediaProgram::audio_only(vec![track]),
+                    layout: Layout::Matroska(index),
+                    selected: 0,
+                    count,
+                    video,
+                })
+            }
+            (Some(MediaSignature::Wave), AudioFormat::Wav) => {
+                let bytes = crate::conversion_resources::read(source)?;
+                let wave = audio_mastering::wave_payload(&bytes)?;
+                let mut track = audio_mastering::decode_wave(&bytes)?;
+                let raw = &bytes[wave.sound.clone()];
+                if raw.len() != track.samples.len() * usize::from(wave.bits / 8) {
+                    return Err("Invalid or incomplete WAVE frames".into());
+                }
+                if wave.code == 1 && wave.bits == 32 {
+                    track.source_f64_samples = Some(
+                        raw.chunks_exact(4)
+                            .map(|word| {
+                                f64::from(i32::from_le_bytes(word.try_into().unwrap()))
+                                    / 2147483648.0
+                            })
+                            .collect(),
+                    );
+                }
+                Ok(Self {
+                    program: audio_io::MediaProgram::audio_only(vec![track]),
+                    layout: Layout::Wave(bytes, wave),
+                    selected: index,
+                    count: 1,
+                    video: false,
+                })
+            }
+            _ => {
+                let (program, defaults) = audio_io::read_media_container_order(source)?;
+                Ok(Self {
+                    video: program.has_video(),
+                    count: program.audio.len(),
+                    program,
+                    layout: Layout::Conversion(defaults),
+                    selected: index,
+                })
+            }
+        }
+    }
+
+    fn write(
+        &mut self,
+        source: &Path,
+        staged: &Path,
+        format: AudioFormat,
+        bitrate: u32,
+        exact: &[f64],
+        cancel: Option<&AtomicBool>,
+    ) -> R<()> {
+        if let Layout::Wave(bytes, wave) = &mut self.layout {
+            pack_wave(bytes, wave, exact);
+            return fs::write(staged, bytes).map_err(|e| e.to_string());
+        }
+        let track = &mut self.program.audio[self.selected];
+        for (dst, &x) in track.samples.iter_mut().zip(exact) {
+            *dst = x as f32;
+            if !dst.is_finite() {
+                return Err("The soundtrack exceeds the working sample range".into());
+            }
+        }
+        match &self.layout {
+            Layout::Movie(tracks, actual) => {
+                let (spec, packets) = movie_packets(track, bitrate, format, exact)?;
+                let file = File::create_new(staged).map_err(|e| e.to_string())?;
+                mp4::sample_edits::replace_soundtrack(
+                    source, file, tracks, *actual, &spec, packets, cancel,
+                )
+            }
+            Layout::Matroska(index) => matroska(source, staged, track, *index, cancel),
+            Layout::Conversion(defaults) => {
+                // The media writer reopens and verifies its own output.
+                audio_io::write_media_preserving_order(
+                    staged,
+                    &self.program,
+                    defaults,
+                    Some(format.extension()),
+                    bitrate,
+                )?;
+                Ok(())
+            }
+            Layout::Wave(..) => unreachable!(),
+        }
+    }
+}
+
 fn energy(samples: &[f64]) -> f64 {
     samples.iter().map(|x| x * x).sum()
 }
 
-fn pack_wave(bytes: &mut [u8], wave: audio_mastering::WavePayload, samples: &[f64]) {
+fn pack_wave(bytes: &mut [u8], wave: &audio_mastering::WavePayload, samples: &[f64]) {
     let stride = usize::from(wave.bits / 8);
-    for (out, &x) in bytes[wave.sound].chunks_exact_mut(stride).zip(samples) {
+    for (out, &x) in bytes[wave.sound.clone()]
+        .chunks_exact_mut(stride)
+        .zip(samples)
+    {
         match (wave.code, wave.bits) {
             (3, 64) => out.copy_from_slice(&x.to_le_bytes()),
             (3, 32) => out.copy_from_slice(&(x as f32).to_le_bytes()),
@@ -259,18 +374,13 @@ fn movie_packets(
             mp4::PcmDepth::Float32
         };
         let spec = mp4::AudioTrackSpec::pcm(&track.name, track.language, rate, channels, depth);
+        let pcm = mp4::PcmFormat::output(depth);
         let packets = exact
-            .chunks_exact(track.channels)
-            .map(|frame| {
-                let data = if depth == mp4::PcmDepth::Float64 {
-                    frame.iter().flat_map(|x| x.to_be_bytes()).collect()
-                } else {
-                    frame
-                        .iter()
-                        .flat_map(|&x| (x as f32).to_be_bytes())
-                        .collect()
-                };
-                (data, 1)
+            .chunks(track.channels * 4096)
+            .map(|chunk| {
+                let mut data = Vec::with_capacity(chunk.len() * usize::from(depth.bits() / 8));
+                pcm.encode_f64(chunk, &mut data);
+                (data, (chunk.len() / track.channels) as u32)
             })
             .collect();
         Ok((spec, packets))

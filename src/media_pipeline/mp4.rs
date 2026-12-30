@@ -105,7 +105,7 @@ const PCM_FORMATS: &[PcmFormat] = &[
 ];
 
 impl PcmFormat {
-    fn output(depth: PcmDepth) -> Self {
+    pub fn output(depth: PcmDepth) -> Self {
         *PCM_FORMATS
             .iter()
             .find(|fmt| fmt.depth == depth)
@@ -232,7 +232,7 @@ impl PcmFormat {
         }
     }
 
-    fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
+    pub fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
         for &sample in samples {
             match (self.depth, self.order) {
                 (PcmDepth::Float64, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),

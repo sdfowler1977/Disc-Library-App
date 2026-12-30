@@ -1,7 +1,7 @@
 //! Audio operation boundary. Both studio and media use the same causal processor.
 use crate::{engine_cli, settings_registry::SettingValue};
 use disc_library::audio_codecs::{AudioFormat, FORMAT_CHOICES};
-use disc_library::audio_dereverberation::Settings;
+use disc_library::audio_dereverberation::{Processor, Settings};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -21,7 +21,7 @@ pub fn properties() -> Value {
         "action":{"type":"string","enum":["render","live","disable","status"]},
         "source":{"type":"string","minLength":1},
         "output":{"type":"string","minLength":1},
-        "source_id":{"type":"string","minLength":1,"description":"Studio source ID, mic, desktop or track:N"},
+        "source_id":{"type":"string","minLength":1,"description":"Studio source ID, mic, desktop, app_audio:label or track:N"},
         "track":{"type":"integer","minimum":0,"description":"Zero-based soundtrack in container order. Other tracks are retained."},
         "strength":{"type":"number","minimum":0,"maximum":1},
         "mix":{"type":"number","minimum":0,"maximum":1},
@@ -123,6 +123,35 @@ pub fn register(control: &Control) {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     active.retain(|w| w.strong_count() > 0);
     active.push(Arc::downgrade(control));
+}
+
+pub fn source_settings(control: &Control, keys: &[&str]) -> Option<Settings> {
+    let sources = control.lock().unwrap_or_else(|e| e.into_inner());
+    keys.iter()
+        .find_map(|&key| sources.get(key).copied())
+        .filter(|s| !s.bypass())
+}
+
+/// Capture callbacks share the same causal state until their format or the
+/// selected source's settings change. Each input owns its own processor.
+pub fn filter_source(
+    state: &mut Option<Processor>,
+    settings: Option<Settings>,
+    rate: u32,
+    channels: usize,
+    samples: &mut [f64],
+) -> R<()> {
+    let Some(settings) = settings else {
+        *state = None;
+        return Ok(());
+    };
+    if !state
+        .as_ref()
+        .is_some_and(|p| p.matches(rate, channels, settings))
+    {
+        *state = Some(Processor::new(rate, channels, settings)?);
+    }
+    state.as_mut().unwrap().process(samples, None)
 }
 
 pub fn split_filters(raw: &str) -> R<(Value, Control)> {

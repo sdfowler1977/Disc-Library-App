@@ -1987,6 +1987,9 @@ fn run(
             audio_dsp.vod_track_enabled.then_some(audio_dsp.vod_track_index),
         )?)
     };
+    if let Some(app) = &mut applications {
+        app.dereverberation = audio_dsp.dereverberation.clone();
+    }
     let labels = applications.as_ref().map(|app| app.desk.labels());
     if applications.is_some() {
         // The labelled application desk supplies stereo blocks at its own clock.
@@ -3926,18 +3929,9 @@ fn apply_source_filter_chain(
 
     // Estimate the room before applying any nonlinear dynamics. Preserve
     // history across capture packets, never across sources or route changes.
-    if let Some(settings) = room.filter(|s| !s.bypass()) {
-        if !state.dereverberation.as_ref().is_some_and(|p| p.matches(chunk.sample_rate, ch, settings)) {
-            state.dereverberation = Some(disc_library::audio_dereverberation::Processor::new(
-                chunk.sample_rate, ch, settings,
-            )?);
-        }
-        if let Some(filter) = &mut state.dereverberation {
-            filter.process(&mut buf, None)?;
-        }
-    } else {
-        state.dereverberation = None;
-    }
+    crate::dereverberation::filter_source(
+        &mut state.dereverberation, room, chunk.sample_rate, ch, &mut buf,
+    )?;
 
     // 1. Gain + Polarity Invert
     let gain_lin = 10.0_f64.powf(cfg.gain_db.clamp(-60.0, 30.0) / 20.0)
@@ -5748,12 +5742,9 @@ fn mix_scene_audio_with_balance(
                             dsp: &AudioMixDspConfig,
                             state: &mut AudioMixDspState|
      -> R<AudioChunk> {
-        let room = {
-            let sources = dsp.dereverberation.lock().unwrap_or_else(|e| e.into_inner());
-            keys.iter().find_map(|&k| sources.get(k).copied())
-        };
+        let room = crate::dereverberation::source_settings(&dsp.dereverberation, keys);
         let chain = keys.iter().find_map(|&k| dsp.source_filters.get(k));
-        if chain.is_none() && room.is_none_or(|s| s.bypass()) {
+        if chain.is_none() && room.is_none() {
             if let Some(st) = state.source_states.get_mut(keys[0]) {
                 st.dereverberation = None;
             }
@@ -12473,7 +12464,13 @@ mod tests {
             let mic = mixed.isolated_mic.unwrap();
             assert_eq!(mic.samples.len(),samples.len());
             if block == 0 {
-                assert!((f64::from(mic.samples[24])-9021.0).abs() < 3.0);
+                // Every sample in the first packet falls within the early
+                // interval. Compare both interleaved channels at the track gain.
+                let gain = 10.0_f64.powf(-6.0 / 20.0);
+                for (&input, &actual) in samples.iter().zip(&mic.samples) {
+                    let expected = f64::from(input) * gain;
+                    assert!((f64::from(actual) - expected).abs() < 1.0, "{actual} vs {expected}");
+                }
             }
             if block >= 8 {
                 before += samples.iter().map(|&x| (0.501 * f64::from(x)).powi(2)).sum::<f64>();

@@ -5,6 +5,8 @@ mod movie_rpc;
 
 use disc_library::audio_codecs::{alac, flac, PcmTrack};
 use disc_library::media_pipeline::{
+    aac::AacEncoder,
+    aac_lc,
     compute::ComputeTopology,
     h264::{BaselineH264Decoder, RealH264Encoder},
     mkv, mp4,
@@ -177,6 +179,40 @@ fn cli_suppresses_reflections_and_keeps_wave_precision_timing_and_cues() {
 }
 
 #[test]
+fn recorded_speech_keeps_its_clock_channels_and_direct_signal() {
+    let studio = Studio::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let render = |name: &str, mix: f64| {
+        let path = studio.0.join(name);
+        let result = studio.call(json!({
+            "source":source,"output":path,"mix":mix,"workers":4,"bands":12
+        }));
+        let pcm = flac::decode_flac(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(result["sample_rate"], pcm.sample_rate);
+        assert_eq!(result["frames"], pcm.frames());
+        assert_eq!(result["channels"], pcm.channels);
+        assert!(pcm.frames() > pcm.sample_rate as usize);
+        pcm
+    };
+    let before = render("original.flac", 0.0);
+    let after = render("voice.flac", 1.0);
+    assert_eq!(before.sample_rate, after.sample_rate);
+    assert_eq!(before.channels, after.channels);
+    assert_eq!(before.frames(), after.frames());
+    let mut direct = 0.;
+    let mut processed = 0.;
+    let mut dot = 0.;
+    for (&a, &b) in before.samples.iter().zip(&after.samples) {
+        direct += f64::from(a).powi(2);
+        processed += f64::from(b).powi(2);
+        dot += f64::from(a) * f64::from(b);
+    }
+    assert!(processed > 0.0 && processed < direct);
+    assert!(dot / (direct * processed).sqrt() > 0.9);
+}
+
+#[test]
 fn saved_defaults_yield_to_runtime_parameters_and_scoped_errors_keep_the_file() {
     let studio = Studio::new();
     let source = studio.wave();
@@ -225,6 +261,7 @@ fn saved_defaults_yield_to_runtime_parameters_and_scoped_errors_keep_the_file() 
     fs::write(&bad, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
     for params in [
         json!({"source":bad,"overwrite":true}),
+        json!({"source":source,"bitrate_kbps":160,"overwrite":true}),
         json!({"source":source,"track":22,"overwrite":true}),
         json!({"source":source,"workers":-4,"overwrite":true}),
         json!({"source":source,"mix":-1.0,"overwrite":true}),
@@ -313,11 +350,25 @@ fn served_rpc_survives_missing_input_and_configures_a_source_without_touching_it
         &samples(&fs::read(source).unwrap()),
         &samples(&fs::read(output).unwrap()),
     );
-    let live =
-        ok(json!({"action":"live","source_id":"mic","strength":0.8,"decay_s":1.15,"mix":0.65}));
+    let live = movie_rpc::tool_call(
+        port,
+        &key,
+        NAME,
+        json!({"action":"live","source_id":"mic","strength":0.8,"decay_s":1.15,"mix":0.65}),
+    );
     assert_eq!(live["enabled"], true);
     let current = studio.call(json!({"action":"status","source_id":"mic"}));
     assert_eq!(current["settings"]["mix"], 0.65);
+    for invalid in [
+        json!({"action":"live","source_id":"mic","bands":u64::MAX}),
+        json!({"action":"live","source_id":"mic","early_ms":1e40}),
+        json!({"action":"live","source_id":"mic","workers":u64::MAX}),
+        json!({"action":"live","source_id":"mic","output":"unused.wav"}),
+    ] {
+        assert_eq!(call(invalid)["isError"], true);
+        let unchanged = ok(json!({"action":"status","source_id":"mic"}));
+        assert_eq!(unchanged["settings"], current["settings"]);
+    }
     assert_eq!(
         ok(json!({"action":"disable","source_id":"mic"}))["enabled"],
         false
@@ -466,6 +517,92 @@ fn movie_preserves_picture_timing_colour_chapter_and_the_unselected_soundtrack()
         }
         assert_eq!(audio_count, 2);
     }
+}
+
+#[test]
+fn compressed_movie_keeps_priming_trim_and_aac_packet_timing() {
+    let studio = Studio::new();
+    let source = studio.0.join("source.mp4");
+    let output = studio.0.join("filtered.mp4");
+    let mut writer =
+        mp4::Mp4Writer::create(&source, 64, 32, 10, &MediaTags::default(), &[]).unwrap();
+    let video = pictures();
+    writer.set_video_config(video.codec_private);
+    for p in video.packets {
+        writer.write_video_sample(&p.data, p.keyframe).unwrap();
+    }
+    let encoder = AacEncoder::new(RATE, 1, 128);
+    let mic = writer.add_audio(mp4::AudioTrackSpec::aac(
+        "Microphone",
+        *b"eng",
+        RATE,
+        1,
+        encoder.audio_specific_config(),
+    ));
+    writer.set_audio_media_start(mic, 1024).unwrap();
+    let frames = encoder.encode_pcm_f32(&speech(), 0);
+    let mut left = RATE + 1024;
+    for frame in frames {
+        let valid = left.min(1024);
+        writer
+            .write_audio_sample_with_duration(mic, &frame.data, valid)
+            .unwrap();
+        left -= valid;
+    }
+    assert_eq!(left, 0);
+    writer.finish().unwrap();
+    studio.call(json!({"source":source, "output":output, "bitrate_kbps":128, "workers":2}));
+    let read = |path: &Path| {
+        let tracks = mp4::read_tracks(path).unwrap();
+        let t = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(t.codec, "mp4a");
+        assert_eq!(t.media_start, 1024);
+        assert_eq!(t.duration_ticks, u64::from(RATE) + 1024);
+        let pcm = aac_lc::decode_audio_with_rate(&packet_data(path, t), 1, RATE).unwrap();
+        (
+            t.sample_durations.clone(),
+            pcm[1024..1024 + RATE as usize].to_vec(),
+        )
+    };
+    let (clock, dry) = read(&source);
+    let (output_clock, wet) = read(&output);
+    assert_eq!(clock, output_clock);
+    verify_sound(&dry, &wet);
+}
+
+#[test]
+fn floating_point_movie_keeps_low_bits_and_duration_through_the_last_partial_packet() {
+    let studio = Studio::new();
+    let source = studio.0.join("speech.mov");
+    let output = studio.0.join("filtered.mov");
+    let input: Vec<_> = speech()
+        .into_iter()
+        .map(|x| f64::from(x) + 1.0e-11)
+        .collect();
+    let mut writer = mp4::Mp4Writer::create(&source, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(mp4::Mp4Brand::QuickTime);
+    let mic = writer.add_audio(mp4::AudioTrackSpec::pcm(
+        "Mic",
+        *b"eng",
+        RATE,
+        1,
+        mp4::PcmDepth::Float64,
+    ));
+    writer.write_pcm_samples_f64(mic, &input).unwrap();
+    writer.finish().unwrap();
+    studio.call(json!({"source":source,"output":output,"workers":2}));
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let track = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(track.pcm.unwrap().depth, mp4::PcmDepth::Float64);
+    assert_eq!(track.duration_ticks, u64::from(RATE));
+    let actual = track
+        .read_pcm_samples_f64(&mut File::open(output).unwrap())
+        .unwrap();
+    assert_eq!(actual[..900], input[..900]);
+    verify_sound(
+        &speech(),
+        &actual.into_iter().map(|s| s as f32).collect::<Vec<_>>(),
+    );
 }
 
 #[test]

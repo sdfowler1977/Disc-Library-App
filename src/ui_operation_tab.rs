@@ -5143,7 +5143,6 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
-/// The lines the room acoustics panel shows after a run.
 fn dereverberation_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let settings = &response["settings"];
@@ -5179,6 +5178,7 @@ fn dereverberation_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines the room acoustics panel shows after a run.
 fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let engine = response["engine"].as_str().unwrap_or("algorithmic");
@@ -13217,7 +13217,9 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_dereverberation")
+            && editing == "output"
+        {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -18830,6 +18832,8 @@ impl App {
                         _ => key,
                     };
                     format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_dereverberation" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "desktop_audio_loopback" {
                     format!(
                         "{}: {}{}",
@@ -19511,8 +19515,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_dereverberation");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19531,7 +19535,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19545,7 +19549,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19613,9 +19617,9 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "audio_dereverberation" {
                 match self.operation.action {
-                    "live" => "Apply to source",
-                    "disable" => "Disable filter",
-                    "status" => "Check source",
+                    "live" => "Apply filter",
+                    "disable" => "Disable",
+                    "status" => "Check status",
                     _ => "Render file",
                 }
             } else if self.operation.kind == "target_quality_encoding" {
@@ -31137,8 +31141,8 @@ mod operation_tests {
                 app.draw(&mut canvas);
                 reached.extend(app.hits.iter().map(|h|h.action.clone()));
                 if let Some(dir) = std::env::var_os("DISC_LIBRARY_PANEL_SNAPSHOTS") {
-                    let path = std::path::PathBuf::from(dir).join(format!("{action}-{page}.bmp"));
-                    canvas.save(path.to_str().unwrap());
+                    let path = std::path::PathBuf::from(dir).join(format!("{action}-{page}.png"));
+                    fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
                 }
             }
         }
@@ -31154,6 +31158,10 @@ mod operation_tests {
             app.input(value);
         }
         app.action("op:choice:decay_mode:manual").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("x\u{8}");
+        assert!(!app.operation.effective_bool("overwrite"));
         fs::write(&output,b"original").unwrap();
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:execute").unwrap();

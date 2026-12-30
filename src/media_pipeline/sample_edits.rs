@@ -469,7 +469,11 @@ fn track_body(
     if actual_sizes.len() != edit.samples.len() {
         return Err("Sanitized sample size table length mismatch".into());
     }
-    validate_source_elst(trak)?;
+    // Only a splice needs to flatten the edit list. A soundtrack replacement
+    // preserves every original media time and edit verbatim.
+    if !preserve_timeline {
+        validate_source_elst(trak)?;
+    }
 
     let mut durations = Vec::with_capacity(edit.samples.len());
     let mut ticks = 0u64;
@@ -755,7 +759,7 @@ fn copy_tracks(
                 }
                 SampleEntry::Synthetic { data, duration } => {
                     if (!t.is_subtitle() && !replacement.is_some_and(|(id, _)| id == i)) || *duration == 0 {
-                        return Err("Invalid replacement sample or duration".into());
+                        return Err("Synthetic samples are only valid for subtitle tracks".into());
                     }
                     u32::try_from(data.len()).map_err(|_| "Movie size overflow")?;
                 }
