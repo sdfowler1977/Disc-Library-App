@@ -10377,12 +10377,78 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn completion_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = vec![];
+    if resp["action"] == "status" {
+        let pending = &resp["pending"];
+        if let Some(action) = pending["power"].as_str() {
+            lines.push(format!("Pending {action} in {} seconds", pending["remaining_seconds"]));
+            lines.push(format!("Request ID  {}", pending["id"].as_str().unwrap_or_default()));
+        } else {
+            lines.push("No pending power request".into());
+        }
+        for root in resp["drives"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+            push_wrapped(&mut lines, format!("Disc  {root}"));
+        }
+    } else if resp["action"] == "cancel_power" {
+        lines.push(format!("Cancelled {}", resp["power"].as_str().unwrap_or_default()));
+    }
+    if let Some(jobs) = resp["jobs"].as_array() {
+        lines.push(format!("{} recordings", jobs.len()));
+    }
+    let jobs = resp.get("job").into_iter().chain(resp["jobs"].as_array().into_iter().flatten());
+    for job in jobs.chain(std::iter::once(resp)) {
+        if let Some(id) = job["id"].as_u64() {
+            lines.push(format!("Recording {id}  ·  {}  ·  Start {}  ·  {} s",
+                job["state"].as_str().unwrap_or_default(), job["start"], job["duration"]));
+            let plan = &job["completion"]["actions"];
+            if let Some(power @ ("sleep" | "shutdown")) = plan["power"].as_str() {
+                lines.push(format!("Selected {power}  ·  {} s countdown",
+                    plan["confirmation_seconds"].as_u64().unwrap_or(60)));
+            }
+        }
+        if let Some(path) = job["media"].as_str().or_else(|| job["output"]["path"].as_str()) {
+            push_wrapped(&mut lines, format!("Saved  {path}"));
+        }
+        if let Some(converted) = job["converted"].as_u64() {
+            lines.push(format!("{converted} converted  ·  {} failed  ·  {} workers", job["failed"], job["workers"]));
+            for error in job["errors"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("{}  ·  {}", error["source"].as_str().unwrap_or_default(),
+                    error["error"].as_str().unwrap_or_default()));
+            }
+        }
+        let result = &job["completion_result"];
+        if let Some(state) = result["state"].as_str() {
+            lines.push(format!("Completion actions  ·  {}", state.replace('_'," ")));
+        }
+        if let Some(n) = result["outputs"]["stopped"].as_u64() {
+            lines.push(format!("Studio outputs stopped  {n}"));
+        }
+        if let Some(root) = result["ejected"].as_str() {
+            push_wrapped(&mut lines, format!("Disc ejected  {root}"));
+        }
+        if let Some(profile) = result["next_profile"].as_str() {
+            lines.push(format!("Profile {profile}  ·  {} converted", result["conversion"]["converted"]));
+            for out in result["conversion"]["outputs"].as_array().into_iter().flatten() {
+                if let Some(path) = out["media"].as_str() { push_wrapped(&mut lines, path); }
+            }
+        }
+        for msg in [&job["error"], &result["reason"], &result["error"]] {
+            if let Some(text) = msg.as_str().filter(|s| !s.is_empty()) { push_wrapped(&mut lines, text); }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "scheduled_completion_actions" {
+            return Some((completion_lines(resp), "Completion actions"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11801,6 +11867,7 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    completion_stop: Option<Arc<AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
@@ -11810,6 +11877,9 @@ impl Drop for OperationPanel {
         }
         if let Some(stop) = &self.watch_folder_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.completion_stop {
+            stop.store(true, Ordering::Release);
         }
     }
 }
@@ -11905,6 +11975,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             watch_folder_stop: None,
+            completion_stop: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -11912,6 +11983,10 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "scheduled_completion_actions" {
+            fields.retain(|spec| crate::completion_actions::allows(self.action, spec.split(':').next().unwrap_or("")));
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13080,6 +13155,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
+        if raw.is_empty() && self.kind == "scheduled_completion_actions" && key == "power" {
+            return "none";
+        }
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else {
@@ -13186,6 +13264,7 @@ impl OperationPanel {
                 | "streaming_outputs"
                 | "stream_health"
                 | "conversion_profiles"
+                | "scheduled_completion_actions"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "ad_breaks"
@@ -14643,6 +14722,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-completion" {
+            if let Some(stop) = &self.operation.completion_stop {
+                stop.store(true, Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15053,6 +15139,7 @@ impl App {
                 || value == "audio_ducking"
                 || value == "cd_rip"
                 || value == "radio_recorder"
+                || value == "scheduled_completion_actions"
                 || value == "podcast_manager"
                 || value == "radio_hub"
                 || value == "audials_autotag"
@@ -15147,7 +15234,14 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "scheduled_completion_actions" {
+                self.operation.source.clear();
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.timeout.clear();
+                self.operation.id.clear();
+                crate::engine_cli::operation_input(value, r#"{"action":"convert"}"#, true)?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16226,6 +16320,9 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "scheduled_completion_actions" && field == "power" {
+                self.operation.fields.remove("confirm_power");
+            }
             if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
                 if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
                     return Err("Unknown choice".into());
@@ -16273,6 +16370,10 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
+            if self.operation.kind == "scheduled_completion_actions" && field == "confirm_power"
+                && self.operation.display_choice("power") == "none" {
+                return Err("Choose sleep or shutdown first".into());
+            }
             if !widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .any(|s| s == format!("{field}:bool"))
@@ -16304,6 +16405,18 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "scheduled_completion_actions" && self.operation.action != value {
+                self.operation.fields.remove("power");
+                self.operation.fields.remove("confirm_power");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+                if value == "cancel_power" {
+                    self.operation.fields.remove("request_id");
+                    if let Some(notice) = crate::completion_actions::power::pending()? {
+                        self.operation.fields.insert("request_id".into(), notice.id);
+                    }
+                }
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16637,6 +16750,7 @@ impl App {
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
+                || (self.operation.kind == "scheduled_completion_actions" && matches!(field, "next_folder" | "output" | "eject_drive"))
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
@@ -16728,6 +16842,10 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
+            if name == "scheduled_completion_actions" {
+                self.operation.fields.remove("power");
+                self.operation.fields.remove("confirm_power");
+            }
             if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -16737,7 +16855,17 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "scheduled_completion_actions" && matches!(self.operation.action, "convert" | "run_due") {
+                let stop = Arc::new(AtomicBool::new(false));
+                self.operation.completion_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true).and_then(|request| {
+                        crate::engine_cli::sync_memory_budget_settings()?;
+                        crate::completion_actions::operation(&request, Some(&stop))
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17113,24 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "scheduled_completion_actions" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "source" if self.operation.action == "schedule" => "Station URL".into(),
+                "source" => "File or folder".into(),
+                "output" => "New file or folder".into(),
+                "start" => "Now".into(),
+                "duration" | "timeout_ms" | "folder" => "Recording settings".into(),
+                "repeat_seconds" => "Once".into(),
+                "profile" => saved.as_str().unwrap_or("edit").into(),
+                "next_profile" => "No extra conversion".into(),
+                "next_folder" => "For the next profile".into(),
+                "eject_drive" => "No eject".into(),
+                "confirmation_seconds" => format!("{}", saved.as_u64().unwrap_or(60)),
+                "workers" => saved.as_u64().filter(|&n| n > 0).map_or("Automatic".into(), |n| n.to_string()),
+                _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17228,8 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && !(self.operation.kind == "scheduled_completion_actions" && key == "source" && self.operation.action == "schedule")
+            && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "scheduled_completion_actions")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17440,6 +17586,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.completion_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18270,6 +18417,13 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("scheduled_completion_actions", "status") => "Status",
+                ("scheduled_completion_actions", "convert") => "Convert",
+                ("scheduled_completion_actions", "schedule") => "Schedule",
+                ("scheduled_completion_actions", "jobs") => "Recordings",
+                ("scheduled_completion_actions", "run_due") => "Run due",
+                ("scheduled_completion_actions", "cancel_recording") => "Cancel job",
+                ("scheduled_completion_actions", "cancel_power") => "Cancel power",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18680,6 +18834,9 @@ impl App {
                         _ => key,
                     };
                     format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "scheduled_completion_actions" {
+                    let label = if key == "confirm_power" { "Confirm power" } else { "Stop studio outputs" };
+                    format!("{label}  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "desktop_audio_loopback" {
                     format!(
                         "{}: {}{}",
@@ -18729,6 +18886,7 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("scheduled_completion_actions", "power") => "Power after completion".into(),
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
@@ -19091,7 +19249,30 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "scheduled_completion_actions" {
+                    match key {
+                        "source" if self.operation.action == "schedule" => "Stream URL",
+                        "source" => "Source file or folder",
+                        "output" => "Conversion destination",
+                        "profile" => "Conversion profile",
+                        "start" => "Start (Unix seconds)",
+                        "duration" => "Duration (seconds)",
+                        "repeat_seconds" => "Repeat every (seconds)",
+                        "timeout_ms" => "Network timeout (ms)",
+                        "title" => "Recording title",
+                        "folder" => "Recording folder",
+                        "next_profile" => "Next profile (optional)",
+                        "next_folder" => "Next profile destination",
+                        "confirmation_seconds" => "Countdown (seconds)",
+                        "eject_drive" => "Eject disc at mount path",
+                        "workers" => "Workers (0 for auto)",
+                        "id" => "Recording ID",
+                        "request_id" => "Power request ID",
+                        "offset" => "Skip recordings",
+                        "limit" => "Recordings per page",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19464,7 +19645,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.completion_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-completion", "Cancel job", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -21198,6 +21381,82 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn completion_actions_panel_converts_media_and_clears_job_consent() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("completion-panel");
+        let source = data.path.join("program.wav");
+        let out = data.path.join("program.mov");
+        let copies = data.path.join("Delivery");
+        let pcm = (0..9600).map(|i| (i * 317) % 22000 - 11000).collect::<Vec<_>>();
+        crate::file_convert::write_wav(&source, 48000, 2, 16, &pcm).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:scheduled_completion_actions").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.action("op:action:convert").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:action:schedule","op:action:run_due","op:action:jobs",
+            "op:action:cancel_recording","op:action:cancel_power","op:field:source",
+            "op:field:output","op:field:profile","op:field:next_profile","op:field:next_folder",
+            "op:toggle:stop_outputs","op:choice:power:none","op:choice:power:sleep",
+            "op:choice:power:shutdown","op:toggle:confirm_power","op:field:confirmation_seconds"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_COMPLETION_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            }
+        };
+        assert_eq!(app.operation.display_choice("power"), "none");
+        app.action("op:choice:power:sleep").unwrap();
+        app.action("op:toggle:confirm_power").unwrap();
+        app.action("op:choice:power:shutdown").unwrap();
+        assert!(!app.operation.effective_bool("confirm_power"));
+        app.action("op:toggle:confirm_power").unwrap();
+        app.operation.fields.insert("confirmation_seconds".into(),"90".into());
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        app.operation.output = out.display().to_string();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["power"], "shutdown");
+        assert_eq!(payload["confirm_power"], true);
+        assert_eq!(payload["confirmation_seconds"], 90);
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Source does not exist"), "{}", app.operation.result);
+        assert_eq!(app.operation.display_choice("power"), "none");
+        assert!(!app.operation.effective_bool("confirm_power"));
+        app.operation.source = source.display().to_string();
+        app.operation.fields.insert("next_profile".into(), "edit".into());
+        app.operation.fields.insert("next_folder".into(), copies.display().to_string());
+        app.action("op:toggle:stop_outputs").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:field:eject_drive", "op:field:workers"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.operation.workers = "273".into();
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let reply = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(reply["completion_result"]["conversion"]["worker_budget"], 273);
+        assert!(copies.join("program.mov").is_file());
+        assert!(completion_lines(reply).join(" ").contains("Profile edit"));
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "completion-queue.png");
+        app.action("op:action:schedule").unwrap();
+        app.operation.source = "https://station.example/live".into();
+        app.action("op:choice:power:sleep").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "completion-schedule.png");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "schedule");
+        assert!(payload.get("output").is_none());
+        app.action("op:action:jobs").unwrap();
+        assert_eq!(app.operation.payload().unwrap(), r#"{"action":"jobs"}"#);
+    }
+
     #[test]
     fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
         let _lock = crate::overrides::test_env_lock();

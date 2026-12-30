@@ -7522,6 +7522,54 @@ struct Desktop {
     studio: Studio,
 }
 
+// Background recordings share the running studio. Keep weak handles only,
+// including when the desktop hosts a separate Connections listener.
+static OUTPUTS: Mutex<Vec<std::sync::Weak<Desktop>>> = Mutex::new(Vec::new());
+
+pub(crate) fn stop_completion_outputs() -> R<V> {
+    let hosts: Vec<_> = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().filter_map(std::sync::Weak::upgrade).collect();
+    let mut receipts = Vec::new();
+    for host in &hosts {
+        let studio = &host.studio;
+        let (capture, stream) = {
+            let state = studio.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = state.as_ref() else { continue };
+            (st.capture.is_some(), st.stream.is_some() || st.pending_stream.is_some())
+        };
+        if capture {
+            receipts.push(studio.capture_stop()?);
+        }
+        if stream {
+            receipts.push(studio.stream_stop()?);
+        }
+    }
+    // A one-shot CLI can also finalize live outputs on the local listener.
+    let connection = home().join(RUNTIME_CONNECTION_FILE);
+    if hosts.is_empty() && connection.is_file() {
+        if connection.is_symlink() {
+            return Err("Invalid local studio connection".into());
+        }
+        let client = crate::net::Client::load(&connection)?;
+        if !client.addr.ip().is_loopback() {
+            return Err("Output control requires the local studio".into());
+        }
+        client.rpc("initialize", json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}))?;
+        client.rpc("notifications/initialized", json!({}))?;
+        let status = client.call("studio_status", json!({}))?;
+        for (key, method) in [("capture","capture_stop"), ("stream","stream_stop")] {
+            let output = &status[key];
+            if output["running"] == true || output["starting"] == true || output["state"] == "finished" {
+                receipts.push(client.call(method, json!({}))?);
+            }
+        }
+    }
+    if receipts.iter().any(|r| r["cancelling"] == true) {
+        return Err("Stream startup cancellation is still pending".into());
+    }
+    Ok(json!({"stopped": receipts.len(), "receipts":receipts}))
+}
+
 impl Default for Desktop {
     fn default() -> Self {
         Self {
@@ -7539,6 +7587,15 @@ impl Default for Desktop {
     }
 }
 impl State {
+    pub(crate) fn attach_completion_outputs(&self) {
+        let mut outputs = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        outputs.retain(|host| host.strong_count() > 0);
+        let host = Arc::downgrade(&self.shared);
+        if !outputs.iter().any(|existing| existing.ptr_eq(&host)) {
+            outputs.push(host);
+        }
+    }
+
     fn bind_remote(&mut self, port: u16) -> R<u16> {
         let key = load_or_create_server_key(&home())?;
         let server = net::listen_with_endpoints(
@@ -8265,6 +8322,7 @@ impl State {
             return Err("Enable MCP, ACP or A2A in Connections first".into());
         }
         let mut s = State::default();
+        s.attach_completion_outputs();
         s.bind_port = port;
         s.update(&crate::queue::history());
         let (tx, rx) = mpsc::channel();
@@ -8985,6 +9043,8 @@ impl Desktop {
                     json!({"type":["string","boolean","number","object"],"minLength":0});
             }
             if entry["name"] == "radio_catalog" {
+                entry["inputSchema"]["properties"]["completion"] = crate::completion_actions::plan_schema();
+                entry["inputSchema"]["properties"]["workers"] = json!({"type":"integer","minimum":0});
                 entry["inputSchema"]["properties"]["id"] =
                     json!({"type":["integer","string"]});
                 entry["inputSchema"]["properties"]["timeout_ms"] =
@@ -11316,6 +11376,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             } else if name == crate::iso_archive::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
+            } else if name == "scheduled_completion_actions" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::completion_actions::properties();
             } else if name == "conversion_profiles" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
@@ -12027,6 +12090,14 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "scheduled_completion_actions" || (k == "conversion_profiles" && x.get("completion").is_some()) {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            if k == "conversion_profiles" {
+                return crate::completion_actions::convert(&merged, &mut |_, _| Ok(()), &|| cancel.load(Ordering::Acquire));
+            }
+            return crate::completion_actions::operation(&merged, Some(cancel));
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
@@ -13810,6 +13881,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
     let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
+    let (mut s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
     let _stream_scheduler = if reg.get_bool("stream.scheduler_enabled").unwrap_or(true) {
         let poll_secs = reg.get_int("stream.scheduler_poll_secs").unwrap_or(15).max(1) as u64;
@@ -13820,7 +13892,6 @@ pub fn headless(port: Option<u64>) -> R<()> {
     } else {
         None
     };
-    let (mut s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let initial_stamp = crate::engine_cli::StudioSettingsStamp::current();
     if let Err(e) = crate::engine_cli::runtime_settings().and_then(|reg| s.sync_remote(&reg)) {
         eprintln!("{e}");

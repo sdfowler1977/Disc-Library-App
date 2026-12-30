@@ -11,6 +11,8 @@ Open **Universal File & Audio Converter → Batch profiles**. Pick a file or fol
 
 For a handoff, import the **.xml** file in an NLE. Keep the movie at the path referenced by the XML or relink it after moving it. The standard XML interchange sequence uses `xmeml` version 5. The **.ingest.json** companion records the media, rational frame rate, sequence origin, marker labels and timecodes, audio channel mappings and conversion measurements. **Markers & XML → Export sidecars only** leaves the source media unchanged. Use a different output stem to keep several timelines for a single movie.
 
+For actions after a successful batch, see [Completion actions](scheduled-completion-actions.md).
+
 ## Save a profile
 
 In **Professional video**, choose a codec and container. Set the constant frame rate separately from the compression mode. Leave the rate blank to infer the source cadence. Under **Audio stems**, add the source track and channels in the order you want to hear them. Return to **Standard Auto**, give the profile a name, then choose **Validate** and **Save**. Use **Next saved** to cycle through saved profiles, or type a name and choose **Load**. The profile stores output and routing choices. Source paths, reference recordings and individual markers belong to the job.

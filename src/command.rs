@@ -303,7 +303,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot" | "watch_state"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "scheduled_completion_actions" | "sdi_input") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -561,7 +561,8 @@ pub fn cli(a: &[String]) -> R<String> {
      crate::engine_cli::sync_memory_budget_settings()?;
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
-     const PROFILE_FLAGS: [&str; 27] = [
+     const PROFILE_FLAGS: [&str; 28] = [
+         "--completion",
          "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
          "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
          "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
@@ -577,6 +578,11 @@ pub fn cli(a: &[String]) -> R<String> {
              let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
              let norm = key.replace('-', "_");
              match norm.as_str() {
+                 "completion"=>{
+                     if request.get("completion").is_some() {return Err("Duplicate --completion".into());}
+                     crate::engine_cli::reject_duplicate_json_keys(value)?;
+                     request["completion"]=serde_json::from_str(value).map_err(|e|format!("--completion: {e}"))?;
+                 }
                  "profile"|"reference"=>{
                      if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
                      request[norm]=serde_json::json!(value);

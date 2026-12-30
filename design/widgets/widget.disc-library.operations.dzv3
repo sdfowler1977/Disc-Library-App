@@ -2537,6 +2537,41 @@
         "frame_rate_den:uint"
       ]
     },
+    "scheduled_completion_actions": {
+      "label": "Completion actions",
+      "actions": [
+        "status",
+        "convert",
+        "schedule",
+        "jobs",
+        "run_due",
+        "cancel_recording",
+        "cancel_power"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "profile:text",
+        "start:uint",
+        "duration:uint",
+        "next_profile:text",
+        "next_folder:path",
+        "stop_outputs:bool",
+        "power:choice:none|sleep|shutdown",
+        "confirmation_seconds:uint",
+        "confirm_power:bool",
+        "eject_drive:path",
+        "workers:uint",
+        "folder:path",
+        "title:text",
+        "repeat_seconds:uint",
+        "timeout_ms:uint",
+        "id:uint",
+        "offset:uint",
+        "limit:uint",
+        "request_id:text"
+      ]
+    },
     "conversion_profiles": {
       "label": "Conversion profiles",
       "actions": [

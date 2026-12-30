@@ -51,6 +51,7 @@ pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;
 mod conversion_profiles;
+mod completion_actions;
 mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
@@ -201,6 +202,7 @@ fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
+    completion_actions::install();
     desktop_audio_loopback::hydrate_studio_source_from_dir(&queue::home());
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {

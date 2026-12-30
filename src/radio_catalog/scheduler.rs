@@ -26,6 +26,10 @@ pub(crate) struct Job {
     pub output: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged: Option<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_result: Option<Value>,
 }
 
 impl Job {
@@ -65,6 +69,7 @@ impl Job {
             attempt: String::new(),
             output: None,
             staged: None,
+            completion_result: None,
             episode: None,
             ..self.clone()
         }))
@@ -249,7 +254,40 @@ impl Claim {
         Ok(result)
     }
 
-    fn execute(self, shutdown: &AtomicBool, timeout: Duration) -> R<Job> {
+    fn execute(self, shutdown: &AtomicBool, timeout: Duration, background: bool) -> R<Job> {
+        let mut published = self.record_and_publish(shutdown, timeout, background)?;
+        let (Some(plan), Some(media)) = (&published.completion, &published.output) else {
+            return Ok(published);
+        };
+        if published.state != "completed" {
+            return Ok(published);
+        }
+        // Publication has committed and released the catalog lock. Keep only
+        // this job's lease while processing, never replay a power request on
+        // restart, and never convert a failed follow-up into a failed capture.
+        let result = (|| {
+            if self.store.path() != Store::from_request(None).path() {
+                return Err("Completion actions require the app catalog".to_string());
+            }
+            let actions = crate::stream_ingest::RECORDING_ACTIONS.get()
+                .ok_or("Recording actions are unavailable in this host")?;
+            (actions.finish)(plan, &media.path, shutdown)
+        })().unwrap_or_else(|error| {
+            let state = if shutdown.load(Ordering::Acquire) { "cancelled" } else { "failed" };
+            json!({"state":state,"error":error})
+        });
+        published.completion_result = Some(result);
+        self.store.update(|data| {
+            let job = data.jobs.iter_mut()
+                .find(|j| j.id == published.id && j.attempt == published.attempt)
+                .ok_or("Recording ownership changed")?;
+            job.completion_result = published.completion_result.clone();
+            Ok(())
+        })?;
+        Ok(published)
+    }
+
+    fn record_and_publish(&self, shutdown: &AtomicBool, timeout: Duration, background: bool) -> R<Job> {
         let job = &self.job;
         if job.state == "publishing" {
             return self.publish(job);
@@ -296,7 +334,9 @@ impl Claim {
                 return Ok(current.clone());
             }
             if shutdown.load(Ordering::Relaxed) {
-                data.jobs[i].state = "scheduled".into();
+                // A service stop can resume later. A cancelled foreground
+                // request must not re-arm its actions on the next tick.
+                data.jobs[i].state = if background { "scheduled" } else { "cancelled" }.into();
                 return Ok(data.jobs[i].clone());
             }
             match result {
@@ -333,7 +373,12 @@ fn due(store: &Store) -> R<Vec<u64>> {
         .collect())
 }
 
-pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) -> R<Value> {
+pub(super) fn operation(
+    store: &Store,
+    req: &Request,
+    reg: &SettingsRegistry,
+    cancel: &AtomicBool,
+) -> R<Value> {
     match req.action.as_str() {
         "jobs" => {
             let data = store.read()?;
@@ -386,16 +431,20 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
         }),
         "run_due" => {
             let mut results = Vec::new();
-            for batch in due(store)?.chunks(workers()) {
+            let limit = req.workers.filter(|&n| n > 0).unwrap_or_else(workers);
+            for batch in due(store)?.chunks(limit) {
                 thread::scope(|scope| -> R<()> {
                     let mut handles = Vec::new();
                     for &id in batch {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("Recording queue cancelled".into());
+                        }
                         if let Some(task) = claim(store, id)? {
                             let task_timeout =
                                 resolve_timeout(req.timeout_ms.or(task.job.timeout_ms), reg)?;
-                            handles.push(scope.spawn(move || {
-                                task.execute(&AtomicBool::new(false), task_timeout)
-                            }));
+                            handles.push(thread::Builder::new()
+                                .spawn_scoped(scope, move || task.execute(cancel, task_timeout, false))
+                                .map_err(err)?);
                         }
                     }
                     for h in handles {
@@ -408,7 +457,9 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                 .iter()
                 .filter(|j| matches!(j.state.as_str(), "failed" | "missed"))
                 .count();
-            Ok(json!({"jobs": results, "failed": failures}))
+            let action_failures = results.iter().filter(|j|
+                j.completion_result.as_ref().is_some_and(|r| r["state"] == "failed")).count();
+            Ok(json!({"jobs": results, "failed": failures, "completion_failures": action_failures, "workers":limit}))
         }
         _ => {
             let entry = req.target(store)?;
@@ -472,6 +523,8 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
                     error: String::new(),
                     output: None,
                     staged: None,
+                    completion: req.completion.clone(),
+                    completion_result: None,
                 };
                 let immediate = if req.action == "record" {
                     let lock = ownership(store, job.id)?.ok_or("Recording already claimed")?;
@@ -490,7 +543,7 @@ pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) ->
             })?;
             if let Some(task) = immediate {
                 let timeout = resolve_timeout(req.timeout_ms, reg)?;
-                let result = task.execute(&AtomicBool::new(false), timeout)?;
+                let result = task.execute(cancel, timeout, false)?;
                 if !matches!(result.state.as_str(), "completed" | "unchanged") {
                     return Err(format!(
                         "Recording {} {}: {}",
@@ -566,7 +619,7 @@ pub(crate) fn poll_due_jobs(
             pending.push(
                 thread::Builder::new()
                     .name("radio-catalog-rec".into())
-                    .spawn(move || task.execute(&signal, task_timeout))
+                    .spawn(move || task.execute(&signal, task_timeout, true))
                     .map_err(err)?,
             );
         }

@@ -1463,7 +1463,11 @@ mod linux_impl {
             let addr_str = std::env::var("DBUS_SESSION_BUS_ADDRESS").or_else(|_| {
                 std::env::var("XDG_RUNTIME_DIR").map(|d| format!("unix:path={d}/bus"))
             }).map_err(|_| "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset".to_string())?;
-            let parsed = dbus::parse_bus_address(&addr_str)?;
+            Self::connect(&addr_str)
+        }
+
+        fn connect(addr_str: &str) -> R<Self> {
+            let parsed = dbus::parse_bus_address(addr_str)?;
             // SAFETY: create Unix domain stream socket.
             let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
             if raw_fd < 0 {
@@ -1495,7 +1499,7 @@ mod linux_impl {
             };
             // SAFETY: valid sockaddr_un matching `sock_len`.
             if unsafe { connect(fd.0, &sun, sock_len) } != 0 {
-                return Err(format!("Could not connect to session D-Bus at {addr_str}"));
+                return Err(format!("Could not connect to D-Bus at {addr_str}"));
             }
 
             let mut client = Self {
@@ -1967,6 +1971,24 @@ mod linux_impl {
             "ass",
             &fm_body.buf,
         )?;
+        Ok(())
+    }
+
+    /// Ask the OS session manager to respect authorization and inhibitors.
+    /// No interactive privilege prompt, forced power transition or shell fallback.
+    pub fn request_power(sleep: bool) -> R<()> {
+        let mut client = DbusClient::connect("unix:path=/run/dbus/system_bus_socket")?;
+        let (_, fds) = client.call(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            if sleep { "Suspend" } else { "PowerOff" },
+            "b",
+            &0u32.to_le_bytes(),
+        )?;
+        for fd in fds {
+            drop(OwnedFd(fd));
+        }
         Ok(())
     }
 
@@ -2474,7 +2496,7 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{open_directory_portal, open_folder_via_dbus, WaylandPipeWireSession};
+pub use linux_impl::{open_directory_portal, open_folder_via_dbus, request_power, WaylandPipeWireSession};
 
 #[cfg(test)]
 mod tests {

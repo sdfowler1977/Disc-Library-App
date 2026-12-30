@@ -7528,6 +7528,19 @@ pub(crate) fn radio_extension_for_url_pub(url: &str) -> String {
     radio_extension_for_content_type("", url).to_owned()
 }
 
+/// The application owns the profile converter and live studio. Bind them once
+/// for both foreground and unattended recording jobs.
+pub struct RecordingActions {
+    pub prepare: fn(&serde_json::Value) -> Result<serde_json::Value, String>,
+    pub finish: fn(&serde_json::Value, &Path, &std::sync::atomic::AtomicBool) -> Result<serde_json::Value, String>,
+}
+
+pub(crate) static RECORDING_ACTIONS: std::sync::OnceLock<RecordingActions> = std::sync::OnceLock::new();
+
+pub fn install_recording_actions(actions: RecordingActions) {
+    let _ = RECORDING_ACTIONS.set(actions);
+}
+
 /// Headless JSON operation for the unified radio station, podcast feed/episode,
 /// discovery, resolution, subscription, and scheduled recording catalog.
 pub fn radio_catalog_operation(input: &serde_json::Value) -> R<serde_json::Value> {
@@ -7542,6 +7555,16 @@ pub fn radio_catalog_operation_with_settings(
     reg: &crate::settings_registry::SettingsRegistry,
 ) -> R<serde_json::Value> {
     crate::radio_catalog::operation_with_settings(input, reg)
+}
+
+/// Carry a foreground request's cancellation through due recordings and
+/// any actions that are still running when the request is cancelled.
+pub fn radio_catalog_operation_with_cancel(
+    input: &serde_json::Value,
+    reg: &crate::settings_registry::SettingsRegistry,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<serde_json::Value> {
+    crate::radio_catalog::operation_with_cancel(input, reg, cancel)
 }
 
 /// Headless JSON operation for managing wanted-song radio wishlists.

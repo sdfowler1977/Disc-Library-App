@@ -360,6 +360,7 @@ pub fn properties() -> Value {
         "workers":{"type":["integer","null"],"minimum":0},
         "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
     });
+    document["completion"] = crate::completion_actions::plan_schema();
     // The operations GUI names these controls flat and the payload nests them
     // under `overrides`. Publish both forms so a flat control name is a
     // genuine request field; the engine hoists flat keys back into the nested
@@ -488,6 +489,13 @@ pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize)
 }
 
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
+    if value.get("completion").is_some() {
+        return crate::completion_actions::convert(value, &mut progress, &|| false);
+    }
+    convert_request(value, progress)
+}
+
+pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
     let mut request = value.clone();
     hoist_flat_overrides(&mut request);
     let req: Request =
@@ -594,126 +602,155 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
                 return Err("No convertible sources in folder".into());
             }
             sources.sort();
-            let planned_outputs = batch_output_paths(&sources, output, &p.container);
-            let worker_count = resolve_batch_workers(req.workers, sources.len());
-            let mut results = vec![];
-            let mut errors = vec![];
-            if worker_count <= 1 {
-                for (i, (path, out)) in sources.iter().zip(planned_outputs.iter()).enumerate() {
-                    let label = path.file_name().unwrap().to_string_lossy();
-                    progress(i as f32 / sources.len() as f32, label.to_string())?;
-                    let mut cancel = None;
-                    let result = transcode::run(path, out, &p, &req, |f| {
-                        let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
-                        if let Err(e) = &r {
-                            cancel = Some(e.clone());
-                        }
-                        r
-                    });
-                    if let Some(e) = cancel {
-                        return Err(e);
-                    }
-                    match result {
-                        Ok(v) => results.push(v),
-                        Err(e) => errors.push(json!({"source":path,"error":e})),
-                    }
-                }
-            } else {
-                use std::sync::{
-                    atomic::{AtomicBool, AtomicUsize, Ordering},
-                    mpsc,
-                };
-                enum BatchMsg {
-                    Progress(usize, f32, String),
-                    Done(usize, Result<Value, String>),
-                }
-                let total = sources.len();
-                let next_idx = AtomicUsize::new(0);
-                let cancelled = AtomicBool::new(false);
-                let mut slots: Vec<Option<Result<Value, String>>> = vec![None; total];
-                let mut item_progress = vec![0.0f32; total];
-                let mut cancel_err: Option<String> = None;
-
-                std::thread::scope(|scope| {
-                    let (tx, rx) = mpsc::channel::<BatchMsg>();
-                    for _ in 0..worker_count {
-                        let tx = tx.clone();
-                        let sources_ref = &sources;
-                        let outputs_ref = &planned_outputs;
-                        let p_ref = &p;
-                        let req_ref = &req;
-                        let next_ref = &next_idx;
-                        let cancelled_ref = &cancelled;
-                        scope.spawn(move || {
-                            loop {
-                                if cancelled_ref.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let idx = next_ref.fetch_add(1, Ordering::AcqRel);
-                                if idx >= sources_ref.len() {
-                                    break;
-                                }
-                                let path = &sources_ref[idx];
-                                let out = &outputs_ref[idx];
-                                let label = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let _ = tx.send(BatchMsg::Progress(idx, 0.0, label.clone()));
-                                let res = transcode::run(path, out, p_ref, req_ref, |f| {
-                                    if cancelled_ref.load(Ordering::Acquire) {
-                                        return Err("cancelled".into());
-                                    }
-                                    let _ = tx.send(BatchMsg::Progress(
-                                        idx,
-                                        f.clamp(0.0, 1.0),
-                                        label.clone(),
-                                    ));
-                                    Ok(())
-                                });
-                                let _ = tx.send(BatchMsg::Done(idx, res));
-                            }
-                        });
-                    }
-                    drop(tx);
-
-                    for msg in rx {
-                        match msg {
-                            BatchMsg::Progress(idx, frac, label) => {
-                                item_progress[idx] = frac;
-                                if cancel_err.is_none() {
-                                    let sum: f32 = item_progress.iter().sum();
-                                    let overall = (sum / total as f32).clamp(0.0, 1.0);
-                                    if let Err(e) = progress(overall, label) {
-                                        cancelled.store(true, Ordering::Release);
-                                        cancel_err = Some(e);
-                                    }
-                                }
-                            }
-                            BatchMsg::Done(idx, res) => {
-                                item_progress[idx] = 1.0;
-                                slots[idx] = Some(res);
-                            }
-                        }
-                    }
-                });
-
-                if let Some(e) = cancel_err {
-                    return Err(e);
-                }
-                for (path, slot) in sources.iter().zip(slots.into_iter()) {
-                    match slot.unwrap_or_else(|| Err("Batch worker exited unexpectedly".into())) {
-                        Ok(v) => results.push(v),
-                        Err(e) => errors.push(json!({"source":path,"error":e})),
-                    }
-                }
-            }
-            Ok(
-                json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors}),
-            )
+            batch(&sources, output, &p, &req, progress)
         }
         _ => Err(format!("Unknown conversion profile action {action:?}")),
     }
+}
+
+/// Apply a profile to exactly the newly published outputs, never to unrelated
+/// siblings of a recording or to a previous conversion in the same folder.
+pub(crate) fn apply_published(
+    sources: &[PathBuf],
+    output: &Path,
+    profile: &str,
+    workers: Option<usize>,
+    mut check: impl FnMut() -> R<()>,
+) -> R<Value> {
+    let p = load(profile)?;
+    let req = Request { action: "apply".into(), workers, ..Default::default() };
+    batch(sources, output, &p, &req, |_, _| check())
+}
+
+fn batch(
+    sources: &[PathBuf],
+    output: &Path,
+    p: &Profile,
+    req: &Request,
+    mut progress: impl FnMut(f32, String) -> R<()>,
+) -> R<Value> {
+    let planned_outputs = batch_output_paths(sources, output, &p.container);
+    let worker_count = resolve_batch_workers(req.workers, sources.len());
+    let mut results = vec![];
+    let mut errors = vec![];
+    if worker_count <= 1 {
+        for (i, (path, out)) in sources.iter().zip(planned_outputs.iter()).enumerate() {
+            let label = path.file_name().unwrap().to_string_lossy();
+            progress(i as f32 / sources.len() as f32, label.to_string())?;
+            let mut cancel = None;
+            let result = transcode::run(path, out, p, req, |f| {
+                let r = progress((i as f32 + f) / sources.len() as f32, label.to_string());
+                if let Err(e) = &r {
+                    cancel = Some(e.clone());
+                }
+                r
+            });
+            if let Some(e) = cancel {
+                return Err(e);
+            }
+            match result {
+                Ok(v) => results.push(v),
+                Err(e) => errors.push(json!({"source":path,"error":e})),
+            }
+        }
+    } else {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        };
+        enum BatchMsg {
+            Progress(usize, f32, String),
+            Done(usize, Result<Value, String>),
+        }
+        let total = sources.len();
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let mut slots: Vec<Option<Result<Value, String>>> = vec![None; total];
+        let mut item_progress = vec![0.0f32; total];
+        let mut cancel_err: Option<String> = None;
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<BatchMsg>(worker_count);
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let sources_ref = sources;
+                let outputs_ref = &planned_outputs;
+                let p_ref = p;
+                let req_ref = req;
+                let next_ref = &next_idx;
+                let cancelled_ref = &cancelled;
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    loop {
+                        if cancelled_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                        if idx >= sources_ref.len() {
+                            break;
+                        }
+                        let path = &sources_ref[idx];
+                        let out = &outputs_ref[idx];
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let _ = tx.send(BatchMsg::Progress(idx, 0.0, label.clone()));
+                        let res = transcode::run(path, out, p_ref, req_ref, |f| {
+                            if cancelled_ref.load(Ordering::Acquire) {
+                                return Err("cancelled".into());
+                            }
+                            let _ = tx.send(BatchMsg::Progress(
+                                idx,
+                                f.clamp(0.0, 1.0),
+                                label.clone(),
+                            ));
+                            Ok(())
+                        });
+                        let _ = tx.send(BatchMsg::Done(idx, res));
+                    }
+                });
+                if let Err(error) = worker {
+                    cancelled.store(true, Ordering::Release);
+                    cancel_err = Some(format!("Start conversion worker: {error}"));
+                    break;
+                }
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    BatchMsg::Progress(idx, frac, label) => {
+                        item_progress[idx] = frac;
+                        if cancel_err.is_none() {
+                            let sum: f32 = item_progress.iter().sum();
+                            let overall = (sum / total as f32).clamp(0.0, 1.0);
+                            if let Err(e) = progress(overall, label) {
+                                cancelled.store(true, Ordering::Release);
+                                cancel_err = Some(e);
+                            }
+                        }
+                    }
+                    BatchMsg::Done(idx, res) => {
+                        item_progress[idx] = 1.0;
+                        slots[idx] = Some(res);
+                    }
+                }
+            }
+        });
+
+        if let Some(e) = cancel_err {
+            return Err(e);
+        }
+        for (path, slot) in sources.iter().zip(slots.into_iter()) {
+            match slot.unwrap_or_else(|| Err("Batch worker exited unexpectedly".into())) {
+                Ok(v) => results.push(v),
+                Err(e) => errors.push(json!({"source":path,"error":e})),
+            }
+        }
+    }
+    Ok(
+        json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"worker_budget":req.workers.filter(|&n| n > 0).unwrap_or(worker_count),"outputs":results,"errors":errors}),
+    )
 }
 
 /// Build deterministic, collision-safe batch output paths inside `output_dir`.

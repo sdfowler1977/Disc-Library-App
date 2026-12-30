@@ -2360,6 +2360,12 @@ impl App {
         }
     }
     fn action(&mut self, key: &str) -> R<()> {
+        if let Some(id) = key.strip_prefix("cancel_power:") {
+            let cancelled = crate::completion_actions::power::cancel(id)?;
+            self.power_notice = None;
+            self.status = format!("Cancelled {}", cancelled.power);
+            return Ok(());
+        }
         if key == "reset" {
             self.accelerator_editing = None;
             self.settings_editing = None;

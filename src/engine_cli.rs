@@ -7260,7 +7260,11 @@ pub fn help() -> String {
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
 --conversion-profiles list
 --conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
---convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
+--convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE] [--completion JSON]
+--scheduled-completion-actions convert '{"source":"incoming","output":"edits","profile":"edit","next_profile":"archive","next_folder":"copies"}'
+--scheduled-completion-actions schedule '{"source":"https://station.example/show","start":1900000000,"duration":3600,"stop_outputs":true}'
+--scheduled-completion-actions status
+--scheduled-completion-actions cancel_power '{"request_id":"ID from status"}'
 --conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
@@ -7508,6 +7512,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "ad_breaks"
             | "stream_health"
             | "conversion_profiles"
+            | "scheduled_completion_actions"
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
@@ -7955,6 +7960,10 @@ fn operation_defaults_inner(
             text,
             active_streaming_limits(),
         )?;
+        return Ok(values);
+    }
+    if name == "scheduled_completion_actions" {
+        crate::completion_actions::validate_defaults(&values)?;
         return Ok(values);
     }
     if name == "conversion_profiles" {
@@ -9066,6 +9075,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
+                | "scheduled_completion_actions"
                 | "color_scopes"
                 | "rolling_shutter"
                 | "caption_burn_in"
@@ -9147,6 +9157,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     let clean = e.strip_prefix(&prefix).unwrap_or(&e);
                     format!("studio.json: {name}: {clean}")
                 })?;
+        if name == "scheduled_completion_actions" {
+            let action = explicit.get("action").and_then(Value::as_str).unwrap_or("status");
+            saved_map.retain(|key, _| crate::completion_actions::allows(action, key));
+        }
         if matches!(
             name,
             "network_delivery"
@@ -10529,6 +10543,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
+        "scheduled_completion_actions" => crate::completion_actions::operation(&x, None),
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
         "video_capture_device" => crate::video_capture_device::operation(&x),

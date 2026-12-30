@@ -68,6 +68,8 @@ struct App {
     moved_media_result: Arc<std::sync::Mutex<Option<R<serde_json::Value>>>>,
     moved_media_scroll: usize,
     last_sync: Instant,
+    power_poll: Instant,
+    power_notice: Option<crate::completion_actions::power::Notice>,
     menu_next: bool,
     rx: Receiver<Job>,
     tx: Sender<Job>,
@@ -382,6 +384,7 @@ impl App {
         capture_studio.set_mode(product_mode);
         stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
+        mcp.attach_completion_outputs();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
@@ -464,6 +467,8 @@ impl App {
             moved_media_result: Arc::new(std::sync::Mutex::new(None)),
             moved_media_scroll: 0,
             last_sync: Instant::now(),
+            power_poll: Instant::now(),
+            power_notice: None,
             menu_next: false,
             rx,
             tx,
@@ -1517,6 +1522,13 @@ impl App {
 
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if self.power_poll.elapsed() >= Duration::from_millis(200) {
+            self.power_poll = Instant::now();
+            if let Ok(notice) = crate::completion_actions::power::pending() {
+                change |= self.power_notice != notice;
+                self.power_notice = notice;
+            }
+        }
         let recording = self.has_active_capture();
         let streaming = self.mcp.studio_streaming();
         if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
@@ -3602,6 +3614,17 @@ impl App {
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
+        }
+        if let Some(notice) = &self.power_notice {
+            let key = format!("cancel_power:{}", notice.id);
+            let label = if notice.power == "sleep" { "Sleep" } else { "Shutdown" };
+            let message = format!("{label} in {} seconds    ·    Save open work", notice.remaining_seconds);
+            // Keep the cancellation control reachable on every page, even
+            // while a conversion owns the Operations panel.
+            self.hits.retain(|hit| hit.y + hit.h <= h - 32);
+            c.fill_rect(0, h - 32, w, 32, CHROME);
+            c.txt(18, h - 25, w - 200, &message, 15, true, AMBER);
+            self.btn(c, w - 174, h - 31, 156, 30, &key, "Cancel power", 4);
         }
     }
 }

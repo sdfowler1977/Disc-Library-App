@@ -7066,6 +7066,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "scheduled_completion_actions",
+        "Completion actions for conversion queues and scheduled recordings (status, convert, schedule, jobs, run_due, cancel_recording, cancel_power). Choose stop_outputs, eject_drive, next_profile and next_folder, or power with confirm_power and confirmation_seconds",
+        "{}",
+    ),
+    (
         "conversion_profiles",
         "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
         "{}",

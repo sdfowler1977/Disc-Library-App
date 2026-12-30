@@ -404,6 +404,8 @@ pub(super) struct Request {
     pub start: Option<u64>,
     pub duration: Option<u64>,
     pub repeat_seconds: Option<u64>,
+    pub completion: Option<Value>,
+    pub workers: Option<usize>,
     pub timeout_ms: Option<u64>,
     pub folder: Option<PathBuf>,
     pub offset: usize,
@@ -437,6 +439,8 @@ const KNOWN_FIELDS: &[&str] = &[
     "start",
     "duration",
     "repeat_seconds",
+    "completion",
+    "workers",
     "timeout_ms",
     "folder",
     "offset",
@@ -505,6 +509,19 @@ impl Request {
             Some(_) => return Err("Field `id` must be an integer or string".into()),
         };
         let action = opt_str("action")?.unwrap_or_else(|| "search".into());
+        let completion = if let Some(plan) = obj.get("completion") {
+            if action != "schedule" || obj.contains_key("catalog_path") {
+                return Err("Completion actions require a schedule in the app catalog".into());
+            }
+            let actions = crate::stream_ingest::RECORDING_ACTIONS.get()
+                .ok_or("Recording actions are unavailable in this host")?;
+            Some((actions.prepare)(plan)?)
+        } else {
+            None
+        };
+        if obj.contains_key("workers") && action != "run_due" {
+            return Err("Recording workers apply to run_due".into());
+        }
         let enabled = match (opt_bool("enabled")?, opt_bool("favorite")?) {
             (Some(v), _) => Some(v),
             (None, Some(v)) => Some(v),
@@ -526,6 +543,8 @@ impl Request {
             start: opt_u64("start")?,
             duration: opt_u64("duration")?,
             repeat_seconds: opt_u64("repeat_seconds")?,
+            completion,
+            workers: opt_u64("workers")?.map(usize::try_from).transpose().map_err(err)?,
             timeout_ms,
             folder: opt_str("folder")?
                 .filter(|s| !s.is_empty())
@@ -758,6 +777,14 @@ fn resolve_directory_source(raw: &str, reg: &SettingsRegistry) -> R<String> {
 }
 
 pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> R<Value> {
+    operation_with_cancel(input, reg, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub(crate) fn operation_with_cancel(
+    input: &Value,
+    reg: &SettingsRegistry,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<Value> {
     let request = Request::from_value(input)?;
     let timeout = resolve_timeout(request.timeout_ms, reg)?;
     let store = Store::from_request(request.catalog_path.as_deref());
@@ -990,7 +1017,7 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
         }
         "refresh" => refresh(&store, req, timeout),
         "schedule" | "record" | "jobs" | "run_due" | "cancel" | "retry" => {
-            scheduler::operation(&store, req, reg)
+            scheduler::operation(&store, req, reg, cancel)
         }
         other => Err(format!(
             "Unsupported radio_catalog action '{other}'. See --help for available actions"
