@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5301eb5b67de0a9768dc266c4cfbe018dc69975a038f74dad485553d82d6503c",
+  "content_digest": "sha256:9c566e6fd0405f243daf2949fa609835c3a6bace731b6fa83f425b938f7a2f81",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -586,6 +586,30 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "job_notifications": {
+      "label": "Job notifications",
+      "actions": [
+        "history",
+        "configure",
+        "clear"
+      ],
+      "fields": [
+        "success:bool",
+        "failure:bool",
+        "desktop:bool",
+        "sound:bool",
+        "quiet_enabled:bool",
+        "quiet_start:text",
+        "quiet_end:text",
+        "bus_timeout_ms:uint",
+        "shortcut_path_units:uint",
+        "shortcut_retries:uint",
+        "shortcut_retry_delay_ms:uint",
+        "offset:uint",
+        "limit:uint",
+        "confirm_clear:bool"
       ]
     },
     "contact_sheet": {
