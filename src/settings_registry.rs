@@ -6605,6 +6605,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "keyframe_restoration",
+        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, workers, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
+        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"workers":0}"#,
+    ),
+    (
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
         r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
@@ -7537,6 +7542,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    for (key, label, default, rule) in [
+        ("keyframe_restoration.correction_strength", "Overall correction strength", 1.0, Rule::Fraction),
+        ("keyframe_restoration.denoise", "Median noise reduction", 0.75, Rule::Fraction),
+        ("keyframe_restoration.sharpen", "Detail gain", 0.15, Rule::NonNegative),
+        ("keyframe_restoration.brightness", "Brightness offset", 0.0, Rule::BoundedFloat { min: -1.0, max: 1.0 }),
+        ("keyframe_restoration.contrast", "Contrast multiplier", 1.0, Rule::NonNegative),
+        ("keyframe_restoration.decay", "Correction retained per frame", 1.0, Rule::Fraction),
+        ("keyframe_restoration.scene_cut_threshold", "Scene change threshold", 0.24, Rule::Fraction),
+        ("keyframe_restoration.consistency", "Round-trip flow tolerance in pixels", 1.5, Rule::NonNegative),
+        ("keyframe_restoration.color_tolerance", "Maximum channel change after alignment", 0.2, Rule::Fraction),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Level,
+            SettingValue::Float(default), rule, BOTH_MODES, 2));
+    }
+    for (key, label, default, rule) in [
+        ("keyframe_restoration.keyframe_interval", "Automatic spacing in frames (zero for manual or shot starts)", 0, Rule::NonNegativeU64),
+        ("keyframe_restoration.max_distance", "Propagation distance in frames (zero for entire shot)", 0, Rule::NonNegativeU64),
+        ("keyframe_restoration.search_radius", "Maximum displacement in pixels", 12, Rule::MinInt { min: 1 }),
+        ("keyframe_restoration.window_radius", "Patch radius in pixels", 3, Rule::MinInt { min: 1 }),
+        ("keyframe_restoration.refinements", "Subpixel motion refinements", 2, Rule::NonNegativeU64),
+        ("keyframe_restoration.workers", "Restoration workers (zero for all available cores)", 0, Rule::NonNegativeU64),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), rule, BOTH_MODES, 2));
+    }
+    entries.push(descriptor(
+        "keyframe_restoration.propagation", "Correction propagation", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bidirectional".into()),
+        Rule::Choice(&["bidirectional", "forward", "backward", "none"]), BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
@@ -13804,6 +13839,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
+        || key == "keyframe_restoration"
+        || key.starts_with("keyframe_restoration.")
         || key.starts_with("frame_interpolation.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")

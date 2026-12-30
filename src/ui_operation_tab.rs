@@ -4686,6 +4686,26 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_keyframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!("{} frames   ·   {} shots   ·   {} keyframes   ·   {} propagated",
+            response["frames"], response["scene_count"], response["keyframes"].as_array().map_or(0, Vec::len),
+            response["propagated_frames"]),
+        format!("{} × {}   ·   {} audio tracks   ·   {} flow pairs   ·   {} workers",
+            response["width"], response["height"], response["audio_tracks"], response["flow_pairs"],
+            response["workers_used"]),
+    ];
+    for (name, label) in [("keyframes", "Keyframes"), ("cuts", "Scene cuts")] {
+        let frames = response[name].as_array().into_iter().flatten()
+            .map(OperationValue::to_string).collect::<Vec<_>>();
+        if !frames.is_empty() {
+            push_wrapped(&mut lines, format!("{label}   {}", frames.join(", ")));
+        }
+    }
+    push_wrapped(&mut lines, format!("Movie   {}", response["output"].as_str().unwrap_or_default()));
+    lines
+}
+
 fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(warning) = response["warning"].as_str() {
@@ -11000,6 +11020,9 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "keyframe_restoration" {
+            return Some((format_keyframe_lines(resp), "Details"));
+        }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
@@ -11800,6 +11823,7 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    restoration: Option<std::sync::Arc<crate::engine_cli::keyframe_media::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -11904,6 +11928,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            restoration: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13120,7 +13145,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "keyframe_restoration") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14194,6 +14219,9 @@ impl OperationPanel {
         if self.kind == "frame_interpolation" {
             crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
         }
+        if self.kind == "keyframe_restoration" {
+            crate::engine_cli::keyframe_media::settings(&OperationValue::Object(values.clone()))?;
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -14643,6 +14671,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-restoration" {
+            if let Some(progress) = &self.operation.restoration {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -14809,6 +14843,11 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:list:") {
+            if self.operation.kind == "keyframe_restoration" {
+                self.operation.review_row = None;
+                self.operation.job_page = 0;
+                self.operation.fields.retain(|key, _| !key.starts_with("cell."));
+            }
             if self.operation.kind == "ad_breaks" {
                 self.operation.review_row = None;
                 self.operation.job_page = 0;
@@ -14869,12 +14908,14 @@ impl App {
         }
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" { return Err("Choose a media step action".into()); }
-            if self.operation.kind == "ad_breaks" {
+            if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration") {
                 if let Some(index) = key.strip_prefix("op:review:") {
                     let index = index.parse::<usize>().map_err(|_| "Invalid interval")?;
                     let rows = self.operation.rows.entry(field.clone()).or_default();
                     if index >= rows.len() { return Err("Choose an existing row".into()); }
                     self.operation.review_row = Some(index);
+                    self.operation.fields.retain(|key, _| !key.starts_with("cell."));
+                    self.operation.dynamic_editing.clear();
                     let row = &rows[index];
                     for (name, value) in row.as_object().ok_or("Invalid row")? {
                         self.operation.fields.insert(format!("cell.{name}"),
@@ -14949,9 +14990,19 @@ impl App {
                     options.insert(field.clone(), OperationValue::Array(rows));
                     crate::sound::validate_remap_options(&options)?;
                 }
+                if self.operation.kind == "keyframe_restoration" {
+                    let mut rows = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    if let Some(i) = self.operation.review_row {
+                        rows.remove(i);
+                    }
+                    rows.push(OperationValue::Object(row.clone()));
+                    let mut edited = OperationValue::Object(Default::default());
+                    edited[&field] = OperationValue::Array(rows);
+                    crate::engine_cli::keyframe_media::settings(&edited)?;
+                }
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" {
-                    if row.len() != 2 { return Err("Complete both fields before saving".into()); }
+                if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration") {
+                    if self.operation.kind == "ad_breaks" && row.len() != 2 { return Err("Complete both fields before saving".into()); }
                     if let Some(index) = self.operation.review_row.take() {
                         *rows.get_mut(index).ok_or("Choose an existing row")? = OperationValue::Object(row);
                     } else {
@@ -14962,7 +15013,7 @@ impl App {
                 }
             } else if key == "op:row-undo" {
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" && self.operation.review_row.is_some() {
+                if matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration") && self.operation.review_row.is_some() {
                     let index = self.operation.review_row.take().unwrap();
                     if index >= rows.len() { return Err("Choose an existing row".into()); }
                     rows.remove(index);
@@ -15147,7 +15198,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "keyframe_restoration" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::keyframe_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16631,7 +16686,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "keyframe_restoration") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16649,7 +16704,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if self.operation.kind == "keyframe_restoration" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-restored.mp4"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16788,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "keyframe_restoration") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16797,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "keyframe_restoration" {
+                let progress = std::sync::Arc::new(crate::engine_cli::keyframe_media::Progress::default());
+                self.operation.restoration = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_keyframe_restoration(&payload, &progress));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17051,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "keyframe_restoration" {
+            let value = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose a video".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "keyframe_interval" if value == 0 => "Manual or shot starts (0)".into(),
+                "workers" if value == 0 => "All available cores (0)".into(),
+                "max_distance" if value == 0 => "Entire shot (0)".into(),
+                _ => format!("Default   {value}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17159,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "keyframe_restoration")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17254,6 +17330,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.restoration {
+            self.operation.result = progress.status();
+        }
         if let Some(progress) = &self.operation.quality {
             self.operation.result = progress.status();
         }
@@ -17440,6 +17519,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.restoration = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17567,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "keyframe_restoration" {
+                            format_keyframe_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -17976,7 +18058,8 @@ impl App {
                 WHITE,
             );
             let col = (width - 64) / 3;
-            let per_page = ((h - 390) / 76).max(1) as usize * 3;
+            let reserve = if self.operation.kind == "keyframe_restoration" { 450 } else { 390 };
+            let per_page = ((h - reserve) / 76).max(1) as usize * 3;
             let max_page = columns.len().saturating_sub(1) / per_page;
             self.operation.list_page = self.operation.list_page.min(max_page);
             let page = self.operation.list_page;
@@ -17990,6 +18073,14 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 let label = match (self.operation.kind, *name) {
+                    ("keyframe_restoration", "frame") => "Frame number (starts at 0)".into(),
+                    ("keyframe_restoration", "strength") => "Local strength (0–1)".into(),
+                    ("keyframe_restoration", "denoise") => "Noise reduction (0–1)".into(),
+                    ("keyframe_restoration", "sharpen") => "Detail gain".into(),
+                    ("keyframe_restoration", "contrast") => "Contrast multiplier".into(),
+                    ("keyframe_restoration", "brightness") => "Brightness (−1 to 1)".into(),
+                    ("keyframe_restoration", "red" | "green" | "blue") => format!("{name} offset (−1 to 1)"),
+                    ("keyframe_restoration", _) => format!("Region {name} (pixels)"),
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
                     ("time_remap", "bezier_first") => "Bezier first speed".into(),
@@ -18019,7 +18110,15 @@ impl App {
                 let toggle = *kind == "bool";
                 let path = *kind == "path";
                 let label = if value.is_empty() {
-                    if toggle {
+                    if self.operation.kind == "keyframe_restoration" {
+                        match *name {
+                            "frame" => "Required",
+                            "x" | "y" | "width" | "height" => "Optional rectangle",
+                            "red" | "green" | "blue" => "Neutral (0)",
+                            "strength" => "Full (1)",
+                            _ => "Use shared value",
+                        }
+                    } else if toggle {
                         "false"
                     } else {
                         "Click to enter"
@@ -18075,13 +18174,20 @@ impl App {
                 }
             }
             let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
-            let editing_row = self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
+            let reviewable = matches!(self.operation.kind, "ad_breaks" | "keyframe_restoration");
+            let editing_row = reviewable && self.operation.review_row.is_some();
             self.btn(c, x + 24, y, 152, 38, "op:row", if editing_row { "Save changes" } else { "Add row" }, 1);
             self.btn(c, x + 184, y, 152, 38, "op:row-undo", if editing_row { "Remove row" } else { "Undo last row" }, 0);
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
-            if self.operation.kind == "ad_breaks" {
+            if reviewable {
                 c.txt(x + 24, y + 50, width - 48,
-                    "Select a row to change or remove it. Done closes the editor without saving unfinished changes.",
+                    if self.operation.kind == "keyframe_restoration" && field == "keyframes" {
+                        "Select a keyframe to edit it. Leave all four region fields blank to correct the entire frame."
+                    } else if self.operation.kind == "keyframe_restoration" {
+                        "Enter the first frame of each new shot. Automatic scene detection remains active."
+                    } else {
+                        "Select a row to change or remove it. Done closes the editor without saving unfinished changes."
+                    },
                     14, false, SOFT);
                 let limit = ((h - y - 150) / 38).max(1) as usize;
                 let pages = count.div_ceil(limit).max(1);
@@ -18091,7 +18197,13 @@ impl App {
                 if page+1 < pages { self.btn(c, x + width - 100, y, 68, 38, &format!("op:jobs:{}",page+1), "›", 0); }
                 let rows = self.operation.rows.get(&field).into_iter().flatten().enumerate()
                     .skip(page * limit).take(limit).map(|(i,row)| {
-                        let label = if field == "cuts" {
+                        let label = if self.operation.kind == "keyframe_restoration" {
+                            let mut parts = vec![format!("Frame {}", row["frame"])];
+                            for (key, value) in row.as_object().into_iter().flatten() {
+                                if key != "frame" { parts.push(format!("{key} {value}")); }
+                            }
+                            parts.join("   ·   ")
+                        } else if field == "cuts" {
                             format!("{} – {} ms", row["start_ms"], row["end_ms"])
                         } else {
                             format!("{} ms   {}", row["at_ms"], row["label"].as_str().unwrap_or_default())
@@ -18156,6 +18268,7 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18611,7 +18724,13 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
-                let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
+                let summary = if self.operation.kind == "keyframe_restoration" {
+                    match (key, rows) {
+                        ("keyframes", 0) => "Automatic   ·   Add keyframes".into(),
+                        ("cuts", 0) => "Automatic   ·   Add cuts".into(),
+                        _ => format!("Edit {key}   ·   {rows}"),
+                    }
+                } else if self.operation.kind == "ad_breaks" && key == "cuts" {
                     match self.operation.rows.get(key) {
                         None => "Automatic cuts".to_owned(),
                         Some(list) if list.is_empty() => "Keep entire recording".to_owned(),
@@ -18622,7 +18741,9 @@ impl App {
                 } else {
                     format!("Edit list   ·   {rows} rows")
                 };
-                let label = if self.operation.kind == "time_remap" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    if key == "cuts" { "Shot boundaries".into() } else { "Keyframe corrections".into() }
+                } else if self.operation.kind == "time_remap" {
                     match key {
                         "speed_points" => "Speed points",
                         "segments" => "Timeline segments",
@@ -18668,7 +18789,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    format!("Replace existing movie   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18731,6 +18854,7 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("keyframe_restoration", "propagation") => "Propagation direction".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -18871,7 +18995,7 @@ impl App {
                     });
                 }
                 let compact_segmented =
-                    self.operation.kind == "spherical_video"
+                    matches!(self.operation.kind, "spherical_video" | "keyframe_restoration")
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -18945,7 +19069,12 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "keyframe_restoration" {
+                        match *choice {
+                            "bidirectional" => "Both", "forward" => "Later",
+                            "backward" => "Earlier", _ => "Off",
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19080,7 +19209,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "keyframe_restoration")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19220,24 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "keyframe_restoration" {
+                    match key {
+                        "source" => "Source video", "output" => "Output movie",
+                        "correction_strength" => "Correction strength (0–1)",
+                        "keyframe_interval" => "Automatic spacing (frames)",
+                        "scene_cut_threshold" => "Scene cut threshold (0–1)",
+                        "max_distance" => "Propagation limit (frames)",
+                        "consistency" => "Round-trip tolerance (pixels)",
+                        "color_tolerance" => "Color tolerance (0–1)",
+                        "decay" => "Retained per frame (0–1)",
+                        "window_radius" => "Patch radius (pixels)",
+                        "search_radius" => "Search radius (pixels)",
+                        "refinements" => "Subpixel refinements",
+                        "workers" => "CPU workers", "denoise" => "Noise reduction (0–1)",
+                        "contrast" => "Contrast multiplier", "sharpen" => "Detail gain",
+                        "brightness" => "Brightness (−1 to 1)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19493,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "keyframe_restoration");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19449,6 +19595,8 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == "keyframe_restoration" {
+                "Restore movie"
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -19464,7 +19612,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.restoration.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-restoration", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);

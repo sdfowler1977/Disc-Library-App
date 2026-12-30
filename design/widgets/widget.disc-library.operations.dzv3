@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:17056a04a834df9c258fd79712f7741db17102acfea380494ed83146d1757e5f",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -404,6 +404,32 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "keyframe_restoration": {
+      "label": "Keyframe restoration",
+      "fields": [
+        "source:path",
+        "output:path",
+        "keyframes:list:frame.uint|strength.float|denoise.float|sharpen.float|brightness.float|contrast.float|red.float|green.float|blue.float|x.uint|y.uint|width.uint|height.uint",
+        "keyframe_interval:uint",
+        "correction_strength:float",
+        "propagation:choice:bidirectional|forward|backward|none",
+        "scene_cut_threshold:float",
+        "cuts:list:frame.uint",
+        "overwrite:bool",
+        "denoise:float",
+        "sharpen:float",
+        "brightness:float",
+        "contrast:float",
+        "decay:float",
+        "max_distance:uint",
+        "consistency:float",
+        "color_tolerance:float",
+        "workers:uint",
+        "search_radius:uint",
+        "window_radius:uint",
+        "refinements:uint"
       ]
     },
     "frame_interpolation": {

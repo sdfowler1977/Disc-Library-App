@@ -16,6 +16,30 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "keyframe_restoration" => {
+            let fraction = json!({"type":"number","minimum":0,"maximum":1});
+            let offset = json!({"type":"number","minimum":-1,"maximum":1});
+            let gain = json!({"type":"number","minimum":0});
+            let positive = json!({"type":"integer","minimum":1});
+            for key in ["source", "output"] { props[key]["minLength"] = json!(1); }
+            for key in ["denoise", "correction_strength", "decay", "color_tolerance", "scene_cut_threshold"] {
+                props[key] = fraction.clone();
+            }
+            for key in ["sharpen", "contrast", "consistency"] { props[key] = gain.clone(); }
+            for key in ["search_radius", "window_radius"] { props[key] = positive.clone(); }
+            props["brightness"] = offset.clone();
+            let mut keyframe = record(json!({
+                "frame":uint, "strength":fraction, "denoise":fraction,
+                "brightness":offset, "contrast":gain, "sharpen":gain,
+                "red":offset, "green":offset, "blue":offset,
+                "x":uint, "y":uint, "width":positive, "height":positive
+            }));
+            keyframe["required"] = json!(["frame"]);
+            props["keyframes"] = json!({"type":"array","items":{"anyOf":[uint,keyframe]}});
+            let mut cut = record(json!({"frame":positive}));
+            cut["required"] = json!(["frame"]);
+            props["cuts"] = json!({"type":"array","items":{"anyOf":[positive,cut]}});
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -492,8 +516,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "keyframe_restoration") {
         schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
