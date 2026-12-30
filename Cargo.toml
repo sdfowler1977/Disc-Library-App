@@ -15,8 +15,8 @@ lto="thin"
 
 [dependencies]
 serde={version="1",features=["derive"]}
-# Preserve measurements across the extra JSON parse in served operations.
-serde_json={version="1",features=["float_roundtrip"]}
+# Preserve measurements and exact integer counts across served operations.
+serde_json={version="1",features=["float_roundtrip","arbitrary_precision"]}
 base64="0.22"
 sha2="0.10"
 getrandom="0.3"
