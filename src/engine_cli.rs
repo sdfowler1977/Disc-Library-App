@@ -8696,6 +8696,9 @@ fn operation_defaults_inner(
     if name == "motion_blur" {
         crate::motion_blur::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "bloom_effect" {
+        bloom_media::settings(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8987,6 +8990,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_phaser::operation(&x, cancel)
         }
+        "bloom_effect" => {
+            let x = operation_input(name, input, false)?;
+            bloom_operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9171,6 +9178,24 @@ pub(crate) fn tremolo_panel_defaults() -> R<Value> {
 
 pub(crate) fn phaser_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_phaser", &json!({}), true, true)
+}
+
+#[path = "bloom_media.rs"]
+mod bloom_media;
+
+pub(crate) fn bloom_operation(input: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    bloom_media::operation(input, Some(cancel))
+}
+
+pub(crate) fn bloom_panel_defaults() -> R<Value> {
+    merged_operation_fields("bloom_effect", &json!({}), true, true)
+}
+
+pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
+    sync_memory_budget_settings()?;
+    let request = merged_operation_fields("bloom_effect", input, true, true)?;
+    bloom_media::preview(&request)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9581,6 +9606,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
                 | "audio_tremolo"
+                | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10859,6 +10885,7 @@ fn run_operation_inner(
         | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),

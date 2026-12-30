@@ -110,6 +110,7 @@ impl Export<'_> {
             dimensions: (w as u32, height as u32, 24),
             codec: *b"avc1",
             config: None,
+            extensions: Vec::new(),
         };
         let encoder = if h.has_alpha
             || (!h.is_native_yuv && h.bit_depth > 8)
