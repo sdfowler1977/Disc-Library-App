@@ -1372,48 +1372,86 @@ impl LiveLoudnessNormalizer {
             // zero-padded tail also protects a stream that stops at this call.
             let mut scale = 1.0f64;
             let history = OVERSAMPLE_WIDTH - 1;
+            let mut bypass_identical = self.settings.bypass;
+            let mut unscaled_out_peak = self.out_peak;
             for ch in 0..channels {
                 let input = &mut self.prev_in[ch];
                 let output = &mut self.prev_out[ch];
-                output.resize(output.len() + history, 0.0);
-                for i in 0..frames + history {
+                let ch_same = self.settings.bypass && input[..history] == output[..history];
+                if !ch_same {
+                    bypass_identical = false;
+                }
+                if !self.settings.bypass {
+                    output.resize(output.len() + history, 0.0);
+                }
+                let limit_end = if self.settings.bypass { frames } else { frames + history };
+                for i in 0..limit_end {
                     if i < frames {
-                        self.in_peak = self.in_peak.max(input[i + history].abs());
-                        if !self.settings.bypass && output[i + history].abs() > ceiling {
-                            scale = scale.min(ceiling / output[i + history].abs());
+                        let in_s = input[i + history].abs();
+                        self.in_peak = self.in_peak.max(in_s);
+                        if ch_same {
+                            unscaled_out_peak = unscaled_out_peak.max(in_s);
+                        } else if !self.settings.bypass {
+                            let out_s = output[i + history].abs();
+                            unscaled_out_peak = unscaled_out_peak.max(out_s);
+                            if out_s > ceiling {
+                                scale = scale.min(ceiling / out_s);
+                            }
                         }
                     }
                     let split = history.saturating_sub(i);
                     for phase in &self.phases {
                         if i < frames {
-                            let x = live_dot(&input[i..i + OVERSAMPLE_WIDTH], phase);
-                            self.in_peak = self.in_peak.max(x.abs());
+                            let x_abs = live_dot_full(&input[i..i + OVERSAMPLE_WIDTH], phase).abs();
+                            self.in_peak = self.in_peak.max(x_abs);
+                            if ch_same {
+                                unscaled_out_peak = unscaled_out_peak.max(x_abs);
+                            }
                         }
                         if !self.settings.bypass {
                             let window = &output[i..i + OVERSAMPLE_WIDTH];
-                            let past = live_dot(&window[..split], &phase[..split]);
-                            let new = live_dot(&window[split..], &phase[split..]);
+                            let (past, new) = if split == 0 {
+                                (0.0, live_dot_full(window, phase))
+                            } else {
+                                (
+                                    live_dot(&window[..split], &phase[..split]),
+                                    live_dot(&window[split..], &phase[split..]),
+                                )
+                            };
+                            if i < frames {
+                                unscaled_out_peak = unscaled_out_peak.max((past + new).abs());
+                            }
                             if (past + new * scale).abs() > ceiling && new != 0.0 {
                                 scale = scale.min(((ceiling.copysign(new) - past) / new).max(0.0));
                             }
                         }
                     }
                 }
-                output.truncate(history + frames);
+                if !self.settings.bypass {
+                    output.truncate(history + frames);
+                }
                 input.drain(..frames);
             }
 
             // Sum both K-weighted passes in the same frame/channel order so
             // identical bypassed samples give bit-identical meter readings.
+            // Skip re-scanning oversampled output peaks when scale == 1.0 and
+            // loop 1 already measured the exact unscaled output trajectory.
+            let need_out_peak_rescan = scale != 1.0 || (self.settings.bypass && !bypass_identical);
+            if !need_out_peak_rescan {
+                self.out_peak = unscaled_out_peak;
+            }
             for i in 0..frames {
                 for ch in 0..channels {
                     let output = &mut self.prev_out[ch];
                     let x = output[i + history] * scale;
                     output[i + history] = x;
-                    self.out_peak = self.out_peak.max(x.abs());
-                    for phase in &self.phases {
-                        let peak = live_dot(&output[i..i + OVERSAMPLE_WIDTH], phase).abs();
-                        self.out_peak = self.out_peak.max(peak);
+                    if need_out_peak_rescan {
+                        self.out_peak = self.out_peak.max(x.abs());
+                        for phase in &self.phases {
+                            let peak = live_dot_full(&output[i..i + OVERSAMPLE_WIDTH], phase).abs();
+                            self.out_peak = self.out_peak.max(peak);
+                        }
                     }
                     let weighted = self.kw_out[ch].process(x);
                     self.out_sq += self.weights[ch] * weighted * weighted;
@@ -1457,6 +1495,28 @@ impl LiveLoudnessNormalizer {
         self.in_peak = 0.0;
         self.out_peak = 0.0;
     }
+}
+
+#[inline(always)]
+fn live_dot_full(samples: &[f64], taps: &[f64; OVERSAMPLE_WIDTH]) -> f64 {
+    let s: &[f64; OVERSAMPLE_WIDTH] = match samples.try_into() {
+        Ok(arr) => arr,
+        Err(_) => return live_dot(samples, taps),
+    };
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i + 4 <= OVERSAMPLE_WIDTH {
+        sum += s[i] * taps[i]
+            + s[i + 1] * taps[i + 1]
+            + s[i + 2] * taps[i + 2]
+            + s[i + 3] * taps[i + 3];
+        i += 4;
+    }
+    while i < OVERSAMPLE_WIDTH {
+        sum += s[i] * taps[i];
+        i += 1;
+    }
+    sum
 }
 
 #[inline]
