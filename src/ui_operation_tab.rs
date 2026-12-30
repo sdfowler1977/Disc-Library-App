@@ -78,6 +78,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -113,6 +114,24 @@ fn paint_frame_for_canvas(
         height,
         rgba,
         _preview_lease: Some(lease),
+    })
+}
+fn tilt_shift_frame_for_canvas(
+    preview: crate::tilt_shift::Preview,
+) -> Result<TiltShiftFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
     })
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
@@ -7370,6 +7389,69 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Human-readable summary lines for a completed `tilt_shift` operation.
+fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("tilt_shift") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let pos = report["position"].as_f64().unwrap_or(0.5);
+    let angle = report["angle"].as_f64().unwrap_or(0.0);
+    let focus_w = report["focus_width"].as_f64().unwrap_or(0.2);
+    let trans_w = report["transition_width"].as_f64().unwrap_or(0.2);
+    let max_blur = report["max_blur"].as_f64().unwrap_or(12.0);
+    let sat = report["saturation"].as_f64().unwrap_or(1.25);
+    let contrast = report["contrast"].as_f64().unwrap_or(1.1);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Tilt-shift miniature  ·  position {pos:.2}  ·  angle {angle:.1}°  ·  focus {focus_w:.2}  ·  transition {trans_w:.2}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Optics  ·  max blur {max_blur:.1} px  ·  saturation {sat:.2}  ·  contrast {contrast:.2}"
+        ),
+    );
+    let in_focus = report["in_focus_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let trans = report["transition_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let blurred = report["max_blur_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let frames = report["frames"].as_u64().unwrap_or(1);
+    let kf_count = report["keyframes"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Regions  ·  {in_focus:.1}% sharp  ·  {trans:.1}% transition  ·  {blurred:.1}% max blur  ·  {frames} frame(s)"
+        ),
+    );
+    if kf_count > 0 {
+        push_wrapped(&mut lines, format!("Keyframes  ·  {kf_count} configured"));
+    }
+    if report["preview_focus"].as_bool().unwrap_or(false) {
+        push_wrapped(&mut lines, "Focus region overlay  ·  enabled".to_owned());
+    }
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        let alpha = response["alpha"].as_bool().unwrap_or(false);
+        let audio = response["audio_preserved"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Output format  ·  {bit_depth}-bit  ·  alpha {}  ·  audio {}",
+                if alpha { "preserved" } else { "none" },
+                if audio { "preserved" } else { "none" }
+            ),
+        );
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 /// The lines a watercolour receipt is read as.
 fn format_watercolor_effect_lines(response: &OperationValue) -> Vec<String> {
     let Some(report) = response.get("watercolor_effect") else {
@@ -11378,6 +11460,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "tilt_shift" {
+            let lines = format_tilt_shift_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Tilt-shift"));
+            }
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -11694,6 +11782,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "tilt_shift"
                 | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
@@ -12253,6 +12342,12 @@ struct OperationPanel {
     paint_preview_key: String,
     paint_preview_pending: String,
     paint_preview_error: String,
+    tilt_shift_frame: Option<TiltShiftFrame>,
+    tilt_shift_view: bool,
+    tilt_shift_preview_rx: Option<Receiver<Result<TiltShiftFrame, String>>>,
+    tilt_shift_preview_key: String,
+    tilt_shift_preview_pending: String,
+    tilt_shift_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -12364,6 +12459,12 @@ impl Default for OperationPanel {
             paint_preview_key: String::new(),
             paint_preview_pending: String::new(),
             paint_preview_error: String::new(),
+            tilt_shift_frame: None,
+            tilt_shift_view: false,
+            tilt_shift_preview_rx: None,
+            tilt_shift_preview_key: String::new(),
+            tilt_shift_preview_pending: String::new(),
+            tilt_shift_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -15152,6 +15253,11 @@ impl App {
                 key == "op:paint-view" && self.operation.paint_frame.is_some();
             return Ok(());
         }
+        if key == "op:tilt-shift-close" || key == "op:tilt-shift-view" {
+            self.operation.tilt_shift_view =
+                key == "op:tilt-shift-view" && self.operation.tilt_shift_frame.is_some();
+            return Ok(());
+        }
         if key == "op:spectral-close" || key == "op:spectral-view" {
             self.operation.spectral_open =
                 key == "op:spectral-view" && self.operation.spectral_view.is_some();
@@ -15589,6 +15695,12 @@ impl App {
             self.operation.spectral_view = None;
             self.operation.spectral_open = false;
             self.operation.spectral_rx = None;
+            self.operation.tilt_shift_frame = None;
+            self.operation.tilt_shift_view = false;
+            self.operation.tilt_shift_preview_rx = None;
+            self.operation.tilt_shift_preview_key.clear();
+            self.operation.tilt_shift_preview_pending.clear();
+            self.operation.tilt_shift_preview_error.clear();
             self.spectral_dragging = false;
             let operations = operation_names();
             let (index, selected) = operations
@@ -18076,6 +18188,68 @@ impl App {
             self.operation.paint_frame = None;
             self.operation.paint_view = false;
         }
+        if let Some(rx) = &self.operation.tilt_shift_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.tilt_shift_preview_rx = None;
+                if self.operation.tilt_shift_preview_key == self.operation.tilt_shift_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.tilt_shift_frame = Some(frame);
+                            self.operation.tilt_shift_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.tilt_shift_frame = None;
+                            self.operation.tilt_shift_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.tilt_shift_preview_key.clear();
+                }
+            }
+        }
+        let tilt_request = (self.operation.kind == "tilt_shift")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = tilt_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.tilt_shift_preview_pending {
+                self.operation.tilt_shift_frame = None;
+                self.operation.tilt_shift_preview_error.clear();
+                self.operation.tilt_shift_preview_pending = key.clone();
+            }
+            if self.operation.tilt_shift_preview_rx.is_none()
+                && key != self.operation.tilt_shift_preview_key
+            {
+                self.operation.tilt_shift_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::tilt_shift_preview(&value)
+                        .and_then(tilt_shift_frame_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.tilt_shift_preview_rx = Some(rx),
+                    Err(e) => self.operation.tilt_shift_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.tilt_shift_preview_pending.clear();
+            self.operation.tilt_shift_preview_key.clear();
+            self.operation.tilt_shift_preview_error.clear();
+            self.operation.tilt_shift_frame = None;
+            self.operation.tilt_shift_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -18524,6 +18698,26 @@ impl App {
                 c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:paint-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.tilt_shift_view && self.operation.kind == "tilt_shift" {
+            if let Some(frame) = &self.operation.tilt_shift_frame {
+                let focus_on = self.operation.effective_bool("preview_focus");
+                let focus_label = if focus_on { "Focus region: On" } else { "Focus region: Off" };
+                c.txt(x + 24, 107, width - 380, "Tilt-shift miniature preview", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(
+                    c,
+                    x + width - 332,
+                    102,
+                    180,
+                    38,
+                    "op:toggle:preview_focus",
+                    focus_label,
+                    if focus_on { 2 } else { 0 },
+                );
+                self.btn(c, x + width - 140, 102, 116, 38, "op:tilt-shift-close", "Back", 0);
                 return;
             }
         }
@@ -20331,6 +20525,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "tilt_shift" {
+            let label = if self.operation.tilt_shift_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.tilt_shift_frame.is_some() { "View focus preview" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 176, 40,
+                if self.operation.tilt_shift_frame.is_some() { "op:tilt-shift-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -20623,6 +20823,9 @@ impl App {
                 && !self.operation.paint_preview_error.is_empty()
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "tilt_shift" && !self.operation.tilt_shift_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.tilt_shift_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -33299,6 +33502,179 @@ mod operation_tests {
         .expect("the halftone receipt formats readable lines");
         assert!(lines[0].starts_with("Halftone"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn tilt_shift_ui_controls_focus_preview_keyframes_and_execution() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tilt-shift-ui");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("miniature.ppm");
+        let (w, h) = (24usize, 24usize);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let hi = ((x / 2) + (y / 2)) % 2 == 0;
+                if hi {
+                    ppm.extend_from_slice(&[225, 70, 50]);
+                } else {
+                    ppm.extend_from_slice(&[35, 110, 215]);
+                }
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:tilt_shift").unwrap();
+        app.draw(&mut canvas);
+        let mut controls = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:position",
+            "op:field:angle",
+            "op:field:focus_width",
+            "op:field:transition_width",
+            "op:field:max_blur",
+            "op:field:saturation",
+            "op:field:contrast",
+            "op:toggle:preview_focus",
+            "op:field:preview_frame",
+            "op:list:keyframes",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| hit == action),
+                "tilt_shift operations panel must expose {action}"
+            );
+        }
+
+        // Add a keyframe row via the native list editor popup and verify payload serialization.
+        app.action("op:list:keyframes").unwrap();
+        app.action("op:cell:time_seconds").unwrap();
+        app.input("0.0");
+        app.action("op:cell:position").unwrap();
+        app.input("0.5");
+        app.action("op:cell:max_blur").unwrap();
+        app.input("8.0");
+        app.action("op:cell:easing").unwrap();
+        app.input("linear");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        // Setting source triggers the live preview before execution.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.tilt_shift_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let plain_rgba = {
+            let frame = app
+                .operation
+                .tilt_shift_frame
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "tilt-shift preview failed: {}",
+                        app.operation.tilt_shift_preview_error
+                    )
+                });
+            assert_eq!((frame.width, frame.height), (w, h));
+            frame.rgba.clone()
+        };
+
+        // Opening the preview exposes the focus-region overlay toggle and Back button.
+        app.action("op:tilt-shift-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:preview_focus"));
+        assert!(app.hits.iter().any(|h| h.action == "op:tilt-shift-close"));
+
+        // Toggling preview_focus updates the live preview with the focus-region overlay.
+        app.action("op:toggle:preview_focus").unwrap();
+        assert!(
+            app.operation.effective_bool("preview_focus"),
+            "preview_focus toggle should turn on"
+        );
+        app.draw(&mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while (app.operation.tilt_shift_frame.is_none()
+            || app.operation.tilt_shift_preview_rx.is_some())
+            && app.operation.tilt_shift_preview_error.is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let overlay_rgba = app
+            .operation
+            .tilt_shift_frame
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "focus overlay preview failed: err={:?} payload={:?} pending={:?} key={:?} rx={} view={}",
+                    app.operation.tilt_shift_preview_error,
+                    app.operation.payload(),
+                    app.operation.tilt_shift_preview_pending,
+                    app.operation.tilt_shift_preview_key,
+                    app.operation.tilt_shift_preview_rx.is_some(),
+                    app.operation.tilt_shift_view,
+                )
+            })
+            .rgba
+            .clone();
+        assert_ne!(
+            plain_rgba, overlay_rgba,
+            "focus-region overlay preview must differ visibly from plain preview"
+        );
+
+        // Turn focus overlay back off, close preview, and execute the operation.
+        app.action("op:toggle:preview_focus").unwrap();
+        app.action("op:tilt-shift-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.tilt_shift_view);
+
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "tilt-shift operation did not finish");
+        assert!(output.is_file(), "tilt-shift operation wrote no output");
+        let written = fs::read(&output).unwrap();
+        let header = format!("P6\n{w} {h}\n255\n");
+        let pixels = written.strip_prefix(header.as_bytes()).unwrap();
+        for (preview_px, written_px) in plain_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview_px[..3], written_px);
+        }
+
+        // Receipt renders human-readable lines rather than raw JSON.
+        let (lines, _) = operation_result_lines(
+            "tilt_shift",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tilt-shift receipt formats readable lines");
+        assert!(lines[0].starts_with("Tilt-shift miniature"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Optics")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
