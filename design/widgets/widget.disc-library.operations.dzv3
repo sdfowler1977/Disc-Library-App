@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:dbe255d16a6a5a809965e06ed783b24a1f259ba9ac9f1ad6be62d8fe1a4c5ce8",
+  "content_digest": "sha256:c3fc9511718de8631706fc7ea112edeff85102e5fae97a110803134050a9cc94",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -1827,6 +1827,28 @@
         "mix:float",
         "track:uint",
         "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "audio_vibrato": {
+      "label": "Audio vibrato",
+      "fields": [
+        "source:path",
+        "output:path",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth_cents:float",
+        "mix:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "fade_in_ms:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "buffer_frames:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"

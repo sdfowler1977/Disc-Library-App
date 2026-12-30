@@ -1038,6 +1038,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "loudness_normalizer"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_vibrato"
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"

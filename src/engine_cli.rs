@@ -7618,6 +7618,9 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
+         --audio-vibrato SOURCE OUTPUT [--waveform sine|triangle|smoothed_square] [--rate-hz HZ] [--depth-cents CENTS]\n\
+             [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
+             [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
@@ -7750,6 +7753,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if name == "audio_phaser" {
         return crate::audio_phaser::arguments(args);
+    }
+    if name == "audio_vibrato" {
+        return crate::vibrato::arguments(args);
     }
     if name == "photo_slideshow" {
         return match args {
@@ -8263,6 +8269,15 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("capture_container") {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if let Some(container) = crate::container_recording::RecordingContainer::parse(&normalized) {
+            let _ = reg.set_session(
+                "output.container",
+                SettingValue::Text(container.key().to_owned()),
+            );
+        }
+    }
     if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
@@ -8466,6 +8481,9 @@ fn operation_defaults_inner(
                 return Err(format!("Provide {key} with the operation, not as a saved default"));
             }
         }
+    }
+    if name == "audio_vibrato" {
+        crate::settings_registry::vibrato_config(&values, true)?;
     }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
@@ -9013,6 +9031,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::silence_splitting::operation(&x, Some(cancel))
         }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::vibrato::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9219,6 +9242,10 @@ pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
 
 pub(crate) fn silence_panel_defaults() -> R<Value> {
     merged_operation_fields("silence_splitting", &json!({}), true, true)
+}
+
+pub(crate) fn vibrato_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_vibrato", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9643,7 +9670,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser"
                 | "audio_tremolo"
                 | "bloom_effect"
                 | "watch_state"
@@ -10220,6 +10247,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     && field != "voice_preset"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
+                    continue
+                }
+                None if name == "speech_boost"
+                    && field == "enabled"
+                    && origin == Origin::BuiltInDefault =>
+                {
+                    // Standalone `--speech-boost` targets multitrack audio/video
+                    // containers (MKA/MKV/MP4/MOV), so a recording-container
+                    // default such as FLV must not disable offline speech boost
+                    // unless the caller explicitly saved `speech_boost.enabled`.
                     continue
                 }
                 None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
@@ -11032,6 +11069,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::audio_phaser::operation(&x, &stop)
+        }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            crate::vibrato::operation(&x, None)
         }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
@@ -13953,6 +13994,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 }
                 "ui.window_backend" => {
                     crate::overrides::remove_cli_override("window_backend");
+                }
+                "output.container" => {
+                    crate::overrides::remove_cli_override("capture_container");
                 }
                 _ => {}
             }
