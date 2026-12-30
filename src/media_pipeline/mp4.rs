@@ -1915,6 +1915,24 @@ impl Mp4Writer {
         box_wrap(fourcc, &entry_body)
     }
 
+    pub(super) fn audio_sample_description(
+        spec: &AudioTrackSpec,
+        header: &[u8],
+        avg_bps: u32,
+    ) -> Vec<u8> {
+        let sample_entry = Self::audio_entry(
+            &spec.codec,
+            spec.channels,
+            spec.sample_rate.max(1),
+            avg_bps,
+            header,
+        );
+        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&sample_entry);
+        full_box(b"stsd", 0, 0, &stsd_body)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_audio_trak_into(
         &self,
