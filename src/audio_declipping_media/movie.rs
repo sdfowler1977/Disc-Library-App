@@ -2,7 +2,7 @@
 //! never enter a picture decoder or encoder.
 
 use super::*;
-use crate::media_pipeline::{mkv, mp4};
+use crate::media_pipeline::mp4;
 use disc_library::audio_codecs::PcmTrack;
 
 fn packet_format(track: &mp4::Mp4Track) -> Option<pcm::Track> {
@@ -45,8 +45,12 @@ pub(super) fn iso(job: &mut Job<'_>) -> R<()> {
         .filter(|(_, t)| t.is_audio())
         .collect::<Vec<_>>();
     job.select(audio.len(), video)?;
-    if !video && matches!(job.stage.map(extension).transpose()?.as_deref(),
-        Some("wav" | "wave" | "flac" | "aif" | "aiff" | "aifc" | "mka")) {
+    if !video
+        && matches!(
+            job.stage.map(extension).transpose()?.as_deref(),
+            Some("wav" | "wave" | "flac" | "aif" | "aiff" | "aifc" | "mka")
+        )
+    {
         return job.audio();
     }
     let brand = mp4::top_level_box(job.source, b"ftyp").unwrap_or_default();
@@ -169,189 +173,4 @@ pub(super) fn iso(job: &mut Job<'_>) -> R<()> {
     }
     job.reports.sort_by_key(|report| report["track"].as_u64());
     Ok(())
-}
-
-pub(super) fn matroska(job: &mut Job<'_>) -> R<()> {
-    let index = mkv::index_mkv_media(job.source)?;
-    let video = index.tracks.iter().any(|t| t.track_type == 1);
-    if !video && matches!(job.stage.map(extension).transpose()?.as_deref(),
-        Some("wav" | "wave" | "flac" | "aif" | "aiff" | "aifc" | "alac" | "mov")) {
-        return job.audio();
-    }
-    job.require_container(if video { &["mkv"] } else { &["mka", "mkv"] })?;
-    let mut raw = Vec::new();
-    for track in index.tracks.iter().filter(|t| t.track_type == 2) {
-        let mut spans = Vec::new();
-        for block in index
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == track.track_number)
-        {
-            if block.laced
-                || !matches!(
-                    track.codec_id.as_str(),
-                    "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE"
-                )
-            {
-                return compressed_matroska(job, &index);
-            }
-            spans.push((block.payload_offset, block.payload_len as u64));
-        }
-        raw.push(pcm::Track {
-            rate: track.sample_rate,
-            channels: track.channels as usize,
-            bits: track.bit_depth,
-            valid: track.bit_depth,
-            float: track.codec_id == "A_PCM/FLOAT/IEEE",
-            big: track.codec_id == "A_PCM/INT/BIG",
-            spans,
-        });
-    }
-    pcm::process(job, &raw, video)
-}
-
-fn compressed_matroska(job: &mut Job<'_>, index: &mkv::MkvStreamIndex) -> R<()> {
-    let meta = mkv::read_mkv_metadata(job.source)?;
-    let tracks = crate::legacy_footage::read_matroska_audio_tracks_in_order(job.source)?;
-    job.select(tracks.len(), meta.tracks.iter().any(|t| t.track_type == 1))?;
-    let mut specs = Vec::new();
-    let mut replacements = Vec::new();
-    let mut leases = Vec::new();
-    let mut number = 0;
-    for tr in &meta.tracks {
-        check(job.stop)?;
-        let mut codec_id = tr.codec_id.clone();
-        let mut codec_private = tr.codec_private.clone();
-        let mut default_track = true;
-        let kind = match tr.track_type {
-            1 => mkv::MkvTrackKind::Video {
-                width: tr.width,
-                height: tr.height,
-                default_duration_ns: tr.default_duration_ns,
-                colour: Default::default(),
-                bits_per_channel: tr.bit_depth.try_into().unwrap_or_default(),
-            },
-            17 => mkv::MkvTrackKind::Subtitle,
-            2 => {
-                let (sound, default) = tracks.get(number).ok_or("Missing Matroska audio track")?;
-                default_track = *default;
-                if job.selected(number) {
-                    leases.push(BudgetLease::reserve(
-                        "Matroska audio",
-                        sound.samples.len() as u64 * 16,
-                        false,
-                    )?);
-                    let mut pcm: Vec<_> = sound.samples.iter().copied().map(f64::from).collect();
-                    if job.repair(number, &mut pcm, sound.channels, sound.sample_rate, None)? {
-                        codec_id = "A_PCM/FLOAT/IEEE".into();
-                        codec_private.clear();
-                        let start = index
-                            .blocks
-                            .iter()
-                            .find(|b| b.track_number == tr.track_number)
-                            .ok_or("Missing Matroska audio packets")?
-                            .pts_ms;
-                        replacements.push((
-                            tr.track_number,
-                            start,
-                            pcm,
-                            sound.channels,
-                            sound.sample_rate,
-                            0usize,
-                        ));
-                    }
-                }
-                number += 1;
-                mkv::MkvTrackKind::Audio {
-                    sample_rate: sound.sample_rate,
-                    channels: sound
-                        .channels
-                        .try_into()
-                        .map_err(|_| "Invalid channel count")?,
-                }
-            }
-            _ => return Err("Cannot preserve an unsupported Matroska track".into()),
-        };
-        specs.push(mkv::MkvTrackSpec {
-            track_number: tr.track_number,
-            codec_id,
-            codec_private,
-            language: tr.language,
-            name: tr.name.clone(),
-            default_track,
-            kind,
-        });
-    }
-    if number != tracks.len() {
-        return Err("Ambiguous Matroska track order".into());
-    }
-    let Some(output) = job.stage else {
-        return Ok(());
-    };
-    if replacements.is_empty() {
-        job.copy_source(output)?;
-        return Ok(());
-    }
-    let mut writer = mkv::MkvWriter::create_with_tags_and_attachments(
-        output,
-        meta.title.as_deref().unwrap_or_default(),
-        &specs,
-        &meta.tags,
-        &meta.attachments,
-    )?;
-    mkv::stream_mkv_blocks(job.source, |_, block| {
-        check(job.stop)?;
-        if let Some((_, start, samples, channels, rate, pos)) =
-            replacements.iter_mut().find(|r| r.0 == block.track_number)
-        {
-            // Replace the time covered by this block up to the following
-            // packet. Write on the original stream's sample clock.
-            let timestamp = *start + (*pos / *channels) as u64 * 1000 / u64::from(*rate);
-            let mut end = *pos;
-            if timestamp <= block.pts_ms {
-                let frames = (block.pts_ms - start.to_owned() + block.duration_ms.unwrap_or(1))
-                    .saturating_mul(u64::from(*rate))
-                    .div_ceil(1000);
-                end = samples
-                    .len()
-                    .min((frames as usize).saturating_mul(*channels));
-            }
-            if end > *pos {
-                let bytes: Vec<_> = samples[*pos..end]
-                    .iter()
-                    .flat_map(|v| (*v as f32).to_le_bytes())
-                    .collect();
-                writer.write_block(block.track_number, timestamp, true, &bytes)?;
-                *pos = end;
-            }
-        } else {
-            if block.frames.len() != 1 {
-                return Err("Cannot preserve a laced companion track".into());
-            }
-            writer.write_block_with_duration(
-                block.track_number,
-                block.pts_ms,
-                block.duration_ms,
-                block.keyframe,
-                block.frames[0],
-            )?;
-        }
-        Ok(true)
-    })?;
-    for (id, start, samples, channels, rate, pos) in replacements {
-        if pos < samples.len() {
-            let timestamp = start + (pos / channels) as u64 * 1000 / u64::from(rate);
-            let bytes: Vec<_> = samples[pos..]
-                .iter()
-                .flat_map(|v| (*v as f32).to_le_bytes())
-                .collect();
-            writer.write_block(id, timestamp, true, &bytes)?;
-        }
-    }
-    writer.finish_with_chapters(
-        (meta.duration_ms > 0).then_some(meta.duration_ms),
-        &meta.chapters,
-    )?;
-    let sounds: Vec<_> = tracks.into_iter().map(|(sound, _)| sound).collect();
-    job.verify_audio(output, &sounds)
 }

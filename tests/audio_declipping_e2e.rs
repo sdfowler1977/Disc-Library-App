@@ -159,6 +159,13 @@ fn cli_mono_tone_fidelity_ceiling_and_worker_determinism() {
         disc_library::memory_budget::host_cpu_cores()
     );
     assert_eq!(reply["tracks"][0]["frames"], 48000);
+    let requested = disc_library::memory_budget::host_cpu_cores() + 1;
+    let explicit = work
+        .run(json!({"action":"analyze","source":src,
+        "resource_mode":"yolo","workers":requested}))
+        .unwrap();
+    assert_eq!(explicit["workers"], requested);
+    assert_eq!(explicit["tracks"][0]["workers_used"], requested);
     let bytes = fs::read(&out).unwrap();
     assert_eq!(bytes[..80], clean_header[..80]);
     let mut peak = 0f64;
@@ -244,6 +251,7 @@ fn settings_registry_declipping_precedence_and_local_failures_protect_output() {
         json!({"overwrite":true}),
         json!({"sensitivity":1.5}),
         json!({"min_run":0}),
+        json!({"resource_mode":"outside"}),
         json!({"typo":8}),
         json!({"headroom_db":-1}),
     ] {
@@ -253,9 +261,14 @@ fn settings_registry_declipping_precedence_and_local_failures_protect_output() {
     }
     let invalid = work.path("invalid.wav");
     fs::write(&invalid, b"RIFF\x20\0\0\0WAVE").unwrap();
+    let unknown = work.path("unknown.wav");
+    let mut wrong_format = wave(&unknown, 1, 96, 24);
+    wrong_format[58] ^= 1;
+    fs::write(&unknown, wrong_format).unwrap();
     for bad in [
         json!({"source":source,"output":output}),
         json!({"source":invalid,"output":output,"overwrite":true}),
+        json!({"source":unknown,"output":output,"overwrite":true}),
         json!({"source":source,"output":output,"track":1,"overwrite":true}),
         json!({"source":source,"output":output,"workers":1.5,"overwrite":true}),
         json!({"source":source,"output":output,"threshold":0,"overwrite":true}),
@@ -334,7 +347,7 @@ fn movie(path: &Path, codec: &str) {
                 .unwrap();
             id
         }
-        "aac" => {
+        "aac" | "short_clock" => {
             let enc = AacEncoder::new(RATE, 1, 192);
             let id = writer.add_audio(AudioTrackSpec::aac(
                 "Program",
@@ -344,7 +357,10 @@ fn movie(path: &Path, codec: &str) {
                 enc.audio_specific_config(),
             ));
             for packet in enc.encode_pcm_f32(&samples, 0) {
-                writer.write_audio_sample_with_duration(id, &packet.data, 1024).unwrap();
+                let duration = if codec == "short_clock" { 1 } else { 1024 };
+                writer
+                    .write_audio_sample_with_duration(id, &packet.data, duration)
+                    .unwrap();
             }
             id
         }
@@ -380,6 +396,22 @@ fn movie(path: &Path, codec: &str) {
         .write_pcm_samples(other, &vec![0.1875; 2 * frames])
         .unwrap();
     writer.finish().unwrap();
+}
+
+#[test]
+fn movie_packet_timeline_mismatch_preserves_existing_output() {
+    let work = Work::new();
+    let input = work.path("truncated-clock.mp4");
+    let output = work.path("existing.mp4");
+    movie(&input, "short_clock");
+    movie(&output, "alac");
+    let prior = fs::read(&output).unwrap();
+    let error = work
+        .run(json!({"source":input,"output":output,"overwrite":true}))
+        .unwrap_err();
+    assert!(error.contains("timeline"), "{error}");
+    assert_eq!(prior, fs::read(&output).unwrap());
+    assert!(!work.staged());
 }
 
 #[test]
@@ -536,7 +568,16 @@ fn standalone_lossless_audio_round_trip() {
         language: *b"eng",
         name: "Main".into(),
     };
-    fs::write(&src, flac::encode_flac(&original).unwrap()).unwrap();
+    let mut stream = flac::encode_flac(&original).unwrap();
+    // Insert a padding block that a gratuitous re-encode would discard.
+    stream.splice(42..42, [1, 0, 0, 4, 0, 0, 0, 0]);
+    fs::write(&src, &stream).unwrap();
+    let clean = work.path("unchanged.flac");
+    let analysis = work
+        .run(json!({"source":src,"output":clean,"threshold":1.1}))
+        .unwrap();
+    assert_eq!(analysis["repaired_samples"], 0);
+    assert_eq!(fs::read(clean).unwrap(), stream);
     let input = flac::decode_flac(&fs::read(&src).unwrap()).unwrap();
     let reply = work.run(json!({"source":src,"output":out})).unwrap();
     assert_eq!(reply["negative_runs"], 100);
@@ -648,4 +689,124 @@ fn served_cancellation_preserves_existing_output_and_releases_staging() {
         json!({"source":output,"action":"analyze"}),
     );
     assert_eq!(retry["positive_runs"], 10);
+}
+#[test]
+fn matroska_compressed_sound_keeps_packet_gaps_and_picture_colour() {
+    let work = Work::new();
+    let src = work.path("field-recording.mkv");
+    let out = work.path("field-repair.mkv");
+    let (config, pictures) = picture();
+    let encoder = AacEncoder::new(RATE, 1, 192);
+    let tracks = [
+        mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: config.clone(),
+            language: *b"und",
+            name: "Picture".into(),
+            default_track: true,
+            kind: mkv::MkvTrackKind::Video {
+                width: 32,
+                height: 32,
+                default_duration_ns: 40_000_000,
+                colour: disc_library::media_pipeline::profile::Colour {
+                    transfer: Some("bt709".into()),
+                    primaries: Some("bt709".into()),
+                    space: Some("bt709".into()),
+                    range: Some("tv".into()),
+                },
+                bits_per_channel: 8,
+            },
+        },
+        mkv::MkvTrackSpec {
+            track_number: 3,
+            codec_id: "A_AAC".into(),
+            codec_private: encoder.audio_specific_config().to_vec(),
+            language: *b"fra",
+            name: "Field".into(),
+            default_track: false,
+            kind: mkv::MkvTrackKind::Audio {
+                sample_rate: RATE,
+                channels: 1,
+            },
+        },
+    ];
+    let tags = vec![("TITLE".to_owned(), "Field".to_owned())];
+    let mut writer = mkv::MkvWriter::create_with_tags(&src, "Capture", &tracks, &tags).unwrap();
+    let packets = encoder.encode_pcm_f32(&pcm(4096), 0);
+    assert_eq!(packets.len(), 4);
+    for (i, picture) in pictures.iter().enumerate() {
+        writer.write_block(1, i as u64 * 40, true, picture).unwrap();
+        // Sound is intentionally discontinuous. Each packet carries 1024
+        // samples regardless of the gap before the next one.
+        writer
+            .write_block(3, i as u64 * 40 + 7, true, &packets[i].data)
+            .unwrap();
+    }
+    writer.finish(Some(160)).unwrap();
+    let reply = work
+        .run(json!({"source":src,"output":out,"workers":3,
+        "threshold":0.72,"sensitivity":1.0}))
+        .unwrap();
+    assert_eq!(reply["tracks"][0]["frames"], 4096);
+    assert!(reply["repaired_samples"].as_u64().unwrap() > 0);
+    let a = mkv::read_mkv_media(&src).unwrap();
+    let b = mkv::read_mkv_media(&out).unwrap();
+    assert_eq!(a.tags, b.tags);
+    assert_eq!(a.title, b.title);
+    assert_eq!(b.tracks[1].codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(b.tracks[1].bit_depth, 32);
+    assert_eq!(a.tracks[1].language, b.tracks[1].language);
+    assert_eq!(a.blocks.len(), b.blocks.len());
+    let before = fs::read(&src).unwrap();
+    let after = fs::read(&out).unwrap();
+    let colour = before.windows(2).position(|s| s == [0x55, 0xb0]).unwrap();
+    let (len, pos) = mkv::read_vint_size(&before, colour + 2).unwrap();
+    let info = &before[colour..pos + len.unwrap() as usize];
+    assert!(after.windows(info.len()).any(|span| span == info));
+    let mut decoder = BaselineH264Decoder::from_avcc(&config).unwrap();
+    for (old, new) in a.blocks.iter().zip(&b.blocks) {
+        assert_eq!(old.pts_ms, new.pts_ms);
+        assert_eq!(old.track_number, new.track_number);
+        if old.track_number == 1 {
+            assert_eq!(old.data, new.data);
+            decoder.decode_avcc_sample(&new.data).unwrap();
+        } else {
+            assert_eq!(new.data.len(), 1024 * 4);
+            assert!(new
+                .data
+                .chunks_exact(4)
+                .all(|s| f32::from_le_bytes(s.try_into().unwrap()).abs() <= 0.892));
+        }
+    }
+}
+
+#[test]
+fn rf64_sizes_and_chunks_survive_and_partial_frames_fail_locally() {
+    let work = Work::new();
+    let source = work.path("recording.wav");
+    let output = work.path("delivery.wav");
+    let wave = wave(&source, 1, 4800, 24);
+    let mut data = b"RF64\xff\xff\xff\xffWAVEds64".to_vec();
+    data.extend(28u32.to_le_bytes());
+    data.extend((wave.len() as u64 + 36 - 8).to_le_bytes());
+    data.extend((wave.len() as u64 - 80).to_le_bytes());
+    data.extend(4800u64.to_le_bytes());
+    data.extend(0u32.to_le_bytes());
+    data.extend(&wave[12..76]);
+    data.extend(u32::MAX.to_le_bytes());
+    let header = data.len();
+    data.extend(&wave[80..]);
+    fs::write(&source, &data).unwrap();
+    let request = json!({"source":source,"output":output,"overwrite":true,"workers":2});
+    let stats = work.run(request.clone()).unwrap();
+    assert_eq!(stats["positive_runs"], 100);
+    let restored = fs::read(&output).unwrap();
+    assert_eq!(&restored[..header], &data[..header]);
+    assert_ne!(&restored[header..], &data[header..]);
+    data[28..36].copy_from_slice(&(wave.len() as u64 - 81).to_le_bytes());
+    fs::write(&source, &data).unwrap();
+    assert!(work.run(request).is_err());
+    assert_eq!(restored, fs::read(&output).unwrap());
+    assert!(!work.staged());
 }

@@ -1,6 +1,7 @@
 //! File operation shared by the operations panel, CLI and served requests.
 //! Publication is the final fallible step. No destination is opened for writing.
 
+mod matroska;
 mod movie;
 mod pcm;
 
@@ -67,6 +68,14 @@ pub(crate) fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     let input = Value::Object(values.clone());
     settings(&input)?;
     count(&input, "workers")?;
+    if let Some(mode) = input.get("resource_mode") {
+        if !matches!(
+            mode.as_str(),
+            Some("auto" | "standard" | "performance" | "yolo")
+        ) {
+            return Err("Invalid resource_mode".into());
+        }
+    }
     Ok(())
 }
 
@@ -278,7 +287,7 @@ impl Job<'_> {
             return movie::iso(self);
         }
         if head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
-            return movie::matroska(self);
+            return matroska::process(self);
         }
         self.audio()
     }
@@ -293,6 +302,7 @@ impl Job<'_> {
             return Err("Use MP4, MOV, Matroska or PCM AVI for video declipping".into());
         }
         self.select(program.audio.len(), false)?;
+        let mut changed = false;
         for (index, tr) in program.audio.iter_mut().enumerate() {
             if !self.selected(index) {
                 continue;
@@ -303,7 +313,7 @@ impl Job<'_> {
                 .source_f64_samples
                 .take()
                 .unwrap_or_else(|| tr.samples.iter().copied().map(f64::from).collect());
-            self.repair(index, &mut pcm, tr.channels, tr.sample_rate, None)?;
+            changed |= self.repair(index, &mut pcm, tr.channels, tr.sample_rate, None)?;
             for (out, value) in tr.samples.iter_mut().zip(pcm) {
                 *out = value as f32;
             }
@@ -325,6 +335,10 @@ impl Job<'_> {
                 );
             }
             check(self.stop)?;
+            if !changed && AudioFormat::from_path(self.source) == Some(format) {
+                self.copy_source(path)?;
+                return Ok(());
+            }
             audio_io::write_media_preserving_order(path, &program, &defaults, None, 0)?;
             self.verify_audio(path, &program.audio)?;
         }
@@ -339,9 +353,13 @@ impl Job<'_> {
                 a.channels != b.channels
                     || a.sample_rate != b.sample_rate
                     || a.frames() != b.frames()
+                    || a.samples
+                        .iter()
+                        .zip(&b.samples)
+                        .any(|(x, y)| !x.is_finite() || (x - y).abs() > 2.0 / 8388608.0)
             })
         {
-            return Err("Rendered audio changed the track layout or duration".into());
+            return Err("Rendered audio changed the track layout, duration or samples".into());
         }
         Ok(())
     }

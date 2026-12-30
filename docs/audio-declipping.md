@@ -64,11 +64,21 @@ mask, cue points and other chunks. PCM AVI, MOV and Matroska recordings can
 retain their original sound packet layout. Preserve the source movie
 container. For compressed MP4 and MOV sound, changed tracks use lossless
 24-bit ALAC. The picture, other streams, track edits, picture timing and
-playback descriptors pass through the movie sample tables. Compressed
-Matroska sound is delivered as floating-point PCM. Standalone audio decoded
+playback descriptors pass through the movie sample tables. Changed compressed
+Matroska tracks use 32-bit floating-point PCM with the original block
+timestamps. AAC and ALAC use the decoded sample count of each block, so a
+pause in the recording remains a pause. For codecs decoded as a single
+stream, block boundaries follow frame counts or the recorded clock.
+Standalone audio decoded
 by the shared readers can be delivered to WAV, FLAC, ALAC, AIFF, AIFC,
 MKA or MOV subject to that format's channel and track support. Use a
 lossless destination when the input was lossy.
+
+The operation expects complete audio frames and seekable files. Fragmented
+movies without a complete sample table, open-ended Matroska clusters that
+need repacking, and segmented AVI files are outside the supported layouts.
+Render stages a new file beside the destination. A cancelled render or a
+format or timing error discards that file before publication.
 
 ## Research references
 

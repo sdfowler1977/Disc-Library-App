@@ -26,6 +26,9 @@ impl Track {
             if body.len() < 40 || word(16) < 22 {
                 return Err("Truncated extended wave format".into());
             }
+            if body[26..40] != [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113] {
+                return Err("Unrecognized extended wave subformat".into());
+            }
             (word(24), if word(18) == 0 { bits } else { word(18) })
         } else {
             (word(0), bits)
@@ -245,6 +248,9 @@ pub(super) fn riff(job: &mut Job<'_>, file: &mut File, header: &[u8; 12]) -> R<(
             _ => {}
         }
         pos += len + (len & 1);
+    }
+    if !(pos == end || pos == end + 1) {
+        return Err("Truncated wave chunk header".into());
     }
     let mut track = track.ok_or("Missing wave format")?;
     track.spans = spans;

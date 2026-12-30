@@ -240,12 +240,11 @@ pub fn repair(
     if channels == 0 || samples.is_empty() || samples.len() % channels != 0 {
         return Err("Expected nonempty complete audio frames".into());
     }
-    let workers = if workers == 0 {
+    let active = if workers == 0 {
         crate::memory_budget::host_cpu_cores()
     } else {
         workers
     };
-    let active = workers.min(samples.len());
     let signal = Signal {
         pcm: samples,
         channels,
@@ -397,6 +396,15 @@ mod tests {
         let stats = repair(&mut constant, 1, Settings::default(), 2, &RUN).unwrap();
         assert_eq!((stats.unresolved_runs, stats.repaired_samples), (1, 0));
         assert_eq!(constant, [1.; 10]);
+    }
+
+    #[test]
+    fn audio_declipping_explicit_workers_are_independent_of_clip_length() {
+        let mut short = [0., 1., 1., 0.];
+        let stats = repair(&mut short, 1, Settings::default(), 7, &RUN).unwrap();
+        assert_eq!(stats.workers_used, 7);
+        assert_eq!(stats.repaired_samples, 2);
+        assert!(repair(&mut short, 1, Settings::default(), usize::MAX, &RUN).is_err());
     }
 
     #[test]
