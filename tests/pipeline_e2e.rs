@@ -3723,6 +3723,12 @@ mod queue {
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
+// The capture tree reports its per-frame cost through the performance
+// monitor, which reads its levels from the settings registry through the
+// engine_cli stub this harness carries.
+#[path = "../src/capture_performance.rs"]
+mod capture_performance;
+
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
     settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
