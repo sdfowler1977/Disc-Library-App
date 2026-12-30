@@ -10,7 +10,7 @@ use crate::memory_budget::{self, ResourceMode};
 use disc_library::audio_codecs::AudioFormat;
 use disc_library::audio_vibrato::{Config, Vibrato};
 use serde_json::{json, Value};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -264,6 +264,19 @@ fn path<'a>(x: &'a Value, key: &str) -> R<&'a Path> {
     Ok(path)
 }
 
+fn sync_staged_output(staged: &Path) -> R<u64> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staged)
+        .map_err(|e| e.to_string())?;
+    file.sync_all()
+        .map_err(|e| format!("Cannot sync output: {e}"))?;
+    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    drop(file);
+    Ok(bytes)
+}
+
 pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     let source = path(x, "source")?;
     let output = path(x, "output")?;
@@ -420,11 +433,7 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         )?;
         Ok((reports, receipt.video_preserved))
     })?;
-    let file = File::open(&staged).map_err(|e| e.to_string())?;
-    file.sync_all()
-        .map_err(|e| format!("Cannot sync output: {e}"))?;
-    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    drop(file);
+    let bytes = sync_staged_output(&staged)?;
     let mut response = x.clone();
     let latency = reports
         .iter()
@@ -455,4 +464,27 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     }
     .map_err(|e| format!("Cannot publish {}: {e}", output.display()))?;
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn sync_staged_output_flushes_writable_handle_and_reports_size() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("vibrato-sync-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("staged.wav");
+        let payload = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        {
+            let mut f = File::create(&target).unwrap();
+            f.write_all(payload).unwrap();
+        }
+        let synced_len = sync_staged_output(&target).unwrap();
+        assert_eq!(synced_len, payload.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -720,3 +720,68 @@ fn served_cancellation_during_render_retains_the_existing_file() {
     );
     dir.check(&next, 1, false);
 }
+
+#[test]
+fn real_mp3_speech_delivers_synced_output_and_preserves_on_overwrite_and_scoped_failure() {
+    let dir = Scratch::new("real-speech");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    assert!(source.is_file(), "Missing real fixture {}", source.display());
+    let output = dir.0.join("spoken-vibrato.wav");
+    let report = dir.render(json!({
+        "source": source,
+        "output": output,
+        "waveform": "sine",
+        "rate_hz": 5.5,
+        "depth_cents": 35.0,
+        "fade_in_ms": 50.0,
+        "mix": 0.75
+    }));
+    assert_eq!(report["format"], "wav");
+    assert_eq!(report["latency_compensated"], true);
+    let first_bytes = fs::read(&output).unwrap();
+    assert_eq!(
+        report["output_bytes"].as_u64(),
+        Some(first_bytes.len() as u64)
+    );
+    assert!(!first_bytes.is_empty());
+    assert!(!dir.staging());
+    dir.check(&output, 1, false);
+
+    // Overwriting an existing published file must also sync and publish cleanly.
+    let overwritten = dir.render(json!({
+        "source": source,
+        "output": output,
+        "waveform": "triangle",
+        "rate_hz": 4.0,
+        "depth_cents": 40.0,
+        "fade_in_ms": 25.0,
+        "mix": 0.6,
+        "overwrite": true
+    }));
+    let second_bytes = fs::read(&output).unwrap();
+    assert_eq!(
+        overwritten["output_bytes"].as_u64(),
+        Some(second_bytes.len() as u64)
+    );
+    assert_ne!(first_bytes, second_bytes);
+    assert!(!dir.staging());
+    dir.check(&output, 1, false);
+
+    // A scoped missing-source failure must leave the existing output untouched and stage-free.
+    let error = dir.cli(
+        &[
+            "--audio-vibrato",
+            &json!({
+                "source": dir.0.join("does-not-exist.mp3"),
+                "output": output,
+                "overwrite": true
+            })
+            .to_string(),
+        ],
+        false,
+    );
+    assert!(error.contains("Missing source file"), "{error}");
+    assert_eq!(fs::read(&output).unwrap(), second_bytes);
+    assert!(!dir.staging());
+}
