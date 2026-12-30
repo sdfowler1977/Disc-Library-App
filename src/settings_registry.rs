@@ -685,6 +685,40 @@ pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The primary track follows the product's language preference. Explicit
+/// numbers always identify the one-based position in the container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FingerprintTrack {
+    Primary,
+    All,
+    Number(usize),
+}
+
+impl FingerprintTrack {
+    pub fn parse(raw: &Value) -> Result<Self, String> {
+        let number = match raw.as_str() {
+            Some("primary") => return Ok(Self::Primary),
+            Some("all") => return Ok(Self::All),
+            Some(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<usize>().ok()
+            }
+            Some(_) => None,
+            None => raw.as_u64().and_then(|n| usize::try_from(n).ok()),
+        };
+        number.filter(|n| *n > 0).map(Self::Number).ok_or_else(|| {
+            "audio_track must be primary, all or a track number starting at 1".to_owned()
+        })
+    }
+
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Primary => json!("primary"),
+            Self::All => json!("all"),
+            Self::Number(n) => json!(n),
+        }
+    }
+}
+
 /// Parse and validate `stream.whip_audio_tracks` (empty follows primary track `[1]`;
 /// otherwise comma-separated unique track indices in `1..=6`).
 pub fn parse_whip_audio_tracks(raw: &str) -> Result<Vec<u64>, String> {
@@ -1224,6 +1258,10 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A fraction strictly greater than zero and at most one.
+    PositiveFraction,
+    /// A non-empty comma-separated list of positive whole numbers.
+    PositiveIntList,
     /// A percentage between 0 and 100 inclusive.
     Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
@@ -1461,6 +1499,36 @@ impl Rule {
                     Err("the fraction must be between zero and one".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::PositiveFraction => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1.0 => {
+                    Err("the fraction must be greater than zero and at most one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveIntList => match value.as_text() {
+                Some(text) => {
+                    let mut count = 0usize;
+                    for token in text.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+                        let trimmed = token.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = trimmed.parse::<i64>().map_err(|_| {
+                            format!("invalid whole number {trimmed:?} in positive integer list")
+                        })?;
+                        if parsed < 1 {
+                            return Err("every value in the list must be at least 1".to_owned());
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Err("the list must contain at least one positive whole number".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err("the value must be a comma-separated list of positive whole numbers".to_owned()),
             },
             Rule::Percentage => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
@@ -2140,7 +2208,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(65535),
             protocol: "the transport's port range",
         },
-        Rule::Fraction => UpperBound::PhysicalMaximum {
+        Rule::Fraction | Rule::PositiveFraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
@@ -5333,6 +5401,13 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("intro_credits_markers.") {
+            crate::intro_credits_markers::validate_default_field(field, value.to_json())
+                .map_err(|reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                })?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -5722,6 +5797,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("intro_credits_markers.") {
+                if let Err(reason) =
+                    crate::intro_credits_markers::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -5834,6 +5919,19 @@ impl SettingsRegistry {
                                 field,
                                 value.to_json(),
                             ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("intro_credits_markers.") {
+                            if let Err(reason) =
+                                crate::intro_credits_markers::validate_default_field(
+                                    field,
+                                    value.to_json(),
+                                )
+                            {
                                 findings.push(AuditFinding {
                                     key: key.clone(),
                                     reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -6228,6 +6326,23 @@ pub fn validate_descriptor_value(
             .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
         vibrato_config(&fields, true)?;
     }
+    match descriptor.key {
+        "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
+            disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
+        }
+        "job_notifications.bus_timeout_ms" if value.as_u64().is_none() => {
+            return Err("Desktop bus timeout must fit in an unsigned millisecond count".into());
+        }
+        "job_notifications" => {
+            let raw = value.as_text().ok_or("Expected notification settings")?;
+            let settings = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            disc_library::job_notifications::Preferences::parse(settings)?;
+        }
+        _ => {}
+    }
+    if descriptor.key == "audio_fingerprint.audio_track" {
+        FingerprintTrack::parse(&value.to_json())?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6617,6 +6732,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "tilt_shift",
+        "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
@@ -6665,6 +6785,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "subtitle_image_recognition",
+        "Read the picture of image subtitles as text (source, output, format, mode, language, track_language, offset_ms, minimum_confidence, review_threshold, space_gap, workers, overwrite, report)",
+        "{}",
+    ),
+    (
         "dpx_sequence_export",
         "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
@@ -6682,6 +6807,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "job_notifications",
+        "Local job notifications and history (history, configure, clear with confirm_clear). Quiet hours use local HH:MM. Equal times mute the full day.",
         "{}",
     ),
     (
@@ -6767,7 +6897,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_catalog",
-        "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, source, destination, file_name, directory)",
+        "Local media catalog, portable movie collections and destination save journal (actions scan, report, save, recover, status, collections, create_collection, rename_collection, order_collections, order_items, delete_collection, assign_items, remove_items or auto_group_franchises; root, source, destination, file_name, directory, name, collection, new_name, names, items)",
         "{}",
     ),
     (
@@ -6946,6 +7076,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
     ),
     (
+        "intro_credits_markers",
+        "Find, edit, and export intro, recap, preview, and end-credits markers from real audio and video (analyze, markers, export; source, sources, output, sidecar, overwrite, save, marker, index, kind, start_ms, end_ms, note, formats, duration_ms, sample_fps, black_threshold, black_spread, black_min_ms, silence_threshold_db, silence_min_ms, audio_block_ms, match_threshold, match_min_ms, match_step_ms, repeat_search_seconds, intro_min_ms, credits_edge_density, credits_min_ms, credits_tail_share, min_confidence, max_frames, workers, auto_skip)",
+        r#"{"sample_fps":2.0,"black_threshold":16,"black_spread":24,"black_min_ms":400,"silence_threshold_db":-45.0,"silence_min_ms":700,"audio_block_ms":200,"match_threshold":0.82,"match_min_ms":3000,"match_step_ms":1000,"repeat_search_seconds":120,"intro_min_ms":5000,"credits_edge_density":20.0,"credits_min_ms":4000,"credits_tail_share":0.35,"min_confidence":0.35,"max_frames":0,"workers":0,"auto_skip":false}"#,
+    ),
+    (
         "audio_ducking",
         "Broadcast sidechain ducking and per-source routing (duck, route, status; sources, output, tracks_dir, monitor, format, bitrate_kbps, threshold_db, ratio, amount_db, attack_ms, release_ms, hold_ms, max_output_tracks)",
         r#"{"threshold_db":-24.0,"ratio":4.0,"amount_db":18.0,"attack_ms":10.0,"release_ms":250.0,"hold_ms":120.0,"max_output_tracks":6}"#,
@@ -6974,6 +7109,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "spectral_audio_editor",
         "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, spectrogram_columns, spectrogram_rows, hardware, output, format, bitrate_kbps)",
         r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
+    ),
+    (
+        "audio_fingerprint",
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, audio_track (primary, all or a one-based track number), index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
+        r#"{"audio_track":"primary","threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -7172,7 +7312,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
+        "media_metadata",
+        "In-house descriptive, technical, chapter, cover-art and stream metadata extraction for the audio, video and image containers the library carries (path or root, fields, workers)",
         "{}",
     ),
     (
@@ -7816,6 +7961,54 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.format", "The format the recognised subtitles are written in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("srt".into()),
+        Rule::Choice(&["srt", "vtt", "tx3g"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.mode", "What happens to the original subtitles", ValueType::Text, Unit::Choice,
+        SettingValue::Text("convert".into()),
+        Rule::Choice(&["convert", "keep", "both"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.language", "The language the subtitles are read in", ValueType::Text, Unit::None,
+        SettingValue::Text("eng".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.track_language", "The subtitle track to read, when the source holds more than one", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.offset_ms", "The time every cue is moved by, in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.minimum_confidence", "The confidence below which a cue is held for review", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.0), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.review_threshold", "The confidence below which a word is looked at again", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.55), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.space_gap", "The gap in pixels that starts a new word, or zero to let the line measure it", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.workers", "The number of workers the frames are read with, or zero for every core", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.overwrite", "Whether an existing output is written over", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.report", "The file the report of the reading is written to", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
     for (key, label, unit, value, rule) in [
         (
             "tiff_sequence.bits_per_sample",
@@ -8080,6 +8273,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
+    let notices = disc_library::job_notifications::Preferences::default();
+    for (key, label, enabled) in [
+        ("job_notifications.success", "Notifications for successful jobs", notices.success),
+        ("job_notifications.failure", "Notifications for failed jobs", notices.failure),
+        ("job_notifications.desktop", "Local desktop notifications in addition to history", notices.desktop),
+        ("job_notifications.sound", "Request the desktop notification sound", notices.sound),
+        ("job_notifications.quiet_enabled", "Quiet hours for desktop notifications and sound", notices.quiet_enabled),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(enabled), Rule::Boolean, BOTH_MODES, 2));
+    }
+    for (key, label, value) in [
+        ("job_notifications.quiet_start", "Quiet hours start (local HH:MM, inclusive)", notices.quiet_start),
+        ("job_notifications.quiet_end", "Quiet hours end (local HH:MM, exclusive, equal for all day)", notices.quiet_end),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(value), Rule::Text, BOTH_MODES, 2));
+    }
+    entries.push(descriptor("job_notifications.bus_timeout_ms", "Local notification bus timeout in milliseconds (Linux)",
+        ValueType::Int, Unit::Milliseconds, SettingValue::Int(notices.bus_timeout_ms.into()), Rule::Positive, BOTH_MODES, 2));
+    for (key, label, unit, value) in [
+        ("job_notifications.shortcut_path_units", "Shortcut path initial UTF-16 units (0 for automatic growth)", Unit::Count, notices.shortcut_path_units),
+        ("job_notifications.shortcut_retries", "Shortcut write retries after the first attempt (0 for none)", Unit::Count, notices.shortcut_retries),
+        ("job_notifications.shortcut_retry_delay_ms", "Delay between shortcut write attempts (0 for immediate retry)", Unit::Milliseconds, notices.shortcut_retry_delay_ms),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value.into()), Rule::NonNegativeU64, BOTH_MODES, 2));
+    }
     entries.push(descriptor(
         "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
         SettingValue::Text("interval".into()),
@@ -10256,6 +10477,222 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The intro/credits marker detector: the sampling rate, the thresholds
+    // for black frames, silence, and credit-like visuals, the cross-episode
+    // matching window, the report floor, and the player's skip policy. Every
+    // knob is a setting the user can hold, and each default is the value the
+    // detector ships with.
+    entries.push(descriptor(
+        "intro_credits_markers.sample_fps",
+        "Intro marker analysis frame sampling rate",
+        ValueType::Float,
+        Unit::FramesPerSecond,
+        SettingValue::Float(2.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_threshold",
+        "Intro marker black frame luma threshold",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_spread",
+        "Intro marker black frame spread allowance",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(24),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_min_ms",
+        "Intro marker minimum black run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(400),
+        Rule::BoundedInt {
+            min: 0,
+            max: 600_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.silence_threshold_db",
+        "Intro marker silence threshold",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.silence_min_ms",
+        "Intro marker minimum silence run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(700),
+        Rule::BoundedInt {
+            min: 0,
+            max: 600_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.audio_block_ms",
+        "Intro marker audio analysis block in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(200),
+        Rule::BoundedInt { min: 50, max: 2_000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_threshold",
+        "Intro marker cross-episode match threshold",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.82),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_min_ms",
+        "Intro marker minimum repeated span in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(3_000),
+        Rule::BoundedInt {
+            min: 500,
+            max: 60_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_step_ms",
+        "Intro marker match search step in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(1_000),
+        Rule::BoundedInt {
+            min: 100,
+            max: 10_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.repeat_search_seconds",
+        "Intro marker repeat search horizon in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(120),
+        Rule::BoundedInt {
+            min: 10,
+            max: 1_800,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.intro_min_ms",
+        "Intro marker minimum intro length in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(5_000),
+        Rule::BoundedInt {
+            min: 0,
+            max: 300_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_edge_density",
+        "Intro marker credit text edge density threshold",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(20.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_min_ms",
+        "Intro marker minimum credits run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(4_000),
+        Rule::BoundedInt {
+            min: 500,
+            max: 120_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_tail_share",
+        "Intro marker credits tail share of the episode",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.min_confidence",
+        "Intro marker report confidence floor",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.max_frames",
+        "Intro marker maximum decoded frames per file",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.workers",
+        "Intro marker analysis worker threads",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.auto_skip",
+        "Intro marker player skip enabled",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     entries.push(descriptor(
         "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
         ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,
@@ -10507,6 +10944,230 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(32),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // Acoustic fingerprint matching: the agreement and the overlap a match
+    // must reach, the index the fingerprints persist in, the transform
+    // geometry they run at, the workers batch work spreads across, and the
+    // folder depth a scan follows.
+    entries.push(descriptor(
+        "audio_fingerprint.audio_track",
+        "Audio track (primary, all or a number from 1)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("primary".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.threshold_percent",
+        "Agreement percentage a fingerprint match must reach",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(40.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_match_seconds",
+        "Overlap seconds a fingerprint match must keep",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(3.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.index_path",
+        "File the fingerprints persist in",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text("audio-fingerprint-index.jsonl".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.analysis_sample_rate",
+        "Sample rate in Hz audio is resampled to for fingerprint analysis",
+        ValueType::Int,
+        Unit::Hertz,
+        SettingValue::Int(16_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.fft_size",
+        "Fingerprint analysis window in samples (a power of two)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hop_samples",
+        "Fingerprint analysis hop in samples",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_peaks_per_frame",
+        "Maximum spectral peaks kept per frame, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_times_per_hash",
+        "Maximum anchor occurrences kept per hash during alignment, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_freq_hz",
+        "Lowest frequency in Hz the fingerprint peak picker considers",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(70.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_freq_fraction",
+        "Highest frequency the fingerprint peak picker considers as a fraction of the Nyquist rate",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.92),
+        Rule::PositiveFraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.relative_floor",
+        "Relative floor multiplier above the local average magnitude required for a spectral peak",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.30),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frame_dynamic_floor",
+        "Minimum peak magnitude as a fraction of each frame's strongest spectral bin",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.001),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.peak_neighbours",
+        "Half-width in spectral bins of the local-maximum peak neighbourhood",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.floor_window_bins",
+        "Half-width in spectral bins of the local average magnitude floor window",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.pair_frame_distances",
+        "Comma-separated positive frame lookahead distances used to pair spectral peaks",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("1,2,4".into()),
+        Rule::PositiveIntList,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_pair_frame_distance",
+        "Maximum frame distance ahead a peak is paired, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        "Spectral bins grouped into one normalized frequency bucket",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hash_dt_hz",
+        "Time-distance quantization grid in Hz encoded inside each fingerprint hash",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(16.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.offset_hz",
+        "Time-offset histogram voting grid in Hz used during fingerprint alignment",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(64.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.workers",
+        "Worker threads fingerprinting and alignment run on, zero for automatic/all available cores",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.recursive",
+        "Folder scans follow subfolders",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ));
@@ -13471,6 +14132,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.push(descriptor(
+        "library.auto_group_franchises",
+        "Create or reconcile portable movie franchise collections during a library scan",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
         "library.search.default_sort",
         "Default sort field for library searches",
         ValueType::Text,
@@ -13487,7 +14158,31 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "resolution",
             "genre",
             "collection",
+            "artist",
+            "album",
+            "bitrate",
+            "track",
         ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.fields",
+        "Metadata field groups library indexing reads (empty reads every group)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.refresh",
+        "How library indexing refreshes its documents: re-probe only changed files, or every file",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("incremental".to_owned()),
+        Rule::Choice(&["incremental", "always"]),
         BOTH_MODES,
         3,
     ));
@@ -13859,6 +14554,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "subtitle_image_recognition"
+        || key.starts_with("subtitle_image_recognition.")
         || key == "dpx_sequence_export"
         || key.starts_with("dpx_sequence_export.")
         || key == "radiance_hdr_export"
@@ -13898,6 +14595,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key == "autopilot"
+        || key == "job_notifications"
+        || key.starts_with("job_notifications.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"

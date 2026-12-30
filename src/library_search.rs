@@ -16,6 +16,7 @@
 
 use crate::disc::R;
 use crate::library_catalog::{Catalog, CatalogEntry, Config, Title};
+use crate::media_metadata::FieldSelection;
 use crate::media_organizer::VideoCodec;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,6 +45,10 @@ pub const SORT_FIELDS: &[&str] = &[
     "resolution",
     "genre",
     "collection",
+    "artist",
+    "album",
+    "bitrate",
+    "track",
 ];
 
 /// The text fields a search reads, in the order the index reports them.
@@ -59,6 +64,15 @@ pub const INDEXED_FIELDS: &[&str] = &[
     "codecs",
     "duration_seconds",
     "path",
+    "artist",
+    "album_artist",
+    "album",
+    "composer",
+    "track_number",
+    "disc_number",
+    "bitrate_bps",
+    "has_chapters",
+    "has_cover_art",
 ];
 
 /// The cache file name beside the catalog index, holding the persisted
@@ -69,7 +83,7 @@ pub const INDEX_CACHE_FILE: &str = "search-index.json";
 pub const SAVED_SEARCHES_FILE: &str = "library-search.json";
 
 /// The cache and saved-document format version.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// One indexed library file: everything the search can match, filter or
 /// sort on.
@@ -111,11 +125,96 @@ pub struct SearchDoc {
     pub fingerprint: Option<String>,
     /// Whether another indexed file carries the same content.
     pub duplicate: bool,
+    /// The artist the container tags name, when it names one.
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// The artist credited on the album, when it names one.
+    #[serde(default)]
+    pub album_artist: Option<String>,
+    /// The album the container tags name, when it names one.
+    #[serde(default)]
+    pub album: Option<String>,
+    /// The position of the track on its album, when the file states one.
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    /// How many tracks the album holds, when the file states one.
+    #[serde(default)]
+    pub track_total: Option<u32>,
+    /// The disc the track sits on, when the file states one.
+    #[serde(default)]
+    pub disc_number: Option<u32>,
+    /// How many discs the album holds, when the file states one.
+    #[serde(default)]
+    pub disc_total: Option<u32>,
+    /// The composer the container tags name, when it names one.
+    #[serde(default)]
+    pub composer: Option<String>,
+    /// The overall bitrate in bits per second, when the file states one.
+    #[serde(default)]
+    pub bitrate_bps: Option<u64>,
+    /// Whether the file carries chapters.
+    #[serde(default)]
+    pub has_chapters: bool,
+    /// Whether the file carries embedded cover art.
+    #[serde(default)]
+    pub has_cover_art: bool,
+    /// Groups probed for this revision of the file. Older caches start empty.
+    #[serde(default)]
+    probed: BTreeSet<String>,
     /// When this document was indexed, in nanoseconds since the epoch.
     pub indexed_at_ns: u64,
 }
 
 impl SearchDoc {
+    /// A partial probe can reuse other fields only from the same file revision.
+    fn retain_metadata(&mut self, previous: &Self) {
+        if self.size_bytes != previous.size_bytes
+            || self.modified_ns != previous.modified_ns
+            || self.digest != previous.digest
+            || self.fingerprint != previous.fingerprint
+        {
+            return;
+        }
+        self.probed.extend(previous.probed.iter().cloned());
+        if self.title.is_empty() || self.title == file_stem(Path::new(&self.path)) {
+            self.title.clone_from(&previous.title);
+        }
+        for (field, prior) in [
+            (&mut self.genre, &previous.genre),
+            (&mut self.collection, &previous.collection),
+            (&mut self.artist, &previous.artist),
+            (&mut self.album_artist, &previous.album_artist),
+            (&mut self.album, &previous.album),
+            (&mut self.composer, &previous.composer),
+            (&mut self.resolution, &previous.resolution),
+        ] {
+            if field.is_none() {
+                field.clone_from(prior);
+            }
+        }
+        self.year = self.year.or(previous.year);
+        self.duration_seconds = self.duration_seconds.or(previous.duration_seconds);
+        self.bitrate_bps = self.bitrate_bps.or(previous.bitrate_bps);
+        self.track_number = self.track_number.or(previous.track_number);
+        self.track_total = self.track_total.or(previous.track_total);
+        self.disc_number = self.disc_number.or(previous.disc_number);
+        self.disc_total = self.disc_total.or(previous.disc_total);
+        self.has_chapters |= previous.has_chapters;
+        self.has_cover_art |= previous.has_cover_art;
+        for (values, prior) in [
+            (&mut self.people, &previous.people),
+            (&mut self.codecs, &previous.codecs),
+            (&mut self.audio_languages, &previous.audio_languages),
+            (&mut self.subtitle_languages, &previous.subtitle_languages),
+        ] {
+            for value in prior {
+                if !values.contains(value) {
+                    values.push(value.clone());
+                }
+            }
+        }
+    }
+
     /// The searchable text of the document: every indexed field, folded to
     /// lower case, so one query can match any of them.
     fn haystack(&self) -> String {
@@ -134,12 +233,30 @@ impl SearchDoc {
         if let Some(collection) = &self.collection {
             parts.push(collection.clone());
         }
+        if let Some(artist) = &self.artist {
+            parts.push(artist.clone());
+        }
+        if let Some(album_artist) = &self.album_artist {
+            parts.push(album_artist.clone());
+        }
+        if let Some(album) = &self.album {
+            parts.push(album.clone());
+        }
+        if let Some(composer) = &self.composer {
+            parts.push(composer.clone());
+        }
         parts.extend(self.audio_languages.iter().cloned());
         parts.extend(self.subtitle_languages.iter().cloned());
         if let Some(resolution) = &self.resolution {
             parts.push(resolution.clone());
         }
         parts.extend(self.codecs.iter().cloned());
+        for number in [self.track_number, self.disc_number].into_iter().flatten() {
+            parts.push(number.to_string());
+        }
+        if let Some(rate) = self.bitrate_bps {
+            parts.push(format!("{rate} bps"));
+        }
         if let Some(duration) = self.duration_seconds {
             parts.push(duration.to_string());
             parts.push(format!("{duration}s"));
@@ -258,6 +375,26 @@ pub struct SearchQuery {
     pub collection: Option<String>,
     /// A person substring a match must carry.
     pub person: Option<String>,
+    /// An artist substring a match must carry.
+    pub artist: Option<String>,
+    /// An album-artist substring a match must carry.
+    pub album_artist: Option<String>,
+    /// An album substring a match must carry.
+    pub album: Option<String>,
+    /// A composer substring a match must carry.
+    pub composer: Option<String>,
+    /// The track number a match must carry, exactly.
+    pub track_number: Option<u32>,
+    /// The disc number a match must carry, exactly.
+    pub disc_number: Option<u32>,
+    /// The shortest bitrate, in bits per second, a match may carry.
+    pub min_bitrate_bps: Option<u64>,
+    /// The longest bitrate, in bits per second, a match may carry.
+    pub max_bitrate_bps: Option<u64>,
+    /// Whether the matches must (or must not) carry chapters.
+    pub has_chapters: Option<bool>,
+    /// Whether the matches must (or must not) carry embedded cover art.
+    pub has_cover_art: Option<bool>,
     /// The shortest duration, in seconds, a match may carry.
     pub min_duration_seconds: Option<u64>,
     /// The longest duration, in seconds, a match may carry.
@@ -311,6 +448,10 @@ impl SearchQuery {
             "genre",
             "collection",
             "person",
+            "artist",
+            "album_artist",
+            "album",
+            "composer",
         ] {
             if let Some(value) = pick(key)? {
                 let text = value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(|text| text.to_lowercase()).ok_or_else(|| format!("The library search {key} filter must be text"))?;
@@ -322,7 +463,11 @@ impl SearchQuery {
                     "subtitle_language" => query.subtitle_language = Some(text),
                     "genre" => query.genre = Some(text),
                     "collection" => query.collection = Some(text),
-                    _ => query.person = Some(text),
+                    "person" => query.person = Some(text),
+                    "artist" => query.artist = Some(text),
+                    "album_artist" => query.album_artist = Some(text),
+                    "album" => query.album = Some(text),
+                    _ => query.composer = Some(text),
                 }
             }
         }
@@ -332,6 +477,25 @@ impl SearchQuery {
         ] {
             if let Some(value) = pick(key)? {
                 *target = Some(integer_field(&value, key)? as i64);
+            }
+        }
+        for (key, target) in [
+            ("track_number", &mut query.track_number),
+            ("disc_number", &mut query.disc_number),
+        ] {
+            if let Some(value) = pick(key)? {
+                *target = Some(
+                    u32::try_from(integer_field(&value, key)?)
+                        .map_err(|_| format!("The library search {key} is too large"))?,
+                );
+            }
+        }
+        for (key, target) in [
+            ("min_bitrate_bps", &mut query.min_bitrate_bps),
+            ("max_bitrate_bps", &mut query.max_bitrate_bps),
+        ] {
+            if let Some(value) = pick(key)? {
+                *target = Some(integer_field(&value, key)? as u64);
             }
         }
         for (key, target) in [
@@ -347,6 +511,20 @@ impl SearchQuery {
                 value
                     .as_bool()
                     .ok_or("The library search has_duplicate filter must be true or false")?,
+            );
+        }
+        if let Some(value) = pick("has_chapters")? {
+            query.has_chapters = Some(
+                value
+                    .as_bool()
+                    .ok_or("The library search has_chapters filter must be true or false")?,
+            );
+        }
+        if let Some(value) = pick("has_cover_art")? {
+            query.has_cover_art = Some(
+                value
+                    .as_bool()
+                    .ok_or("The library search has_cover_art filter must be true or false")?,
             );
         }
         if let Some(sort) = input
@@ -375,6 +553,13 @@ impl SearchQuery {
                 ));
             }
         }
+        if let (Some(low), Some(high)) = (query.min_bitrate_bps, query.max_bitrate_bps) {
+            if low > high {
+                return Err(format!(
+                    "The library search bitrate range is empty: {low} is after {high}"
+                ));
+            }
+        }
         if let (Some(low), Some(high)) = (query.min_duration_seconds, query.max_duration_seconds) {
             if low > high {
                 return Err(format!(
@@ -400,6 +585,10 @@ impl SearchQuery {
             ("genre", self.genre.as_deref()),
             ("collection", self.collection.as_deref()),
             ("person", self.person.as_deref()),
+            ("artist", self.artist.as_deref()),
+            ("album_artist", self.album_artist.as_deref()),
+            ("album", self.album.as_deref()),
+            ("composer", self.composer.as_deref()),
         ] {
             if let Some(value) = value {
                 object.insert(key.into(), json!(value));
@@ -411,6 +600,18 @@ impl SearchQuery {
         if let Some(year) = self.year_max {
             object.insert("year_max".into(), json!(year));
         }
+        if let Some(track) = self.track_number {
+            object.insert("track_number".into(), json!(track));
+        }
+        if let Some(disc) = self.disc_number {
+            object.insert("disc_number".into(), json!(disc));
+        }
+        if let Some(bitrate) = self.min_bitrate_bps {
+            object.insert("min_bitrate_bps".into(), json!(bitrate));
+        }
+        if let Some(bitrate) = self.max_bitrate_bps {
+            object.insert("max_bitrate_bps".into(), json!(bitrate));
+        }
         if let Some(duration) = self.min_duration_seconds {
             object.insert("min_duration_seconds".into(), json!(duration));
         }
@@ -419,6 +620,12 @@ impl SearchQuery {
         }
         if let Some(duplicate) = self.has_duplicate {
             object.insert("has_duplicate".into(), json!(duplicate));
+        }
+        if let Some(chapters) = self.has_chapters {
+            object.insert("has_chapters".into(), json!(chapters));
+        }
+        if let Some(cover) = self.has_cover_art {
+            object.insert("has_cover_art".into(), json!(cover));
         }
         if !self.sort.is_empty() {
             object.insert(
@@ -508,6 +715,93 @@ pub struct SyncStats {
     pub kept: usize,
     /// Effective worker count configured for container metadata probing.
     pub workers: usize,
+    /// The refresh mode the sync ran under, by [`RefreshMode::name`].
+    pub refresh: &'static str,
+}
+
+/// How the index refreshes its documents on every sync: which files it
+/// re-probes and therefore which fields stay current. The mode is a runtime
+/// setting (`library.search.refresh`) and a request may override it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefreshMode {
+    /// Re-probes only the files whose size, time, fingerprint or digest
+    /// changed; every untouched file keeps its indexed document as it is.
+    #[default]
+    Incremental,
+    /// Re-probes every indexed file on every sync, refreshing every field
+    /// the configured field selection reads.
+    Always,
+}
+
+impl RefreshMode {
+    /// The name the setting, the request and the report carry for this mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Incremental => "incremental",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Reads the configured refresh mode from the `library.search.refresh`
+/// setting: "always" or "full" re-probes everything, anything else (and a
+/// missing setting) re-probes only what changed.
+pub fn refresh_mode() -> RefreshMode {
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text("library.search.refresh").ok())
+        .map(|text| text.trim().to_ascii_lowercase());
+    match configured.as_deref() {
+        Some("always") | Some("full") => RefreshMode::Always,
+        _ => RefreshMode::Incremental,
+    }
+}
+
+/// The configured field selection: the `library.search.fields` setting,
+/// where an empty setting selects every group.
+pub fn field_selection() -> R<FieldSelection> {
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text("library.search.fields").ok())
+        .unwrap_or_default();
+    FieldSelection::parse(&configured)
+}
+
+/// Reads the field selection one request asks for, over the configured
+/// default: the `library.search.fields` setting names the default and a
+/// request's own `fields` field overrides it for that request only. An empty
+/// text selects every group.
+pub fn field_selection_for(input: &Value) -> R<FieldSelection> {
+    match input.get("fields").filter(|value| !value.is_null()) {
+        None => field_selection(),
+        Some(Value::String(text)) => FieldSelection::parse(text),
+        Some(_) => Err("The library search fields must be text".to_owned()),
+    }
+}
+
+/// Reads the refresh mode one request asks for, over the configured default:
+/// the `library.search.refresh` setting names the default and a request's own
+/// `refresh` field (its mode name, or a boolean) overrides it for that
+/// request only.
+pub fn refresh_mode_for(input: &Value) -> R<RefreshMode> {
+    let configured = refresh_mode();
+    match input.get("refresh").filter(|value| !value.is_null()) {
+        None => Ok(configured),
+        Some(Value::Bool(always)) => Ok(if *always {
+            RefreshMode::Always
+        } else {
+            RefreshMode::Incremental
+        }),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(configured),
+            "incremental" => Ok(RefreshMode::Incremental),
+            "always" | "full" => Ok(RefreshMode::Always),
+            other => Err(format!(
+                "Unknown library search refresh mode {other:?}; use incremental or always"
+            )),
+        },
+        Some(_) => Err("The library search refresh must be text or true or false".to_owned()),
+    }
 }
 
 /// Resolves the worker count for parallel container metadata probing:
@@ -541,13 +835,20 @@ pub fn resolve_workers(requested: Option<usize>) -> usize {
 
 /// Probes independent catalog entries across a bounded worker pool and
 /// returns the resulting documents in deterministic input order.
-fn probe_entries_parallel(entries: &[&CatalogEntry], workers: usize) -> Vec<SearchDoc> {
+fn probe_entries_parallel(
+    entries: &[&CatalogEntry],
+    workers: usize,
+    selection: &FieldSelection,
+) -> Vec<SearchDoc> {
     if entries.is_empty() {
         return Vec::new();
     }
     let pool_size = workers.max(1).min(entries.len());
     if pool_size <= 1 {
-        return entries.iter().map(|entry| index_entry(entry)).collect();
+        return entries
+            .iter()
+            .map(|entry| index_entry(entry, selection))
+            .collect();
     }
 
     let cursor = AtomicUsize::new(0);
@@ -558,7 +859,7 @@ fn probe_entries_parallel(entries: &[&CatalogEntry], workers: usize) -> Vec<Sear
             if idx >= entries.len() {
                 break;
             }
-            local.push((idx, index_entry(entries[idx])));
+            local.push((idx, index_entry(entries[idx], selection)));
         }
         local
     };
@@ -589,7 +890,7 @@ fn probe_entries_parallel(entries: &[&CatalogEntry], workers: usize) -> Vec<Sear
         }
         for (idx, covered) in present.into_iter().enumerate() {
             if !covered {
-                collected.push((idx, index_entry(entries[idx])));
+                collected.push((idx, index_entry(entries[idx], selection)));
             }
         }
     }
@@ -660,10 +961,11 @@ impl SearchIndex {
     /// (or automatic bounded multicore scheduling when `None` or `Some(0)`).
     #[allow(dead_code)]
     pub fn build_with_workers(catalog: &Catalog, workers: Option<usize>) -> R<Self> {
+        let selection = field_selection()?;
         let mut index = Self::new();
         let entries: Vec<&CatalogEntry> = catalog.entries().values().collect();
         let effective_workers = resolve_workers(workers);
-        for doc in probe_entries_parallel(&entries, effective_workers) {
+        for doc in probe_entries_parallel(&entries, effective_workers, &selection) {
             index.put(doc);
         }
         index.recompute_duplicates();
@@ -677,24 +979,42 @@ impl SearchIndex {
     /// longer holds.
     #[allow(dead_code)]
     pub fn sync_with(&mut self, catalog: &Catalog) -> R<SyncStats> {
-        self.sync_with_workers(catalog, None)
+        self.sync_with_options(catalog, None, refresh_mode(), &field_selection()?)
     }
 
     /// Brings the index in line with a catalog using the requested worker
     /// count (honored verbatim when positive; automatic bounded multicore
     /// topology when `None` or `Some(0)`).
+    #[allow(dead_code)]
     pub fn sync_with_workers(
         &mut self,
         catalog: &Catalog,
         workers: Option<usize>,
     ) -> R<SyncStats> {
+        self.sync_with_options(catalog, workers, refresh_mode(), &field_selection()?)
+    }
+
+    /// Brings the index in line with a catalog under one refresh mode and one
+    /// field selection: [`RefreshMode::Always`] re-probes every file, the
+    /// incremental mode re-probes only the files whose size, time, fingerprint
+    /// or digest changed, and the selection decides which fields the probes
+    /// read. Files the catalog no longer holds are dropped either way.
+    pub fn sync_with_options(
+        &mut self,
+        catalog: &Catalog,
+        workers: Option<usize>,
+        refresh: RefreshMode,
+        selection: &FieldSelection,
+    ) -> R<SyncStats> {
         let effective_workers = resolve_workers(workers);
         let mut stats = SyncStats {
             workers: effective_workers,
+            refresh: refresh.name(),
             ..SyncStats::default()
         };
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut to_probe: Vec<&CatalogEntry> = Vec::new();
+        let requested = selection.names();
         for entry in catalog.entries().values() {
             seen.insert(entry.path.clone());
             let stale = match self.docs.get(&entry.path) {
@@ -703,7 +1023,9 @@ impl SearchIndex {
                     true
                 }
                 Some(doc) => {
-                    doc.size_bytes != entry.size
+                    refresh == RefreshMode::Always
+                        || requested.iter().any(|group| !doc.probed.contains(*group))
+                        || doc.size_bytes != entry.size
                         || doc.modified_ns != entry.modified_ns
                         || doc.digest.as_deref() != entry.digest.as_deref()
                         || doc.fingerprint.as_deref() != entry.fingerprint.as_deref()
@@ -718,7 +1040,10 @@ impl SearchIndex {
                 stats.kept += 1;
             }
         }
-        for doc in probe_entries_parallel(&to_probe, effective_workers) {
+        for mut doc in probe_entries_parallel(&to_probe, effective_workers, selection) {
+            if let Some(previous) = self.docs.get(&doc.path) {
+                doc.retain_metadata(previous);
+            }
             self.put(doc);
         }
         let gone: Vec<String> = self
@@ -853,6 +1178,70 @@ impl SearchIndex {
                         return false;
                     }
                 }
+                if let Some(artist) = &query.artist {
+                    if !doc
+                        .artist
+                        .as_deref()
+                        .is_some_and(|value| value.to_lowercase().contains(artist.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(album_artist) = &query.album_artist {
+                    if !doc.album_artist.as_deref().is_some_and(|value| {
+                        value.to_lowercase().contains(album_artist.as_str())
+                    }) {
+                        return false;
+                    }
+                }
+                if let Some(album) = &query.album {
+                    if !doc
+                        .album
+                        .as_deref()
+                        .is_some_and(|value| value.to_lowercase().contains(album.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(composer) = &query.composer {
+                    if !doc
+                        .composer
+                        .as_deref()
+                        .is_some_and(|value| value.to_lowercase().contains(composer.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(track) = query.track_number {
+                    if doc.track_number != Some(track) {
+                        return false;
+                    }
+                }
+                if let Some(disc) = query.disc_number {
+                    if doc.disc_number != Some(disc) {
+                        return false;
+                    }
+                }
+                if let Some(low) = query.min_bitrate_bps {
+                    if doc.bitrate_bps.is_none_or(|value| value < low) {
+                        return false;
+                    }
+                }
+                if let Some(high) = query.max_bitrate_bps {
+                    if doc.bitrate_bps.is_none_or(|value| value > high) {
+                        return false;
+                    }
+                }
+                if let Some(chapters) = query.has_chapters {
+                    if doc.has_chapters != chapters {
+                        return false;
+                    }
+                }
+                if let Some(cover) = query.has_cover_art {
+                    if doc.has_cover_art != cover {
+                        return false;
+                    }
+                }
                 if let Some(low) = query.min_duration_seconds {
                     if doc.duration_seconds.is_none_or(|value| value < low) {
                         return false;
@@ -880,7 +1269,7 @@ impl SearchIndex {
                         return ordering;
                     }
                 }
-                std::cmp::Ordering::Equal
+                left.path.cmp(&right.path)
             });
         } else {
             // The default order is the catalog's own: title, then path.
@@ -902,7 +1291,8 @@ impl SearchIndex {
             .map_err(|e| format!("library_search: reading {}: {e}", path.display()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("library_search: parsing {}: {e}", path.display()))?;
-        if value.get("version").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
+        let version = value.get("version").and_then(Value::as_u64);
+        if version != Some(1) && version != Some(u64::from(VERSION)) {
             return Ok(None);
         }
         let documents: Vec<SearchDoc> = serde_json::from_value(
@@ -946,8 +1336,7 @@ fn compare_docs(left: &SearchDoc, right: &SearchDoc, field: &str) -> std::cmp::O
         "title" => left
             .title
             .to_lowercase()
-            .cmp(&right.title.to_lowercase())
-            .then_with(|| left.path.cmp(&right.path)),
+            .cmp(&right.title.to_lowercase()),
         "year" => left.year.cmp(&right.year),
         "size" => left.size_bytes.cmp(&right.size_bytes),
         "duration" => left.duration_seconds.cmp(&right.duration_seconds),
@@ -957,6 +1346,20 @@ fn compare_docs(left: &SearchDoc, right: &SearchDoc, field: &str) -> std::cmp::O
         "resolution" => left.resolution.cmp(&right.resolution),
         "genre" => left.genre.cmp(&right.genre),
         "collection" => left.collection.cmp(&right.collection),
+        "artist" => left
+            .artist
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .cmp(&right.artist.as_deref().unwrap_or("").to_lowercase()),
+        "album" => left
+            .album
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .cmp(&right.album.as_deref().unwrap_or("").to_lowercase()),
+        "bitrate" => left.bitrate_bps.cmp(&right.bitrate_bps),
+        "track" => left.track_number.cmp(&right.track_number),
         _ => Ordering::Equal,
     }
 }
@@ -1027,8 +1430,10 @@ fn video_codec_str(codec: &VideoCodec) -> &'static str {
 
 /// Builds one indexed document from one catalog entry: the catalogued title
 /// and the file name's tags first, then the container's own metadata when
-/// the file is a readable Matroska or ISO base media file.
-fn index_entry(entry: &CatalogEntry) -> SearchDoc {
+/// the file is a readable Matroska or ISO base media file, and finally the
+/// wider in-house extraction under one field selection, folded in
+/// additively so nothing an earlier step found is discarded.
+fn index_entry(entry: &CatalogEntry, selection: &FieldSelection) -> SearchDoc {
     let path = Path::new(&entry.path);
     let tags = crate::media_organizer::auto_tag(path);
     let (title, format) = match &entry.title {
@@ -1064,33 +1469,196 @@ fn index_entry(entry: &CatalogEntry) -> SearchDoc {
         digest: entry.digest.clone(),
         fingerprint: entry.fingerprint.clone(),
         duplicate: false,
+        artist: None,
+        album_artist: None,
+        album: None,
+        track_number: None,
+        track_total: None,
+        disc_number: None,
+        disc_total: None,
+        composer: None,
+        bitrate_bps: None,
+        has_chapters: false,
+        has_cover_art: false,
+        probed: selection.names().into_iter().map(str::to_owned).collect(),
         indexed_at_ns: now_ns(),
     };
     match extension_of(path).to_ascii_lowercase().as_str() {
         "mkv" => probe_mkv(path, &mut doc),
         "mp4" | "m4v" | "mov" => probe_mp4(path, &mut doc),
-        "m4a" => {
+        "m4a" | "m4b" | "alac" => {
             doc.format = "audio".to_owned();
             probe_mp4(path, &mut doc);
         }
         other => {
             if matches!(
                 other,
-                "mp3" | "flac" | "aac" | "ogg" | "opus" | "wav" | "wma"
+                "mp3" | "mp2" | "flac" | "aac" | "ogg" | "oga" | "opus" | "wav" | "wave"
+                | "wma" | "aif" | "aiff" | "aifc" | "mka" | "amr" | "au" | "snd" | "caf"
+                | "ac3" | "eac3" | "dts" | "wv" | "ape" | "mpc" | "pcm"
             ) {
                 doc.format = "audio".to_owned();
-            } else if matches!(
-                other,
-                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tiff"
-            ) {
+            } else if crate::media_metadata::IMAGE_EXTENSIONS.contains(&other) {
                 doc.format = "photo".to_owned();
             }
         }
     }
+    fold_extraction(&mut doc, path, selection);
     if doc.title.trim().is_empty() {
         doc.title = file_stem(path);
     }
     doc
+}
+
+/// Folds one file's in-house extraction into its document additively: every
+/// value the catalog and container readers already found stays exactly as it
+/// is, and every wider field the extraction states joins the document. A
+/// file whose container extraction cannot run keeps its document untouched.
+fn fold_extraction(doc: &mut SearchDoc, path: &Path, selection: &FieldSelection) {
+    let Ok(extracted) = crate::media_metadata::extract_file(path, selection) else {
+        // Leave failed reads eligible for a retry on the next sync.
+        doc.probed.clear();
+        return;
+    };
+    let stem = file_stem(path);
+    if let Some(descriptive) = &extracted.descriptive {
+        // The container title outranks the file name, but never outranks a
+        // title an earlier reader or the catalog already stated.
+        if let Some(title) = foldable_text(descriptive.title.as_deref()) {
+            let current = doc.title.trim();
+            if current.is_empty() || current == stem {
+                doc.title = title;
+            }
+        }
+        if doc.artist.is_none() {
+            doc.artist = foldable_text(descriptive.artist.as_deref());
+        }
+        if doc.album_artist.is_none() {
+            doc.album_artist = foldable_text(descriptive.album_artist.as_deref());
+        }
+        if doc.album.is_none() {
+            doc.album = foldable_text(descriptive.album.as_deref());
+        }
+        if doc.composer.is_none() {
+            doc.composer = foldable_text(descriptive.composer.as_deref());
+        }
+        if doc.track_number.is_none() {
+            doc.track_number = descriptive
+                .track_number
+                .filter(|number| *number > 0)
+                .map(u32::from);
+        }
+        if doc.track_total.is_none() {
+            doc.track_total = descriptive
+                .track_total
+                .filter(|number| *number > 0)
+                .map(u32::from);
+        }
+        if doc.disc_number.is_none() {
+            doc.disc_number = descriptive
+                .disc_number
+                .filter(|number| *number > 0)
+                .map(u32::from);
+        }
+        if doc.disc_total.is_none() {
+            doc.disc_total = descriptive
+                .disc_total
+                .filter(|number| *number > 0)
+                .map(u32::from);
+        }
+        if doc.year.is_none() {
+            if let Some(year) = descriptive.year.filter(|year| *year > 0) {
+                doc.year = Some(i64::from(year));
+            }
+        }
+        if let Some(genre) = foldable_text(descriptive.genre.as_deref()) {
+            doc.genre.get_or_insert(genre);
+        }
+        if let Some(collection) = foldable_text(descriptive.collection.as_deref()) {
+            doc.collection.get_or_insert(collection);
+        }
+        if let Some(language) = foldable_text(descriptive.language.as_deref()) {
+            let code = normalize_language(&language);
+            if !code.is_empty() && !doc.audio_languages.contains(&code) {
+                doc.audio_languages.push(code);
+            }
+        }
+        // Every credited name joins the people list without repeating one
+        // an earlier reader already placed there.
+        for credited in [
+            descriptive.artist.as_deref().unwrap_or(""),
+            descriptive.album_artist.as_deref().unwrap_or(""),
+            descriptive.composer.as_deref().unwrap_or(""),
+        ] {
+            for person in split_people(credited) {
+                if !doc.people.contains(&person) {
+                    doc.people.push(person);
+                }
+            }
+        }
+        for person in &descriptive.people {
+            if !doc.people.contains(person) {
+                doc.people.push(person.clone());
+            }
+        }
+    }
+    if let Some(technical) = &extracted.technical {
+        if doc.duration_seconds.is_none() {
+            if let Some(seconds) = technical.duration_seconds.filter(|seconds| *seconds > 0.0) {
+                doc.duration_seconds = Some(seconds as u64);
+            }
+        }
+        if doc.bitrate_bps.is_none() {
+            doc.bitrate_bps = technical.bitrate_bps;
+        }
+        if doc.resolution.is_none() {
+            if let (Some(width), Some(height)) = (technical.width, technical.height) {
+                if width > 0 && height > 0 {
+                    doc.resolution = Some(format!("{width}x{height}"));
+                }
+            }
+        }
+    }
+    if let Some(streams) = &extracted.streams {
+        for stream in streams {
+            if !stream.codec.is_empty() && !doc.codecs.contains(&stream.codec) {
+                doc.codecs.push(stream.codec.clone());
+            }
+            let Some(language) = stream
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|code| code.len() == 3)
+                .map(str::to_lowercase)
+            else {
+                continue;
+            };
+            let bucket = match stream.kind.as_str() {
+                "audio" => &mut doc.audio_languages,
+                "subtitle" => &mut doc.subtitle_languages,
+                _ => continue,
+            };
+            if !bucket.contains(&language) {
+                bucket.push(language);
+            }
+        }
+    }
+    doc.has_chapters = extracted
+        .chapters
+        .as_ref()
+        .is_some_and(|chapters| !chapters.is_empty());
+    doc.has_cover_art = extracted
+        .cover_art
+        .as_ref()
+        .is_some_and(|cover_art| !cover_art.is_empty());
+}
+
+/// The text one folded field carries: trimmed, and `None` when it is blank.
+fn foldable_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// Reads the Matroska container's own metadata: its title, duration, track
@@ -1359,9 +1927,21 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "artist",
+            "album_artist",
+            "album",
+            "composer",
+            "track_number",
+            "disc_number",
+            "min_bitrate_bps",
+            "max_bitrate_bps",
+            "has_chapters",
+            "has_cover_art",
             "min_duration_seconds",
             "max_duration_seconds",
             "has_duplicate",
+            "refresh",
+            "fields",
             "sort",
             "limit",
             "offset",
@@ -1384,6 +1964,16 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "genre",
             "collection",
             "person",
+            "artist",
+            "album_artist",
+            "album",
+            "composer",
+            "track_number",
+            "disc_number",
+            "min_bitrate_bps",
+            "max_bitrate_bps",
+            "has_chapters",
+            "has_cover_art",
             "min_duration_seconds",
             "max_duration_seconds",
             "has_duplicate",
@@ -1393,7 +1983,15 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
         ],
         "list_saved" => &["action"],
         "delete_saved" => &["action", "name"],
-        "index" | "reindex" => &["action", "root", "directory", "digest", "workers"],
+        "index" | "reindex" => &[
+            "action",
+            "root",
+            "directory",
+            "digest",
+            "workers",
+            "refresh",
+            "fields",
+        ],
         other => return Err(format!("Unknown library_search action {other}")),
     };
     Ok(allowed)
@@ -1567,6 +2165,8 @@ fn open_indexed_catalog(
                 .map(|n| (n > 0).then_some(n))?
         }
     };
+    let refresh = refresh_mode_for(input)?;
+    let selection = field_selection_for(input)?;
     let mut catalog = Catalog::open(&catalog_dir)?;
     catalog
         .scan(&root, &config.scan)
@@ -1580,14 +2180,20 @@ fn open_indexed_catalog(
         .persist()
         .map_err(|e| format!("library_search: persisting the catalog: {e}"))?;
     let cache_path = catalog_dir.join(INDEX_CACHE_FILE);
-    let mut index = if force_rebuild {
-        SearchIndex::new()
-    } else {
-        SearchIndex::load_cache(&cache_path)?.unwrap_or_default()
-    };
+    let mut index = SearchIndex::load_cache(&cache_path)
+        .or_else(|error| if force_rebuild { Ok(None) } else { Err(error) })?
+        .unwrap_or_default();
+    let previous = force_rebuild.then(|| std::mem::take(&mut index));
     let stats = index
-        .sync_with_workers(&catalog, workers)
+        .sync_with_options(&catalog, workers, refresh, &selection)
         .map_err(|e| format!("library_search: indexing {}: {e}", root.display()))?;
+    if let Some(previous) = previous {
+        for doc in index.docs.values_mut() {
+            if let Some(old) = previous.docs.get(&doc.path) {
+                doc.retain_metadata(old);
+            }
+        }
+    }
     index
         .save_cache(&cache_path)
         .map_err(|e| format!("library_search: writing the search index: {e}"))?;
@@ -1614,6 +2220,17 @@ fn result_json(doc: &SearchDoc) -> Value {
         "digest": doc.digest,
         "fingerprint": doc.fingerprint,
         "duplicate": doc.duplicate,
+        "artist": doc.artist,
+        "album_artist": doc.album_artist,
+        "album": doc.album,
+        "track_number": doc.track_number,
+        "track_total": doc.track_total,
+        "disc_number": doc.disc_number,
+        "disc_total": doc.disc_total,
+        "composer": doc.composer,
+        "bitrate_bps": doc.bitrate_bps,
+        "has_chapters": doc.has_chapters,
+        "has_cover_art": doc.has_cover_art,
     })
 }
 
@@ -1697,6 +2314,7 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         "total_indexed": index.len(),
         "indexed_files": catalog.entries().len(),
         "workers": stats.workers,
+        "refresh": stats.refresh,
         "incremental": {
             "added": stats.added,
             "updated": stats.updated,
@@ -1774,6 +2392,7 @@ fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Val
         "documents": index.len(),
         "generated_ns": index.generated_ns(),
         "workers": stats.workers,
+        "refresh": stats.refresh,
         "incremental": {
             "added": stats.added,
             "updated": stats.updated,
@@ -1862,6 +2481,45 @@ mod tests {
         assert_eq!(stats.removed, 0);
         assert_eq!(stats.kept, 4);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn metadata_is_not_retained_across_file_revisions() {
+        let current = SearchDoc {
+            path: "feature.mkv".into(),
+            size_bytes: 1024,
+            modified_ns: 100,
+            digest: Some("first".into()),
+            fingerprint: Some("original".into()),
+            title: "feature".into(),
+            codecs: vec!["av1".into()],
+            probed: BTreeSet::from(["streams".into()]),
+            ..SearchDoc::default()
+        };
+        let previous = SearchDoc {
+            title: "Opening".into(),
+            artist: Some("Ensemble".into()),
+            track_number: Some(2),
+            duration_seconds: Some(180),
+            has_chapters: true,
+            has_cover_art: true,
+            people: vec!["Director".into()],
+            codecs: vec!["h264".into()],
+            audio_languages: vec!["eng".into()],
+            subtitle_languages: vec!["fra".into()],
+            probed: BTreeSet::from(["descriptive".into()]),
+            ..current.clone()
+        };
+        for mut doc in [
+            SearchDoc { size_bytes: 2048, ..current.clone() },
+            SearchDoc { modified_ns: 101, ..current.clone() },
+            SearchDoc { digest: Some("second".into()), ..current.clone() },
+            SearchDoc { fingerprint: None, ..current },
+        ] {
+            let fresh = doc.clone();
+            doc.retain_metadata(&previous);
+            assert_eq!(doc, fresh);
+        }
     }
 
     #[test]
@@ -2103,6 +2761,7 @@ mod tests {
             catalog_dir: catalog_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: false,
+            auto_group_franchises: false,
         };
         let report = operation(
             &json!({"action": "index", "root": root.display().to_string()}),
@@ -2353,5 +3012,12 @@ mod tests {
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "genre:text"));
         assert!(fields.iter().any(|f| f == "audio_language:text"));
+        for spec in ["fields:text", "refresh:text", "artist:text", "has_cover_art:bool", "has_chapters:bool"] {
+            assert!(fields.iter().any(|f| f == spec), "{spec}");
+        }
+        let extraction = doc["controls"]["media_metadata"]["fields"].as_array().unwrap();
+        for spec in ["root:path", "path:path", "fields:text", "workers:uint"] {
+            assert!(extraction.iter().any(|f| f == spec), "{spec}");
+        }
     }
 }
