@@ -342,6 +342,16 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "subtitle_image_recognition" => {
+            // The confidence of a reading is a fraction of one, and the time a
+            // cue moves by may be a negative number of milliseconds.
+            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["offset_ms"] = json!({"type":"integer"});
+            props["space_gap"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "watch_folder_auto_convert" => {
             props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
             props["queue"] = text.clone();
@@ -821,6 +831,32 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn intro_credits_markers_contract_has_no_artificial_256_cap_on_workers() {
+        let entry = direct("intro_credits_markers", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "intro_credits_markers.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "intro_credits_markers",
+            &json!({"action": "analyze", "source": "ep01.mp4", "workers": 512}),
+            false,
+        )
+        .expect("contract accepts workers > 256");
+        assert!(
+            check(
+                "intro_credits_markers",
+                &json!({"action": "analyze", "source": "ep01.mp4", "workers": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse negative workers"
         );
     }
 }
