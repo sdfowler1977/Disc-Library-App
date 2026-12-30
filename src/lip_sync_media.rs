@@ -80,6 +80,7 @@ struct Options {
     target: f64,
     grain: f64,
     search: f64,
+    fade: f64,
     segments: Vec<SegmentSpec>,
     audio_output: AudioOutputSpec,
 }
@@ -187,8 +188,9 @@ impl Options {
         }
         let grain = number("grain_ms")?;
         let search = number("search_ms")?;
-        if grain <= 0. || search < 0. {
-            return Err("Use positive grain_ms and non-negative search_ms".into());
+        let fade = number("fade_ms")?;
+        if grain <= 0. || search < 0. || fade < 0. {
+            return Err("Use positive grain_ms and non-negative search_ms and fade_ms".into());
         }
         let codec_str = x
             .get("audio_codec")
@@ -219,6 +221,7 @@ impl Options {
             target: number("target_ms")?,
             grain,
             search,
+            fade,
             segments,
             audio_output: AudioOutputSpec {
                 codec: audio_codec,
@@ -1737,7 +1740,7 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         });
         if let Some(output) = output {
             let corrected =
-                lip_sync::correct_segments(audio, &plans, opts.grain, opts.search, cancel)?;
+                lip_sync::correct_segments(audio, &plans, opts.grain, opts.search, opts.fade, cancel)?;
             check()?;
             let (path, file) = mp4::open_unique_scratch_file(&output, "movie")?;
             let stage = Staged(path);

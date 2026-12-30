@@ -54,7 +54,7 @@ fn properties_lip_sync_correction(_name: &str, props: &mut Value) {
     for key in ["mouth_width", "mouth_height"] {
         props[key]["maximum"] = json!(1);
     }
-    for key in ["search_ms", "speech_low_hz"] {
+    for key in ["fade_ms", "search_ms", "speech_low_hz"] {
         props[key]["minimum"] = json!(0);
     }
     props["drift_ppm"]["exclusiveMinimum"] = json!(-1000000);

@@ -52,6 +52,7 @@ underscores with hyphens.
 | `analysis_width` | 160 | Analysis grid width in pixels, 0 for full resolution. Output resolution is unchanged. |
 | `speech_low_hz`, `speech_high_hz` | 100, 3800 | Filter band for speech activity. The upper edge cannot exceed the available bandwidth. |
 | `grain_ms`, `search_ms` | 40, 8 | Overlap-add grain duration and waveform matching radius for drift. |
+| `fade_ms` | 4 | Raised-cosine crossfade applied at internal segment boundaries, in milliseconds. `0` hard-cuts the seam; the fade never exceeds `search_ms`. |
 | `workers` | 0 | Automatic CPU scheduling, or an explicit positive worker count. |
 | `overwrite` | false | Allow replacement for this run only, after the new movie has been written and checked. |
 
@@ -72,7 +73,8 @@ correlation unreliable. Automatic measurement needs at least six displayed
 pictures with changing evidence. A short clip may support only a shift.
 When a movie has abrupt timing changes (for example across an edit or dropout),
 supply ordered intervals in `segments`; each segment is measured or manually
-applied independently and crossfaded cleanly at internal boundaries.
+applied independently and crossfaded cleanly at internal boundaries over
+`fade_ms` milliseconds.
 
 Shift copies samples at the original rate in `f64` precision. Drift aligns
 overlapping grains across all channels with a shared waveform match and

@@ -162,12 +162,15 @@ pub fn correct(
 /// Samples outside the supplied segments retain their original timing.
 /// Each segment's `lag` is anchored at `segment.start_ms` and reads from the
 /// full original soundtrack so shifts across internal boundaries pull real
-/// source samples instead of injecting artificial silence.
+/// source samples instead of injecting artificial silence. Internal segment
+/// boundaries are crossfaded over `fade_ms` milliseconds, never longer than
+/// the waveform `search_ms` radius or a quarter of the rendered segment.
 pub fn correct_segments(
     audio: Audio<'_>,
     segments: &[SegmentPlan],
     grain_ms: f64,
     search_ms: f64,
+    fade_ms: f64,
     cancel: &AtomicBool,
 ) -> R<Vec<f64>> {
     check(cancel)?;
@@ -177,6 +180,9 @@ pub fn correct_segments(
     }
     if !grain_ms.is_finite() || grain_ms <= 0. || !search_ms.is_finite() || search_ms < 0. {
         return Err("Use a positive grain_ms and a non-negative search_ms".into());
+    }
+    if !fade_ms.is_finite() || fade_ms < 0. {
+        return Err("Use a finite non-negative fade_ms".into());
     }
     let mut prev_end: Option<f64> = None;
     for seg in segments {
@@ -206,7 +212,7 @@ pub fn correct_segments(
     let len = audio.samples.len() / ch;
     let hop = ((grain_ms * rate / 2000.).round() as usize).min(len);
     let radius = ((search_ms * rate / 1000.).round() as usize).min(len);
-    let max_fade = ((search_ms.min(4.0) * rate / 1000.).round() as usize).min(len / 4);
+    let max_fade = ((search_ms.min(fade_ms) * rate / 1000.).round() as usize).min(len / 4);
 
     let mut output = storage(audio.samples.len(), 0.)?;
     for (src, dst) in audio.samples.chunks(16384).zip(output.chunks_mut(16384)) {

@@ -3724,10 +3724,28 @@ fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
     assert_eq!(options["audio_codec"], "auto");
     assert_eq!(options["audio_bit_depth"], "auto");
     assert_eq!(options["audio_bitrate_kbps"], 0);
+    assert_eq!(options["fade_ms"], json!(4.0));
     assert_eq!(options["segments"], json!([]));
     for transient in ["source", "output", "overwrite"] {
         assert!(options.get(transient).is_none());
     }
+    // The segment-boundary fade is a documented runtime setting. The
+    // registry carries it like every other operation field; the refusal of
+    // a negative value is asserted where saved defaults are validated and
+    // where the operation parses it (lip_sync_correction_e2e).
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|op| op.0 == key)
+        .unwrap();
+    assert!(entry.1.contains("fade_ms"));
+    let mut edited = options.clone();
+    edited["fade_ms"] = json!(2.5);
+    registry
+        .set_user(key, SettingValue::Text(edited.to_string()))
+        .unwrap();
+    let stored: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(stored["fade_ms"], json!(2.5));
+    options["fade_ms"] = json!(2.5);
     options["offset_mode"] = json!("manual");
     options["offset_ms"] = json!(-17.125);
     options["drift_ppm"] = json!(-512.0625);

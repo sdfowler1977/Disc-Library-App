@@ -436,6 +436,7 @@ mod tests {
             &plans,
             40.,
             8.,
+            4.,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -446,5 +447,57 @@ mod tests {
         // Inside segment 2 (frame 12000 = 1500ms), -150ms = -1200 frames => source frame 10800.
         assert!((out[12000 * 2] - samples[10800 * 2]).abs() < 1e-12);
         assert_eq!(out[12000 * 2], -out[12000 * 2 + 1]);
+    }
+
+    #[test]
+    fn segment_boundary_fade_is_runtime_configurable_and_validated() {
+        // 2 seconds at 8000 Hz stereo. Segment 2 starts at frame 8000 (1000ms);
+        // its leading edge carries the boundary crossfade.
+        let frames = 16_000usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (i as f64) / (frames as f64);
+            samples.push(v);
+            samples.push(-v);
+        }
+        let plans = [
+            SegmentPlan {
+                start_ms: 0.,
+                end_ms: 1000.,
+                lag: Lag {
+                    offset_ms: 100.,
+                    drift_ppm: 0.,
+                },
+            },
+            SegmentPlan {
+                start_ms: 1000.,
+                end_ms: 2000.,
+                lag: Lag {
+                    offset_ms: -150.,
+                    drift_ppm: 0.,
+                },
+            },
+        ];
+        let cancel = || AtomicBool::new(false);
+        let run = |fade: f64| {
+            correct_segments(voice(&samples), &plans, 40., 8., fade, &cancel()).unwrap()
+        };
+        // The fade window is the first 8ms of segment 2 = 64 stereo frames.
+        let hard = run(0.);
+        let legacy = run(4.);
+        let wider = run(8.);
+        // A zero-length fade hard-cuts the seam; any positive fade blends it.
+        assert_ne!(hard[8000 * 2..8064 * 2], legacy[8000 * 2..8064 * 2]);
+        assert_ne!(legacy[8000 * 2..8064 * 2], wider[8000 * 2..8064 * 2]);
+        // The former hard-coded 4ms ceiling made larger values inert; the
+        // runtime setting must keep changing the output beyond it.
+        assert_ne!(legacy, wider);
+        // Beyond the waveform search radius the fade stays bounded by search_ms.
+        assert_eq!(run(100.), wider);
+        // Invalid fades are rejected before rendering.
+        for bad in [-1., f64::NAN, f64::INFINITY] {
+            let err = correct_segments(voice(&samples), &plans, 40., 8., bad, &cancel());
+            assert!(err.is_err(), "fade {bad} accepted");
+        }
     }
 }

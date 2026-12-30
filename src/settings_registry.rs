@@ -7007,7 +7007,7 @@ pub const LIP_SYNC_DEFAULTS: &str = concat!(
     r#""audio_track":0,"audio_codec":"auto","audio_bit_depth":"auto","audio_bitrate_kbps":0,"#,
     r#""segments":[],"speech_low_hz":100.0,"speech_high_hz":3800.0,"analysis_width":160,"#,
     r#""mouth_mode":"auto","mouth_x":0.3,"mouth_y":0.5,"mouth_width":0.4,"mouth_height":0.35,"#,
-    r#""grain_ms":40.0,"search_ms":8.0,"workers":0}"#
+    r#""fade_ms":4.0,"grain_ms":40.0,"search_ms":8.0,"workers":0}"#
 );
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
@@ -7673,7 +7673,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "lip_sync_correction",
-        "Lip-sync correction for speech in MP4, MOV, M4V, MKV, WebM, and single- or multi-segment PCM AVI. Analyze mouth motion and speech activity, shift audio by a constant offset, correct gradual drift, or apply per-segment timing for abrupt jumps while preserving pitch and configuring output audio codec, bit depth, and bitrate.",
+        "Lip-sync correction for speech in MP4, MOV, M4V, MKV, WebM, and single- or multi-segment PCM AVI. Analyze mouth motion and speech activity, shift audio by a constant offset, correct gradual drift, or apply per-segment timing for abrupt jumps while preserving pitch and configuring output audio codec, bit depth, and bitrate. fade_ms sets the raised-cosine crossfade applied at internal segment boundaries in milliseconds; zero hard-cuts the seam and the fade never exceeds search_ms.",
         LIP_SYNC_DEFAULTS,
     ),
     (

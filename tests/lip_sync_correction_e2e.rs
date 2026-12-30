@@ -678,3 +678,145 @@ fn cli_and_rpc_multi_segment_timing_corrects_abrupt_sync_jump() {
     assert_eq!(rpc_report["audio_bit_depth"], "24");
     assert_eq!(rpc_report["segments"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn segment_fade_is_configurable_via_cli_and_rpc() {
+    let data = Workspace::new("fade");
+    let source = data.0.join("jumps.mov");
+    // 3-second clip: [0, 1000ms) carries +120ms lag, [1000, 3000ms) jumps to -80ms.
+    fixture::segmented_movie(&source, &[(1000, 120), (3000, -80)], 3);
+
+    let segments = json!([
+        {"start_ms": 0, "end_ms": 1000, "offset_ms": 120},
+        {"start_ms": 1000, "end_ms": 3000, "offset_ms": -80}
+    ]);
+    let base = json!({
+        "source": source,
+        "mode": "constant",
+        "segments": segments,
+        "analysis_width": 64,
+        "workers": 2
+    });
+    // The movie writer is deterministic (zero creation time), so two runs
+    // with identical settings must produce identical bytes; any difference
+    // between settings is then attributable to the setting itself.
+    let run = |name: &str, fade: f64| -> Vec<u8> {
+        let out = data.0.join(name);
+        let mut request = base.clone();
+        request["output"] = json!(out);
+        request["fade_ms"] = json!(fade);
+        let report = data.run(request);
+        assert!(report["output"].is_string(), "{report}");
+        fs::read(&out).unwrap()
+    };
+
+    let hard = run("fade_hard.mov", 0.);
+    let legacy = run("fade_legacy.mov", 4.);
+    let wider = run("fade_wider.mov", 8.);
+    let again = run("fade_wider_again.mov", 8.);
+    assert_eq!(
+        wider, again,
+        "identical fade settings must produce identical output"
+    );
+    assert_ne!(
+        hard, legacy,
+        "a zero-length fade must hard-cut the segment seam"
+    );
+    // The former hard-coded 4 ms ceiling made larger fades inert; the
+    // runtime setting must keep changing the boundary blend beyond it.
+    assert_ne!(
+        legacy, wider,
+        "fade_ms must control the boundary fade beyond 4 ms"
+    );
+
+    // The served RPC schema exposes the validated runtime setting.
+    rpc::enable_mcp_settings(&data.0);
+    let (_server, port, key) = rpc::start_serve(&data.0);
+    let catalog = rpc::rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == NAME)
+        .unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(props["fade_ms"]["minimum"], json!(0));
+    let rpc_out = data.0.join("fade_rpc.mov");
+    let rpc_report = rpc::tool_call(
+        port,
+        &key,
+        NAME,
+        json!({
+            "source": source,
+            "output": rpc_out,
+            "mode": "constant",
+            "segments": segments,
+            "analysis_width": 64,
+            "fade_ms": 2
+        }),
+    );
+    assert!(rpc_report["output"].is_string(), "{rpc_report}");
+    assert_eq!(rpc_report["segments"].as_array().unwrap().len(), 2);
+    assert!(rpc_out.exists());
+    drop(_server);
+
+    // A negative fade is a scoped failure: the movie is not published and
+    // the error names the offending setting.
+    let failure = data
+        .command()
+        .arg(
+            json!({
+                "source": source,
+                "output": data.0.join("fade_invalid.mov"),
+                "mode": "constant",
+                "segments": segments,
+                "fade_ms": -1
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(failure.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&failure.stderr);
+    assert!(message.contains("fade"), "{message}");
+    assert!(!data.0.join("fade_invalid.mov").exists());
+
+    // Saved defaults are validated where they are saved, and a valid saved
+    // default reaches the next operation like any request field.
+    let settings = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &data.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let saved = settings(&["--settings-set", r#"lip_sync_correction={"fade_ms":0}"#]);
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let saved_run = data.0.join("fade_saved.mov");
+    let mut request = base.clone();
+    request["output"] = json!(saved_run);
+    let report = data.run(request);
+    assert!(report["output"].is_string(), "{report}");
+    assert_eq!(
+        fs::read(&saved_run).unwrap(),
+        hard,
+        "a saved fade_ms must reach the operation like any other field"
+    );
+    let bad = settings(&["--settings-set", r#"lip_sync_correction={"fade_ms":-1}"#]);
+    assert_eq!(bad.status.code(), Some(1));
+    let refusal = String::from_utf8_lossy(&bad.stderr);
+    assert!(refusal.contains("fade"), "{refusal}");
+    let kept = settings(&["--settings-get", "lip_sync_correction"]);
+    assert!(
+        kept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kept.stderr)
+    );
+    let view: Value = serde_json::from_slice(&kept.stdout).unwrap();
+    assert_eq!(view["origin"], json!("user override"));
+    assert_eq!(view["value"], json!(r#"{"fade_ms":0}"#));
+}
