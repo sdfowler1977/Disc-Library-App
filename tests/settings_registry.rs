@@ -4,8 +4,10 @@
 pub use disc_library::audio_ducking;
 pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
+pub use disc_library::intro_credits_markers;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
+pub use disc_library::frame_interpolation;
 pub use disc_library::media_hub;
 pub use disc_library::music_video_rip;
 pub use disc_library::memory_budget;
@@ -14,6 +16,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -1943,6 +1946,77 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
 }
 
 #[test]
+fn audio_balance_pan_law_mono_and_source_balance_sync_settings_validate_and_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_float("audio.balance").unwrap(), 0.0);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "balance");
+    assert!(!reg.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(reg.get_float("audio.transition_smoothing_ms").unwrap(), 10.0);
+    assert_eq!(reg.get_text("audio.source_balance_sync_json").unwrap(), "");
+    assert_eq!(settings_registry::setting_category("audio.balance"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.pan_law"), "audio_video");
+    assert_eq!(settings_registry::setting_category("audio.mono_downmix"), "audio_video");
+    assert_eq!(
+        settings_registry::setting_category("audio.source_balance_sync_json"),
+        "audio_video"
+    );
+
+    // Valid updates including uncapped positive/negative sync offsets.
+    reg.set_user("audio.balance", SettingValue::Float(-0.65)).unwrap();
+    reg.set_user("audio.pan_law", SettingValue::Text("constant_power".into()))
+        .unwrap();
+    reg.set_user("audio.mono_downmix", SettingValue::Bool(true)).unwrap();
+    reg.set_user("audio.transition_smoothing_ms", SettingValue::Float(15.0))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(-75_000))
+        .unwrap();
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(
+            r#"{"desktop":{"balance":0.5,"pan_law":"constant_power","mono_downmix":true,"sync_offset_ms":125.5,"smoothing_ms":12.0},"mic":{"balance":-0.25,"sync_offset_ms":-45000.0}}"#
+                .into(),
+        ),
+    )
+    .unwrap();
+
+    let saved = reg.to_json();
+    let loaded = SettingsRegistry::from_json_value(&saved).unwrap();
+    assert_eq!(loaded.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(loaded.get_text("audio.pan_law").unwrap(), "constant_power");
+    assert!(loaded.get_bool("audio.mono_downmix").unwrap());
+    assert_eq!(loaded.get_float("audio.transition_smoothing_ms").unwrap(), 15.0);
+    assert_eq!(loaded.get_int("audio.sync_offset_ms").unwrap(), -75_000);
+
+    // Invalid values are refused without disturbing valid settings.
+    assert!(reg.set_user("audio.balance", SettingValue::Float(1.5)).is_err());
+    assert!(reg.set_user("audio.balance", SettingValue::Float(-1.1)).is_err());
+    assert!(reg
+        .set_user("audio.pan_law", SettingValue::Text("bogus".into()))
+        .is_err());
+    assert!(reg
+        .set_user("audio.transition_smoothing_ms", SettingValue::Float(-1.0))
+        .is_err());
+    for bad in [
+        "not json",
+        "[]",
+        r#"{"":{"balance":0.0}}"#,
+        r#"{"mic":{"balance":2.0}}"#,
+        r#"{"mic":{"pan_law":"invalid"}}"#,
+        r#"{"mic":{"mono_downmix":"yes"}}"#,
+        r#"{"mic":{"smoothing_ms":-2.0}}"#,
+        r#"{"mic":{"unknown_key":1}}"#,
+    ] {
+        assert!(
+            reg.set_user("audio.source_balance_sync_json", SettingValue::Text(bad.into()))
+                .is_err(),
+            "audio.source_balance_sync_json must reject {bad}"
+        );
+    }
+    assert_eq!(reg.get_float("audio.balance").unwrap(), -0.65);
+    assert_eq!(reg.get_text("audio.pan_law").unwrap(), "constant_power");
+}
+
+#[test]
 fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
@@ -2690,6 +2764,34 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn intro_credits_markers_workers_has_no_256_cap() {
+    let mut registry = SettingsRegistry::new();
+    let descriptor = registry
+        .descriptor("intro_credits_markers.workers")
+        .expect("intro_credits_markers.workers is registered");
+    assert_eq!(descriptor.rule, Rule::NonNegative);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Explicit worker counts above 256 are accepted without clamping so YOLO
+    // and high-core runs are never artificially capped.
+    registry
+        .set_user("intro_credits_markers.workers", SettingValue::Int(512))
+        .expect("workers above 256 must be accepted");
+    assert_eq!(
+        registry.get_int("intro_credits_markers.workers").unwrap(),
+        512
+    );
+
+    // Negative worker counts remain refused.
+    assert!(
+        registry
+            .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
+            .is_err(),
+        "negative worker counts must be refused"
+    );
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
@@ -2733,6 +2835,150 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
             assert!(!label.contains("shoutcast"), "{}", desc.label);
         }
     }
+}
+
+#[test]
+fn jpeg_xl_sequence_export_overwrite_setting_defaults_false_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_bool("jpeg_xl_sequence_export.overwrite")
+            .expect("jpeg_xl_sequence_export.overwrite is registered"),
+        false
+    );
+    assert_eq!(
+        settings_registry::setting_category("jpeg_xl_sequence_export.overwrite"),
+        "nle_color"
+    );
+
+    // Rejects non-boolean values cleanly.
+    assert!(registry
+        .set_user("jpeg_xl_sequence_export.overwrite", SettingValue::Int(1))
+        .is_err());
+
+    // Accepts boolean updates and round-trips through JSON, CLI, and RPC dispatch.
+    registry
+        .set_user("jpeg_xl_sequence_export.overwrite", SettingValue::Bool(true))
+        .unwrap();
+    assert!(registry
+        .get_bool("jpeg_xl_sequence_export.overwrite")
+        .unwrap());
+
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert!(loaded
+        .get_bool("jpeg_xl_sequence_export.overwrite")
+        .unwrap());
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "jpeg_xl_sequence_export.overwrite", "value": true}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert!(via_rpc
+        .get_bool("jpeg_xl_sequence_export.overwrite")
+        .unwrap());
+
+    let mut via_cli = SettingsRegistry::new();
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "jpeg_xl_sequence_export.overwrite=true".to_owned(),
+        ],
+        &mut via_cli,
+    ) {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Bool(true));
+        }
+        other => panic!("expected CLI set success, got {other:?}"),
+    }
+    assert!(via_cli
+        .get_bool("jpeg_xl_sequence_export.overwrite")
+        .unwrap());
+    assert!(registry.audit().is_empty());
+}
+
+#[test]
+fn jpeg_xl_sequence_export_read_cache_frames_setting_defaults_zero_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .expect("jpeg_xl_sequence_export.read_cache_frames is registered"),
+        0
+    );
+    assert_eq!(
+        settings_registry::setting_category("jpeg_xl_sequence_export.read_cache_frames"),
+        "nle_color"
+    );
+
+    // Rejects negative and non-integer values cleanly.
+    assert!(registry
+        .set_user("jpeg_xl_sequence_export.read_cache_frames", SettingValue::Int(-1))
+        .is_err());
+    assert!(registry
+        .set_user(
+            "jpeg_xl_sequence_export.read_cache_frames",
+            SettingValue::Bool(true)
+        )
+        .is_err());
+
+    // Accepts non-negative integer updates and round-trips through JSON, RPC, and CLI.
+    registry
+        .set_user("jpeg_xl_sequence_export.read_cache_frames", SettingValue::Int(10))
+        .unwrap();
+    assert_eq!(
+        registry
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        10
+    );
+
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        loaded
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        10
+    );
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "jpeg_xl_sequence_export.read_cache_frames", "value": 12}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        via_rpc
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        12
+    );
+
+    let mut via_cli = SettingsRegistry::new();
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "jpeg_xl_sequence_export.read_cache_frames=8".to_owned(),
+        ],
+        &mut via_cli,
+    ) {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Int(8));
+        }
+        other => panic!("expected CLI set success, got {other:?}"),
+    }
+    assert_eq!(
+        via_cli
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        8
+    );
+    assert!(registry.audit().is_empty());
 }
 
 #[test]
@@ -2955,5 +3201,243 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
     assert_eq!(
         reloaded_workers.get_int("library.search.workers").unwrap(),
         1024
+    );
+}
+
+#[test]
+fn frame_interpolation_crf_and_audio_bit_depth_share_engine_validation() {
+    let mut registry = SettingsRegistry::new();
+    assert!(registry.audit().is_empty());
+
+    // CRF must stay within 0.0..=51.0 across direct API, CLI, and RPC.
+    for valid in [0.0, 18.5, 51.0] {
+        registry
+            .set_user("frame_interpolation.crf", SettingValue::Float(valid))
+            .unwrap();
+        assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), valid);
+    }
+    for invalid in [-0.1, -1.0, 51.1, 52.0, 100.0] {
+        assert!(
+            registry
+                .set_user("frame_interpolation.crf", SettingValue::Float(invalid))
+                .is_err(),
+            "crf {invalid} must be rejected"
+        );
+    }
+    assert!(matches!(
+        cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                "frame_interpolation.crf=52".to_owned(),
+            ],
+            &mut registry
+        ),
+        CliOutcome::Failed(_)
+    ));
+    assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), 51.0);
+
+    // audio_bit_depth accepts auto, 0, 16, 24 and rejects unsupported depths.
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "auto"
+    );
+    for valid in ["auto", "0", "16", "24"] {
+        registry
+            .set_user(
+                "frame_interpolation.audio_bit_depth",
+                SettingValue::Text(valid.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            valid
+        );
+    }
+    for invalid in ["8", "32", "-1", "bogus", ""] {
+        assert!(
+            registry
+                .set_user(
+                    "frame_interpolation.audio_bit_depth",
+                    SettingValue::Text(invalid.to_owned()),
+                )
+                .is_err(),
+            "audio_bit_depth {invalid:?} must be rejected"
+        );
+    }
+    assert!(matches!(
+        cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                "frame_interpolation.audio_bit_depth=8".to_owned(),
+            ],
+            &mut registry
+        ),
+        CliOutcome::Failed(_)
+    ));
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "24"
+    );
+
+    // Integer JSON values (0, 16, 24) stay compatible on RPC and persisted documents,
+    // while invalid integers like 8 are rejected.
+    let ok_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut registry,
+        r#"{"method":"settings.set","key":"frame_interpolation.audio_bit_depth","value":16}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_rpc["ok"], json!(true));
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "16"
+    );
+    let bad_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut registry,
+        r#"{"method":"settings.set","key":"frame_interpolation.audio_bit_depth","value":8}"#,
+    ))
+    .unwrap();
+    assert_eq!(bad_rpc["ok"], json!(false));
+
+    let legacy_doc = r#"{"mode":"standard","overrides":{"frame_interpolation.audio_bit_depth":24}}"#;
+    let loaded = SettingsRegistry::from_json(legacy_doc).unwrap();
+    assert_eq!(
+        loaded.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "24"
+    );
+    let bad_doc = r#"{"mode":"standard","overrides":{"frame_interpolation.audio_bit_depth":8}}"#;
+    assert!(SettingsRegistry::from_json(bad_doc).is_err());
+}
+
+#[test]
+fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
+    let mut registry = SettingsRegistry::new();
+
+    // Master's Rule::MinInt enforces lower floors without artificial upper ceilings.
+    let repeat_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.repeat_ms")
+        .expect("ad_breaks.repeat_ms descriptor");
+    assert_eq!(repeat_desc.rule, Rule::MinInt { min: 500 });
+    for accepted in [500i64, 2500, 60_000, 3_600_000] {
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.repeat_ms must accept {accepted}: {e}"));
+        assert_eq!(registry.get_int("ad_breaks.repeat_ms").unwrap(), accepted);
+    }
+    assert!(
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(499))
+            .is_err(),
+        "ad_breaks.repeat_ms must reject values below its MinInt floor"
+    );
+
+    // Lane's Rule::BoundedFloat enforces finite bounds on codec CRF.
+    let crf_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "frame_interpolation.crf")
+        .expect("frame_interpolation.crf descriptor");
+    assert_eq!(
+        crf_desc.rule,
+        Rule::BoundedFloat {
+            min: frame_interpolation::MIN_CRF,
+            max: frame_interpolation::MAX_CRF,
+        }
+    );
+    for accepted in [0.0, 18.0, 51.0] {
+        registry
+            .set_user("frame_interpolation.crf", SettingValue::Float(accepted))
+            .unwrap_or_else(|e| panic!("frame_interpolation.crf must accept {accepted}: {e}"));
+        assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), accepted);
+    }
+    for rejected in [-0.1, 51.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            registry
+                .set_user("frame_interpolation.crf", SettingValue::Float(rejected))
+                .is_err(),
+            "frame_interpolation.crf must reject {rejected}"
+        );
+    }
+}
+
+#[test]
+fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
+    let mut reg = SettingsRegistry::new();
+    reg.set_user("memory_budget.mode", SettingValue::Text("standard".into()))
+        .unwrap();
+    reg.set_user(
+        "memory_budget.ceiling_bytes",
+        SettingValue::Int(16 * 1024 * 1024),
+    )
+    .unwrap();
+    reg.set_user("audio.sample_rate_hz", SettingValue::Int(48_000))
+        .unwrap();
+    reg.set_user("audio.channels", SettingValue::Text("stereo".into()))
+        .unwrap();
+
+    // Small positive and negative offsets fit within 16 MiB.
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(250))
+        .expect("250 ms master sync fits");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":-150.0},"desktop":{"sync_offset_ms":100.0}}"#.into()),
+    )
+    .expect("small per-source sync offsets fit");
+
+    // 1 hour positive master offset (~691 MiB i16 prepend) exceeds 16 MiB Standard ceiling.
+    let err_master = reg
+        .set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect_err("1 hour master sync offset must be refused under 16 MiB Standard ceiling");
+    assert!(
+        err_master.to_string().contains("memory budget"),
+        "{err_master}"
+    );
+    assert_eq!(
+        reg.get_int("audio.sync_offset_ms").unwrap(),
+        250,
+        "refused write must leave previous audio.sync_offset_ms intact"
+    );
+
+    // Per-source 60 s delay (~46 MiB f64 history) or negative -60 s peer delay exceeds 16 MiB.
+    for payload in [
+        r#"{"mic":{"sync_offset_ms":60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":-60000.0}}"#,
+        r#"{"mic":{"sync_offset_ms":15000.0},"desktop":{"sync_offset_ms":15000.0}}"#,
+    ] {
+        let err = reg
+            .set_user(
+                "audio.source_balance_sync_json",
+                SettingValue::Text(payload.into()),
+            )
+            .expect_err("over-budget per-source sync JSON must be refused");
+        assert!(err.to_string().contains("memory budget"), "{payload}: {err}");
+    }
+
+    // Switching to YOLO lifts the software ceiling so the same large offset is accepted
+    // without any arbitrary fixed millisecond cap.
+    reg.set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    reg.set_user("audio.sync_offset_ms", SettingValue::Int(3_600_000))
+        .expect("YOLO mode must accept 1 hour master sync offset without artificial fixed cap");
+    reg.set_user(
+        "audio.source_balance_sync_json",
+        SettingValue::Text(r#"{"mic":{"sync_offset_ms":60000.0}}"#.into()),
+    )
+    .expect("YOLO mode must accept 60 s per-source sync offset");
+
+    // Address-space overflow values are still refused cleanly even in YOLO mode.
+    assert!(
+        reg.set_user("audio.sync_offset_ms", SettingValue::Int(i128::from(i64::MAX)))
+            .is_err(),
+        "overflowing master sync_offset_ms must be refused even in YOLO mode"
+    );
+    assert!(
+        reg.set_user(
+            "audio.source_balance_sync_json",
+            SettingValue::Text(r#"{"mic":{"sync_offset_ms":1e18}}"#.into()),
+        )
+        .is_err(),
+        "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
