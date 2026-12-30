@@ -1248,6 +1248,7 @@ impl Job {
                                     height: tr.height,
                                     palette_yuv: tr.palette_yuv,
                                     enabled: tr.default_enabled,
+                                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                                     samples: Vec::new(),
                                 }
                             });
