@@ -1291,6 +1291,17 @@ fn scheduled_start_failure_records_last_error_and_keeps_served_scheduler_availab
         "failed start must not leave phantom running entry: {last_status}"
     );
 
+    // A local launch failure must not change an unrelated settings operation.
+    let unrelated_setting = server.call(
+        "settings_get",
+        json!({"key": "capture_scheduler.auto_split"}),
+    );
+    assert_eq!(
+        unrelated_setting["value"],
+        json!(true),
+        "the scoped launch failure must leave an unrelated settings read available"
+    );
+
     // Scoped failure isolation: subsequent list and disarm operations continue working cleanly.
     let listed = server.call("capture_scheduler", json!({"action": "list"}));
     assert_eq!(listed["count"], 1);
@@ -1366,12 +1377,17 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
     let wait_start = std::time::Instant::now();
     loop {
         let st = server.call("capture_scheduler", json!({"action": "status"}));
-        let state = st["running"]
-            .as_array()
-            .and_then(|arr| arr.first())
+        let running = st["running"].as_array().and_then(|arr| arr.first());
+        let state = running
             .map(|r| r["state"].clone())
             .unwrap_or(Value::Null);
         if state == json!("recording") {
+            assert!(
+                running
+                    .and_then(|r| r["latest_metrics_pts_ms"].as_u64())
+                    .is_some(),
+                "capture state must not report recording before it publishes a measured frame: {st}"
+            );
             break;
         }
         if state.is_object() {

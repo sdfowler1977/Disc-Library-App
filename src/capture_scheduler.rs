@@ -2241,8 +2241,35 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
                 return;
             }
         };
-        if let Ok(mut held) = worker_state.lock() {
-            *held = CaptureState::Recording;
+        // `start_studio_capture` can return a live handle after its startup
+        // wait elapses even when the worker has not emitted a picture yet.
+        // Keep the schedule in Starting until the capture handle reports a
+        // delivered frame, and surface an early worker exit as a scoped error.
+        while handle.frames() == 0 && !worker_stop.load(Ordering::Acquire) {
+            if handle.finished() {
+                let reason = match handle.stop() {
+                    Ok(summary) if summary.frames == 0 => {
+                        "Studio capture ended before delivering its first frame".to_owned()
+                    }
+                    Ok(summary) => format!(
+                        "Studio capture ended before its first frame was observed ({} frames)",
+                        summary.frames
+                    ),
+                    Err(reason) => reason,
+                };
+                if let Ok(mut held) = worker_state.lock() {
+                    *held = CaptureState::Failed(reason);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(
+                initial_timing.split_poll_interval_ms.max(1),
+            ));
+        }
+        if handle.frames() > 0 {
+            if let Ok(mut held) = worker_state.lock() {
+                *held = CaptureState::Recording;
+            }
         }
         let mut splitter = LiveSplitter::new(rules.clone());
         let mut last_metrics_pts: Option<u64> = None;

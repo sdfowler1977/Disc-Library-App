@@ -330,7 +330,7 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create {doc_type} file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, &[], false, doc_type)
+        Self::with_file(file, title, tracks, tags, &[], false, doc_type, Vec::new())
     }
 
     /// Start a WebM file (`DocType = "webm"`).

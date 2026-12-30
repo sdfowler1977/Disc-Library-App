@@ -577,6 +577,7 @@ mod linux_impl {
     use std::fs::{File, OpenOptions};
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::io::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -841,6 +842,9 @@ mod linux_impl {
     }
 
     const POLLIN: i16 = 0x0001;
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(test)]
+    const F_GETFL: i32 = 3;
     const EPIPE: i32 = 32;
     const EAGAIN: i32 = 11;
     const EINTR: i32 = 4;
@@ -861,6 +865,16 @@ mod linux_impl {
     extern "C" {
         fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        #[cfg(test)]
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+
+    fn open_alsa_node(node_path: &str) -> std::io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(node_path)
     }
 
     fn init_alsa_hw_params(channels: u32) -> SndPcmHwParams {
@@ -920,7 +934,10 @@ mod linux_impl {
     }
 
     fn open_alsa_kernel_device(node_path: &str, channels: u32) -> Option<File> {
-        let file = OpenOptions::new().read(true).write(true).open(node_path).ok()?;
+        // A busy, suspended or unavailable kernel PCM node must not stall the
+        // Studio video worker while its optional microphone source is opened.
+        // The capture worker below already polls the configured descriptor.
+        let file = open_alsa_node(node_path).ok()?;
         let fd = file.as_raw_fd();
         let mut hw = init_alsa_hw_params(channels);
         // SAFETY: `fd` is a valid kernel `/dev/snd/pcmC*D*c` descriptor and `hw`
@@ -1312,6 +1329,20 @@ mod linux_impl {
         }
         apps.sort_by_key(|a| a.pid);
         apps
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn alsa_capture_node_open_requests_nonblocking_kernel_io() {
+            let file = open_alsa_node("/dev/null").expect("the local null device opens");
+            // SAFETY: `file` owns a valid descriptor; F_GETFL reads its open flags.
+            let flags = unsafe { fcntl(file.as_raw_fd(), F_GETFL) };
+            assert!(flags >= 0, "F_GETFL failed: {}", std::io::Error::last_os_error());
+            assert_eq!(flags & O_NONBLOCK, O_NONBLOCK);
+        }
     }
 }
 
