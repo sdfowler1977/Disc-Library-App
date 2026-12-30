@@ -33025,9 +33025,15 @@ mod operation_tests {
             "{fingerprint:?}"
         );
         assert!(!widening.contains("op:field:index_path"), "{widening:?}");
+        app.action("op:kind:combing_detection").unwrap();
+        app.draw(&mut canvas);
+        let combing: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(combing.contains("op:field:sensitivity"), "{combing:?}");
+        assert!(!combing.contains("op:field:bass_mono_hz"), "{combing:?}");
+        assert!(!combing.contains("op:field:index_path"), "{combing:?}");
         // Both kinds stay on the operation kind list, so both requests carry
         // the action the operation needs.
-        for kind in ["audio_fingerprint", "audio_stereo_widening"] {
+        for kind in ["audio_fingerprint", "audio_stereo_widening", "combing_detection"] {
             app.action(&format!("op:kind:{kind}")).unwrap();
             let payload = app.operation.payload().unwrap();
             assert!(payload.contains("\"action\""), "{kind}: {payload}");
@@ -33039,6 +33045,7 @@ mod operation_tests {
         assert!(short_field_navigation("target_quality_encoding"));
         assert!(short_field_navigation("audio_fingerprint"));
         assert!(short_field_navigation("audio_stereo_widening"));
+        assert!(short_field_navigation("combing_detection"));
         assert!(!short_field_navigation("cd_rip"));
     }
 

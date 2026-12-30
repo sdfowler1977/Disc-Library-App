@@ -898,6 +898,10 @@ fn operations_widget_keeps_both_audio_operations_with_a_valid_digest() {
         controls.contains_key("audio_fingerprint"),
         "operations.dzv3 must keep audio_fingerprint"
     );
+    assert!(
+        controls.contains_key("combing_detection"),
+        "operations.dzv3 must keep combing_detection"
+    );
     let declared = widget["content_digest"]
         .as_str()
         .expect("operations.dzv3 declares content_digest");
