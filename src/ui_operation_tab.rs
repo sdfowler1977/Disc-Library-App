@@ -4715,6 +4715,32 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
 /// The panel lines of one scene-cut scan: what was measured, every cut with
 /// the evidence behind it, the chapters, the black and freeze runs, and the
 /// files one export wrote.
+fn format_combing_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} of {} frames affected   ·   {} × {}   ·   {} workers",
+        response["affected_frames"], response["frames"], response["width"],
+        response["height"], response["workers"]
+    ), format!("Combing   {} frames   ·   Blended fields   {} frames",
+        response["combed_frames"], response["blended_frames"])];
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Red combs · Cyan blends   {path}"));
+    }
+    if let Some(path) = response["report"].as_str() {
+        push_wrapped(&mut lines, format!("Report   {path}"));
+    }
+    for frame in response["findings"].as_array().into_iter().flatten() {
+        for r in frame["regions"].as_array().into_iter().flatten() {
+            let kind = if r["artifact"] == "combing" { "Comb" } else { "Blend" };
+            lines.push(format!(
+                "{:.3} s   ·   Frame {}   ·   {kind}   ·   {} × {} at {}, {}   ·   {:.1} ms",
+                frame["timestamp_ms"].as_f64().unwrap_or_default() / 1000.0, frame["frame"],
+                r["width"], r["height"], r["x"], r["y"], r["duration_ms"].as_f64().unwrap_or_default()
+            ));
+        }
+    }
+    lines
+}
+
 fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let source = response["source"].as_str().unwrap_or("");
@@ -11003,6 +11029,9 @@ fn operation_result_lines(
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
+        if kind == "combing_detection" {
+            return Some((format_combing_lines(resp), "Regions"));
+        }
         if kind == "scene_cut" {
             let lines = format_scene_cut_lines(resp);
             if !lines.is_empty() {
@@ -11205,6 +11234,7 @@ fn operation_result_lines(
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "video_stabilizer"
+                | "combing_detection"
                 | "library_export"
                 | "timecode_slate"
                 | "video_capture_device"
@@ -11800,11 +11830,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.combing {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11938,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            combing: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11947,9 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "combing_detection" && self.action == "analyze" {
+            fields.retain(|f| !matches!(*f, "output:path" | "outline_width:uint"));
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13120,7 +13158,8 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output")
+            || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13175,6 +13214,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "combing_detection"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -14643,6 +14683,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-analysis" {
+            if let Some(progress) = &self.operation.combing {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15131,7 +15177,7 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if value == "scene_cut" {
+            } else if matches!(value, "scene_cut" | "combing_detection") {
                 "analyze"
             } else if value == "target_quality_encoding" {
                 "encode"
@@ -15147,7 +15193,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "combing_detection" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::combing_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16631,8 +16681,9 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
+            let analysis_report = self.operation.kind == "combing_detection" && field == "report";
+            let folder = color_report || timecode_report || analysis_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16643,13 +16694,19 @@ impl App {
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
                 "Choose the movie folder".into()
-            } else if color_report || timecode_report {
+            } else if color_report || timecode_report || analysis_report {
                 "Choose the report folder".into()
             } else {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if self.operation.kind == "combing_detection" && (movie || analysis_report) {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    let ext = if movie { "mp4" } else { "json" };
+                    path.push(format!("{stem}-fields.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16785,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "combing_detection") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16794,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "combing_detection" {
+                let progress = std::sync::Arc::new(crate::combing_video::Progress::default());
+                self.operation.combing = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_combing_detection(&payload, &progress));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17048,19 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "combing_detection" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "report" => "Optional JSON path".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                "region_width" if default == 0 => "To right edge".into(),
+                "region_height" if default == 0 => "To bottom edge".into(),
+                "min_duration_ms" if default == 0 => "Any duration".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17158,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17254,6 +17329,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.combing {
+            self.operation.result = progress.status();
+        }
         if let Some(progress) = &self.operation.quality {
             self.operation.result = progress.status();
         }
@@ -17440,6 +17518,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.combing = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17474,7 +17553,8 @@ impl App {
                                 })
                                 .map(PathBuf::from)
                                 .filter(|p| {
-                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")
+                                        || (self.operation.kind == "combing_detection" && e.eq_ignore_ascii_case("mov")))
                                 });
                         }
                         if let Some(id) = job["id"].as_u64() {
@@ -17487,6 +17567,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "combing_detection" {
+                            format_combing_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18668,7 +18750,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "combing_detection" && key == "overwrite" {
+                    format!("Replace existing files   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18731,6 +18815,7 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("combing_detection", "artifacts") => "Artifact types".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -18945,7 +19030,9 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "combing_detection" {
+                        match *choice { "both" => "Both", "combing" => "Combing", _ => "Blends" }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19080,7 +19167,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "combing_detection")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19178,17 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "combing_detection" {
+                    match key {
+                        "source" => "Source video", "output" => "Annotated preview", "report" => "Analysis report",
+                        "sensitivity" => "Sensitivity (0–1)", "motion_threshold" => "Minimum luma change (0–1)",
+                        "region_x" => "Region left (px)", "region_y" => "Region top (px)",
+                        "region_width" => "Region width (px)", "region_height" => "Region height (px)",
+                        "min_duration_ms" => "Minimum duration (ms)", "min_pixels" => "Minimum area (pixels)",
+                        "tracking_radius" => "Tracking distance (px)", "outline_width" => "Outline width (px)",
+                        "workers" => "CPU workers (0 for auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19444,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "combing_detection");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19449,6 +19546,8 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == "combing_detection" {
+                if self.operation.action == "preview" { "Export preview" } else { "Analyze fields" }
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -19464,7 +19563,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.combing.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -36673,6 +36774,105 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn combing_detection_panel_controls_preview_errors_and_cancellation() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("field-review");
+        let source = data.path.join("Edges.mov");
+        let output = data.path.join("Review.mov");
+        let report = data.path.join("Regions.json");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:combing_detection:{"workers":3,"sensitivity":0.9,"artifacts":"combing"}"#).unwrap();
+        assert!(app.action(r#"cfg:set:combing_detection:{"report":"redirect.json"}"#).is_err());
+        assert!(app.action(r#"cfg:set:combing_detection:{"overwrite":true}"#).is_err());
+        assert!(app.action("cfg:set:combing_detection.sensitivity:1.01").is_err());
+        app.action("cfg:set:combing_detection.min_pixels:10").unwrap();
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|&name| name == "combing_detection").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:combing_detection"));
+        app.action("op:kind:combing_detection").unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.remap_defaults["sensitivity"], 0.9);
+        app.draw(&mut canvas);
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:output"));
+        app.action("op:action:preview").unwrap();
+        let mut controls = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("combing_detection", "fields") {
+            let name = spec.split(':').next().unwrap();
+            let hit = match name {
+                "artifacts" => "op:choice:artifacts:blended_fields".into(),
+                "overwrite" => "op:toggle:overwrite".into(),
+                _ => format!("op:field:{name}"),
+            };
+            assert!(controls.contains(&hit), "Missing {hit}");
+        }
+        for hit in ["op:execute","op:pick:source","op:pick:output","op:pick:report","op:action:analyze"] {
+            assert!(controls.contains(hit), "Missing {hit}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (field, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),
+            ("report",report.to_str().unwrap()),("sensitivity","0.72"),("region_x","11"),
+            ("region_width","29"),("min_duration_ms","70"),("workers","2")] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:artifacts:both").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none() && !output.exists() && !report.exists());
+        assert!(app.operation.result.contains("source"), "{}", app.operation.result);
+        let mut movie = crate::media_pipeline::mp4::Mp4Writer::create(
+            &source, 64, 48, 25, &Default::default(), &[]).unwrap();
+        movie.set_video_codec(*b"b64a", [0;4], Vec::new());
+        for _ in 0..5 {
+            let mut pixels = Vec::new();
+            for i in 0..64*48 {
+                let light = if i / 64 % 2 == 0 { 56000 } else { 12000 };
+                for level in [u16::MAX,light,light,light] {
+                    pixels.extend(level.to_be_bytes());
+                }
+            }
+            movie.write_video_sample(&pixels, true).unwrap();
+        }
+        movie.finish().unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["combed_frames"],5);
+        assert_eq!(result["workers"],2);
+        assert_eq!(result["settings"]["min_pixels"],10);
+        assert_eq!(result["settings"]["sensitivity"],0.72);
+        assert_eq!(result["findings"][0]["regions"][0]["x"],11);
+        assert!(app.operation.result.contains("Frame 0"));
+        assert_eq!(app.operation.preview.as_ref(),Some(&output));
+        assert_eq!(serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap(),*result);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_FIELD_PANEL_PNG") {
+            let (w,h) = (canvas.w as usize, canvas.h as usize);
+            fs::write(path,crate::snapshot_png::encode(w,h,canvas.data(),&[])).unwrap();
+        }
+        let before = (fs::read(&output).unwrap(), fs::read(&report).unwrap());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.combing.is_some());
+        app.action("op:cancel-analysis").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancelled"),"{}",app.operation.result);
+        assert_eq!(before,(fs::read(&output).unwrap(),fs::read(&report).unwrap()));
+        app.action("op:action:analyze").unwrap();
+        app.operation.fields.remove("report");
+        app.action("op:choice:artifacts:blended_fields").unwrap();
+        execute(&mut app,&mut canvas);
+        let clean = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(clean["affected_frames"],0);
+        assert!(app.operation.preview.is_none());
     }
 
     #[test]

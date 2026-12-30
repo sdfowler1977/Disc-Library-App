@@ -82,6 +82,7 @@ mod ad_breaks;
 mod recorded_break;
 mod scene_cut;
 mod scene_qc;
+mod combing_video;
 mod smart_crop;
 mod rolling_shutter;
 mod spherical_video;
