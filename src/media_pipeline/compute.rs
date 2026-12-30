@@ -729,8 +729,9 @@ impl ConversionPool {
     fn start(workers: usize) -> Option<Self> {
         let mut group = Self {
             pool: ThreadPool::empty(workers),
-            threads: Vec::with_capacity(workers),
+            threads: Vec::new(),
         };
+        group.threads.try_reserve_exact(workers).ok()?;
         for lane in 1..=workers {
             let pool = group.pool.clone();
             let thread = std::thread::Builder::new()
@@ -805,6 +806,15 @@ impl ConversionSchedule {
         }
         let _reset = Reset(CONVERSION.replace(Some(self.clone())));
         work()
+    }
+
+    /// An explicit worker request must be satisfiable before starting a render.
+    /// Automatic jobs can still use the dispatcher's ordinary CPU fallback.
+    pub fn prepare_workers(&self) -> Result<(), String> {
+        if self.workers > 1 && self.pool.get_or_init(|| ConversionPool::start(self.workers - 1)).is_none() {
+            return Err(format!("Could not start the requested pool of {} workers", self.workers));
+        }
+        Ok(())
     }
 
     pub fn observed_workers(&self) -> usize {
