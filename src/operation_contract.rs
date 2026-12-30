@@ -32,6 +32,17 @@ fn properties(name: &str, props: &mut Value) {
             props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
             props["track"]["description"] = json!("Zero-based audio track to process. Omit for all tracks.");
         }
+        "combing_detection" => {
+            for key in ["source", "report", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["sensitivity", "motion_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["min_pixels", "outline_width"] {
+                props[key] = json!({"type":"integer","minimum":1});
+            }
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -574,6 +585,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let schema = &mut entry["inputSchema"];
     if matches!(name, "target_quality_encoding" | "audio_chorus") {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "combing_detection" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
