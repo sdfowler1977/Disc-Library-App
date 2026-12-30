@@ -30,6 +30,17 @@ fn properties(name: &str, props: &mut Value) {
             props["sinc_lobes"]["minimum"] = json!(1);
             props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
         }
+        "combing_detection" => {
+            for key in ["source", "report", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["sensitivity", "motion_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["min_pixels", "outline_width"] {
+                props[key] = json!({"type":"integer","minimum":1});
+            }
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -570,8 +581,27 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "audio_tremolo" {
+        schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
+        let props = &mut schema["properties"];
+        for key in ["source", "output"] {
+            props[key]["minLength"] = json!(1);
+        }
+        for key in ["depth", "mix"] {
+            props[key] = json!({"type":"number","minimum":0,"maximum":1});
+        }
+        props["rate_hz"] = json!({"type":"number","exclusiveMinimum":0});
+        props["square_smoothing"] = json!({"type":"number","exclusiveMinimum":0,"maximum":0.5,
+            "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
+        props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+    }
     if matches!(name, "target_quality_encoding" | "audio_tempo_stretch") {
         schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
+    }
+    if name == "combing_detection" {
+        schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
@@ -692,10 +722,10 @@ mod tests {
             Some("boolean") => json!(true),
             Some("number")
                 if schema["exclusiveMinimum"].is_number()
-                    && schema["exclusiveMaximum"].is_number() =>
+                    && (schema["exclusiveMaximum"].is_number() || schema["maximum"].is_number()) =>
             {
                 let low = schema["exclusiveMinimum"].as_f64().unwrap();
-                let high = schema["exclusiveMaximum"].as_f64().unwrap();
+                let high = schema["exclusiveMaximum"].as_f64().or_else(|| schema["maximum"].as_f64()).unwrap();
                 json!((low + high) / 2.0)
             }
             Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
