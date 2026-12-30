@@ -47,11 +47,21 @@ fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
     registry.set_user(key, SettingValue::Text(good.into())).unwrap();
     for bad in [
         r#"{"output":"mix.wav"}"#, r#"{"track":1}"#, r#"{"overwrite":true}"#,
-        r#"{"dither":"wrong"}"#, r#"{"bit_depth":33}"#, r#"{"rate_divisor":0.5}"#,
+        r#"{"dither":"wrong"}"#, r#"{"bit_depth":256}"#, r#"{"bit_depth":0}"#,
+        r#"{"rate_divisor":0.5}"#,
         r#"{"mix":1.01}"#, r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
     ] {
         assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
     }
+    for deep in [
+        r#"{"bit_depth":33}"#,
+        r#"{"bit_depth":64}"#,
+        r#"{"bit_depth":255}"#,
+    ] {
+        registry.set_user(key, SettingValue::Text(deep.into())).unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), deep);
+    }
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
     let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
     assert_eq!(restored.get_text(key).unwrap(), good);
 }

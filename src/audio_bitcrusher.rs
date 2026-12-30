@@ -57,8 +57,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn validate(self) -> Result<(), String> {
-        if !(1..=32).contains(&self.bit_depth) {
-            return Err("bit_depth must be an integer from 1 to 32 bits".into());
+        if !(1..=255).contains(&self.bit_depth) {
+            return Err("bit_depth must be an integer from 1 to 255 bits".into());
         }
         if !self.rate_divisor.is_finite() || self.rate_divisor < 1.0 {
             return Err("rate_divisor must be finite and at least 1".into());
@@ -100,7 +100,10 @@ impl Bitcrusher {
         Ok(Self {
             settings,
             period: (settings.rate_divisor * TICKS as f64) as u128,
-            scale: (1u64 << (settings.bit_depth - 1)) as f64,
+            // A u64 shift would mask depths above 64 back into the low range;
+            // the power of two is computed in f64 so every depth through 255
+            // stays exact.
+            scale: (2f64).powi(i32::from(settings.bit_depth) - 1),
             keys,
             held,
             position: 0,
@@ -286,6 +289,43 @@ mod tests {
         config.mix = 1.0;
         config.rate_divisor = 1.0;
         assert_eq!(render(config, 1, 2, 2, &[-0.2, 0.2]), [-0.5, 0.5]);
+    }
+
+    #[test]
+    fn high_bit_depths_validate_and_stay_near_the_source_signal() {
+        for depth in [33u8, 64, 65, 128, 255] {
+            Settings {
+                bit_depth: depth,
+                ..settings()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("bit_depth {depth} rejected: {e}"));
+        }
+        let err = Settings {
+            bit_depth: 0,
+            ..settings()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("1 to 255"), "{err}");
+
+        // Depths above the old 32-bit cap once wrapped the u64 quantizer shift
+        // back into the low range and crushed the signal. With the scale
+        // computed in f64 they stay effectively lossless at divisor 1.
+        let dry = [0.3, -0.7, 0.99, -0.01, 0.5, -1.0, 1.0];
+        for depth in [64u8, 65, 255] {
+            let config = Settings {
+                bit_depth: depth,
+                rate_divisor: 1.0,
+                dither: Dither::Off,
+                mix: 1.0,
+                ..settings()
+            };
+            let wet = render(config, 1, 1, 2, &dry);
+            for (&x, &y) in dry.iter().zip(&wet) {
+                assert!((x - y).abs() < 1e-9, "bit_depth {depth}: {x} became {y}");
+            }
+        }
     }
 
     #[test]

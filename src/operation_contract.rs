@@ -1090,6 +1090,25 @@ mod tests {
     }
 
     #[test]
+    fn audio_bitcrusher_bit_depth_covers_the_full_u8_range() {
+        let entry = direct("audio_bitcrusher", "", "");
+        let bit_depth = &entry["inputSchema"]["properties"]["bit_depth"];
+        assert_eq!(bit_depth["minimum"], json!(1));
+        assert_eq!(bit_depth["maximum"], json!(255));
+        for depth in [1, 32, 33, 64, 255] {
+            check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
+                .unwrap_or_else(|e| panic!("bit_depth {depth} rejected: {e}"));
+        }
+        for depth in [0, 256] {
+            assert!(
+                check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
+                    .is_err(),
+                "bit_depth {depth} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn splitter_paths_do_not_open_mixed_or_recursive_envelopes() {
         let name = "audio_track_splitter";
         let input = json!({"input":"voice.wav","action":"analyze"});

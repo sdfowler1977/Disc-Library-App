@@ -17,7 +17,7 @@ Use the same object with the served `audio_bitcrusher` tool. Include `"action":"
 | `output` | Required for render | Destination file, with format selected by extension |
 | `overwrite` | false | Permit replacement of a different file after a successful render |
 | `track` | All for render, first for preview | Zero-based audio index in container order |
-| `bit_depth` | 8 | 1–32 bits per wet sample. One bit uses two symmetric levels |
+| `bit_depth` | 8 | 1–255 bits per wet sample. One bit uses two symmetric levels |
 | `rate_divisor` | 4 | Frames per capture, at least 1. Fractional values alternate hold lengths on the source clock |
 | `mix` | 1 | Wet fraction from 0 to 1 |
 | `dither` | off | `off`, `rectangular`, `triangular` or `highpass` (high-pass triangular) |

@@ -429,6 +429,56 @@ fn served_rpc_scopes_missing_input_then_renders_playable_lossless_audio() {
     assert_eq!(fs::read(f.path("local.flac")).unwrap(), output);
 }
 
+#[test]
+fn high_bit_depths_render_near_lossless_over_cli_and_served_rpc() {
+    let f = Fixture::new("deep");
+    let source = wave(1, 24000);
+    fs::write(f.path("tone.wav"), &source).unwrap();
+    // The old 32-bit cap refused these depths outright, and above the cap the
+    // quantizer scale once wrapped back into the low range and crushed the
+    // signal. Both delivery paths now carry the samples through unchanged.
+    let body = r#"{"source":"tone.wav","output":"deep.wav","bit_depth":255,"rate_divisor":1,"dither":"off","mix":1}"#;
+    let report = f.render(&body.replace("deep.wav", "cli255.wav"));
+    assert_eq!(field(&report, "bit_depth"), &Json::Int(255));
+    let out = fs::read(f.path("cli255.wav")).unwrap();
+    assert_eq!(out[..HEADER], source[..HEADER]);
+    assert_eq!(out.len(), source.len());
+    assert_eq!(out[HEADER..], source[HEADER..]);
+    let report = f.render(
+        r#"{"source":"tone.wav","output":"cli65.wav","bit_depth":65,"rate_divisor":1,"dither":"off","mix":1}"#,
+    );
+    assert_eq!(field(&report, "bit_depth"), &Json::Int(65));
+    let out = fs::read(f.path("cli65.wav")).unwrap();
+    assert_eq!(out[..HEADER], source[..HEADER]);
+    assert_eq!(out.len(), source.len());
+    for (a, b) in source[HEADER..].chunks_exact(2).zip(out[HEADER..].chunks_exact(2)) {
+        let x = i16::from_le_bytes(a.try_into().unwrap());
+        let y = i16::from_le_bytes(b.try_into().unwrap());
+        assert!((i32::from(x) - i32::from(y)).abs() <= 1, "{x} became {y}");
+    }
+    // Beyond the u8 range the engine refuses the request before staging.
+    f.cli(
+        &[
+            "--audio-bitcrusher",
+            r#"{"source":"tone.wav","output":"deep256.wav","bit_depth":256}"#,
+        ],
+        false,
+    );
+    assert!(!f.path("deep256.wav").exists());
+
+    let server = Server::start(&f);
+    let reply = server.call("audio_bitcrusher", &body.replace("deep.wav", "rpc255.wav"));
+    assert_eq!(
+        field(&reply, "isError"),
+        &Json::Bool(false),
+        "{}",
+        canonical_json(&reply)
+    );
+    let report = field(&reply, "structuredContent");
+    assert_eq!(field(report, "bit_depth"), &Json::Int(255));
+    assert_eq!(fs::read(f.path("rpc255.wav")).unwrap(), source);
+}
+
 fn movie(path: &Path) {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut config = H264EncoderConfig::new(64, 48, 25, 800);
