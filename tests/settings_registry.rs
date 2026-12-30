@@ -3412,3 +3412,29 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn archive_moment_search_settings_cover_scope_order_timing_and_confidence() {
+    let mut registry = SettingsRegistry::new();
+    for channel in ["visual", "ocr", "speech", "recursive", "captions"] {
+        let key = format!("archive_moment_search.{channel}");
+        assert!(registry.get_bool(&key).unwrap());
+        registry.set_user(&key, SettingValue::Bool(false)).unwrap();
+        assert!(!registry.get_bool(&key).unwrap());
+    }
+    for field in ["workers", "interval_ms", "pause_ms", "max_gap_ms", "start_ms", "end_ms", "offset", "limit"] {
+        let key = format!("archive_moment_search.{field}");
+        registry.set_user(&key, SettingValue::Int(12345)).unwrap();
+        assert_eq!(registry.get_int(&key).unwrap(), 12345);
+        assert!(registry.set_user(&key, SettingValue::Int(-1)).is_err());
+    }
+    for field in ["ocr_confidence", "scene_threshold", "language_confidence", "speech_confidence"] {
+        let key = format!("archive_moment_search.{field}");
+        registry.set_user(&key, SettingValue::Float(0.75)).unwrap();
+        assert!(registry.set_user(&key, SettingValue::Float(1.01)).is_err());
+    }
+    for order in ["relevance", "earliest", "latest", "source", "duration"] {
+        registry.set_user("archive_moment_search.order", SettingValue::Text(order.into())).unwrap();
+    }
+    assert!(registry.set_user("archive_moment_search.order", SettingValue::Text("invalid".into())).is_err());
+}

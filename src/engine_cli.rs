@@ -7501,6 +7501,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "clip_color_match"
             | "library_export"
             | "library_search"
+            | "archive_moment_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8212,6 +8213,13 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "archive_moment_search" {
+        for key in ["root", "query", "timestamp_ms"] {
+            if values.contains_key(key) {
+                return Err(format!("Supply {key} with the moment request"));
+            }
+        }
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8501,6 +8509,7 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "archive_moment_search" => moment_request(input, false, cancel),
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8522,6 +8531,85 @@ pub fn operation_cancellable(
         }
         _ => execute_operation(name, input, false, None),
     }
+}
+
+pub(crate) fn moment_request(
+    input: &str,
+    gui: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let x = operation_input("archive_moment_search", input, gui)?;
+    moment_operation(&x, cancel)
+}
+
+fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    use crate::archive_moment_search::{self as moments, Options, Request};
+    let config = library_catalog_config();
+    let uint = |name: &str| x[name].as_u64().ok_or_else(|| format!("Expected nonnegative {name}"));
+    let count = |name: &str| usize::try_from(uint(name)?).map_err(|_| format!("{name} is too large"));
+    let flag = |name: &str| x[name].as_bool().ok_or_else(|| format!("Expected boolean {name}"));
+    let fraction = |name: &str| x[name].as_f64().filter(|v| (0.0..=1.0).contains(v))
+        .ok_or_else(|| format!("{name} must be between zero and one"));
+    let opts = Options {
+        visual: flag("visual")?,
+        ocr: flag("ocr")?,
+        speech: flag("speech")?,
+        captions: flag("captions")?,
+        recursive: flag("recursive")?,
+        interval: uint("interval_ms")?,
+        threshold: fraction("scene_threshold")?,
+        ocr_confidence: fraction("ocr_confidence")?,
+        speech_confidence: fraction("speech_confidence")?,
+        language_confidence: fraction("language_confidence")?,
+        pause: uint("pause_ms")?,
+        start: uint("start_ms")?,
+        end: uint("end_ms")?,
+        gap: uint("max_gap_ms")?,
+        workers: count("workers")?,
+        offset: count("offset")?,
+        limit: count("limit")?,
+        extensions: disc_library::media_organizer::parse_extensions(x["extensions"].as_str().unwrap_or("")),
+        order: x["order"].as_str().ok_or("Missing moment order")?.to_owned(),
+        vocabulary: operation_path(x, "vocabulary")?,
+    };
+    let action = x["action"].as_str().unwrap_or("search");
+    let source = operation_path(x, "source")?;
+    if action == "jump" {
+        let at = uint("timestamp_ms")?;
+        let location = moments::jump(source.as_deref().ok_or("Choose a source to jump to")?, at, &opts, cancel)?;
+        return Ok(json!({
+            "action":action, "source":location.path, "timestamp_ms":at, "decoded_ms":location.time,
+            "duration_ms":location.duration, "frame":location.frame, "width":location.width,
+            "height":location.height, "sample":location.sample, "sample_rate":location.rate,
+            "description":location.description
+        }));
+    }
+    let request = Request {
+        source,
+        action: action.to_owned(),
+        directory: operation_path(x, "directory")?.unwrap_or_else(||config.catalog_dir.clone()),
+        root: operation_path(x, "root")?,
+        query: operation_text(x, "query")?.unwrap_or_default(),
+        options: opts,
+    };
+    let report = moments::run(&request, &config, cancel)?;
+    let hits: Vec<_> = report.hits.iter().map(|hit| {
+        let steps: Vec<_> = hit.events.iter().map(|e| json!({
+            "start_ms":e.start,"end_ms":e.end,"channel":e.channel,
+            "evidence":e.origin,"text":e.text,"confidence":e.confidence
+        })).collect();
+        json!({"source":hit.path, "start_ms":hit.start, "end_ms":hit.end,
+            "score":hit.score, "events":steps,
+            "jump":{"action":"jump","source":hit.path,"timestamp_ms":hit.start}})
+    }).collect();
+    Ok(json!({
+        "action":action, "index":report.index, "sources":report.sources, "analyzed":report.analyzed,
+        "reused":report.sources-report.analyzed, "workers":report.workers, "active_workers":report.active,
+        "counts":{"visual":report.counts[0],"ocr":report.counts[1],"speech":report.counts[2]},
+        "total":report.total, "order":request.options.order, "offset":request.options.offset,
+        "results":hits
+    }))
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
@@ -8679,6 +8767,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    if name == "archive_moment_search" {
+        let action = request["action"].as_str().unwrap_or("search");
+        for key in explicit.keys() {
+            if !crate::archive_moment_search::field_for_action(action, key) {
+                return Err(format!("The {action} action does not use {key}"));
+            }
+        }
+    }
     if name == "autopilot" {
         autopilot::validate_fields(&explicit, false)?;
     }
@@ -9062,7 +9158,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "archive_moment_search" | "live_voice_chain"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -9375,6 +9471,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "archive_moment_search" => Some("archive_moment_search."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -9503,7 +9600,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // the document names. Without this the two settings would be
             // honoured or ignored by turns, depending on whether the
             // family setting happened to be left at its built-in value.
-            if name == "spoken_language"
+            if matches!(name, "spoken_language" | "archive_moment_search")
                 && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
@@ -10349,6 +10446,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
+        "archive_moment_search" => moment_operation(&x, &std::sync::atomic::AtomicBool::new(false)),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"

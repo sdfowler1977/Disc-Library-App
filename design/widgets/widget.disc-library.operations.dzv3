@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:0879940697daf8345a4c7bf6c8282989206d3f72557d48afb670a30b6a761cd2",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3144,6 +3144,42 @@
         "poster_name:text",
         "fanart_name:text",
         "banner_name:text"
+      ]
+    },
+    "archive_moment_search": {
+      "label": "Archive moment search",
+      "actions": [
+        "search",
+        "index",
+        "reindex",
+        "jump"
+      ],
+      "fields": [
+        "query:text",
+        "root:path",
+        "source:path",
+        "start_ms:uint",
+        "end_ms:uint",
+        "max_gap_ms:uint",
+        "visual:bool",
+        "ocr:bool",
+        "speech:bool",
+        "order:choice:relevance|earliest|latest|source|duration",
+        "offset:uint",
+        "limit:uint",
+        "directory:path",
+        "extensions:text",
+        "recursive:bool",
+        "interval_ms:uint",
+        "scene_threshold:float",
+        "workers:uint",
+        "captions:bool",
+        "vocabulary:path",
+        "pause_ms:uint",
+        "speech_confidence:float",
+        "language_confidence:float",
+        "ocr_confidence:float",
+        "timestamp_ms:uint"
       ]
     },
     "library_search": {

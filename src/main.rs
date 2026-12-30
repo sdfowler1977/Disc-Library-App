@@ -69,6 +69,10 @@ pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 mod library_search;
+mod archive_moment_search;
+#[cfg(test)]
+#[path = "../tests/support/moment_media.rs"]
+mod moment_media;
 pub use disc_library::library_export;
 mod per_app_audio;
 mod game_capture;

@@ -512,7 +512,7 @@ impl Picture {
 /// The glyph a character is drawn with. A letter that has no lower case form
 /// in the face is drawn as its upper case letter, and a character the face
 /// does not carry is drawn as a space.
-fn glyph_of(character: char) -> [u8; 5] {
+pub(crate) fn glyph_of(character: char) -> [u8; 5] {
     let upper = character.to_ascii_uppercase();
     let code = upper as u32;
     if (32..96).contains(&code) {

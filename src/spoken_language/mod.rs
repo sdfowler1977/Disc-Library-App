@@ -234,6 +234,43 @@ pub fn analyze_samples_with_config(
     analyze_mono(&mono, sample_rate, config)
 }
 
+/// Time-aligned voice activity and gain-invariant spectral shape for
+/// locating spoken examples without decoding the same recording twice.
+pub struct SpeechFrame {
+    pub start_ms: u64,
+    pub speech: bool,
+    pub spectrum: [f32; features::MEL_BANDS],
+}
+
+pub const SPEECH_HOP_MS: u64 = dsp::HOP_MS as u64;
+
+pub fn speech_timeline(
+    samples: &[f32],
+    channels: usize,
+    rate: u32,
+    config: AnalysisConfig,
+) -> (SpokenLanguageReport, Vec<SpeechFrame>) {
+    let workers = resolve_workers(config.workers, config.resource_mode);
+    let samples = dsp::resample(&dsp::to_mono(samples, channels), rate, dsp::ANALYSIS_RATE);
+    let set = features::extract_parallel(&samples, dsp::ANALYSIS_RATE, workers);
+    let analysis = voice::analyze(&set);
+    let windows = read_windows(&analysis, &set, samples.len(), config, workers);
+    let report = build_report(&analysis, &windows, config);
+    let frames = set.frames.into_iter().zip(analysis.classes).map(|(f, class)| {
+        let mut spectrum = f.mel_f32;
+        let mean = spectrum.iter().sum::<f32>() / spectrum.len() as f32;
+        for band in &mut spectrum {
+            *band -= mean;
+        }
+        let norm = spectrum.iter().map(|b| b * b).sum::<f32>().sqrt().max(f32::EPSILON);
+        for band in &mut spectrum {
+            *band /= norm;
+        }
+        SpeechFrame { start_ms: f.time_ms, speech: class.is_speech(), spectrum }
+    }).collect();
+    (report, frames)
+}
+
 fn analyze_mono(mono: &[f64], sample_rate: u32, config: AnalysisConfig) -> SpokenLanguageReport {
     let workers = resolve_workers(config.workers, config.resource_mode);
     let resampled = dsp::resample(mono, sample_rate, dsp::ANALYSIS_RATE);

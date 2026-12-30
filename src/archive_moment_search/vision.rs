@@ -1,0 +1,513 @@
+//! Pixel measurements, spatial colour/shape descriptions, motion and optical text.
+use super::{check, Event, Options, R};
+use disc_library::motion_graphics::{FontBook, GlyphCoverage};
+use std::sync::{atomic::AtomicBool, OnceLock};
+
+const COLORS: [&str; 12] = [
+    "black", "gray", "white", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink",
+    "brown",
+];
+
+fn color(p: &[u8]) -> usize {
+    let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+    let max = r.max(g).max(b);
+    let diff = max - r.min(g).min(b);
+    if max < 35 {
+        return 0;
+    }
+    if diff < 20.max(max / 7) {
+        return if max >= 211 { 2 } else { 1 };
+    }
+    let hue = if max == r {
+        (60 * (g - b) / diff).rem_euclid(360)
+    } else if max == g {
+        120 + 60 * (b - r) / diff
+    } else {
+        240 + 60 * (r - g) / diff
+    };
+    match hue {
+        15..=44 if max < 170 => 11,
+        15..=44 => 4,
+        45..=73 => 5,
+        74..=160 => 6,
+        161..=197 => 7,
+        198..=259 => 8,
+        260..=303 => 9,
+        304..=344 => 10,
+        _ => 3,
+    }
+}
+
+const GRID: usize = 12;
+type Grid = [[u8; 3]; GRID * GRID];
+
+pub(super) struct Sample {
+    pub at: u64,
+    desc: String,
+    grid: Grid,
+    centre: Option<(f64, f64)>,
+    text: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+impl Bounds {
+    fn pixel(x: usize, y: usize) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        }
+    }
+    fn extend(&mut self, x: usize, y: usize) {
+        self.left = self.left.min(x);
+        self.top = self.top.min(y);
+        self.right = self.right.max(x);
+        self.bottom = self.bottom.max(y);
+    }
+    fn width(&self) -> usize {
+        self.right - self.left + 1
+    }
+    fn height(&self) -> usize {
+        self.bottom - self.top + 1
+    }
+}
+
+pub(super) fn sample(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    at: u64,
+    opts: &Options,
+    cancel: &AtomicBool,
+) -> R<Sample> {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
+        return Err("Invalid picture geometry".into());
+    }
+    let mut counts = [[0usize; COLORS.len()]; 3];
+    let mut cells = [[0u64; 4]; GRID * GRID];
+    let mut brightness = 0u64;
+    let mut luma = Vec::new();
+    if opts.ocr {
+        luma.try_reserve_exact(w * h).map_err(|e| e.to_string())?;
+    }
+    for (y, row) in rgb.chunks_exact(w * 3).enumerate() {
+        check(cancel)?;
+        for (x, p) in row.chunks_exact(3).enumerate() {
+            let light =
+                ((54 * u32::from(p[0]) + 183 * u32::from(p[1]) + 19 * u32::from(p[2])) >> 8) as u8;
+            if opts.ocr {
+                luma.push(light);
+            }
+            if !opts.visual {
+                continue;
+            }
+            brightness += u64::from(light);
+            let c = color(p);
+            counts[0][c] += 1;
+            counts[1 + usize::from(y >= h / 2)][c] += 1;
+            let cell = &mut cells[(y * GRID / h) * GRID + x * GRID / w];
+            for k in 0..3 {
+                cell[k] += u64::from(p[k]);
+            }
+            cell[3] += 1;
+        }
+    }
+    let text = if opts.ocr {
+        read_text(&luma, w, h, opts.ocr_confidence, cancel)?
+    } else {
+        vec![]
+    };
+    let grid = cells.map(|p| std::array::from_fn(|k| (p[k] / p[3].max(1)) as u8));
+    let mut tags = vec!["scene"];
+    let size = w * h;
+    let dominant = counts[0]
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, v)| **v)
+        .unwrap()
+        .0;
+    tags.push(COLORS[dominant]);
+    for (k, count) in counts[0].iter().enumerate() {
+        if k != dominant && *count > size / 12 {
+            tags.push(COLORS[k]);
+        }
+    }
+    let avg = brightness / size as u64;
+    if avg < 70 {
+        tags.push("dark");
+    } else if avg > 175 {
+        tags.push("bright");
+    }
+    if counts[0][..3].iter().sum::<usize>() as f64 / size as f64 > 0.93 {
+        tags.push("monochrome");
+    } else {
+        tags.push("colorful");
+    }
+    if counts[0][dominant] == size {
+        tags.push("solid");
+    }
+    if counts[1][7] + counts[1][8] > size / 5 && counts[2][7] + counts[2][8] < size / 5 {
+        tags.extend(["blue sky", "outdoor", "horizon"]);
+        if counts[2][6] > size / 8 {
+            tags.extend(["landscape", "vegetation"]);
+        }
+        if counts[2][11] + counts[2][5] > size / 8 {
+            tags.push("sand beach");
+        }
+    }
+    if counts[2][7] + counts[2][8] > size / 4 && counts[1][7] + counts[1][8] < size / 5 {
+        tags.extend(["water", "outdoor", "horizon"]);
+    }
+    if counts[1][3] + counts[1][4] > size / 6 && counts[2][0] > size / 4 {
+        tags.push("sunset");
+    }
+    // Compare foreground area with its bounding box. A filled ellipse
+    // occupies pi/4 of the box, a triangle half, a rectangle the full box.
+    let mut centre = None;
+    if opts.visual && counts[0][dominant] > size / 2 && counts[0][dominant] != size {
+        let object = (0..COLORS.len())
+            .filter(|&k| k != dominant)
+            .max_by_key(|&k| counts[0][k])
+            .unwrap();
+        if counts[0][object] > size / 500 {
+            let mut bounds: Option<Bounds> = None;
+            for (i, p) in rgb.chunks_exact(3).enumerate() {
+                if color(p) == object {
+                    bounds
+                        .get_or_insert_with(|| Bounds::pixel(i % w, i / w))
+                        .extend(i % w, i / w);
+                }
+            }
+            if let Some(b) = bounds.filter(|b| b.width() < w && b.height() < h) {
+                let fill = counts[0][object] as f64 / (b.width() * b.height()) as f64;
+                let aspect = b.width() as f64 / b.height() as f64;
+                let square = (0.85..1.18).contains(&aspect);
+                if fill > 0.92 {
+                    tags.push("rectangle");
+                    if square {
+                        tags.push("square");
+                    }
+                } else if (0.68..0.88).contains(&fill) {
+                    tags.push(if square { "circle" } else { "ellipse" });
+                } else if (0.45..0.56).contains(&fill) {
+                    tags.push("triangle");
+                }
+                if !tags.contains(&COLORS[object]) {
+                    tags.push(COLORS[object]);
+                }
+                let x = (b.left + b.right + 1) as f64 / (2 * w) as f64;
+                let y = (b.top + b.bottom + 1) as f64 / (2 * h) as f64;
+                centre = Some((x, y));
+                tags.push(if x < 0.35 {
+                    "left"
+                } else if x > 0.65 {
+                    "right"
+                } else {
+                    "center"
+                });
+                if y < 0.35 {
+                    tags.push("top");
+                } else if y > 0.65 {
+                    tags.push("bottom");
+                }
+            }
+        }
+    }
+    Ok(Sample {
+        at,
+        grid,
+        desc: tags.join(" "),
+        centre,
+        text,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    last: Option<Sample>,
+    visual: Vec<Event>,
+    ocr: Vec<Event>,
+    pending: Vec<usize>,
+}
+
+impl Timeline {
+    pub(super) fn push(&mut self, s: Sample, opts: &Options) {
+        let mut desc = s.desc.clone();
+        let mut cut = false;
+        if let Some(prev) = &self.last {
+            let delta: f64 = prev
+                .grid
+                .iter()
+                .zip(&s.grid)
+                .map(|(a, b)| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap() as f64)
+                .sum::<f64>()
+                / (255. * s.grid.len() as f64);
+            cut = delta >= opts.threshold && delta > 0.;
+            let shift = prev
+                .centre
+                .zip(s.centre)
+                .map(|((x, y), (u, v))| (u - x, v - y));
+            if !cut && shift.is_some_and(|(x, y)| x.abs().max(y.abs()) > 0.005) {
+                let (x, y) = shift.unwrap();
+                desc.push_str(if x.abs() > y.abs() {
+                    if x < 0. {
+                        " motion left"
+                    } else {
+                        " motion right"
+                    }
+                } else if y < 0. {
+                    " motion up"
+                } else {
+                    " motion down"
+                });
+            } else if !cut && delta > 0.03 {
+                desc.push_str(" motion");
+            }
+        }
+        if !desc.contains("motion") {
+            desc.push_str(" still");
+        }
+        if opts.visual {
+            let changed = self
+                .visual
+                .last()
+                .is_none_or(|e| e.text.trim_end_matches(" cut") != desc);
+            if cut || changed {
+                if let Some(prev) = self.visual.last_mut() {
+                    prev.end = s.at;
+                }
+                if cut {
+                    desc.push_str(" cut");
+                }
+                self.visual
+                    .push(Event::new(s.at, s.at, "visual", "pixels", desc, 1.0));
+            }
+        }
+        let old = std::mem::take(&mut self.pending);
+        for &i in &old {
+            self.ocr[i].end = s.at;
+        }
+        for (line, confidence) in &s.text {
+            let index = if let Some(&i) = old.iter().find(|&&i| self.ocr[i].text == *line) {
+                self.ocr[i].confidence = self.ocr[i].confidence.max(*confidence);
+                i
+            } else {
+                self.ocr.push(Event::new(
+                    s.at,
+                    s.at,
+                    "ocr",
+                    "pixels",
+                    line.clone(),
+                    *confidence,
+                ));
+                self.ocr.len() - 1
+            };
+            self.pending.push(index);
+        }
+        self.last = Some(s);
+    }
+    pub(super) fn finish(mut self, duration: u64, events: &mut Vec<Event>) {
+        if let Some(last) = self.visual.last_mut() {
+            last.end = duration;
+        }
+        for i in self.pending {
+            self.ocr[i].end = duration;
+        }
+        events.extend(
+            self.visual
+                .into_iter()
+                .chain(self.ocr)
+                .filter(|e| e.end > e.start),
+        );
+    }
+}
+
+// A two-polarity connected-component reader for high contrast titles. The
+// templates come from the same owned lettering used by titles and slates.
+struct Letter {
+    ch: char,
+    bits: u64,
+    aspect: f64,
+}
+fn templates() -> &'static [Letter] {
+    static LETTERS: OnceLock<Vec<Letter>> = OnceLock::new();
+    LETTERS.get_or_init(|| {
+        let mut letters = Vec::new();
+        let book = FontBook::new();
+        for ch in ('A'..='Z').chain('0'..='9') {
+            let columns = crate::timecode_slate::glyph_of(ch);
+            let slate = (0..35)
+                .map(|i| u8::from(columns[i % 5] & (1 << (i / 5)) != 0))
+                .collect::<Vec<_>>();
+            let mut add = |pixels: &[u8]| {
+                let mut b = Bounds {
+                    left: 5,
+                    right: 0,
+                    top: 7,
+                    bottom: 0,
+                };
+                for (i, &v) in pixels.iter().enumerate() {
+                    if v != 0 {
+                        b.extend(i % 5, i / 5);
+                    }
+                }
+                if b.left <= b.right {
+                    letters.push(Letter {
+                        ch,
+                        bits: normalized(pixels, 5, b, 1),
+                        aspect: b.width() as f64 / b.height() as f64,
+                    });
+                }
+            };
+            add(&slate);
+            if let Some(glyph) = book.font("default").and_then(|font| font.glyphs.get(&ch)) {
+                if let GlyphCoverage::Bitmap { data, .. } = &glyph.coverage {
+                    add(&data.iter().map(|&x| u8::from(x > 0.)).collect::<Vec<_>>());
+                }
+            }
+        }
+        letters
+    })
+}
+
+fn normalized(mask: &[u8], stride: usize, b: Bounds, ink: u8) -> u64 {
+    let mut bits = 0;
+    for y in 0..7 {
+        for x in 0..5 {
+            let u = b.left + (2 * x + 1) * b.width() / 10;
+            let v = b.top + (2 * y + 1) * b.height() / 14;
+            bits = (bits << 1) | u64::from(mask[v * stride + u] == ink);
+        }
+    }
+    bits
+}
+
+fn threshold(luma: &[u8]) -> Option<u8> {
+    let mut hist = [0u64; 256];
+    for &v in luma {
+        hist[v as usize] += 1;
+    }
+    let sum = luma.iter().map(|&v| v as f64).sum::<f64>();
+    let (mut left, mut area, mut best, mut value) = (0., 0., 0., None);
+    for (t, &count) in hist.iter().enumerate() {
+        area += count as f64;
+        left += count as f64 * t as f64;
+        let right = luma.len() as f64 - area;
+        if area == 0. || right == 0. {
+            continue;
+        }
+        let contrast = (sum - left) / right - left / area;
+        let variance = area * right * contrast * contrast;
+        if variance > best && contrast > 20. {
+            best = variance;
+            value = Some(t as u8);
+        }
+    }
+    value
+}
+
+fn read_text(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    min_score: f64,
+    cancel: &AtomicBool,
+) -> R<Vec<(String, f64)>> {
+    let mut out = Vec::new();
+    let Some(split) = threshold(luma) else {
+        return Ok(out);
+    };
+    for light in [true, false] {
+        let mut mask: Vec<u8> = luma
+            .iter()
+            .map(|&v| u8::from((v > split) == light))
+            .collect();
+        let mut chars = Vec::new();
+        let mut stack = Vec::new();
+        for i in 0..mask.len() {
+            if i % w == 0 {
+                check(cancel)?;
+            }
+            if mask[i] != 1 {
+                continue;
+            }
+            let mut b = Bounds::pixel(i % w, i / w);
+            mask[i] = 2;
+            stack.push(i);
+            let mut area = 0;
+            while let Some(index) = stack.pop() {
+                let (x, y) = (index % w, index / w);
+                b.extend(x, y);
+                area += 1;
+                for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                        let j = row * w + col;
+                        if mask[j] == 1 {
+                            mask[j] = 2;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            if b.height() < 5
+                || b.width() > b.height() * 2
+                || area == b.width() * b.height()
+                || area > w * h / 2
+            {
+                continue;
+            }
+            let bits = normalized(&mask, w, b, 2);
+            let ratio = b.width() as f64 / b.height() as f64;
+            let (score, ch) = templates()
+                .iter()
+                .map(|letter| {
+                    let diff = (bits ^ letter.bits).count_ones();
+                    let distance = diff as f64 / 35. + 0.10 * (ratio / letter.aspect).ln().abs();
+                    (1. - distance, letter.ch)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap();
+            if score >= min_score {
+                chars.push((b, ch, score));
+            }
+        }
+        chars.sort_by_key(|(b, _, _)| (b.top, b.left));
+        while let Some((first, _, _)) = chars.first().copied() {
+            let mut line = Vec::new();
+            chars.retain(|entry| {
+                let b = entry.0;
+                if b.top.abs_diff(first.top) <= first.height() / 3
+                    && b.height().abs_diff(first.height()) <= first.height() / 3
+                {
+                    line.push(*entry);
+                    false
+                } else {
+                    true
+                }
+            });
+            line.sort_by_key(|e| e.0.left);
+            let mut text = String::new();
+            let mut confidence = 0.;
+            let mut last = None;
+            for &(b, ch, score) in &line {
+                if last.is_some_and(|x| b.left.saturating_sub(x) > first.height() / 2) {
+                    text.push(' ');
+                }
+                text.push(ch);
+                confidence += score;
+                last = Some(b.right + 1);
+            }
+            if line.len() > 1 || confidence >= 0.99 {
+                out.push((text, confidence / line.len() as f64));
+            }
+        }
+    }
+    Ok(out)
+}

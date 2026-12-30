@@ -1,6 +1,7 @@
 use serde_json::Value as OperationValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+include!("archive_moment_search/panel.rs");
 
 const OPERATION_WIDGET: &str =
     include_str!("../design/widgets/widget.disc-library.operations.dzv3");
@@ -11800,11 +11801,16 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    moment_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    moment_results: bool,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.moment_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11910,8 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            moment_stop: None,
+            moment_results: false,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11920,11 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "archive_moment_search" {
+            fields.retain(|spec| crate::archive_moment_search::field_for_action(
+                self.action, spec.split(':').next().unwrap_or_default()));
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13080,7 +13093,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
-        if raw.is_empty() && self.kind == "live_voice_chain" {
+        if raw.is_empty() && self.kind == "archive_moment_search" {
+            self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else {
             raw
@@ -13149,6 +13164,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "archive_moment_search"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -14473,6 +14489,11 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if self.operation.kind == "archive_moment_search" {
+            if let Some(command) = key.strip_prefix("op:moment:") {
+                return self.moment_command(command);
+            }
+        }
         if let Some(command) = key.strip_prefix("op:watch:") {
             return self.watch_row(command);
         }
@@ -15024,7 +15045,12 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.moment_results = false;
+            self.operation.action = if value == "archive_moment_search" {
+                self.operation.source.clear();
+                self.operation.workers.clear();
+                "search"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -15151,7 +15177,7 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "archive_moment_search") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -15166,6 +15192,13 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "archive_moment_search" {
+                for (key, default) in self.operation.remap_defaults.as_object().into_iter().flatten() {
+                    if let Some(enabled) = default.as_bool() {
+                        self.operation.bool_defaults.insert(key.clone(), enabled);
+                    }
+                }
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16201,7 +16234,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "archive_moment_search") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16304,6 +16337,11 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "archive_moment_search" {
+                self.operation.last_response = None;
+                self.operation.result.clear();
+                self.operation.moment_results = false;
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16632,7 +16670,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let folder = color_report || timecode_report || movie
+                || (self.operation.kind == "archive_moment_search" && field == "vocabulary") || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16737,7 +16776,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "archive_moment_search" {
+                self.operation.job_page = 0;
+                self.operation.moment_results = false;
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.moment_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::moment_request(&payload, true, &stop));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17032,9 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "archive_moment_search" {
+            moment_hint(key, &self.operation.remap_defaults[key])
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17489,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.moment_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17480,7 +17530,10 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "watch_state" {
+                        if self.operation.kind == "archive_moment_search" {
+                            self.operation.moment_results = v["results"].as_array().is_some_and(|a| !a.is_empty());
+                            moment_summary(&v)
+                        } else if self.operation.kind == "watch_state" {
                             watch_summary(&v)
                         } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
@@ -17535,6 +17588,18 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "archive_moment_search" && self.operation.action == "jump" {
+                    if let Some(v) = self.operation.last_response.as_ref() {
+                        if let (Some(path),Some(at)) = (v["source"].as_str(),v["timestamp_ms"].as_u64()) {
+                            if v["frame"].is_number() {
+                                self.operation.preview = Some(PathBuf::from(path));
+                                self.operation.previewing = true;
+                                self.preview_for(Some(at));
+                                return;
+                            }
+                        }
+                    }
+                }
                 if self.operation.kind == "watch_state" {
                     if let Err(e) = self.watch_completed() {
                         self.operation.result = format!("Error: {e}");
@@ -18156,6 +18221,9 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("archive_moment_search", "search") => "Search a folder, one file or the current index. Try visual:blue sky then ocr:EXIT then speech:welcome.",
+            ("archive_moment_search", "jump") => "Open the source at a position in milliseconds. Audio files show the decoded sample position.",
+            ("archive_moment_search", _) => "Index a folder, a single file or the local catalog. Each index folder keeps its own selection.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18237,6 +18305,10 @@ impl App {
             "›",
             0,
         );
+        if self.operation.kind == "archive_moment_search" && self.operation.moment_results {
+            self.draw_moments(c, x + 24, width - 48, h - 58);
+            return;
+        }
         if self.operation.kind == "watch_state" {
             self.draw_watch(c, x + 24, width - 48, h - 50);
             return;
@@ -18668,7 +18740,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "archive_moment_search" {
+                    format!("{}   ·   {}", moment_label(key), if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19091,7 +19165,9 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "archive_moment_search" {
+                    moment_label(key).to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19415,6 +19491,13 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "archive_moment_search" {
+                match self.operation.action {
+                    "jump" => "Jump to time",
+                    "index" => "Update index",
+                    "reindex" => "Rebuild index",
+                    _ => "Find moments",
+                }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19547,12 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.moment_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:moment:cancel", "Cancel", 0);
+        } else if self.operation.kind == "archive_moment_search"
+            && self.operation.last_response.as_ref().is_some_and(|v| v["results"].as_array().is_some_and(|a| !a.is_empty())) {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:moment:results", "Last matches", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -19609,6 +19697,15 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "archive_moment_search" {
+                let result = &self.operation.result;
+                for (i,line) in wrap_display_line(result, ((width-48)/9).max(1) as usize).iter().enumerate() {
+                    let row = result_y + i as i32 * 22;
+                    if row + 20 > result_bottom {break;}
+                    c.txt(x + 24, row, width - 48, line, 15, false, WHITE);
+                }
+                return;
+            }
             if self.operation.kind == "desktop_audio_loopback" && self.operation.action == "list"
                 && result_bottom - result_y >= 76
                 && self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())

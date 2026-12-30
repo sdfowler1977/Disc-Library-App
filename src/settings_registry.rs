@@ -7121,6 +7121,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
+        "archive_moment_search",
+        "Archive moment search (search, index, reindex or jump). Choose root or source, directory, query, order, start_ms, end_ms and max_gap_ms. Use visual:, ocr: or speech: and join steps with then.",
+        "{}",
+    ),
+    (
         "library_search",
         "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
         "{}",
@@ -10417,6 +10422,49 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label) in [
+        ("archive_moment_search.recursive", "Include subfolders in moment search"),
+        ("archive_moment_search.visual", "Index visual scenes and motion"),
+        ("archive_moment_search.ocr", "Read on-screen text"),
+        ("archive_moment_search.speech", "Index speech and dialogue"),
+        ("archive_moment_search.captions", "Include embedded and sidecar transcripts"),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 1));
+    }
+    for (key, label, default) in [
+        ("archive_moment_search.scene_threshold", "Scene change threshold", 0.25),
+        ("archive_moment_search.ocr_confidence", "Minimum character confidence", 0.84),
+        ("archive_moment_search.speech_confidence", "Minimum spoken example similarity", 0.92),
+        ("archive_moment_search.language_confidence", "Minimum speech language confidence", crate::spoken_language::default_minimum_confidence()),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Ratio,
+            SettingValue::Float(default), Rule::Fraction, BOTH_MODES, 1));
+    }
+    for (key, label, unit, default) in [
+        ("archive_moment_search.interval_ms", "Sampling interval, zero reads every frame", Unit::Milliseconds, 0),
+        ("archive_moment_search.pause_ms", "Maximum pause within a voice region", Unit::Milliseconds, 250),
+        ("archive_moment_search.start_ms", "Earliest included time", Unit::Milliseconds, 0),
+        ("archive_moment_search.end_ms", "Exclusive end time, zero for full length", Unit::Milliseconds, 0),
+        ("archive_moment_search.max_gap_ms", "Maximum gap between events, zero for unlimited", Unit::Milliseconds, 0),
+        ("archive_moment_search.limit", "Moment count, zero for all results", Unit::Count, 0),
+        ("archive_moment_search.offset", "Results to skip", Unit::Count, 0),
+        ("archive_moment_search.workers", "Moment search workers, zero for automatic", Unit::Count, 0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(default), Rule::NonNegative, BOTH_MODES, 1));
+    }
+    for (key,label) in [
+        ("archive_moment_search.extensions", "File extensions, blank for library preferences"),
+        ("archive_moment_search.vocabulary", "Folder of named WAV speech examples"),
+        ("archive_moment_search.directory", "Moment index folder, blank for the catalog folder"),
+    ] {
+        entries.push(descriptor(key,label,ValueType::Text,Unit::None,
+            SettingValue::Text(String::new()),Rule::Text,BOTH_MODES,1));
+    }
+    entries.push(descriptor("archive_moment_search.order","Moment result order",
+        ValueType::Text, Unit::Choice, SettingValue::Text("relevance".into()),
+        Rule::Choice(&["relevance","earliest","latest","source","duration"]), BOTH_MODES, 1));
     // The spectral audio editor: the transform geometry the spectrogram and
     // the overlap-add renderer work at, and the depth the non-destructive
     // edit history keeps.
