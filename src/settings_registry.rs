@@ -854,6 +854,15 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
         })?;
         for (field, val) in obj {
             match field.as_str() {
+                "dereverberation" => {
+                    let settings: disc_library::audio_dereverberation::Settings =
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("source filter {source_key:?} dereverberation: {e}")
+                        })?;
+                    settings.validate().map_err(|e| {
+                        format!("source filter {source_key:?} dereverberation: {e}")
+                    })?;
+                }
                 "gain_db" => check_num(source_key, field, val, -60.0, 30.0, false)?,
                 "invert_polarity"
                 | "noise_suppression_enabled"
@@ -6809,6 +6818,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_dereverberation",
+        "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":45,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,
     ),
     (
         "audio_reverb",

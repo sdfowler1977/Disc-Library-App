@@ -1930,6 +1930,7 @@ fn run(
     }
     disc_library::render_delay_filter::register_active(&delay_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
+    crate::dereverberation::register(&audio_dsp.dereverberation);
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
         audio_dsp.restoration_preset = "vinyl_tape".into();
@@ -3535,6 +3536,7 @@ struct AudioMixDspConfig {
     eq_enabled: bool,
     eq_bands: Vec<ParametricEqBand>,
     source_filters: std::collections::BTreeMap<String, SourceFilterChainConfig>,
+    dereverberation: crate::dereverberation::Control,
     master_balance_sync: SourceBalanceSyncConfig,
     source_balance_sync: std::collections::BTreeMap<String, SourceBalanceSyncConfig>,
     monitoring_enabled: bool,
@@ -3869,6 +3871,7 @@ impl Default for SourceFilterChainConfig {
 }
 
 struct SourceFilterChainState {
+    dereverberation: Option<disc_library::audio_dereverberation::Processor>,
     ns_band_floor: [f64; 4],
     ns_band_env: [f64; 4],
     ns_band_gain: [f64; 4],
@@ -3889,6 +3892,7 @@ struct SourceFilterChainState {
 impl Default for SourceFilterChainState {
     fn default() -> Self {
         Self {
+            dereverberation: None,
             ns_band_floor: [1e-4; 4],
             ns_band_env: [0.0; 4],
             ns_band_gain: [1.0; 4],
@@ -3912,12 +3916,28 @@ fn apply_source_filter_chain(
     chunk: AudioChunk,
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
-) -> AudioChunk {
+    room: Option<disc_library::audio_dereverberation::Settings>,
+) -> R<AudioChunk> {
     let ch = usize::from(chunk.channels).max(1);
     if chunk.samples.len() < ch {
-        return chunk;
+        return Ok(chunk);
     }
     let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
+
+    // Estimate the room before applying any nonlinear dynamics. Preserve
+    // history across capture packets, never across sources or route changes.
+    if let Some(settings) = room.filter(|s| !s.bypass()) {
+        if !state.dereverberation.as_ref().is_some_and(|p| p.matches(chunk.sample_rate, ch, settings)) {
+            state.dereverberation = Some(disc_library::audio_dereverberation::Processor::new(
+                chunk.sample_rate, ch, settings,
+            )?);
+        }
+        if let Some(filter) = &mut state.dereverberation {
+            filter.process(&mut buf, None)?;
+        }
+    } else {
+        state.dereverberation = None;
+    }
 
     // 1. Gain + Polarity Invert
     let gain_lin = 10.0_f64.powf(cfg.gain_db.clamp(-60.0, 30.0) / 20.0)
@@ -4084,14 +4104,14 @@ fn apply_source_filter_chain(
         f64::from(i16::MAX)
     };
 
-    AudioChunk {
+    Ok(AudioChunk {
         sample_rate: chunk.sample_rate,
         channels: chunk.channels,
         samples: buf
             .into_iter()
             .map(|v| v.round().clamp(-clamp_lim, clamp_lim) as i16)
             .collect(),
-    }
+    })
 }
 
 fn parse_channel_layout_count(layout: &str) -> usize {
@@ -4246,6 +4266,7 @@ impl AudioMixDspConfig {
                 eq_enabled: false,
                 eq_bands: default_parametric_eq_bands(),
                 source_filters: Default::default(),
+                dereverberation: Default::default(),
                 master_balance_sync: SourceBalanceSyncConfig::default(),
                 source_balance_sync: Default::default(),
                 monitoring_enabled: true,
@@ -4415,14 +4436,9 @@ impl AudioMixDspConfig {
                 .map_err(|e| format!("Invalid audio.eq_bands_json: {e}"))?
         };
         let source_filters_raw = r.get_text("audio.source_filters_json").unwrap_or_default();
-        let source_filters: std::collections::BTreeMap<String, SourceFilterChainConfig> =
-            if source_filters_raw.trim().is_empty() {
-                Default::default()
-            } else {
-                disc_library::settings_registry::validate_source_filters_json(&source_filters_raw)?;
-                serde_json::from_str(source_filters_raw.trim())
-                    .map_err(|e| format!("Invalid audio.source_filters_json: {e}"))?
-            };
+        let (chains, dereverberation) = crate::dereverberation::split_filters(&source_filters_raw)?;
+        let source_filters = serde_json::from_value(chains)
+            .map_err(|e| format!("Invalid audio.source_filters_json: {e}"))?;
         let master_pan_law = r
             .get_text("audio.pan_law")
             .ok()
@@ -4513,6 +4529,7 @@ impl AudioMixDspConfig {
             eq_enabled: r.get_bool("audio.eq_enabled").unwrap_or(false),
             eq_bands,
             source_filters,
+            dereverberation,
             master_balance_sync,
             source_balance_sync,
             monitoring_enabled,
@@ -5730,14 +5747,20 @@ fn mix_scene_audio_with_balance(
                             keys: &[&str],
                             dsp: &AudioMixDspConfig,
                             state: &mut AudioMixDspState|
-     -> AudioChunk {
-        for &k in keys {
-            if let Some(cfg) = dsp.source_filters.get(k) {
-                let st = state.source_states.entry(k.to_string()).or_default();
-                return apply_source_filter_chain(chunk, cfg, st);
+     -> R<AudioChunk> {
+        let room = {
+            let sources = dsp.dereverberation.lock().unwrap_or_else(|e| e.into_inner());
+            keys.iter().find_map(|&k| sources.get(k).copied())
+        };
+        let chain = keys.iter().find_map(|&k| dsp.source_filters.get(k));
+        if chain.is_none() && room.is_none_or(|s| s.bypass()) {
+            if let Some(st) = state.source_states.get_mut(keys[0]) {
+                st.dereverberation = None;
             }
+            return Ok(chunk);
         }
-        chunk
+        let st = state.source_states.entry(keys[0].to_owned()).or_default();
+        apply_source_filter_chain(chunk, chain.unwrap_or(&SourceFilterChainConfig::default()), st, room)
     };
     // Broadcast sidechain ducking: the microphone is the key and every
     // other source is ducked while the voice speaks. The detector runs once
@@ -5780,7 +5803,7 @@ fn mix_scene_audio_with_balance(
     }
     let auto_levels = session.settings().automation.levels;
     if let Some(raw_audio) = loopback {
-        let mut audio = apply_per_source(raw_audio, &["desktop", "track:1", "track:3"], dsp, dsp_state);
+        let mut audio = apply_per_source(raw_audio, &["desktop", "track:1", "track:3"], dsp, dsp_state)?;
         audio = apply_source_balance_sync_chunk(
             audio,
             "desktop",
@@ -5830,7 +5853,7 @@ fn mix_scene_audio_with_balance(
     }
     // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     if let Some(raw_mic) = mic_input {
-        let mut mic_audio = apply_per_source(raw_mic, &["mic", "track:2"], dsp, dsp_state);
+        let mut mic_audio = apply_per_source(raw_mic, &["mic", "track:2"], dsp, dsp_state)?;
         mic_audio = apply_source_balance_sync_chunk(
             mic_audio,
             "mic",
@@ -5877,7 +5900,7 @@ fn mix_scene_audio_with_balance(
             continue;
         };
         let track_key = format!("track:{track_id}");
-        let mut audio = apply_per_source(raw_audio, &[id.as_str(), track_key.as_str()], dsp, dsp_state);
+        let mut audio = apply_per_source(raw_audio, &[id.as_str(), track_key.as_str()], dsp, dsp_state)?;
         let src_causal_delay_ms =
             (src_balance_cfg.sync_offset_ms - base_negative_anchor_ms).max(0.0);
         audio = apply_source_balance_sync_chunk(
@@ -12408,6 +12431,59 @@ mod tests {
         assert!(g_400.abs() < 1.5, "400 Hz passband away from narrow Q=4 1kHz bell must stay near 0 dB, got {g_400:.2} dB");
         assert!((8.5..=11.5).contains(&g_1000), "+10 dB peaking at 1 kHz must boost ~+10 dB, got {g_1000:.2} dB");
         assert!((-9.5..=-6.5).contains(&g_10000), "-8 dB high-shelf at 4.5 kHz must cut 10 kHz ~-8 dB, got {g_10000:.2} dB");
+    }
+
+    #[test]
+    fn audio_dereverberation_follows_the_live_source_without_muting_the_desktop() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let _guard = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("room-source");
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.limiter_enabled", SettingValue::Bool(false)).unwrap();
+        reg.set_user("output.record_audio_tracks", SettingValue::Text("1,2,3".into())).unwrap();
+        reg.set_user("audio.source_filters_json", SettingValue::Text(
+            r#"{"track:2":{"gain_db":-6},"desktop":{"invert_polarity":true}}"#.into(),
+        )).unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+        let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        crate::dereverberation::register(&dsp.dereverberation);
+        let result = crate::engine_cli::operation("audio_dereverberation",
+            r#"{"action":"live","source_id":"mic","strength":1,"workers":2}"#).unwrap();
+        assert_eq!(result["active_sessions"], 1);
+        let saved = crate::engine_cli::runtime_settings().unwrap();
+        let reopened = AudioMixDspConfig::try_from_registry(Some(&saved)).unwrap();
+        assert_eq!(reopened.source_filters["track:2"].gain_db, -6.0);
+        assert_eq!(reopened.dereverberation.lock().unwrap()["mic"].strength, 1.0);
+        let mut session = session();
+        let mut state = AudioMixDspState::default();
+        let mut before = 0.0;
+        let mut after = 0.0;
+        for block in 0..22 {
+            let samples: Vec<_> = (0..960).flat_map(|i| {
+                let t = (block * 960 + i) as f64 / 48000.0;
+                let x = (18000.0 * (t * 500.0 * std::f64::consts::TAU).sin()
+                    * 10.0_f64.powf(-5.0 * (t - 0.08).max(0.0))).round() as i16;
+                [x,x]
+            }).collect();
+            let chunk = |samples| AudioChunk {sample_rate: 48000, channels: 2, samples};
+            let mixed = mix_scene_audio(&mut session, (block+1)*20,
+                Some(chunk(vec![1200;1920])), Some(chunk(samples.clone())),
+                &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+            assert_eq!(mixed.isolated_desktop.unwrap().samples, vec![-1200;1920]);
+            let mic = mixed.isolated_mic.unwrap();
+            assert_eq!(mic.samples.len(),samples.len());
+            if block == 0 {
+                assert!((f64::from(mic.samples[24])-9021.0).abs() < 3.0);
+            }
+            if block >= 8 {
+                before += samples.iter().map(|&x| (0.501 * f64::from(x)).powi(2)).sum::<f64>();
+                after += mic.samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+            }
+        }
+        assert!(before > 0.0 && after < 0.35 * before, "{after} / {before}");
+        crate::engine_cli::operation("audio_dereverberation",
+            r#"{"action":"disable","source_id":"mic"}"#).unwrap();
+        assert!(dsp.dereverberation.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -38,6 +38,27 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn audio_dereverberation_preserves_other_filters_and_rejects_bad_source_controls() {
+    let mut registry = SettingsRegistry::new();
+    let document = r#"{"mic":{"gain_db":2,"dereverberation":{"strength":0.7,"decay_mode":"manual","decay_s":0.45,"mix":0.9,"workers":97,"resource_mode":"yolo"}}}"#;
+    let key = "audio.source_filters_json";
+    registry.set_user(key, SettingValue::Text(document.into())).unwrap();
+    for invalid in [
+        json!({"decay_s":0}), json!({"decay_mode":"oops"}), json!({"mix":1.1}),
+        json!({"strength":-0.1}), json!({"workers":-1}), json!({"unknown":1}),
+        json!({"bands":0}), json!({"analysis_ms":0}), json!({"early_ms":0}),
+        json!({"smoothing_ms":-1}), json!({"resource_mode":"other"}),
+    ] {
+        let raw = json!({"mic":{"dereverberation":invalid}}).to_string();
+        assert!(registry.set_user(key,SettingValue::Text(raw)).is_err());
+        assert_eq!(registry.get_text(key).unwrap(),document);
+    }
+    let defaults: Value = serde_json::from_str(&registry.get_text("audio_dereverberation").unwrap()).unwrap();
+    assert_eq!(defaults["decay_mode"], "auto");
+    assert_eq!(defaults["workers"], 0);
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

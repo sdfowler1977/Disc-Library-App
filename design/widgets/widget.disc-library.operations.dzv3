@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:e76d08f4fdaab0c5972ec0bdff885c1a4481c24f373c9e1f53a59f5312c63ae1",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1592,6 +1592,29 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": ["render", "live", "disable", "status"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_reverb": {

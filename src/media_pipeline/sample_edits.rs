@@ -456,6 +456,8 @@ fn track_body(
     actual_sizes: &[u32],
     offset: u64,
     movie_clock: u64,
+    preserve_timeline: bool,
+    replacement: Option<&[u8]>,
 ) -> R<(Vec<u8>, u64)> {
     let mdia = required(trak, b"mdia")?;
     let minf = required(mdia, b"minf")?;
@@ -472,7 +474,7 @@ fn track_body(
     let mut durations = Vec::with_capacity(edit.samples.len());
     let mut ticks = 0u64;
     let mut max_cts_end = 0u64;
-    let has_ctts = !t.composition_offsets.is_empty();
+    let has_ctts = replacement.is_none() && !t.composition_offsets.is_empty();
     if has_ctts && t.composition_offsets.len() != t.sizes.len() {
         return Err("Incomplete composition times".into());
     }
@@ -497,7 +499,10 @@ fn track_body(
             .ok_or("Track tick duration overflow")?;
     }
 
-    let mut tables = sanitize_stsd(stsd, t.is_video())?;
+    let mut tables = match replacement {
+        Some(description) => description.to_vec(),
+        None => sanitize_stsd(stsd, t.is_video())?,
+    };
     tables.extend(timing(b"stts", 0, durations.iter().copied()));
     if has_ctts {
         let ctts_vals: Vec<i64> = edit
@@ -529,7 +534,7 @@ fn track_body(
         };
         tables.extend(timing(b"ctts", u8::from(has_negative), raw_vals.into_iter()));
     }
-    if !t.sync_samples.is_empty() {
+    if replacement.is_none() && !t.sync_samples.is_empty() {
         let mut sync = vec![0u8; 4];
         for (pos, entry) in edit.samples.iter().enumerate() {
             if let SampleEntry::Copy { index, .. } = *entry {
@@ -567,6 +572,18 @@ fn track_body(
         }
     }
 
+    if preserve_timeline {
+        // A sample-for-sample soundtrack change must not re-round the
+        // presentation duration or discard a trailing trim or empty edit.
+        let mut body = original_header(b"tkhd", required(trak, b"tkhd")?)?;
+        for tag in [b"edts", b"tref"] {
+            if let Some(payload) = find_box(trak, tag) {
+                body.extend(box_wrap(tag, payload));
+            }
+        }
+        body.extend(box_wrap(b"mdia", &media));
+        return Ok((box_wrap(b"trak", &body), 0));
+    }
     let start = edit.media_start;
     let delay = edit.delay_movie;
     if start > i64::MAX as u64 {
@@ -613,6 +630,73 @@ pub fn copy_selection(
     edits: &[TrackEdit],
     chapters: &[Chapter],
 ) -> R<()> {
+    copy_tracks(source, output, tracks, edits, chapters, None, None)
+}
+
+fn original_header(id: &[u8; 4], bytes: &[u8]) -> R<Vec<u8>> {
+    let mut body = bytes.to_vec();
+    let end = if body.first() == Some(&1) { 20 } else { 12 };
+    body.get_mut(4..end).ok_or("Truncated movie header")?.fill(0);
+    Ok(box_wrap(id, &body))
+}
+
+/// Replace one encoded soundtrack without changing any presentation clock.
+/// Packet lengths are PCM frame counts. Cumulative rounding prevents drift
+/// when the track's media time scale differs from the sample rate.
+pub fn replace_soundtrack(
+    source: &Path,
+    output: File,
+    tracks: &[Mp4Track],
+    index: usize,
+    spec: &AudioTrackSpec,
+    packets: Vec<(Vec<u8>, u32)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<()> {
+    let audio = tracks.get(index).filter(|t| t.is_audio()).ok_or("Missing soundtrack")?;
+    if spec.sample_rate == 0 || spec.sample_rate != audio.sample_rate || spec.channels != audio.channels {
+        return Err("Soundtrack replacement must retain the source rate and channels".into());
+    }
+    let rate = u128::from(spec.sample_rate);
+    let mut frames = 0u128;
+    let mut ticks = 0u64;
+    let mut bytes = 0u64;
+    let mut samples = Vec::with_capacity(packets.len());
+    for (data, length) in packets {
+        frames += u128::from(length);
+        let end = u64::try_from((frames * u128::from(audio.timescale) + rate / 2) / rate)
+            .map_err(|_| "Soundtrack duration overflow")?.min(audio.duration_ticks);
+        let duration = u32::try_from(end - ticks).map_err(|_| "Audio packet duration overflow")?;
+        if duration == 0 {
+            return Err("Audio packet has no presentation interval".into());
+        }
+        ticks = end;
+        bytes += data.len() as u64;
+        samples.push(SampleEntry::Synthetic { data, duration });
+    }
+    if ticks != audio.duration_ticks || frames == 0 {
+        return Err("Encoded soundtrack does not cover its source timeline".into());
+    }
+    let bps = (u128::from(bytes) * 8 * rate / frames).min(u128::from(u32::MAX)) as u32;
+    let description = audio_description(spec, &[], bps);
+    let edits: Vec<_> = tracks.iter().enumerate().map(|(i, track)| TrackEdit {
+        samples: if i == index { std::mem::take(&mut samples) } else {
+            (0..track.sizes.len()).map(|index| SampleEntry::Copy { index, duration: None }).collect()
+        },
+        media_start: track.media_start,
+        delay_movie: track.edit_delay_ticks,
+    }).collect();
+    copy_tracks(source, output, tracks, &edits, &[], Some((index, &description)), cancel)
+}
+
+fn copy_tracks(
+    source: &Path,
+    output: File,
+    tracks: &[Mp4Track],
+    edits: &[TrackEdit],
+    chapters: &[Chapter],
+    replacement: Option<(usize, &[u8])>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<()> {
     let moov = top_level_box(source, b"moov")?;
     let original: Vec<_> = boxes(&moov)
         .into_iter()
@@ -637,7 +721,7 @@ pub fn copy_selection(
     }
 
     // Validate track clocks, sample ordering, and video sync resume points upfront.
-    for (t, edit) in tracks.iter().zip(edits) {
+    for (i, (t, edit)) in tracks.iter().zip(edits).enumerate() {
         if edit.samples.is_empty() {
             if t.is_subtitle() {
                 continue;
@@ -670,8 +754,8 @@ pub fn copy_selection(
                     prev_copy = Some(*index);
                 }
                 SampleEntry::Synthetic { data, duration } => {
-                    if !t.is_subtitle() || *duration == 0 {
-                        return Err("Synthetic samples are only valid for subtitle tracks".into());
+                    if (!t.is_subtitle() && !replacement.is_some_and(|(id, _)| id == i)) || *duration == 0 {
+                        return Err("Invalid replacement sample or duration".into());
                     }
                     u32::try_from(data.len()).map_err(|_| "Movie size overflow")?;
                 }
@@ -698,13 +782,16 @@ pub fn copy_selection(
     let mut bodies = Vec::new();
     let mut max_duration = 0;
     let mut buf = Vec::new();
-    for ((t, edit), (_, (a, b))) in tracks.iter().zip(edits).zip(original) {
+    for (i, ((t, edit), (_, (a, b)))) in tracks.iter().zip(edits).zip(original).enumerate() {
         if edit.samples.is_empty() && t.is_subtitle() {
             continue;
         }
         let track_offset = offset;
         let mut actual_sizes = Vec::with_capacity(edit.samples.len());
         for entry in &edit.samples {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err("Soundtrack replacement cancelled".into());
+            }
             match entry {
                 SampleEntry::Copy { index, .. } => {
                     read_sample_into(&mut reader, t, *index, &mut buf)?;
@@ -726,13 +813,20 @@ pub fn copy_selection(
                 }
             }
         }
-        let (trak, duration) =
-            track_body(&moov[a..b], t, edit, &actual_sizes, track_offset, clock)?;
+        let description = replacement.filter(|(id, _)| *id == i).map(|(_, bytes)| bytes);
+        let (trak, duration) = track_body(
+            &moov[a..b], t, edit, &actual_sizes, track_offset, clock,
+            replacement.is_some(), description,
+        )?;
         max_duration = max_duration.max(duration);
         bodies.extend(trak);
     }
 
-    let mut header = timed_header(b"mvhd", mvhd, max_duration)?;
+    let mut header = if replacement.is_some() {
+        original_header(b"mvhd", mvhd)?
+    } else {
+        timed_header(b"mvhd", mvhd, max_duration)?
+    };
     header.extend(bodies);
 
     // Verify container headers before appending user-supplied chapter titles
@@ -741,6 +835,11 @@ pub fn copy_selection(
     clean_header.extend_from_slice(&box_wrap(b"moov", &header));
     verify_clean_metadata(&clean_header)?;
 
+    if replacement.is_some() {
+        if let Some(chpl) = find_box(&moov, b"udta").and_then(|data| find_box(data, b"chpl")) {
+            header.extend(box_wrap(b"udta", &box_wrap(b"chpl", chpl)));
+        }
+    }
     if !chapters.is_empty()
         && chapters.len() <= 255
         && chapters.iter().all(|c| c.label.len() <= 255)

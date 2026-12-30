@@ -1830,46 +1830,7 @@ impl Mp4Writer {
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
         let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
 
-        let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
-            AudioCodec::Aac {
-                audio_specific_config,
-            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(&state.header)),
-            AudioCodec::Alac { magic_cookie } => {
-                let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
-                (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
-            }
-            AudioCodec::Pcm { depth } => {
-                let fmt = PcmFormat::output(*depth);
-                let cfg = if matches!(
-                    fmt.depth,
-                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
-                ) {
-                    let flag = u16::from(fmt.order == PcmOrder::Little);
-                    box_wrap(b"enda", &flag.to_be_bytes())
-                } else {
-                    Vec::new()
-                };
-                (fmt.entry, fmt.depth.bits(), cfg)
-            }
-        };
-
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
-
-        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
-        stsd_body.extend_from_slice(&1u32.to_be_bytes());
-        stsd_body.extend_from_slice(&sample_entry);
-        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+        let stsd = audio_description(spec, &state.header, avg_bps);
 
         let stsc = write_stsc_single_chunk(sample_count);
         let stco = write_stco_or_co64(chunk_offset, use_co64);
@@ -2574,6 +2535,50 @@ fn write_stsz_into(out: &mut AccountedVec<u8>, sizes: &[u32]) -> R<()> {
         out.extend_from_slice(&sz.to_be_bytes())?;
     }
     end_box_into(out, stsz_pos)
+}
+
+fn audio_description(spec: &AudioTrackSpec, header: &[u8], avg_bps: u32) -> Vec<u8> {
+    let sr = spec.sample_rate.max(1);
+    let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
+        AudioCodec::Aac {
+            audio_specific_config,
+        } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+        AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(header)),
+        AudioCodec::Alac { magic_cookie } => {
+            let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
+            (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
+        }
+        AudioCodec::Pcm { depth } => {
+            let fmt = PcmFormat::output(*depth);
+            let cfg = if matches!(
+                fmt.depth,
+                PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+            ) {
+                let flag = u16::from(fmt.order == PcmOrder::Little);
+                box_wrap(b"enda", &flag.to_be_bytes())
+            } else {
+                Vec::new()
+            };
+            (fmt.entry, fmt.depth.bits(), cfg)
+        }
+    };
+
+    let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 8]);
+    entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+    entry_body.extend_from_slice(&sample_bits.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+    entry_body.extend_from_slice(&codec_cfg);
+    let sample_entry = box_wrap(fourcc, &entry_body);
+
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    full_box(b"stsd", 0, 0, &stsd_body)
 }
 
 fn identity_matrix() -> [u8; 36] {

@@ -257,20 +257,70 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, attachments, false, "matroska")
+        Self::with_file(file, title, tracks, tags, attachments, false, "matroska", Vec::new())
     }
 
     /// Start a WebM file (`DocType = "webm"`).
     pub fn create_webm(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create WebM file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], &[], false, "webm")
+        Self::with_file(file, title, tracks, &[], &[], false, "webm", Vec::new())
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], true, "matroska")
+        Self::with_file(file, title, tracks, &[], &[], true, "matroska", Vec::new())
+    }
+
+    /// Retain original playback descriptions (including colour, languages,
+    /// channel layouts and subtitle configuration) on a soundtrack edit.
+    /// Only the selected track's codec and PCM format are replaced.
+    pub fn soundtrack(
+        file: File,
+        source: &Path,
+        index: usize,
+        rate: u32,
+        channels: usize,
+    ) -> R<(Self, MkvMetadata, u64)> {
+        let mut entries = Vec::new();
+        let meta = metadata_with_entries(source, Some(&mut entries))?;
+        let number = meta.tracks.iter().filter(|t| t.track_type == 2)
+            .nth(index).ok_or("Missing Matroska soundtrack")?.track_number;
+        let mut tracks = Vec::new();
+        let mut changed = 0;
+        walk_ebml(&entries, |id, entry| {
+            if id != 0xAE { return; }
+            let mut selected = false;
+            walk_ebml(entry, |tag, value| {
+                if tag == 0xD7 { selected = read_ebml_uint_slice(value) == number; }
+            });
+            if !selected {
+                tracks.extend(elem_bytes(id, entry));
+                return;
+            }
+            changed += 1;
+            let mut body = Vec::new();
+            walk_ebml(entry, |tag, data| {
+                // Codec, codec private, audio format, codec delay, pre-roll,
+                // default packet duration, lacing, encodings and old CRC.
+                if !matches!(tag, 0x86 | 0x63A2 | 0xE1 | 0x56AA | 0x56BB | 0x23E383 | 0x9C | 0x6D80 | 0xBF) {
+                    body.extend(elem_bytes(tag, data));
+                }
+            });
+            body.extend(elem_str(0x86, "A_PCM/FLOAT/IEEE"));
+            body.extend(elem_uint(0x9C, 0));
+            let mut audio = elem_f64(0xB5, f64::from(rate));
+            audio.extend(elem_uint(0x9F, channels as u64));
+            audio.extend(elem_uint(0x6264, 32));
+            body.extend(elem_bytes(0xE1, &audio));
+            tracks.extend(elem_bytes(id, &body));
+        });
+        if changed != 1 || parse_mkv_track_entries(&tracks).len() != meta.tracks.len() {
+            return Err("Incomplete Matroska track descriptions".into());
+        }
+        let writer = Self::with_file(file, "", &[], &[], &meta.attachments, false, "matroska", tracks)?;
+        Ok((writer, meta, number))
     }
 
     fn with_file(
@@ -281,6 +331,7 @@ impl MkvWriter {
         attachments: &[MkvAttachment],
         direct_blocks: bool,
         doc_type: &str,
+        mut tracks_body: Vec<u8>,
     ) -> R<Self> {
         let mut writer = if direct_blocks {
             BufWriter::new(file)
@@ -332,7 +383,6 @@ impl MkvWriter {
             .map_err(|e| format!("Write MKV Info: {e}"))?;
 
         // 4. Tracks (0x1654AE6B)
-        let mut tracks_body = Vec::new();
         for tr in tracks {
             let mut entry = Vec::new();
             entry.extend_from_slice(&elem_uint(0xD7, tr.track_number)); // TrackNumber
@@ -2250,6 +2300,10 @@ pub fn normalize_video_nal_lengths(frame: &[u8], nal_len_size: usize) -> Vec<u8>
 /// `Attachments`) by streaming the EBML structure and seeking over all
 /// `Cluster` media payloads without reading them into memory.
 pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
+    metadata_with_entries(path, None)
+}
+
+fn metadata_with_entries(path: &Path, mut entries: Option<&mut Vec<u8>>) -> R<MkvMetadata> {
     let mut file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
@@ -2301,6 +2355,10 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
                 0x1654_AE6B => {
                     read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.tracks = parse_mkv_track_entries(&buf);
+                    if let Some(out) = entries.as_deref_mut() {
+                        out.clear();
+                        out.extend_from_slice(&buf);
+                    }
                 }
                 0x1043_A770 => {
                     read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
