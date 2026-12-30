@@ -1046,7 +1046,7 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
             "duration_ms": 500,
         }),
     );
-    assert_eq!(receipt["frames"], json!(16));
+    assert_eq!(receipt["frames"], json!(15));
     assert_eq!(receipt["audio_tracks"], json!(1));
     let kept_samples = receipt["audio_samples"].as_u64().unwrap() as usize;
     assert!(
@@ -1058,7 +1058,7 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
     let out_tracks = mp4::read_tracks(&output).unwrap();
     let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
     let out_audio = out_tracks.iter().find(|t| t.is_audio()).unwrap();
-    assert_eq!(out_video.sizes.len(), 16);
+    assert_eq!(out_video.sizes.len(), 15);
     assert_eq!(out_audio.sizes.len(), kept_samples);
     let video_dur_ms = (out_video
         .sample_durations
@@ -1067,6 +1067,7 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
         .sum::<u64>()
         * 1000)
         / u64::from(out_video.timescale);
+    assert_eq!(video_dur_ms, 500, "500 ms limit at 30 fps must produce exact 500 ms");
     let audio_dur_ms = (out_audio
         .sample_durations
         .iter()
@@ -1078,7 +1079,22 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
         audio_dur_ms <= video_dur_ms && video_dur_ms.saturating_sub(audio_dur_ms) <= 30,
         "trimmed audio ({audio_dur_ms} ms) must match trimmed video ({video_dur_ms} ms)"
     );
-    assert_eq!(decode(&output).frames.len(), 16);
+    assert_eq!(decode(&output).frames.len(), 15);
+
+    // Zero duration_ms is refused as a scoped failure without disturbing later renders.
+    let zero_out = dir.path().join("zero.mp4");
+    let zero_err = refused(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": source.to_str().unwrap(),
+            "output": zero_out.to_str().unwrap(),
+            "text": SCRIPT,
+            "duration_ms": 0,
+        }),
+    );
+    assert!(zero_err.contains("duration_ms"), "{zero_err}");
+    assert!(!zero_out.exists());
 
     // Multi-track movie where track 2 has a start_delay_ms beyond duration_ms
     // and track 1 starts at 0 with priming samples: track 2 is omitted cleanly
@@ -1137,14 +1153,187 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
             "duration_ms": 200,
         }),
     );
-    assert_eq!(multi_receipt["frames"], json!(7));
+    assert_eq!(multi_receipt["frames"], json!(6));
     assert_eq!(multi_receipt["audio_tracks"], json!(1));
     let multi_tracks = mp4::read_tracks(&trimmed_multi).unwrap();
+    let multi_video = multi_tracks.iter().find(|t| t.is_video()).unwrap();
+    let multi_video_ms = (multi_video
+        .sample_durations
+        .iter()
+        .map(|&d| u64::from(d))
+        .sum::<u64>()
+        * 1000)
+        / u64::from(multi_video.timescale);
+    assert_eq!(multi_video_ms, 200);
     let multi_audio: Vec<_> = multi_tracks.into_iter().filter(|t| t.is_audio()).collect();
     assert_eq!(multi_audio.len(), 1);
     assert_eq!(multi_audio[0].name, "Main");
     assert_eq!(multi_audio[0].media_start, 480);
     assert_eq!(multi_audio[0].sizes.len(), 4);
+}
+
+#[test]
+fn odd_sized_420_preview_preserves_chroma_alignment() {
+    let dir = scratch("odd-preview");
+    for (width, height) in [(853u32, 480u32), (321u32, 181u32)] {
+        let preview = dir.path().join(format!("odd-{width}x{height}.png"));
+        let receipt = operation(
+            dir.path(),
+            json!({
+                "action": "preview",
+                "output": preview.to_str().unwrap(),
+                "text": "ODD",
+                "width": width,
+                "height": height,
+                "font_size": 3,
+                "text_opacity": 0.0,
+                "background_color": "#FF0000",
+                "background_opacity": 1.0,
+                "margin_left": 0,
+                "margin_right": 0,
+                "margin_top": 0,
+                "margin_bottom": 0,
+                "workers": 4,
+            }),
+        );
+        assert_eq!(receipt["width"], json!(width));
+        assert_eq!(receipt["height"], json!(height));
+        let image = disc_library::web_page::decode_png(&fs::read(&preview).unwrap()).unwrap();
+        assert_eq!((image.width, image.height), (width, height));
+        // Top row sits above the prompter band and stays neutral dark gray (no chroma wrap).
+        for x in [0usize, width as usize / 2, width as usize - 1] {
+            let p = image.pixels[x];
+            assert!(
+                p.r.abs_diff(p.g) <= 8 && p.r.abs_diff(p.b) <= 12,
+                "{width}x{height} top row x={x} should stay neutral, got ({},{},{})",
+                p.r,
+                p.g,
+                p.b
+            );
+        }
+        // Bottom row sits inside the red prompter band across the entire width, including odd rightmost column.
+        let last_row = (height as usize - 1) * width as usize;
+        for x in [0usize, width as usize / 2, width as usize - 1] {
+            let p = image.pixels[last_row + x];
+            assert!(
+                p.r >= 245 && p.g <= 10 && p.b <= 10,
+                "{width}x{height} bottom row x={x} should be red, got ({},{},{})",
+                p.r,
+                p.g,
+                p.b
+            );
+        }
+    }
+}
+
+#[test]
+fn bt2020_source_preserves_matrix_and_overlay_colours_in_preview_and_render() {
+    let dir = scratch("bt2020");
+    let source = dir.path().join("bt2020.mp4");
+    let (w, h) = (320usize, 180usize);
+    let mut config = H264EncoderConfig::new(w, h, 30, 1800);
+    config.color_primaries = Some(9);
+    config.transfer_characteristics = Some(14);
+    config.matrix_coefficients = Some(9);
+    config.full_range = false;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut writer =
+        Mp4Writer::create(&source, w as u32, h as u32, 30, &MediaTags::default(), &[]).unwrap();
+    writer.set_picture_rate(30, 1).unwrap();
+    writer.set_color_info(9, 14, 9, false);
+    writer.set_video_config(encoder.avcc_record());
+
+    // Fill the source with BT.2020 limited-range pure green (Kr=0.2627, Kg=0.6780, Kb=0.0593):
+    // Y = 16 + 219 * 0.6780 = 164.48, Cb = 128 - 224 * 0.6780 / (2 * 0.9407) = 47.28,
+    // Cr = 128 - 224 * 0.6780 / (2 * 0.7373) = 25.01.
+    let y = vec![164u8; w * h];
+    let u = vec![47u8; (w / 2) * (h / 2)];
+    let v = vec![25u8; (w / 2) * (h / 2)];
+    for frame in 0..3u64 {
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, frame * 1_000_000 / 30, frame == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(video_track(&source).matrix_coefficients, Some(9));
+
+    // Preview must decode the BT.2020 background and composite the red band in BT.2020.
+    let preview = dir.path().join("bt2020-preview.png");
+    operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": preview.to_str().unwrap(),
+            "text": "BT2020",
+            "font_size": 3,
+            "text_opacity": 0.0,
+            "background_color": "#FF0000",
+            "background_opacity": 1.0,
+            "margin_left": 0,
+            "margin_right": 0,
+            "margin_top": 0,
+            "margin_bottom": 0,
+        }),
+    );
+    let image = disc_library::web_page::decode_png(&fs::read(&preview).unwrap()).unwrap();
+    let top_px = image.pixels[10 * w + w / 2];
+    assert!(
+        top_px.r <= 25 && top_px.g >= 230 && top_px.b <= 25,
+        "BT.2020 green background should decode cleanly as green, got ({},{},{})",
+        top_px.r,
+        top_px.g,
+        top_px.b
+    );
+    let bot_px = image.pixels[(h - 10) * w + w / 2];
+    assert!(
+        bot_px.r >= 245 && bot_px.g <= 10 && bot_px.b <= 10,
+        "BT.2020 red band should preview as pure red, got ({},{},{})",
+        bot_px.r,
+        bot_px.g,
+        bot_px.b
+    );
+
+    // Render must retain BT.2020 matrix metadata and write BT.2020 YUV for the red band
+    // (BT.2020 red Y ≈ 73.5 vs BT.709 ≈ 62.6 and BT.601 ≈ 81.5).
+    let output = dir.path().join("bt2020-out.mp4");
+    operation(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "text": "BT2020",
+            "font_size": 3,
+            "text_opacity": 0.0,
+            "background_color": "#FF0000",
+            "background_opacity": 1.0,
+            "margin_left": 0,
+            "margin_right": 0,
+            "margin_top": 0,
+            "margin_bottom": 0,
+            "quality": 8,
+        }),
+    );
+    assert_eq!(video_track(&output).matrix_coefficients, Some(9));
+    let decoded = decode(&output);
+    let frame = &decoded.frames[0];
+    let mut sum_y = 0u64;
+    let mut count = 0u64;
+    for row in (h - 24)..(h - 4) {
+        for col in 16..(w - 16) {
+            sum_y += u64::from(frame.y[row * w + col]);
+            count += 1;
+        }
+    }
+    let avg_y = sum_y as f64 / count as f64;
+    assert!(
+        (70.0..=77.0).contains(&avg_y),
+        "BT.2020 red band luma should be ~73.5 (not BT.709 ~62.6 or BT.601 ~81.5), got {avg_y:.2}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -242,7 +242,7 @@ impl Layout {
 /// land in the same space as the picture they sit on.
 #[derive(Clone, Copy, Debug)]
 pub struct ColorSpace {
-    /// Matrix coefficients: one for BT.709, six for BT.601.
+    /// Matrix coefficients: 1 for BT.709, 5 or 6 for BT.601, 9 for BT.2020 NCL.
     pub matrix: u16,
     /// True when the picture uses the full zero to 255 range.
     pub full_range: bool,
@@ -263,7 +263,7 @@ impl ColorSpace {
     pub fn from_track(matrix: Option<u8>, full_range: Option<bool>, width: u32) -> Self {
         let matrix = matrix
             .map(u16::from)
-            .filter(|value| matches!(*value, 1 | 6))
+            .filter(|value| matches!(*value, 1 | 5 | 6 | 9))
             .unwrap_or_else(|| if width >= 1280 { 1 } else { 6 });
         Self {
             matrix,
@@ -1038,9 +1038,10 @@ fn composite(
     }
     let chroma_step_x = chroma_step_x.max(1) as usize;
     let chroma_step_y = chroma_step_y.max(1) as usize;
-    let chroma_height = (picture_height as usize / chroma_step_y).max(1);
-    let chroma_width = (u_plane.len() / chroma_height).max(1);
-    for row in 0..chroma_height.min(v_plane.len() / chroma_width) {
+    let chroma_width = width.div_ceil(chroma_step_x).max(1);
+    let chroma_height = height.div_ceil(chroma_step_y);
+    let available_rows = (u_plane.len() / chroma_width).min(v_plane.len() / chroma_width);
+    for row in 0..chroma_height.min(available_rows) {
         for column in 0..chroma_width {
             let mut band_sum = 0.0f32;
             let mut text_sum = 0.0f32;
@@ -1173,18 +1174,23 @@ impl Overlay {
         };
         // Bands end on chroma row boundaries so adjacent jobs never share
         // samples. The pool limits dispatch even for a large explicit request.
-        let step = chroma_step_y as usize;
-        let rows = height / step;
+        let step_x = chroma_step_x.max(1) as usize;
+        let step = chroma_step_y.max(1) as usize;
+        let chroma_width = width.div_ceil(step_x);
+        let rows = height.div_ceil(step);
         let jobs = active_pool_threads(workers.min(rows));
-        if jobs <= 1 || height % step != 0 || y_plane.len() != width * height
-            || u_plane.is_empty() || u_plane.len() != v_plane.len() || u_plane.len() % rows != 0
+        if jobs <= 1
+            || y_plane.len() != width * height
+            || u_plane.is_empty()
+            || u_plane.len() != v_plane.len()
+            || u_plane.len() != rows * chroma_width
         {
             blend(0, self.picture_height, y_plane, u_plane, v_plane);
             return;
         }
         let band = rows.div_ceil(jobs);
         let luma = band * step * width;
-        let chroma = band * (u_plane.len() / rows);
+        let chroma = band * chroma_width;
         let bands: Vec<_> = y_plane.chunks_mut(luma)
             .zip(u_plane.chunks_mut(chroma))
             .zip(v_plane.chunks_mut(chroma))
@@ -1201,14 +1207,20 @@ impl Overlay {
 /// The chroma geometry of a decoded picture: how many luma samples share one
 /// chroma sample, worked out from the size of the chroma plane.
 fn chroma_geometry(width: u32, height: u32, chroma_samples: usize) -> (u32, u32) {
-    let luma = (width as usize).saturating_mul(height as usize);
-    if chroma_samples == 0 || luma == 0 {
+    let w = width as usize;
+    let h = height as usize;
+    if chroma_samples == 0 || w == 0 || h == 0 {
         return (1, 1);
     }
-    // 4:4:4 keeps every sample, 4:2:2 halves the width, 4:2:0 halves both.
-    if chroma_samples.saturating_mul(4) <= luma {
+    // 4:2:0 halves both axes (using ceiling dimensions for odd picture sizes),
+    // 4:2:2 halves only the width, and 4:4:4 keeps every sample.
+    let half_w = w.div_ceil(2);
+    let half_h = h.div_ceil(2);
+    let samples_420 = half_w.saturating_mul(half_h);
+    let samples_422 = half_w.saturating_mul(h);
+    if chroma_samples <= samples_420 {
         (2, 2)
-    } else if chroma_samples.saturating_mul(2) <= luma {
+    } else if chroma_samples <= samples_422 {
         (2, 1)
     } else {
         (1, 1)
@@ -1409,7 +1421,7 @@ fn picture_to_frame(
     let cells = width.saturating_mul(height);
     let step_x = chroma_step_x.max(1) as usize;
     let step_y = chroma_step_y.max(1) as usize;
-    let chroma_width = (width / step_x).max(1);
+    let chroma_width = width.div_ceil(step_x).max(1);
     let mut red = vec![0u16; cells];
     let mut green = vec![0u16; cells];
     let mut blue = vec![0u16; cells];
@@ -1476,15 +1488,25 @@ fn render_options(input: &Value) -> R<RenderOptions> {
         None => None,
     };
     let workers = u32_field(input, "workers", 0)?;
+    let duration_ms = match uint_field(input, "duration_ms")? {
+        Some(0) => return Err("duration_ms must be positive".into()),
+        other => other,
+    };
     Ok(RenderOptions {
         source,
         output,
         quality,
         overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
-        duration_ms: uint_field(input, "duration_ms")?,
+        duration_ms,
         workers: (workers != 0).then_some(workers),
         yolo: bool_field(input, "yolo")?.unwrap_or(false),
     })
+}
+
+/// True once a picture's presentation timestamp reaches or passes `limit_ms`.
+fn reached_duration_limit(ticks: u64, clock: u32, limit_ms: u64) -> bool {
+    u128::from(ticks).saturating_mul(1000)
+        >= u128::from(limit_ms).saturating_mul(u128::from(clock))
 }
 
 /// Count output instants strictly before the end of this source picture.
@@ -1559,6 +1581,20 @@ impl Encoder {
         use crate::time_remap::{ChromaSubsampling, ColorMetadata};
         let (width, height) = (video.width as usize, video.height as usize);
         let space = ColorSpace::from_track(video.matrix_coefficients, video.full_range, video.width);
+        let default_transfer = match space.matrix {
+            5 | 6 => 6,
+            9 => 14,
+            _ => 1,
+        };
+        let primaries = video.color_primaries.map_or(space.matrix, u16::from);
+        let transfer = video
+            .transfer_characteristics
+            .map_or(default_transfer, u16::from);
+        let matrix = video.matrix_coefficients.map_or(space.matrix, u16::from);
+        writer.set_color_info(primaries, transfer, matrix, space.full_range);
+        if let Some(ref icc) = video.color_icc {
+            writer.set_color_icc(icc.clone());
+        }
         match config.codec {
             VideoCodec::H264 => {
                 let mut settings = h264::H264EncoderConfig::new_rational(
@@ -1581,9 +1617,9 @@ impl Encoder {
             }
             VideoCodec::Hevc => {
                 let color = ColorMetadata {
-                    primaries: video.color_primaries.map_or(space.matrix, u16::from),
-                    transfer_characteristics: video.transfer_characteristics.map_or(space.matrix, u16::from),
-                    matrix_coefficients: video.matrix_coefficients.map_or(space.matrix, u16::from),
+                    primaries,
+                    transfer_characteristics: transfer,
+                    matrix_coefficients: matrix,
                     full_range: space.full_range,
                 };
                 // Three 16-bit 4:2:0 pictures (input, padded, reconstruction),
@@ -1789,7 +1825,7 @@ fn render(
                 };
                 let pts_us = timestamp_us(ticks, clock)?;
                 let elapsed_ms = (pts_us.saturating_add(500)) / 1000;
-                if limit.is_some_and(|limit| elapsed_ms > limit) {
+                if limit.is_some_and(|limit| reached_duration_limit(ticks, clock, limit)) {
                     truncated = true;
                     return Ok(false);
                 }
@@ -2675,21 +2711,212 @@ mod tests {
     }
 
     #[test]
+    fn odd_sized_chroma_geometry_and_compositing_preserve_layout() {
+        // Odd width (853x480), odd height (854x481), and odd both (853x481)
+        // use ceiling chroma dimensions for 4:2:0 and 4:2:2.
+        assert_eq!(chroma_geometry(853, 480, 427 * 240), (2, 2));
+        assert_eq!(chroma_geometry(853, 480, 427 * 480), (2, 1));
+        assert_eq!(chroma_geometry(853, 480, 853 * 480), (1, 1));
+        assert_eq!(chroma_geometry(854, 481, 427 * 241), (2, 2));
+        assert_eq!(chroma_geometry(854, 481, 427 * 481), (2, 1));
+        assert_eq!(chroma_geometry(853, 481, 427 * 241), (2, 2));
+        assert_eq!(chroma_geometry(853, 481, 427 * 481), (2, 1));
+        assert_eq!(chroma_geometry(853, 481, 853 * 481), (1, 1));
+
+        // Verify serial vs parallel compositing and preview RGB conversion on
+        // odd 4:2:0 planes produce aligned, shear-free chroma rows.
+        let mut config = config_with("ODD FRAME CHECK");
+        config.text_color = [0, 255, 0];
+        config.text_opacity = 0.0;
+        config.background_color = [255, 0, 0];
+        config.background_opacity = 1.0;
+        config.margin_left = 0;
+        config.margin_right = 0;
+        config.margin_top = 0;
+        config.margin_bottom = 0;
+        let space = ColorSpace::default();
+        let (exp_y, exp_u, exp_v) = space.rgb_to_yuv(config.background_color);
+
+        for (w, h) in [(853u32, 480u32), (321u32, 181u32)] {
+            let cw = w.div_ceil(2) as usize;
+            let ch = h.div_ceil(2) as usize;
+            let mut overlay = Overlay::new(&config, w, h, false).unwrap();
+            let (sx, sy) = chroma_geometry(w, h, cw * ch);
+            assert_eq!((sx, sy), (2, 2), "4:2:0 for {w}x{h}");
+
+            let mut run = |workers| {
+                let mut y = vec![32u8; (w * h) as usize];
+                let mut u = vec![128u8; cw * ch];
+                let mut v = vec![128u8; cw * ch];
+                overlay.apply(&config, 0, &mut y, &mut u, &mut v, sx, sy, space, workers);
+                (y, u, v)
+            };
+            let serial = run(1);
+            let parallel = run(5);
+            assert_eq!(serial, parallel, "serial and parallel bands must match for {w}x{h}");
+
+            // Top row sits above the prompter band and stays neutral.
+            for col in 0..cw {
+                assert_eq!(serial.1[col], 128, "top row U drifted at {w}x{h} col={col}");
+                assert_eq!(serial.2[col], 128, "top row V drifted at {w}x{h} col={col}");
+            }
+            // Bottom chroma row (including the rightmost odd column) holds red.
+            let last_row = ch - 1;
+            for col in [0, cw / 2, cw - 1] {
+                let idx = last_row * cw + col;
+                assert!(
+                    serial.1[idx].abs_diff(exp_u.round() as u8) <= 1
+                        && serial.2[idx].abs_diff(exp_v.round() as u8) <= 1,
+                    "{w}x{h} bottom chroma ({last_row},{col}) got ({},{}) expected ({exp_u},{exp_v})",
+                    serial.1[idx],
+                    serial.2[idx]
+                );
+            }
+            let last_y = serial.0[(h as usize - 1) * w as usize + (w as usize - 1)];
+            assert!(
+                last_y.abs_diff(exp_y.round() as u8) <= 1,
+                "{w}x{h} bottom-right Y={last_y} expected {exp_y}"
+            );
+
+            // Preview conversion must also use ceiling chroma width with no row shear.
+            let pic = PrompterPicture {
+                width: w,
+                height: h,
+                y: serial.0,
+                u: serial.1,
+                v: serial.2,
+                space,
+            };
+            let frame = picture_to_frame(&pic, space, sx, sy).unwrap();
+            let top_idx = (w as usize) - 1;
+            assert!(
+                frame.red[top_idx].abs_diff(frame.green[top_idx]) <= 514
+                    && frame.red[top_idx].abs_diff(frame.blue[top_idx]) <= 514,
+                "{w}x{h} top-right pixel should be neutral"
+            );
+            let bot_idx = (h as usize - 1) * w as usize + (w as usize - 1);
+            assert!(
+                frame.red[bot_idx] / 257 >= 250
+                    && frame.green[bot_idx] / 257 <= 5
+                    && frame.blue[bot_idx] / 257 <= 5,
+                "{w}x{h} bottom-right pixel should be red, got ({},{},{})",
+                frame.red[bot_idx] / 257,
+                frame.green[bot_idx] / 257,
+                frame.blue[bot_idx] / 257
+            );
+        }
+    }
+
+    #[test]
+    fn bt2020_and_bt470bg_matrices_are_preserved_and_accurate() {
+        let bt2020_limited = ColorSpace::from_track(Some(9), Some(false), 1920);
+        let bt2020_full = ColorSpace::from_track(Some(9), Some(true), 640);
+        let bt470bg_limited = ColorSpace::from_track(Some(5), Some(false), 1920);
+        let bt709_limited = ColorSpace::from_track(Some(1), Some(false), 1920);
+        let bt601_limited = ColorSpace::from_track(Some(6), Some(false), 640);
+        assert_eq!(bt2020_limited.matrix, 9);
+        assert_eq!(bt2020_full.matrix, 9);
+        assert_eq!(bt470bg_limited.matrix, 5);
+
+        // BT.2020 NCL coefficients: Kr = 0.2627, Kg = 0.6780, Kb = 0.0593.
+        let (y2020_r, u2020_r, v2020_r) = bt2020_limited.rgb_to_yuv([255, 0, 0]);
+        let (y709_r, _, _) = bt709_limited.rgb_to_yuv([255, 0, 0]);
+        let (y601_r, _, _) = bt601_limited.rgb_to_yuv([255, 0, 0]);
+        assert!((y2020_r - (16.0 + 219.0 * 0.2627)).abs() < 0.02, "BT.2020 red Y={y2020_r}");
+        assert!((y2020_r - y709_r) > 10.0 && (y601_r - y2020_r) > 7.0);
+        assert!((v2020_r - 240.0).abs() < 0.02);
+        let exp_u2020_r = 128.0 + 224.0 * (-0.2627 / (2.0 * (1.0 - 0.0593)));
+        assert!((u2020_r - exp_u2020_r).abs() < 0.02, "BT.2020 red U={u2020_r}");
+
+        let (y2020_g, _, _) = bt2020_limited.rgb_to_yuv([0, 255, 0]);
+        assert!((y2020_g - (16.0 + 219.0 * 0.6780)).abs() < 0.02, "BT.2020 green Y={y2020_g}");
+        let (y2020_b, u2020_b, _) = bt2020_limited.rgb_to_yuv([0, 0, 255]);
+        assert!((y2020_b - (16.0 + 219.0 * 0.0593)).abs() < 0.02, "BT.2020 blue Y={y2020_b}");
+        assert!((u2020_b - 240.0).abs() < 0.02);
+
+        // Full-range BT.2020 and BT.470BG round-trip cleanly.
+        let (y2020_full_r, _, _) = bt2020_full.rgb_to_yuv([255, 0, 0]);
+        assert!((y2020_full_r - 255.0 * 0.2627).abs() < 0.02);
+        let (y470_r, _, _) = bt470bg_limited.rgb_to_yuv([255, 0, 0]);
+        assert!((y470_r - y601_r).abs() < 0.01);
+
+        for space in [bt2020_limited, bt2020_full, bt470bg_limited] {
+            for rgb in [
+                [0, 0, 0],
+                [255, 255, 255],
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 0, 255],
+                [244, 92, 26],
+                [20, 58, 115],
+            ] {
+                let (y, u, v) = space.rgb_to_yuv(rgb);
+                let out = space.yuv_to_rgb(y, u, v);
+                for ch in 0..3 {
+                    assert!(
+                        out[ch].abs_diff(rgb[ch]) <= 1,
+                        "matrix={} full={} rgb={rgb:?} -> {out:?}",
+                        space.matrix,
+                        space.full_range
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duration_limit_excludes_frames_starting_at_or_after_cutoff() {
+        // 30 fps with 500 ms limit: frames 0..=14 (< 500 ms) included, frame 15 (= 500 ms) excluded.
+        assert!(!reached_duration_limit(0, 30, 500));
+        assert!(!reached_duration_limit(14, 30, 500));
+        assert!(reached_duration_limit(15, 30, 500));
+
+        // 30 fps with 200 ms limit: frames 0..=5 included, frame 6 (= 200 ms) excluded.
+        assert!(!reached_duration_limit(5, 30, 200));
+        assert!(reached_duration_limit(6, 30, 200));
+
+        // Sub-millisecond timestamp just before 500 ms (499.6 ms) is NOT prematurely cut off.
+        assert!(!reached_duration_limit(4996, 10_000, 500));
+        assert!(reached_duration_limit(5000, 10_000, 500));
+
+        // Fractional NTSC 29.97 fps (30000/1001).
+        assert!(!reached_duration_limit(14 * 1001, 30_000, 500));
+        assert!(reached_duration_limit(15 * 1001, 30_000, 500));
+
+        // Zero duration_ms is refused upfront.
+        let err = render_options(&json!({
+            "source": "in.mp4",
+            "output": "out.mp4",
+            "duration_ms": 0,
+        }))
+        .err()
+        .expect("zero duration_ms must be refused");
+        assert!(err.contains("duration_ms"), "{err}");
+    }
+
+    #[test]
     fn trimmed_audio_accounts_for_timescale_delay_and_priming() {
-        // 16 frames @ 30 fps = 533.333... ms -> 25600 ticks @ 48 kHz = 25 AAC packets.
+        // 15 frames @ 30 fps = 500.0 ms -> 24000 ticks @ 48 kHz = 23 AAC packets (23552 <= 24000).
         let aac_48k = vec![1024u32; 95];
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 0, 15, 30), 23);
+
+        // 15 frames @ 30 fps @ 44.1 kHz = 22050 ticks -> 21 AAC packets (21504 <= 22050).
+        let aac_44k = vec![1024u32; 90];
+        assert_eq!(trimmed_audio_sample_count(&aac_44k, 44_100, 0, 0, 15, 30), 21);
+
+        // 16 frames @ 30 fps = 533.333... ms -> 25600 ticks @ 48 kHz = 25 AAC packets.
         assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 0, 16, 30), 25);
 
         // 16 frames @ 30 fps @ 44.1 kHz = 23520 ticks -> 22 AAC packets (22528 <= 23520).
-        let aac_44k = vec![1024u32; 90];
         assert_eq!(trimmed_audio_sample_count(&aac_44k, 44_100, 0, 0, 16, 30), 22);
 
         // Priming samples (`media_start = 1024`) are preserved in addition to playable audio.
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 1024, 15, 30), 24);
         assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 1024, 16, 30), 26);
 
         // A start delay reduces the playable window; a delay at or beyond video drops the track.
-        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 100, 0, 16, 30), 20);
-        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 534, 0, 16, 30), 0);
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 100, 0, 15, 30), 18);
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 500, 0, 15, 30), 0);
 
         // Priming-only coverage with zero playable ticks produces zero samples.
         assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 520, 1024, 16, 30), 0);

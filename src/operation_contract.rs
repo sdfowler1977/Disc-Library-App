@@ -24,6 +24,7 @@ fn properties(name: &str, props: &mut Value) {
             props["codec"]["description"] = json!("Output video codec. Soundtracks keep their original encoding.");
             props["container"]["description"] = json!("Output container, independent of the filename.");
             props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+            props["duration_ms"] = json!({"type":"integer","minimum":1});
             for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
                 props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             }
