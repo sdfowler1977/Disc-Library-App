@@ -350,7 +350,7 @@ impl Reference {
     /// Backward, coarse-to-fine patch search. The zero displacement wins
     /// exact ties, so static textures and flats do not crawl. Both the local
     /// level and the four neighboring gradients participate in the cost.
-    fn correspondence(&self, i: usize, other: &Self, settings: &Settings) -> (Chroma, f64) {
+    fn correspondence(&self, i: usize, other: &Self, settings: &Settings) -> (Point, f64) {
         let y = self.points[i].y;
         let patch = self.cross(i, settings.patch_radius);
         let cost = |j: usize| {
@@ -402,8 +402,8 @@ impl Reference {
         // this coordinate. Give outliers no vote, or their small residual
         // weight will eventually overwrite a reliable motion track.
         let residual = f64::from(error) / settings.tolerance;
-        let confidence = f64::from(point.coverage) * (1.0 - residual * residual).max(0.0).powi(2);
-        (point.color, confidence)
+        let confidence = (1.0 - residual * residual).max(0.0).powi(2);
+        (point, confidence)
     }
 }
 
@@ -483,49 +483,52 @@ impl Colorizer {
         let _memory = reserve_budget((n as u64).saturating_mul(size_of::<Sample>() as u64))?;
         let mut result = buffer(n)?;
         parallel(&mut result, workers, stop, |i| {
-            let mut color = current.automatic(i, settings.patch_radius, settings.tolerance);
+            let automatic = current.automatic(i, settings.patch_radius, settings.tolerance);
             let mut contribution = 0.0;
             let mut guide = Chroma::default();
             for &(reference, weight) in references {
-                let (hint, confidence) = if keyframe {
-                    let point = reference.points[i];
-                    (point.color, f64::from(point.coverage))
+                let (point, confidence) = if keyframe {
+                    (reference.points[i], 1.0)
                 } else {
                     current.correspondence(i, reference, &settings)
                 };
                 let share = weight * confidence;
-                if share > 0.0 {
+                if share > 0.0 && settings.reference_strength > 0.0 {
+                    // Opacity sets paint strength, whereas correspondence
+                    // controls how much to trust this frame over history.
+                    let hint = automatic.mix(
+                        point.color,
+                        settings.reference_strength * f64::from(point.coverage),
+                    );
                     contribution += share;
                     guide = guide.mix(hint, share / contribution);
                 }
             }
-            let guided = settings.reference_strength * contribution.min(1.0);
-            color = color.mix(guide, guided);
+            let guided = contribution.min(1.0);
             let mut inherited = false;
-            let mut tracked = color;
+            let mut tracked = automatic;
+            let mut color = automatic;
             if let Some(old) = history {
                 let (prior, confidence) = current.correspondence(i, old, &settings);
-                // A reliable direct match follows the reference timeline
-                // without a lag. History fills uncertain and occluded areas.
-                let reliable = confidence * (1.0 - guided);
+                let reliable = confidence * f64::from(prior.coverage);
                 let share = settings.propagation * reliable;
                 // Keep a matched reference color separate from its display
                 // mix. Reapplying the propagation slider to the stored hint
                 // would make the paint fade exponentially as an object
                 // moves beyond the original guide's search neighborhood.
-                tracked = color.mix(
-                    prior,
-                    if !references.is_empty() && settings.reference_strength > 0.0 {
-                        reliable
-                    } else {
-                        share
-                    },
-                );
-                color = color.mix(prior, share);
-                inherited = share > 0.0 && current.points[i].coverage > 0.0;
+                color = automatic.mix(prior.color, share);
+                tracked = if !references.is_empty() && settings.reference_strength > 0.0 {
+                    automatic.mix(prior.color, reliable)
+                } else {
+                    color
+                };
+                inherited = guided < 1.0 && share > 0.0 && current.points[i].coverage > 0.0;
             }
+            // A direct match replaces its fraction of the temporal estimate.
+            // Do not count the automatic fallback twice in uncertain areas.
+            color = color.mix(guide, guided);
             Sample {
-                color: tracked,
+                color: tracked.mix(guide, guided),
                 rgb: color.rgb(light(frame, i, weights), weights, settings.saturation, deep),
                 inherited,
             }
@@ -768,6 +771,25 @@ mod tests {
         zero.apply(&mut still, &[(&guide, 1.0)], true, &stop)
             .unwrap();
         assert_eq!(still, original);
+        // A half-transparent guide has the same strength as half the
+        // reference slider. Repeated exact matches must not build opacity.
+        paint.alpha = Some(vec![32768]);
+        let partial = Reference::new(&original, &paint, settings, &stop).unwrap();
+        let mut expected = original.clone();
+        Colorizer::new(Settings {
+            reference_strength: 32768.0 / 65535.0,
+            ..settings
+        })
+        .unwrap()
+        .apply(&mut expected, &[(&guide, 1.0)], true, &stop)
+        .unwrap();
+        for i in 0..5 {
+            let mut picture = original.clone();
+            engine
+                .apply(&mut picture, &[(&partial, 1.0)], i == 0, &stop)
+                .unwrap();
+            assert_eq!(picture, expected);
+        }
         paint.alpha = Some(vec![0]);
         assert!(Reference::new(&original, &paint, settings, &stop).is_err());
     }
