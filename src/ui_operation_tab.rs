@@ -11854,6 +11854,18 @@ fn operation_result_lines(
                 return Some((lines, "Blur"));
             }
         }
+        if kind == "bloom_effect" {
+            let report = &resp["bloom_effect"];
+            let mut lines = Vec::new();
+            push_wrapped(&mut lines, format!(
+                "Bloom lighting  ·  {} × {}  ·  {} frame(s)  ·  {} workers",
+                resp["width"], resp["height"], resp["frames"], report["workers"]));
+            push_wrapped(&mut lines, format!(
+                "{} highlight pixels  ·  Radius {} px  ·  Tint {}  ·  Blend {}",
+                report["highlight_pixels"], report["radius"], report["tint"].as_str().unwrap_or_default(), report["blend"]));
+            push_wrapped(&mut lines, format!("Output  {}", resp["output"].as_str().unwrap_or_default()));
+            return Some((lines, "Bloom"));
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -12193,6 +12205,7 @@ fn operation_result_lines(
                 | "kaleidoscope"
                 | "tilt_shift"
                 | "motion_blur"
+                | "bloom_effect"
                 | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
@@ -12781,6 +12794,7 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -12794,6 +12808,9 @@ impl Drop for OperationPanel {
         }
         if let Some(stop) = &self.phaser_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.bloom_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -12916,6 +12933,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             phaser_stop: None,
+            bloom_cancel: None,
             quality: None,
             combing: None,
             tremolo_stop: None,
@@ -15950,6 +15968,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-bloom" {
+            if let Some(cancel) = &self.operation.bloom_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling bloom…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16494,6 +16519,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::phaser_panel_defaults()?
+            } else if value == "bloom_effect" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::bloom_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -18176,6 +18205,14 @@ impl App {
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_target_quality(&payload, &progress));
                 });
+            } else if name == "bloom_effect" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bloom_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| crate::engine_cli::bloom_operation(&input, &cancel));
+                    let _ = tx.send(result);
+                });
             } else if name == "photo_slideshow" {
                 let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
                 self.operation.movie = Some(progress.clone());
@@ -18418,7 +18455,16 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "audio_phaser" {
+        let hint = if self.operation.kind == "bloom_effect" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Photo or video path".into(),
+                "output" => "PNG, PPM, HDR, MOV, MP4 or MKV".into(),
+                "workers" if default == 0 => "All available CPUs".into(),
+                "tint" => default.as_str().unwrap_or_default().to_owned(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "audio_phaser" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose audio or video".into(),
@@ -18831,7 +18877,7 @@ impl App {
         // operation would write is on show before the operation runs.
         let painted = matches!(
             self.operation.kind,
-            "halftone_print" | "watercolor_effect"
+            "halftone_print" | "watercolor_effect" | "bloom_effect"
         );
         let request = painted
             .then(|| self.operation.payload().ok())
@@ -18842,7 +18888,7 @@ impl App {
             if let Some(object) = value.as_object_mut() {
                 object.remove("output");
             }
-            let key = value.to_string();
+            let key = format!("{} {value}", self.operation.kind);
             if key != self.operation.paint_preview_pending {
                 self.operation.paint_frame = None;
                 self.operation.paint_view = false;
@@ -18857,6 +18903,9 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
                     let result = match kind {
+                        "bloom_effect" => crate::engine_cli::bloom_preview(&value).and_then(|p| {
+                            paint_frame_for_canvas(p.width, p.height, p.rgba, p.lease)
+                        }),
                         "watercolor_effect" => {
                             crate::engine_cli::watercolor_preview(&value).and_then(|preview| {
                                 paint_frame_for_canvas(
@@ -19119,6 +19168,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.phaser_stop = None;
+                self.operation.bloom_cancel = None;
                 self.operation.quality = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -19509,14 +19559,14 @@ impl App {
         if self.operation.paint_view
             && matches!(
                 self.operation.kind,
-                "halftone_print" | "watercolor_effect"
+                "halftone_print" | "watercolor_effect" | "bloom_effect"
             )
         {
             if let Some(frame) = &self.operation.paint_frame {
-                let title = if self.operation.kind == "watercolor_effect" {
-                    "Watercolour painting"
-                } else {
-                    "Halftone screen"
+                let title = match self.operation.kind {
+                    "bloom_effect" => "Bloom lighting",
+                    "watercolor_effect" => "Watercolour painting",
+                    _ => "Halftone screen",
                 };
                 c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
@@ -21174,6 +21224,19 @@ impl App {
                         "timestamp_seconds" => "Timestamp (seconds)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "bloom_effect" {
+                    match key {
+                        "source" => "Source",
+                        "output" => "New output file",
+                        "threshold" => "Threshold (1 = diffuse white)",
+                        "softness" => "Softness (knee half-width)",
+                        "radius" => "Radius (pixels)",
+                        "intensity" => "Intensity",
+                        "tint" => "Tint (#RRGGBB)",
+                        "blend" => "Blend (0 to 1)",
+                        "workers" => "CPU workers (0 for automatic)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
                     match key {
                         "output" => "Movie file (.mp4 or .mov)", "folder" => "Photo folder",
@@ -21394,7 +21457,9 @@ impl App {
             },
             1,
         );
-        if self.operation.phaser_stop.is_some() {
+        if self.operation.bloom_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
+        } else if self.operation.phaser_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-phaser", "Cancel", 0);
         } else if self.operation.combing.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
@@ -21414,11 +21479,15 @@ impl App {
                 if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
         } else if matches!(
             self.operation.kind,
-            "halftone_print" | "watercolor_effect"
+            "halftone_print" | "watercolor_effect" | "bloom_effect"
         ) {
             let label = if self.operation.paint_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.paint_frame.is_some() {
-                    if self.operation.kind == "watercolor_effect" { "View painting" } else { "View screen" }
+                    match self.operation.kind {
+                        "bloom_effect" => "View bloom",
+                        "watercolor_effect" => "View painting",
+                        _ => "View screen",
+                    }
                 }
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
@@ -21716,7 +21785,7 @@ impl App {
             if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
             }
-            if matches!(self.operation.kind, "halftone_print" | "watercolor_effect")
+            if matches!(self.operation.kind, "halftone_print" | "watercolor_effect" | "bloom_effect")
                 && !self.operation.paint_preview_error.is_empty()
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
@@ -21729,6 +21798,15 @@ impl App {
             }
             if self.operation.kind == "motion_blur" && !self.operation.motion_blur_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.motion_blur_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "bloom_effect" && self.operation.last_response.is_none()
+                && self.operation.result.is_empty()
+            {
+                if let Some(frame) = &self.operation.paint_frame {
+                    c.txt(x + 24, result_y, width - 48, "Bloom preview", 14, true, WHITE);
+                    draw_color_frame(c, frame, x + 24, result_y + 22, width - 48, result_bottom - result_y - 22);
+                    return;
+                }
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -35467,6 +35545,88 @@ mod operation_tests {
         assert_eq!(override_res["motion_blur"]["strength"], 18.0);
         assert_eq!(override_res["motion_blur"]["workers"], 1);
         assert_eq!(override_res["motion_blur"]["requested_max_cached_frames"], 14);
+    }
+
+    #[test]
+    fn bloom_effect_panel_edits_live_defaults_previews_exports_and_cancels() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bloom-panel");
+        let src = data.path.join("lights.ppm");
+        let dst = data.path.join("halo.ppm");
+        let mut picture = b"P6\n240 120\n255\n".to_vec();
+        for y in 0..120i32 {
+            for x in 0..240i32 {
+                let rgb = if (x-164).pow(2) + (y-42).pow(2) < 13*13 {
+                    [255, 244, 214]
+                } else if y > 78 && (x + y/5) % 31 < 3 && y % 12 < 6 {
+                    [255, 212, 106]
+                } else if y > 75 + (x/23 * 7) % 11 {
+                    [16, 24, 40]
+                } else {
+                    [16 + y as u8/3, 29 + y as u8/4, 64 + y as u8/5]
+                };
+                picture.extend_from_slice(&rgb);
+            }
+        }
+        fs::write(&src, &picture).unwrap();
+        fs::write(data.path.join("studio.json"), json!({"overrides":{
+            "bloom_effect":json!({"threshold":0.9,"intensity":0.0,"workers":1}).to_string()
+        }}).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:bloom_effect").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["intensity"], 0.0);
+        for (field, value) in [
+            ("threshold", "0.35"), ("softness", "0.18"), ("radius", "14"),
+            ("intensity", "1.5"), ("tint", "#ffad78"), ("blend", "0.85"),
+            ("workers", "3"), ("output", dst.to_str().unwrap()), ("source", src.to_str().unwrap()),
+        ] {
+            let action = format!("op:field:{field}");
+            assert!(app.hits.iter().any(|h| h.action == action), "{field}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while app.operation.paint_frame.is_none() {
+            app.draw(&mut canvas);
+            assert!(app.operation.paint_preview_error.is_empty(), "{}", app.operation.paint_preview_error);
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Ok(p) = std::env::var("DISC_BLOOM_PANEL") {
+            canvas.save_snapshot(&p, "Bloom lighting");
+        }
+        let preview = app.operation.paint_frame.as_ref().unwrap().rgba.clone();
+        app.action("op:paint-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:paint-close"));
+        if let Ok(p) = std::env::var("DISC_BLOOM_PREVIEW") {
+            canvas.save_snapshot(&p, "Bloom preview");
+        }
+        app.action("op:paint-close").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-bloom").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(!dst.exists());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["bloom_effect"]["workers"], 3);
+        assert_eq!(response["bloom_effect"]["intensity"], 1.5);
+        let (lines, _) = operation_result_lines("bloom_effect", Some(response), "").unwrap();
+        assert!(lines[0].starts_with("Bloom lighting"));
+        let bytes = fs::read(&dst).unwrap();
+        assert_ne!(bytes, picture);
+        let rgb = bytes.strip_prefix(b"P6\n240 120\n255\n").unwrap();
+        assert_eq!(rgb.len(), preview.len()/4*3);
+        for (p, q) in preview.chunks_exact(4).zip(rgb.chunks_exact(3)) {
+            assert_eq!(&p[..3], q);
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(dst).unwrap(), bytes);
     }
 
     #[test]
