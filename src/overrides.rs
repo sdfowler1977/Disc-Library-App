@@ -16,7 +16,7 @@ use std::{
 static SETTINGS_IO: Mutex<()> = Mutex::new(());
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn write_atomic_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let pid = std::process::id();
     let (tmp, mut file) = (|| -> Result<(PathBuf, fs::File), std::io::Error> {
         for attempt in 0..1024u32 {
