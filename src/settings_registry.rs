@@ -930,6 +930,39 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
                 },
                 "loudness_ceiling_dbtp" => check_num(source_key, field, val, f64::MIN, 0.0, false)?,
                 "loudness_response_ms" => check_num(source_key, field, val, 0.0, f64::MAX, false)?,
+                "loudness_channel_positions" => {
+                    if !val.is_null() {
+                        let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must be an array of speaker positions: {e}"
+                                )
+                            })?;
+                        disc_library::audio_restoration::advanced_measurement_weights(&positions)
+                            .map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} is invalid: {e}"
+                                )
+                            })?;
+                    }
+                }
+                "loudness_render_context" => {
+                    if !val.is_null() {
+                        let context: disc_library::audio_restoration::LoudnessRenderContext =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                format!(
+                                    "source filter {source_key:?} field {field:?} must name the rendered loudspeaker configuration and rendering algorithm: {e}"
+                                )
+                            })?;
+                        if context.loudspeaker_configuration.trim().is_empty()
+                            || context.rendering_algorithm.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "source filter {source_key:?} field {field:?} needs a non-empty loudspeaker_configuration and rendering_algorithm"
+                            ));
+                        }
+                    }
+                }
                 "expander_preset" => {
                     let s = val.as_str().ok_or_else(|| {
                         format!("source filter {source_key:?} field {field:?} must be a string")
@@ -14089,7 +14122,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "audio.source_filters_json",
-        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and the live loudness filter (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass)",
+        "Per-source audio filter chains JSON (keyed by desktop, mic, track:N, or source ID); each chain may carry gain_db, invert_polarity, noise suppression, noise gate, expander, parametric EQ, compressor, brickwall limiter, and live loudness controls (loudness_enabled, loudness_target_lufs, loudness_ceiling_dbtp, loudness_response_ms, loudness_bypass, loudness_channel_positions for BS.1770-6 Annex 3, loudness_render_context for rendered object audio)",
         ValueType::Text,
         Unit::None,
         SettingValue::Text(String::new()),

@@ -1610,7 +1610,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             } else {
                 levels.get(&measured_track).copied().unwrap_or((0.0, 0.0))
             };
-            let loudness_reading = loudness.get(&measured_track).copied();
+            let loudness_reading = loudness.get(&measured_track).cloned();
             json!({
                 "track": track,
                 "label": if track == 1 { Some("Program Mix") } else {
@@ -1634,6 +1634,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
                     "output_lufs": reading.output_lufs,
                     "input_peak_dbtp": reading.input_peak_dbtp,
                     "output_peak_dbtp": reading.output_peak_dbtp,
+                    "render_context": reading.render_context,
                 })),
             })
         })

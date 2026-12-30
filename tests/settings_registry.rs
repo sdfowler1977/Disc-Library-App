@@ -1958,6 +1958,7 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
         r#"{"mic":{"loudness_enabled":true,"loudness_target_lufs":-99.0,"loudness_ceiling_dbtp":-70.0,"loudness_response_ms":0.0}}"#,
         r#"{"track:3":{"loudness_target_lufs":12.0,"loudness_ceiling_dbtp":0.0,"loudness_response_ms":5000.0,"loudness_bypass":true}}"#,
         r#"{"scene-src-1":{"gain_db":-3.0,"loudness_enabled":true,"loudness_target_lufs":-16.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}}}"#,
     ] {
         registry
             .set_user(
@@ -1975,6 +1976,10 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
         r#"{"desktop":{"loudness_target_lufs":1e300}}"#,
         r#"{"desktop":{"loudness_ceiling_dbtp":0.5}}"#,
         r#"{"desktop":{"loudness_response_ms":-1.0}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":181,"elevation_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[{"azimuth_degrees":0}]}}"#,
+        r#"{"desktop":{"loudness_render_context":{"loudspeaker_configuration":"","rendering_algorithm":"rendered PCM"}}}"#,
+        r#"{"desktop":{"loudness_channel_positions":[]}}"#,
         r#"{"desktop":{"loudness_targett_lufs":-23.0}}"#,
         r#"{"desktop":{"loudness":{"target":-23.0}}}"#,
     ] {
@@ -2003,6 +2008,12 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
     assert!(
         descriptor.label.contains("loudness_bypass"),
         "the descriptor must document loudness_bypass: {}",
+        descriptor.label
+    );
+    assert!(
+        descriptor.label.contains("loudness_channel_positions")
+            && descriptor.label.contains("loudness_render_context"),
+        "the descriptor must document advanced layout and object render metadata: {}",
         descriptor.label
     );
 }

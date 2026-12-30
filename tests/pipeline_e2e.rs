@@ -5923,10 +5923,12 @@ fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
         ceiling_dbtp: -1.0,
         response_ms: 200.0,
         bypass: false,
+        channel_positions: None,
+        render_context: None,
     };
     let rate = 48_000u32;
     let channels = 2usize;
-    let mut normalizer = planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate);
+    let mut normalizer = planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate).unwrap();
 
     // Feed multiple 400 ms momentary blocks of a quiet 1 kHz stereo sine (~-36 LUFS)
     // and confirm the normalizer lifts loudness toward -23 LUFS while staying under -1 dBTP.
@@ -5942,7 +5944,7 @@ fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
             buf.push(s);
             phase += 1;
         }
-        reading = normalizer.process(&mut buf, channels, rate);
+        reading = normalizer.process(&mut buf, channels, rate).unwrap();
     }
     let input_lufs = reading.input_lufs.expect("input LUFS reading populated");
     let output_lufs = reading.output_lufs.expect("output LUFS reading populated");
@@ -5966,7 +5968,7 @@ fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
     // Bypass passes samples through unmodified while preserving live meter readings.
     let mut bypass_settings = settings;
     bypass_settings.bypass = true;
-    normalizer.set_settings(bypass_settings);
+    normalizer.set_settings(bypass_settings).unwrap();
     let mut dry = Vec::with_capacity(block_frames * channels);
     for i in 0..block_frames {
         let s = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / (rate as f64)).sin()
@@ -5975,7 +5977,7 @@ fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
         dry.push(s);
     }
     let original = dry.clone();
-    let bypass_reading = normalizer.process(&mut dry, channels, rate);
+    let bypass_reading = normalizer.process(&mut dry, channels, rate).unwrap();
     assert!(bypass_reading.bypass);
     assert_eq!(dry, original, "bypass must preserve samples verbatim");
 }

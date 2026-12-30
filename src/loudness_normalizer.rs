@@ -220,8 +220,8 @@ fn k_weighting_coefficients(sample_rate: u32) -> ([f64; 5], [f64; 5]) {
 /// order the recommendation and the wave format extension both use: fronts and
 /// centre carry one, surrounds carry the surround weight, and the low frequency
 /// effects channel carries nothing.
-fn measurement_weights(channels: usize) -> Vec<f64> {
-    match channels {
+fn measurement_weights(channels: usize) -> R<Vec<f64>> {
+    let weights = match channels {
         1 => vec![1.0],
         2 => vec![1.0, 1.0],
         3 => vec![1.0, 1.0, 1.0],
@@ -241,7 +241,14 @@ fn measurement_weights(channels: usize) -> Vec<f64> {
             SURROUND_WEIGHT,
             SURROUND_WEIGHT,
         ],
-        other => vec![1.0; other],
+        other => crate::audio_restoration::measurement_weights(other),
+    };
+    if weights.len() == channels {
+        Ok(weights)
+    } else {
+        Err(format!(
+            "ITU-R BS.1770-6 Annex 3 needs speaker positions for a {channels}-channel programme"
+        ))
     }
 }
 
@@ -1306,7 +1313,7 @@ fn measure_planes(
     settings: &MeasureSettings,
     peaks: Peaks,
 ) -> R<Measurement> {
-    let weights = measurement_weights(channels);
+    let weights = measurement_weights(channels)?;
     let power = frame_power(planes, &weights);
     let frames = power.len();
     let momentary = ((sample_rate as u64 * settings.momentary_ms) / 1000).max(1) as usize;
@@ -1885,7 +1892,7 @@ fn normalize_once(
         samples.iter().map(|value| *value * gain).collect()
     };
     let planes = weighted_planes(&boosted, channels, sample_rate, topology)?;
-    let weights = measurement_weights(channels);
+    let weights = measurement_weights(channels)?;
     let power = frame_power(&planes, &weights);
     let peaks = peaks_of(&boosted, channels, &request.measure, topology)?;
     let boosted_reading =

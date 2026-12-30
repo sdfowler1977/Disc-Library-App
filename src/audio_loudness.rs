@@ -192,12 +192,18 @@ impl KWeighting {
     }
 }
 
-/// The part one channel plays in a measurement, by the number of channels the
-/// soundtrack carries (ITU-R BS.1770-4 / SMPTE / WAVEFORMATEXTENSIBLE order).
-/// Fronts and centre carry 1.0, surrounds/backs carry 1.41, and LFE carries 0.0.
+/// The part one channel plays in a standard-layout measurement. Advanced
+/// layouts must provide each rendered speaker's position under Annex 3 rather
+/// than inferring weights from their channel count.
 fn measurement_weights(channels: usize) -> R<Vec<f64>> {
     let weights = disc_library::audio_restoration::measurement_weights(channels);
-    Ok(weights)
+    if weights.len() == channels {
+        Ok(weights)
+    } else {
+        Err(format!(
+            "ITU-R BS.1770-6 Annex 3 needs one speaker position for each of the {channels} channels"
+        ))
+    }
 }
 
 /// The loudness a mean square reads, in loudness units.
@@ -1165,8 +1171,12 @@ fn interleave(channels: Vec<Vec<f64>>, count: usize) -> Vec<f64> {
 // Live capture loudness filter (capture-live-loudness)
 // ---------------------------------------------------------------------------
 
-/// One momentary loudness block, in milliseconds (ITU-R BS.1770-4).
+/// One momentary loudness block, in milliseconds (ITU-R BS.1770-6).
 const LIVE_MOMENTARY_BLOCK_MS: f64 = 400.0;
+
+/// The render metadata a caller supplies for object-based audio that has
+/// already been rendered to PCM.
+pub type LiveLoudnessRenderContext = disc_library::audio_restoration::LoudnessRenderContext;
 
 /// The knobs one live loudness filter carries. Every field is a runtime
 /// setting reached through the CLI, the RPC surface, and the Settings tab;
@@ -1182,6 +1192,15 @@ pub struct LiveLoudnessSettings {
     pub response_ms: f64,
     /// When true the audio passes through untouched; the meters keep reading.
     pub bypass: bool,
+    /// A position for each channel when the rendered programme uses an
+    /// advanced speaker configuration. Positions follow the interleaved PCM
+    /// channel order. Omitting them is valid for standard layouts through
+    /// eight channels and refused for larger layouts.
+    pub channel_positions: Option<Vec<disc_library::audio_restoration::LoudnessChannelPosition>>,
+    /// Descriptive render context for object-based PCM that has already been
+    /// rendered upstream. This filter measures the rendered channels; it does
+    /// not claim to render object signals itself.
+    pub render_context: Option<LiveLoudnessRenderContext>,
 }
 
 impl Default for LiveLoudnessSettings {
@@ -1191,6 +1210,8 @@ impl Default for LiveLoudnessSettings {
             ceiling_dbtp: -1.0,
             response_ms: LIVE_MOMENTARY_BLOCK_MS,
             bypass: false,
+            channel_positions: None,
+            render_context: None,
         }
     }
 }
@@ -1198,7 +1219,7 @@ impl Default for LiveLoudnessSettings {
 /// The input and output loudness readings one processed block produced. The
 /// meters read these. `None` means the block carried no gated programme -
 /// digital silence - so no level is reported rather than a fabricated one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct LiveLoudnessReading {
     pub target_lufs: f64,
     pub bypass: bool,
@@ -1210,6 +1231,9 @@ pub struct LiveLoudnessReading {
     pub input_peak_dbtp: Option<f64>,
     /// The oversampled true peak of the output block, in dBTP.
     pub output_peak_dbtp: Option<f64>,
+    /// The object-audio render context supplied for the measured PCM, when
+    /// the programme was rendered from object-based audio.
+    pub render_context: Option<LiveLoudnessRenderContext>,
 }
 
 /// A block-wise loudness normalizer for live captured audio.
@@ -1234,7 +1258,7 @@ pub struct LiveLoudnessNormalizer {
     /// K-weighting state, input pass and output pass, one filter per channel.
     kw_in: Vec<KWeighting>,
     kw_out: Vec<KWeighting>,
-    /// Per-channel measurement weights (ITU-R BS.1770-4).
+    /// Per-channel measurement weights (ITU-R BS.1770-6 Annexes 1 and 3).
     weights: Vec<f64>,
     /// The length of one momentary block, in frames.
     block_frames: usize,
@@ -1259,7 +1283,8 @@ pub struct LiveLoudnessNormalizer {
 impl LiveLoudnessNormalizer {
     /// A normalizer for one live source. `channels` and `sample_rate` pin the
     /// filter's state; a later call carrying different values re-pins it.
-    pub fn new(settings: LiveLoudnessSettings, channels: usize, sample_rate: u32) -> Self {
+    /// Advanced layouts need one finite speaker position per channel.
+    pub fn new(settings: LiveLoudnessSettings, channels: usize, sample_rate: u32) -> R<Self> {
         let mut normalizer = Self {
             settings,
             sample_rate: 0,
@@ -1280,8 +1305,8 @@ impl LiveLoudnessNormalizer {
             target_gain: 1.0,
             last_reading: LiveLoudnessReading::default(),
         };
-        normalizer.repin(channels, sample_rate);
-        normalizer
+        normalizer.repin(channels, sample_rate)?;
+        Ok(normalizer)
     }
 
     /// The settings the filter runs with.
@@ -1289,31 +1314,54 @@ impl LiveLoudnessNormalizer {
         &self.settings
     }
 
-    /// Replace the settings. The measurement state survives; the new target
-    /// takes effect at the next block boundary.
-    pub fn set_settings(&mut self, settings: LiveLoudnessSettings) {
-        self.settings = settings;
+    /// Replace the settings. Target changes take effect at the next block
+    /// boundary; a channel-weight change reinitializes measurement state.
+    pub fn set_settings(&mut self, settings: LiveLoudnessSettings) -> R<()> {
+        let previous = std::mem::replace(&mut self.settings, settings);
+        if self.channels > 0 && self.sample_rate > 0 {
+            if let Err(error) = self.repin(self.channels, self.sample_rate) {
+                self.settings = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// The readings the last completed block produced.
     pub fn readings(&self) -> LiveLoudnessReading {
-        self.last_reading
+        self.last_reading.clone()
     }
 
     /// Re-pin the filter state to a channel layout and a sample rate. A call
     /// carrying the values already pinned is a no-op.
-    fn repin(&mut self, channels: usize, sample_rate: u32) {
+    fn repin(&mut self, channels: usize, sample_rate: u32) -> R<()> {
+        if channels == 0 || sample_rate == 0 {
+            return Err("live loudness needs a positive channel count and sample rate".into());
+        }
+        let weights = match self.settings.channel_positions.as_deref() {
+            Some(positions) => {
+                if positions.len() != channels {
+                    return Err(format!(
+                        "live loudness received {channels} channels but has {} speaker positions",
+                        positions.len()
+                    ));
+                }
+                disc_library::audio_restoration::advanced_measurement_weights(positions)?
+            }
+            None => measurement_weights(channels)?,
+        };
         if self.channels == channels
             && self.sample_rate == sample_rate
             && !self.kw_in.is_empty()
+            && self.weights == weights
         {
-            return;
+            return Ok(());
         }
         self.channels = channels;
         self.sample_rate = sample_rate;
         self.kw_in = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
         self.kw_out = (0..channels).map(|_| KWeighting::new(sample_rate)).collect();
-        self.weights = measurement_weights(channels).unwrap_or_else(|_| vec![1.0; channels]);
+        self.weights = weights;
         self.block_frames = ((sample_rate as f64 * LIVE_MOMENTARY_BLOCK_MS / 1000.0) as usize)
             .max(1);
         self.block_count = 0;
@@ -1326,6 +1374,7 @@ impl LiveLoudnessNormalizer {
         self.gain = 1.0;
         self.target_gain = 1.0;
         self.last_reading = LiveLoudnessReading::default();
+        Ok(())
     }
 
     /// Process one block of live audio, in place, and report the readings.
@@ -1339,13 +1388,17 @@ impl LiveLoudnessNormalizer {
         samples: &mut [f64],
         channels: usize,
         sample_rate: u32,
-    ) -> LiveLoudnessReading {
-        if channels == 0 || sample_rate == 0 || samples.is_empty() {
-            return self.last_reading;
+    ) -> R<LiveLoudnessReading> {
+        if channels == 0 || sample_rate == 0 {
+            return Err("live loudness needs a positive channel count and sample rate".into());
         }
-        self.repin(channels, sample_rate);
+        if samples.is_empty() {
+            return Ok(self.last_reading.clone());
+        }
+        self.repin(channels, sample_rate)?;
         self.last_reading.target_lufs = self.settings.target_lufs;
         self.last_reading.bypass = self.settings.bypass;
+        self.last_reading.render_context = self.settings.render_context.clone();
         let tau = sample_rate as f64 / 1000.0 * self.settings.response_ms;
         let alpha = if tau > 0.0 { -(-1.0 / tau).exp_m1() } else { 1.0 };
         let ceiling = 10f64.powf(self.settings.ceiling_dbtp / 20.0) * LIMITER_GUARD;
@@ -1466,7 +1519,7 @@ impl LiveLoudnessNormalizer {
                 self.close_block();
             }
         }
-        self.last_reading
+        Ok(self.last_reading.clone())
     }
 
     fn close_block(&mut self) {
@@ -1488,6 +1541,7 @@ impl LiveLoudnessNormalizer {
             output_lufs,
             input_peak_dbtp: (self.in_peak > 0.0).then(|| decibels(self.in_peak)),
             output_peak_dbtp: (self.out_peak > 0.0).then(|| decibels(self.out_peak)),
+            render_context: self.settings.render_context.clone(),
         };
         self.block_count = 0;
         self.in_sq = 0.0;
@@ -1699,6 +1753,112 @@ mod audio_loudness_tests {
                 SURROUND_WEIGHT
             ]
         );
+        assert!(
+            measurement_weights(9).is_err(),
+            "a channel count alone cannot define an advanced speaker layout"
+        );
+    }
+
+    #[test]
+    fn bs1770_annex_three_weights_follow_positions_and_exclude_lfe() {
+        use disc_library::audio_restoration::{
+            advanced_measurement_weights, LoudnessChannelPosition,
+        };
+        let positions = [
+            LoudnessChannelPosition { azimuth_degrees: -60.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 60.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 120.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: -90.0, elevation_degrees: 30.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 90.0, elevation_degrees: -29.999, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 121.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: true },
+        ];
+        assert_eq!(
+            advanced_measurement_weights(&positions).unwrap(),
+            vec![1.41, 1.41, 1.41, 1.0, 1.41, 1.0, 0.0]
+        );
+        let invalid = [LoudnessChannelPosition {
+            azimuth_degrees: 180.1,
+            elevation_degrees: 0.0,
+            low_frequency_effect: false,
+        }];
+        assert!(advanced_measurement_weights(&invalid).is_err());
+    }
+
+    #[test]
+    fn live_loudness_requires_positions_for_advanced_channels() {
+        assert!(
+            LiveLoudnessNormalizer::new(LiveLoudnessSettings::default(), 9, 48000).is_err(),
+            "nine channels without a layout must be refused instead of measured equally"
+        );
+        let mut settings = LiveLoudnessSettings::default();
+        settings.channel_positions = Some(vec![
+            disc_library::audio_restoration::LoudnessChannelPosition {
+                azimuth_degrees: 0.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            };
+            8
+        ]);
+        assert!(
+            LiveLoudnessNormalizer::new(settings, 9, 48000).is_err(),
+            "a partial position map must not be applied to a wider PCM layout"
+        );
+    }
+
+    #[test]
+    fn live_loudness_rejects_invalid_layout_updates_without_losing_valid_state() {
+        let mut normalizer =
+            LiveLoudnessNormalizer::new(LiveLoudnessSettings::default(), 2, 48000).unwrap();
+        let mut invalid = LiveLoudnessSettings::default();
+        invalid.channel_positions = Some(vec![disc_library::audio_restoration::LoudnessChannelPosition {
+            azimuth_degrees: -30.0,
+            elevation_degrees: 0.0,
+            low_frequency_effect: false,
+        }]);
+        assert!(normalizer.set_settings(invalid).is_err());
+        assert!(normalizer.settings().channel_positions.is_none());
+
+        let reading = run_live_blocks(&mut normalizer, 0.05, 2, 48000, 1);
+        assert!(reading.input_lufs.is_some(), "the prior standard layout remains usable");
+    }
+
+    #[test]
+    fn live_loudness_measures_rendered_advanced_channels_and_reports_context() {
+        use disc_library::audio_restoration::LoudnessChannelPosition;
+        let positions = vec![
+            LoudnessChannelPosition { azimuth_degrees: -30.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 30.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: true },
+            LoudnessChannelPosition { azimuth_degrees: -90.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 90.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: -150.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 150.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: -45.0, elevation_degrees: 45.0, low_frequency_effect: false },
+        ];
+        let context = LiveLoudnessRenderContext {
+            loudspeaker_configuration: "custom 9-channel layout".into(),
+            rendering_algorithm: "product render path".into(),
+        };
+        let mut settings = live_settings(-23.0, -1.0, 400.0, true);
+        settings.channel_positions = Some(positions);
+        settings.render_context = Some(context.clone());
+        let mut normalizer = LiveLoudnessNormalizer::new(settings, 9, 48000).unwrap();
+        let reading = run_live_blocks(&mut normalizer, 0.05, 9, 48000, 4);
+        let expected_weight_sum = 3.0 + 2.0 * SURROUND_WEIGHT + 3.0;
+        let expected = loudness_of(
+            k_weighting_magnitude(1000.0, 48000.0).powi(2)
+                * 0.05f64.powi(2)
+                / 2.0
+                * expected_weight_sum,
+        );
+        let measured = reading.input_lufs.expect("rendered channels have a measured level");
+        assert!(
+            (measured - expected).abs() < 0.1,
+            "position-weighted input {measured} must match Annex 3's expected {expected}"
+        );
+        assert_eq!(reading.render_context, Some(context));
     }
 
     #[test]
@@ -2390,6 +2550,8 @@ mod audio_loudness_tests {
             ceiling_dbtp,
             response_ms,
             bypass,
+            channel_positions: None,
+            render_context: None,
         }
     }
 
@@ -2411,13 +2573,13 @@ mod audio_loudness_tests {
                 amplitude * phase.sin() * 32768.0
             })
             .collect();
-        normalizer.process(&mut buf, channels, sample_rate)
+        normalizer.process(&mut buf, channels, sample_rate).unwrap()
     }
 
     #[test]
     fn live_loudness_normalizes_a_quiet_tone_toward_its_target() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000).unwrap();
         let reading = run_live_blocks(&mut normalizer, 0.05, 1, 48000, 4);
         let input = reading.input_lufs.expect("input loudness reported");
         let output = reading.output_lufs.expect("output loudness reported");
@@ -2436,7 +2598,7 @@ mod audio_loudness_tests {
 
     #[test]
     fn live_loudness_counts_frames_and_links_stereo_across_callbacks() {
-        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -6.0, 400.0, false), 2, 48000);
+        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -6.0, 400.0, false), 2, 48000).unwrap();
         let mut signal = Vec::new();
         for n in 0..38400 {
             let x = if n < 19200 { 500.0 } else { 30000.0 }
@@ -2444,10 +2606,10 @@ mod audio_loudness_tests {
             signal.extend([x, -x / 2.0]);
         }
         let (first, second) = signal.split_at_mut(38400);
-        assert!(filter.process(&mut first[..38398], 2, 48000).input_lufs.is_none());
-        assert!(filter.process(&mut first[38398..], 2, 48000).input_lufs.is_some());
+        assert!(filter.process(&mut first[..38398], 2, 48000).unwrap().input_lufs.is_none());
+        assert!(filter.process(&mut first[38398..], 2, 48000).unwrap().input_lufs.is_some());
         for chunk in second.chunks_mut(2 * 127) {
-            filter.process(chunk, 2, 48000);
+            filter.process(chunk, 2, 48000).unwrap();
         }
         let reading = filter.readings();
         assert!(reading.input_peak_dbtp.unwrap() > -1.0);
@@ -2460,7 +2622,7 @@ mod audio_loudness_tests {
 
     #[test]
     fn live_loudness_recovers_after_a_quieter_source_section() {
-        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000);
+        let mut filter = LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000).unwrap();
         run_live_blocks(&mut filter, 0.5, 1, 48000, 3);
         let quiet = run_live_blocks(&mut filter, 0.015, 1, 48000, 3);
         assert!((quiet.output_lufs.unwrap() + 23.0).abs() < 0.2);
@@ -2469,11 +2631,11 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_preserves_sample_count_and_channel_layout() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, false), 2, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, false), 2, 48000).unwrap();
         let block_frames = 19200;
         let mut buf = vec![1000.0f64; block_frames * 2];
         let before = buf.len();
-        let _ = normalizer.process(&mut buf, 2, 48000);
+        let _ = normalizer.process(&mut buf, 2, 48000).unwrap();
         assert_eq!(
             buf.len(),
             before,
@@ -2486,9 +2648,9 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_silence_produces_no_invalid_samples() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, false), 1, 48000).unwrap();
         let mut buf = vec![0.0f64; 19200 * 3];
-        let reading = normalizer.process(&mut buf, 1, 48000);
+        let reading = normalizer.process(&mut buf, 1, 48000).unwrap();
         assert!(
             buf.iter().all(|v| v.is_finite()),
             "silence must not produce a non-finite sample"
@@ -2507,11 +2669,11 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_bypass_passes_audio_through_and_keeps_meters() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, true), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 400.0, true), 1, 48000).unwrap();
         let signal = tone(19200, 48000, 1000.0, 0.2);
         let mut buf: Vec<f64> = signal.iter().map(|v| v * 32768.0).collect();
         let before = buf.clone();
-        let reading = normalizer.process(&mut buf, 1, 48000);
+        let reading = normalizer.process(&mut buf, 1, 48000).unwrap();
         for (after, original) in buf.iter().zip(before.iter()) {
             assert!(
                 (after - original).abs() < 1.0,
@@ -2531,7 +2693,7 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_holds_the_true_peak_under_its_ceiling() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(10.0, -6.0, 0.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(10.0, -6.0, 0.0, false), 1, 48000).unwrap();
         let reading = run_live_blocks(&mut normalizer, 0.1, 1, 48000, 4);
         let peak = reading.output_peak_dbtp.expect("output peak reported");
         assert!(
@@ -2543,9 +2705,9 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_response_time_controls_the_smoothing() {
         let mut fast =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000).unwrap();
         let mut slow =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 5000.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 5000.0, false), 1, 48000).unwrap();
         let fast_reading = run_live_blocks(&mut fast, 0.05, 1, 48000, 3);
         let slow_reading = run_live_blocks(&mut slow, 0.05, 1, 48000, 3);
         let fast_out = fast_reading.output_lufs.expect("fast output");
@@ -2565,7 +2727,7 @@ mod audio_loudness_tests {
     #[test]
     fn live_loudness_keeps_each_channel_of_a_stereo_source() {
         let mut normalizer =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 2, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 2, 48000).unwrap();
         let reading = run_live_blocks(&mut normalizer, 0.05, 2, 48000, 4);
         let output = reading.output_lufs.expect("output loudness reported");
         assert!(
@@ -2585,9 +2747,9 @@ mod audio_loudness_tests {
         // published loudness the target and the read-back share.
         let amplitude = 0.05_f64;
         let mut mono =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 1, 48000).unwrap();
         let mut stereo =
-            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 2, 48000);
+            LiveLoudnessNormalizer::new(live_settings(-23.0, -1.0, 0.0, false), 2, 48000).unwrap();
         let mono_input = run_live_blocks(&mut mono, amplitude, 1, 48000, 2)
             .input_lufs
             .expect("the mono input reads");

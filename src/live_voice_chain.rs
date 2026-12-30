@@ -1468,6 +1468,11 @@ impl LoudnessMeter {
     fn new(rate: u32, channels: usize) -> R<Self> {
         let (shelf, rumble) = weighting_filters(rate as f64);
         let weights = crate::audio_restoration::measurement_weights(channels);
+        if weights.len() != channels {
+            return Err(format!(
+                "ITU-R BS.1770-6 Annex 3 needs speaker positions for a {channels}-channel live voice source"
+            ));
+        }
         let length = (rate as usize)
             .checked_mul(3)
             .ok_or("Loudness window overflow")?;

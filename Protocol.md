@@ -50,6 +50,14 @@ return a tool error and leave the previous map in effect. During capture,
 object for listed sources. Absent readings are null. Bypassed sources
 remain metered and report `active` as false.
 
+Standard channel weights apply through eight channels. For BS.1770-6 Annex 3,
+set `loudness_channel_positions` to one object per rendered PCM channel in
+interleaved order, with `azimuth_degrees`, `elevation_degrees`, and optionally
+`low_frequency_effect`. Missing or mismatched positions return a scoped error
+for that capture operation. Object-based sound must be rendered upstream; set
+`loudness_render_context` to report its `loudspeaker_configuration` and
+`rendering_algorithm` with the meter result.
+
 ## Autopilot
 
 Use **Operations → Autopilot** or `--autopilot status` to inspect filed plans, pending proposals, export records, and measured compute topology. The CLI and served operation take the same JSON arguments. Choose `propose` to review a recipe before filing it. Use the returned `proposal_id` with `accept` to apply edits. Set `execute` to true to export immediately, or use the `execute` action later with the filed subject.

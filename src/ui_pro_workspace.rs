@@ -1091,7 +1091,7 @@ impl App {
             // The live loudness filter's input and output meters, when this
             // track's source runs the filter. Green once the output holds the
             // target; soft while it is still moving or the block is silent.
-            let loudness = loudness_meters.get(&track_id).copied();
+            let loudness = loudness_meters.get(&track_id);
             let badge = loudness.map(|reading| {
                 let fmt = |value: Option<f64>| match value {
                     Some(v) if v.is_finite() => format!("{v:+.1}"),
@@ -1259,6 +1259,40 @@ impl App {
             c.txt(x, row + 4, w - 64, &format!("{label}  {value:.1} {unit}"), 11, false, SOFT);
             self.btn(c, x + w - 60, row, 28, 24, &format!("pro:loudness:{field}:-"), "-", 0);
             self.btn(c, x + w - 28, row, 28, 24, &format!("pro:loudness:{field}:+"), "+", 0);
+        }
+        let layout = cfg["loudness_channel_positions"]
+            .as_array()
+            .map(|positions| format!("{} speaker positions", positions.len()))
+            .unwrap_or_else(|| "standard channel layout".into());
+        c.txt(x, y + 130, w - 112, &format!("Layout · {layout}"), 11, false, SOFT);
+        self.btn(
+            c,
+            x + w - 108,
+            y + 126,
+            108,
+            24,
+            "cfg:open_audio",
+            "Layout",
+            0,
+        );
+        if let Some(context) = cfg["loudness_render_context"].as_object() {
+            let configuration = context
+                .get("loudspeaker_configuration")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown configuration");
+            let algorithm = context
+                .get("rendering_algorithm")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown method");
+            c.txt(
+                x,
+                y + 155,
+                w,
+                &format!("Rendered · {configuration} · {algorithm}"),
+                10,
+                false,
+                MUTED,
+            );
         }
     }
 
@@ -2197,7 +2231,7 @@ mod pro_workspace_tests {
     fn mixer_loudness_controls_preserve_other_filters_and_render_readings() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("mixer-loudness");
-        external_settings_set(&[("audio.source_filters_json", r#"{"track:2":{"gain_db":-3},"desktop":{"gain_db":2}}"#)]);
+        external_settings_set(&[("audio.source_filters_json", r#"{"track:2":{"gain_db":-3,"loudness_channel_positions":[{"azimuth_degrees":-90,"elevation_degrees":0},{"azimuth_degrees":90,"elevation_degrees":0}],"loudness_render_context":{"loudspeaker_configuration":"2+5+0","rendering_algorithm":"rendered PCM"}},"desktop":{"gain_db":2}}"#)]);
         let mut app = App::new(start(true));
         for action in ["2", "enabled", "target_lufs:+", "ceiling_dbtp:-", "response_ms:-", "bypass"] {
             app.handle_pro_studio_action(&format!("pro:loudness:{action}")).unwrap().unwrap();
@@ -2211,10 +2245,19 @@ mod pro_workspace_tests {
         assert_eq!(mic["loudness_ceiling_dbtp"], -1.1);
         assert_eq!(mic["loudness_response_ms"], 350.0);
         assert_eq!(mic["loudness_bypass"], true);
+        assert_eq!(mic["loudness_channel_positions"].as_array().unwrap().len(), 2);
+        assert_eq!(mic["loudness_render_context"]["loudspeaker_configuration"], "2+5+0");
         let mut canvas = Canvas::new_scaled(720, 236, 1.0);
         let tracks = [(1, false, 0.0), (2, false, -3.0)];
         let reading = crate::planner::LiveLoudnessReading {
-            target_lufs: -22.5, input_lufs: Some(-30.0), output_lufs: Some(-22.5), ..Default::default()
+            target_lufs: -22.5,
+            input_lufs: Some(-30.0),
+            output_lufs: Some(-22.5),
+            render_context: Some(crate::planner::LiveLoudnessRenderContext {
+                loudspeaker_configuration: "2+5+0".into(),
+                rendering_algorithm: "rendered PCM".into(),
+            }),
+            ..Default::default()
         };
         let meters = std::collections::BTreeMap::from([(2, reading)]);
         for x in [0, 360] {
@@ -2223,6 +2266,7 @@ mod pro_workspace_tests {
         }
         assert!(app.hits.iter().any(|h| h.action == "pro:loudness:enabled"));
         assert!(app.hits.iter().any(|h| h.action == "pro:loudness:2"));
+        assert!(app.hits.iter().any(|h| h.action == "cfg:open_audio"));
         ui_tests::assert_clean_hit_geometry(&app, 720, 236, "loudness controls and meters");
         if let Some(path) = std::env::var_os("DISC_MIXER_SNAPSHOT") {
             fs::write(path, disc_library::snapshot_png::encode(720, 236, canvas.data(), &[])).unwrap();

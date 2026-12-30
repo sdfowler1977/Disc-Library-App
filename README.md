@@ -38,6 +38,32 @@ measurement. The ceiling must be at or below 0 dBTP and applies to the
 source before mixing. Summing multiple sources or encoding can change the
 peak of the finished programme.
 
+The filter uses the standard channel order for layouts through eight channels.
+For an advanced layout, add one `loudness_channel_positions` entry per channel
+in interleaved PCM order. Each entry has `azimuth_degrees`, `elevation_degrees`
+and an optional `low_frequency_effect` flag. The positions drive the Annex 3
+weighting; an advanced source without a complete map fails only that capture
+operation instead of receiving equal weights. Object-based audio must already
+be rendered to PCM before this filter runs. Add `loudness_render_context` with
+`loudspeaker_configuration` and `rendering_algorithm` to report that upstream
+render context with the live readings.
+
+```json
+{
+  "mic": {
+    "loudness_enabled": true,
+    "loudness_channel_positions": [
+      {"azimuth_degrees": -90, "elevation_degrees": 0},
+      {"azimuth_degrees": 90, "elevation_degrees": 0}
+    ],
+    "loudness_render_context": {
+      "loudspeaker_configuration": "custom 2-channel layout",
+      "rendering_algorithm": "render path"
+    }
+  }
+}
+```
+
 ## Job notifications
 
 Choose **Notifications** on the import queue to see recent disc and conversion

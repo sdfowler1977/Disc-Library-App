@@ -3890,6 +3890,12 @@ pub struct SourceFilterChainConfig {
     /// Whether the live loudness filter is bypassed: the source passes
     /// through untouched while its meters keep reading.
     pub loudness_bypass: bool,
+    /// BS.1770-6 Annex 3 speaker positions in the source's interleaved PCM
+    /// order. Advanced layouts provide one position per channel.
+    pub loudness_channel_positions:
+        Option<Vec<disc_library::audio_restoration::LoudnessChannelPosition>>,
+    /// The rendering context for object-based audio already rendered to PCM.
+    pub loudness_render_context: Option<crate::planner::LiveLoudnessRenderContext>,
 }
 
 impl Default for SourceFilterChainConfig {
@@ -3931,6 +3937,8 @@ impl Default for SourceFilterChainConfig {
             loudness_ceiling_dbtp: -1.0,
             loudness_response_ms: 400.0,
             loudness_bypass: false,
+            loudness_channel_positions: None,
+            loudness_render_context: None,
         }
     }
 }
@@ -3987,7 +3995,7 @@ fn source_loudness(
     samples: &mut [f64],
     channels: usize,
     rate: u32,
-) -> crate::planner::LiveLoudnessReading {
+) -> R<crate::planner::LiveLoudnessReading> {
     let settings = crate::planner::LiveLoudnessSettings {
         target_lufs: cfg.loudness_target_lufs,
         ceiling_dbtp: if cfg.limiter_enabled {
@@ -3997,13 +4005,20 @@ fn source_loudness(
         },
         response_ms: cfg.loudness_response_ms,
         bypass: cfg.loudness_bypass,
+        channel_positions: cfg.loudness_channel_positions.clone(),
+        render_context: cfg.loudness_render_context.clone(),
     };
-    let filter = state.loudness.get_or_insert_with(|| {
-        crate::planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate)
-    });
-    filter.set_settings(settings);
-    state.loudness_reading = filter.process(samples, channels, rate);
-    state.loudness_reading
+    if state.loudness.is_none() {
+        state.loudness = Some(crate::planner::LiveLoudnessNormalizer::new(
+            settings.clone(),
+            channels,
+            rate,
+        )?);
+    }
+    let filter = state.loudness.as_mut().ok_or("live loudness state is missing")?;
+    filter.set_settings(settings)?;
+    state.loudness_reading = filter.process(samples, channels, rate)?;
+    Ok(state.loudness_reading.clone())
 }
 
 // Application taps share the 48 kHz desk clock. Process the original floating
@@ -4025,7 +4040,7 @@ fn filter_application_loudness(
         };
     let filter = state.source_states.entry(state_key).or_default();
     let mut pcm: Vec<_> = block.samples().iter().map(|&v| f64::from(v) * 32768.0).collect();
-    let reading = source_loudness(cfg, filter, &mut pcm, block.channels(), 48_000);
+    let reading = source_loudness(cfg, filter, &mut pcm, block.channels(), 48_000)?;
     if !cfg.loudness_bypass {
         let samples = pcm.into_iter().map(|v| (v / 32768.0) as f32).collect();
         *block = disc_library::studio_audio_mixer::Block::new(block.channels(), samples)
@@ -4038,10 +4053,10 @@ fn apply_source_filter_chain(
     chunk: AudioChunk,
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
-) -> AudioChunk {
+) -> R<AudioChunk> {
     let ch = usize::from(chunk.channels).max(1);
     if chunk.samples.len() < ch {
-        return chunk;
+        return Ok(chunk);
     }
     let mut buf: Vec<f64> = chunk.samples.iter().map(|&s| f64::from(s)).collect();
 
@@ -4221,7 +4236,7 @@ fn apply_source_filter_chain(
     // under; when it is bypassed the source passes through untouched while
     // its input and output meters keep reading.
     if cfg.loudness_enabled {
-        source_loudness(cfg, state, &mut buf, ch, chunk.sample_rate);
+        source_loudness(cfg, state, &mut buf, ch, chunk.sample_rate)?;
         if !cfg.loudness_bypass && cfg.loudness_ceiling_dbtp.is_finite() {
             clamp_lim = clamp_lim.min(10.0_f64.powf(cfg.loudness_ceiling_dbtp / 20.0) * 32768.0);
         }
@@ -4230,14 +4245,14 @@ fn apply_source_filter_chain(
         state.loudness_reading = crate::planner::LiveLoudnessReading::default();
     }
 
-    AudioChunk {
+    Ok(AudioChunk {
         sample_rate: chunk.sample_rate,
         channels: chunk.channels,
         samples: buf
             .into_iter()
             .map(|v| v.round().clamp(-clamp_lim, clamp_lim) as i16)
             .collect(),
-    }
+    })
 }
 
 fn parse_channel_layout_count(layout: &str) -> usize {
@@ -5882,18 +5897,18 @@ fn mix_scene_audio_with_balance(
                             >,
                             dsp: &AudioMixDspConfig,
                             state: &mut AudioMixDspState|
-     -> AudioChunk {
+     -> R<AudioChunk> {
         for &k in keys {
             if let Some(cfg) = dsp.source_filters.get(k) {
                 let st = state.source_states.entry(k.to_string()).or_default();
-                let filtered = apply_source_filter_chain(chunk, cfg, st);
+                let filtered = apply_source_filter_chain(chunk, cfg, st)?;
                 if cfg.loudness_enabled {
-                    loudness.insert(track_id, st.loudness_reading);
+                    loudness.insert(track_id, st.loudness_reading.clone());
                 }
-                return filtered;
+                return Ok(filtered);
             }
         }
-        chunk
+        Ok(chunk)
     };
     // Broadcast sidechain ducking: the microphone is the key and every
     // other source is ducked while the voice speaks. The detector runs once
@@ -5943,7 +5958,7 @@ fn mix_scene_audio_with_balance(
             &mut loudness,
             dsp,
             dsp_state,
-        );
+        )?;
         audio = apply_source_balance_sync_chunk(
             audio,
             "desktop",
@@ -6000,7 +6015,7 @@ fn mix_scene_audio_with_balance(
             &mut loudness,
             dsp,
             dsp_state,
-        );
+        )?;
         mic_audio = apply_source_balance_sync_chunk(
             mic_audio,
             "mic",
@@ -6054,7 +6069,7 @@ fn mix_scene_audio_with_balance(
             &mut loudness,
             dsp,
             dsp_state,
-        );
+        )?;
         let src_causal_delay_ms =
             (src_balance_cfg.sync_offset_ms - base_negative_anchor_ms).max(0.0);
         audio = apply_source_balance_sync_chunk(
@@ -12780,7 +12795,7 @@ mod tests {
         let mut first_peak = 0i16;
         let mut last_peak = 0i16;
         for i in 0..4 {
-            let out = apply_source_filter_chain(loudness_tone_chunk(i * frames, frames, 0.05), &cfg, &mut state);
+            let out = apply_source_filter_chain(loudness_tone_chunk(i * frames, frames, 0.05), &cfg, &mut state).unwrap();
             assert_eq!(out.samples.len(), frames * 2, "the sample count is preserved");
             assert_eq!(out.channels, 2, "the channel layout is preserved");
             let peak = out.samples.iter().map(|&s| s.abs()).max().unwrap_or(0);
@@ -12823,7 +12838,7 @@ mod tests {
         let mut chunk = loudness_tone_chunk(0, 19200, 0.2);
         chunk.samples[..2].copy_from_slice(&[i16::MIN, i16::MAX]);
         let original = chunk.samples.clone();
-        let out = apply_source_filter_chain(chunk, &cfg, &mut state);
+        let out = apply_source_filter_chain(chunk, &cfg, &mut state).unwrap();
         assert_eq!(out.samples, original);
         let reading = state.loudness_reading;
         assert!(
@@ -12837,6 +12852,66 @@ mod tests {
     }
 
     #[test]
+    fn source_filter_chain_measures_advanced_positions_after_object_rendering() {
+        use disc_library::audio_restoration::LoudnessChannelPosition;
+        let mut cfg = SourceFilterChainConfig::default();
+        cfg.loudness_enabled = true;
+        cfg.loudness_bypass = true;
+        cfg.loudness_channel_positions = Some(vec![
+            LoudnessChannelPosition { azimuth_degrees: -30.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 30.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 0.0, elevation_degrees: 0.0, low_frequency_effect: true },
+            LoudnessChannelPosition { azimuth_degrees: -90.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 90.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: -150.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: 150.0, elevation_degrees: 0.0, low_frequency_effect: false },
+            LoudnessChannelPosition { azimuth_degrees: -45.0, elevation_degrees: 45.0, low_frequency_effect: false },
+        ]);
+        cfg.loudness_render_context = Some(crate::planner::LiveLoudnessRenderContext {
+            loudspeaker_configuration: "custom 9-channel layout".into(),
+            rendering_algorithm: "product render path".into(),
+        });
+        let mut state = SourceFilterChainState::default();
+        let channels = 9usize;
+        let frames = 19_200usize;
+        let samples = (0..frames * channels)
+            .map(|index| {
+                let frame = index / channels;
+                let phase = 2.0 * std::f64::consts::PI * 1000.0 * frame as f64 / 48_000.0;
+                (0.05 * phase.sin() * 32768.0).round() as i16
+            })
+            .collect();
+        let input = AudioChunk { sample_rate: 48_000, channels: channels as u16, samples };
+        let before = input.samples.clone();
+        let output = apply_source_filter_chain(input, &cfg, &mut state).unwrap();
+        assert_eq!(output.channels as usize, channels);
+        assert_eq!(output.samples, before, "bypass preserves rendered PCM");
+        assert_eq!(
+            state.loudness_reading.render_context,
+            cfg.loudness_render_context,
+            "Annex 4 render metadata reaches the live meter"
+        );
+        assert!(state.loudness_reading.input_lufs.is_some());
+    }
+
+    #[test]
+    fn source_filter_chain_refuses_advanced_channels_without_positions() {
+        let mut cfg = SourceFilterChainConfig::default();
+        cfg.loudness_enabled = true;
+        let mut state = SourceFilterChainState::default();
+        let chunk = AudioChunk {
+            sample_rate: 48_000,
+            channels: 9,
+            samples: vec![0; 19_200 * 9],
+        };
+        let error = apply_source_filter_chain(chunk, &cfg, &mut state)
+            .expect_err("an advanced layout without positions is a current input error");
+        assert!(error.contains("BS.1770-6 Annex 3"), "{error}");
+        assert!(state.loudness.is_none(), "the invalid source state is local");
+    }
+
+    #[test]
     fn source_filter_chain_loudness_ceiling_bounds_the_output() {
         let mut cfg = SourceFilterChainConfig::default();
         cfg.loudness_enabled = true;
@@ -12846,8 +12921,8 @@ mod tests {
         let mut state = SourceFilterChainState::default();
         // The first block measures at unity gain; the second runs the boosted
         // gain, which the ceiling must hold under its limit.
-        let _ = apply_source_filter_chain(loudness_tone_chunk(0, 19200, 0.1), &cfg, &mut state);
-        let out = apply_source_filter_chain(loudness_tone_chunk(19200, 19200, 0.1), &cfg, &mut state);
+        let _ = apply_source_filter_chain(loudness_tone_chunk(0, 19200, 0.1), &cfg, &mut state).unwrap();
+        let out = apply_source_filter_chain(loudness_tone_chunk(19200, 19200, 0.1), &cfg, &mut state).unwrap();
         let peak = out
             .samples
             .iter()
@@ -12871,13 +12946,13 @@ mod tests {
             channels: 1,
             samples: vec![1000i16; 19200],
         };
-        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state);
+        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state).unwrap();
         assert!(
             state.loudness.is_some(),
             "the filter exists while the source runs it"
         );
         cfg.loudness_enabled = false;
-        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state);
+        let _ = apply_source_filter_chain(chunk(), &cfg, &mut state).unwrap();
         assert!(
             state.loudness.is_none(),
             "disabling the filter releases its state"

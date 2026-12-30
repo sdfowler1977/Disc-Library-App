@@ -148,8 +148,77 @@ pub fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES] {
     phases
 }
 
-/// Channel weights for PCM in speaker order. The low-frequency effects
-/// channel is excluded from loudness, but remains in true-peak detection.
+/// A rendered PCM channel's loudspeaker position for advanced loudness
+/// measurement. Angles use the BS.1770 convention: zero azimuth is in front,
+/// positive azimuth is to the right, and positive elevation is above the
+/// listener. LFE channels are excluded from loudness but remain in peak
+/// detection.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessChannelPosition {
+    pub azimuth_degrees: f64,
+    pub elevation_degrees: f64,
+    #[serde(default)]
+    pub low_frequency_effect: bool,
+}
+
+/// Metadata for object-based audio that has already been rendered to PCM.
+/// BS.1770-6 Annex 4 measures after rendering and asks that both the
+/// loudspeaker configuration and rendering method be reported.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoudnessRenderContext {
+    pub loudspeaker_configuration: String,
+    pub rendering_algorithm: String,
+}
+
+/// Position-dependent channel weights from ITU-R BS.1770-6 Annex 3.
+///
+/// A channel is weighted 1.41 when it is in the middle layer, at an absolute
+/// azimuth from 60 through 120 degrees. Other main channels carry weight 1.0;
+/// LFE channels carry 0.0. Supplying a position for every rendered channel is
+/// required so an advanced layout is never silently treated as an equal-weight
+/// array.
+pub fn advanced_measurement_weights(positions: &[LoudnessChannelPosition]) -> R<Vec<f64>> {
+    if positions.is_empty() {
+        return Err("advanced loudness measurement needs at least one speaker position".into());
+    }
+    for (index, position) in positions.iter().enumerate() {
+        if !position.azimuth_degrees.is_finite()
+            || !(-180.0..=180.0).contains(&position.azimuth_degrees)
+        {
+            return Err(format!(
+                "speaker position {index} azimuth must be between -180 and 180 degrees"
+            ));
+        }
+        if !position.elevation_degrees.is_finite()
+            || !(-90.0..=90.0).contains(&position.elevation_degrees)
+        {
+            return Err(format!(
+                "speaker position {index} elevation must be between -90 and 90 degrees"
+            ));
+        }
+    }
+    Ok(positions
+        .iter()
+        .map(|position| {
+            if position.low_frequency_effect {
+                0.0
+            } else if position.elevation_degrees.abs() < 30.0
+                && (60.0..=120.0).contains(&position.azimuth_degrees.abs())
+            {
+                1.41
+            } else {
+                1.0
+            }
+        })
+        .collect())
+}
+
+/// Standard channel weights for PCM in the published speaker order. The
+/// low-frequency effects channel is excluded from loudness, but remains in
+/// true-peak detection. Advanced layouts need explicit speaker positions and
+/// return an empty vector here rather than receiving fabricated equal weights.
 pub fn measurement_weights(channels: usize) -> Vec<f64> {
     let mut weights = vec![1.0; channels];
     let surround = match channels {
@@ -159,7 +228,8 @@ pub fn measurement_weights(channels: usize) -> Vec<f64> {
             weights[3] = 0.0;
             4
         }
-        _ => return weights,
+        1..=3 => return weights,
+        _ => return Vec::new(),
     };
     weights[surround..].fill(1.41);
     weights

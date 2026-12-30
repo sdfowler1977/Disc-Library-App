@@ -540,6 +540,62 @@ fn live_loudness_filter_normalizes_a_quiet_real_source_to_its_target() {
     );
 }
 
+#[test]
+fn live_loudness_rpc_applies_explicit_annex_three_positions_to_real_media() {
+    let dir = scratch("advanced-layout");
+    let media = write_tone_mp4(&dir.join("quiet-tone.mp4"), QUIET_AMPLITUDE, MEDIA_SECONDS);
+    let data = dir.join("data");
+    let server = Serve::start_in(&data);
+    isolate_os_audio_buses(&server);
+
+    let mut filters: Value = serde_json::from_str(&source_filter_json(&media, TARGET_LUFS, true))
+        .expect("the source filter JSON parses");
+    let source = media.to_string_lossy().to_string();
+    filters[&source]["loudness_channel_positions"] = json!([
+        {"azimuth_degrees": -90.0, "elevation_degrees": 0.0},
+        {"azimuth_degrees": 90.0, "elevation_degrees": 0.0}
+    ]);
+    let set = server.call(
+        "settings_set",
+        json!({"key": "audio.source_filters_json", "value": filters.to_string()}),
+    );
+    assert_eq!(set["isError"], false, "advanced positions are accepted: {set}");
+
+    let scene = bind_media_scene(&server, "annex-three", &media);
+    let started = server.structured("capture_start", json!({"scene": scene, "name": "annex_three_take"}));
+    assert_eq!(started["running"], json!(true), "capture_start: {started}");
+    let meter = poll_loudness_reading(&server, Duration::from_secs(15));
+    assert_eq!(meter["loudness"]["bypass"], true);
+    let input = meter["loudness"]["input_lufs"]
+        .as_f64()
+        .expect("position-weighted input is reported");
+    let output = meter["loudness"]["output_lufs"]
+        .as_f64()
+        .expect("position-weighted output is reported");
+    assert_eq!(input, output, "bypass keeps the rendered programme unchanged");
+
+    let stopped = server.structured("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true), "capture_stop: {stopped}");
+    let recorded = PathBuf::from(stopped["output"].as_str().expect("the recording path"));
+    let (source_lufs, _, source_channels) = measure_recording(&media);
+    let (recorded_lufs, _, recorded_channels) = measure_recording(&recorded);
+    assert_eq!(source_channels, CHANNELS);
+    assert_eq!(recorded_channels, CHANNELS);
+    let expected_position_delta = 10.0 * 1.41f64.log10();
+    let meter_delta = input - source_lufs.expect("the real source measures");
+    assert!(
+        (meter_delta - expected_position_delta).abs() < 0.7,
+        "Annex 3 side positions should add {expected_position_delta:.2} LU; meter delta was {meter_delta:.2}"
+    );
+    assert!(
+        (recorded_lufs.expect("the real recording measures")
+            - source_lufs.expect("the real source measures"))
+        .abs()
+            < 0.8,
+        "bypass must preserve the actual media level"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The scoped-failure proof: a bad setting is refused without disturbing the
 // capture, and a bypassed filter lets real audio through untouched.
