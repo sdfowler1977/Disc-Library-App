@@ -44,6 +44,7 @@ fn continuous_scale_settings_keep_fractional_detail_and_worker_overrides() {
     let key = |field| format!("continuous_scale_upscaling.{field}");
     assert!(settings.get_bool(&key("antialiasing")).unwrap());
     assert_eq!(settings.get_float(&key("detail_strength")).unwrap(), 0.5);
+    assert_eq!(settings.get_text(&key("accelerator")).unwrap(), "auto");
     for (name, value) in [("width", 17003), ("height", 9183), ("workers", 129)] {
         settings.set_user(&key(name), SettingValue::Int(value)).unwrap();
         assert_eq!(settings.get_int(&key(name)).unwrap(), value as i64);
@@ -52,6 +53,15 @@ fn continuous_scale_settings_keep_fractional_detail_and_worker_overrides() {
     settings.set_user(&key("detail_strength"), SettingValue::Float(0.125)).unwrap();
     assert!(settings.set_user(&key("detail_strength"), SettingValue::Float(1.5)).is_err());
     assert_eq!(settings.get_float(&key("detail_strength")).unwrap(), 0.125);
+    for route in ["gpu", "npu", "simd", "cpu", "auto"] {
+        settings
+            .set_user(&key("accelerator"), SettingValue::Text(route.into()))
+            .unwrap();
+        assert_eq!(settings.get_text(&key("accelerator")).unwrap(), route);
+    }
+    assert!(settings
+        .set_user(&key("accelerator"), SettingValue::Text("tpu".into()))
+        .is_err());
 }
 
 #[test]

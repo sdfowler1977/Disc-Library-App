@@ -8,7 +8,7 @@ use crate::media_pipeline::{
     types::MediaTags,
 };
 use crate::memory_budget::{self, BudgetPolicy, DispatchLease};
-use disc_library::continuous_scale::{Pixel, Plan, Settings};
+use disc_library::continuous_scale::{AcceleratorMode, ExecutionReceipt, Pixel, Plan, Settings};
 use disc_library::png_encoder::crc32;
 use disc_library::preview_media_io;
 use serde_json::{json, Value};
@@ -84,12 +84,22 @@ pub(crate) fn operation(request: &Value, stop: &AtomicBool) -> R<Value> {
             .map_or(Some(default), Value::as_bool)
             .ok_or_else(|| format!("Invalid {key}"))
     };
+    let accelerator = match request.get("accelerator") {
+        None | Some(Value::Null) => AcceleratorMode::Auto,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("Invalid accelerator {value}"))?;
+            AcceleratorMode::parse(text)?
+        }
+    };
     let settings = Settings {
         width: integer(request, "width", 0)?,
         height: integer(request, "height", 0)?,
         detail_strength: number(request, "detail_strength", 0.5)?,
         antialiasing: boolean("antialiasing", true)?,
         workers: frame_index(request, "workers", 0)?,
+        accelerator,
     };
     settings.validate()?;
     let overwrite = boolean("overwrite", false)?;
@@ -145,6 +155,7 @@ pub(crate) fn operation(request: &Value, stop: &AtomicBool) -> R<Value> {
     report["detail_strength"] = json!(settings.detail_strength);
     report["antialiasing"] = json!(settings.antialiasing);
     report["requested_workers"] = json!(settings.workers);
+    report["accelerator"] = json!(settings.accelerator.key());
     report["resource_mode"] = json!(policy.mode.label());
     // Both publication operations are atomic. In particular, a competing
     // writer that won the race cannot be overwritten without consent.
@@ -220,7 +231,7 @@ impl Raster {
         plan: &Plan,
         get: impl Fn(usize) -> Pixel + Sync,
         stop: &AtomicBool,
-    ) -> R<()> {
+    ) -> R<ExecutionReceipt> {
         let write = |out: &mut dyn Write, b: &[u8]| out.write_all(b).map_err(|e| e.to_string());
         let chunk = |out: &mut dyn Write, body: &[u8]| -> R<()> {
             write(out, &((body.len() - 4) as u32).to_be_bytes())?;
@@ -248,7 +259,7 @@ impl Raster {
             .try_reserve_exact(65535 + 15)
             .map_err(|e| e.to_string())?;
         let (mut a, mut b) = (1u32, 0u32);
-        plan.render(get, stop, |y, pixels| {
+        let receipt = plan.render_measured(get, stop, |y, pixels| {
             row.clear();
             if png {
                 row.push(0);
@@ -293,7 +304,7 @@ impl Raster {
         if png {
             chunk(out, b"IEND")?;
         }
-        Ok(())
+        Ok(receipt)
     }
 }
 
@@ -343,7 +354,7 @@ fn still_image(
         stop,
     )?;
     let mut out = BufWriter::new(file);
-    raster.write(
+    let execution = raster.write(
         &mut out,
         png,
         &chunks,
@@ -356,7 +367,8 @@ fn still_image(
         .map_err(|e| e.to_string())?;
     Ok(
         json!({"source_width":frame.width,"source_height":frame.height,"frames":1,
-        "workers":plan.workers(),"bit_depth":raster.depth,"alpha":alpha,"audio_tracks":0}),
+        "workers":plan.workers(),"bit_depth":raster.depth,"alpha":alpha,"audio_tracks":0,
+        "execution":execution.to_json()}),
     )
 }
 
@@ -724,6 +736,7 @@ fn movie(
     packet
         .try_reserve_exact(size as usize)
         .map_err(|e| e.to_string())?;
+    let mut execution = ExecutionReceipt::default();
     for index in 0..header.frame_count {
         check(stop)?;
         let frame = match reader.load_frame(index)? {
@@ -736,7 +749,7 @@ fn movie(
             return Err("Source geometry or alpha changed within the video".into());
         }
         packet.clear();
-        raster.write(
+        let frame_receipt = raster.write(
             &mut packet,
             true,
             &[],
@@ -747,6 +760,7 @@ fn movie(
             },
             stop,
         )?;
+        execution.merge(&frame_receipt);
         writer.write_video_sample(&packet, true)?;
     }
     writer.set_video_durations(&durations)?;
@@ -774,7 +788,7 @@ fn movie(
         json!({"source_width":sw,"source_height":sh,"frames":out.sizes.len(),"workers":plan.workers(),
         "bit_depth":raster.depth,"alpha":raster.alpha,"video_codec":"png","audio_tracks":audio,
         "audio_preserved":audio>0,"timescale":out.timescale,"duration_ticks":out.duration_ticks,
-        "fps_numerator":num,"fps_denominator":den}),
+        "fps_numerator":num,"fps_denominator":den,"execution":execution.to_json()}),
     )
 }
 

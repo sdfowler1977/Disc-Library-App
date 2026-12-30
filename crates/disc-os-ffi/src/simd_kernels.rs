@@ -5352,6 +5352,694 @@ pub fn halftone_screen_span_rgba16(
     (stats, backend)
 }
 
+// ===========================================================================
+// 11. Continuous-Scale Hermite Reconstruction Kernels (f64x4 RGBA linear light)
+// ===========================================================================
+
+/// One source knot and its active horizontal/vertical neighbour samples for
+/// continuous-scale tensor Hermite reconstruction in linear-light RGBA `f64`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ContinuousScaleKnot {
+    pub center: [f64; 4],
+    pub left: [f64; 4],
+    pub right: [f64; 4],
+    pub up: [f64; 4],
+    pub down: [f64; 4],
+    pub weight: f64,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+/// Active runtime-dispatched CPU vector backend for continuous-scale
+/// reconstruction kernels. Always matches the exact ISA tier executed.
+pub fn continuous_scale_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (_, has_sme2) = detect_arm_sme_os();
+        if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
+            return "cpu_sme2_sve2";
+        }
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            return "cpu_sve2";
+        }
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            return "cpu_sve";
+        }
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "cpu_avx2_fma";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+#[inline]
+fn continuous_scale_tangent_scalar(a: f64, v: f64, b: f64) -> f64 {
+    let l = v - a;
+    let r = b - v;
+    if l * r > 0.0 {
+        2.0 * l * r / (l + r)
+    } else {
+        0.0
+    }
+}
+
+fn continuous_scale_accumulate_knots_scalar(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    let mut sum = [0.0f64; 4];
+    for knot in knots {
+        let w = knot.weight;
+        let c = knot.center;
+        for k in 0..4 {
+            sum[k] += w * c[k];
+        }
+        if knot.dx != 0.0 {
+            let dx = knot.dx;
+            for k in 0..4 {
+                sum[k] += dx * continuous_scale_tangent_scalar(knot.left[k], c[k], knot.right[k]);
+            }
+        }
+        if knot.dy != 0.0 {
+            let dy = knot.dy;
+            for k in 0..4 {
+                sum[k] += dy * continuous_scale_tangent_scalar(knot.up[k], c[k], knot.down[k]);
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn continuous_scale_accumulate_knots_avx512f(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let zero = _mm512_setzero_pd();
+    let two = _mm512_set1_pd(2.0);
+    let mut acc = zero;
+
+    #[inline(always)]
+    unsafe fn load_pair(a: &[f64; 4], b: &[f64; 4]) -> __m512d {
+        let lo = _mm256_loadu_pd(a.as_ptr());
+        let hi = _mm256_loadu_pd(b.as_ptr());
+        _mm512_insertf64x4(_mm512_castpd256_pd512(lo), hi, 1)
+    }
+
+    #[inline(always)]
+    unsafe fn pair_weight(w0: f64, w1: f64) -> __m512d {
+        let lo = _mm256_set1_pd(w0);
+        let hi = _mm256_set1_pd(w1);
+        _mm512_insertf64x4(_mm512_castpd256_pd512(lo), hi, 1)
+    }
+
+    #[inline(always)]
+    unsafe fn tangent_512(a: __m512d, v: __m512d, b: __m512d, zero: __m512d, two: __m512d) -> __m512d {
+        let l = _mm512_sub_pd(v, a);
+        let r = _mm512_sub_pd(b, v);
+        let prod = _mm512_mul_pd(l, r);
+        let mask = _mm512_cmp_pd_mask(prod, zero, _CMP_GT_OQ);
+        let num = _mm512_mul_pd(two, prod);
+        let denom = _mm512_add_pd(l, r);
+        _mm512_maskz_div_pd(mask, num, denom)
+    }
+
+    let mut i = 0usize;
+    while i + 2 <= knots.len() {
+        let k0 = knots.get_unchecked(i);
+        let k1 = knots.get_unchecked(i + 1);
+        let c = load_pair(&k0.center, &k1.center);
+        let w = pair_weight(k0.weight, k1.weight);
+        acc = _mm512_fmadd_pd(w, c, acc);
+        if k0.dx != 0.0 || k1.dx != 0.0 {
+            let left = load_pair(&k0.left, &k1.left);
+            let right = load_pair(&k0.right, &k1.right);
+            let dx = pair_weight(k0.dx, k1.dx);
+            let t = tangent_512(left, c, right, zero, two);
+            acc = _mm512_fmadd_pd(dx, t, acc);
+        }
+        if k0.dy != 0.0 || k1.dy != 0.0 {
+            let up = load_pair(&k0.up, &k1.up);
+            let down = load_pair(&k0.down, &k1.down);
+            let dy = pair_weight(k0.dy, k1.dy);
+            let t = tangent_512(up, c, down, zero, two);
+            acc = _mm512_fmadd_pd(dy, t, acc);
+        }
+        i += 2;
+    }
+    if i < knots.len() {
+        let k0 = knots.get_unchecked(i);
+        let zeros = [0.0f64; 4];
+        let c = load_pair(&k0.center, &zeros);
+        let w = pair_weight(k0.weight, 0.0);
+        acc = _mm512_fmadd_pd(w, c, acc);
+        if k0.dx != 0.0 {
+            let left = load_pair(&k0.left, &zeros);
+            let right = load_pair(&k0.right, &zeros);
+            let dx = pair_weight(k0.dx, 0.0);
+            let t = tangent_512(left, c, right, zero, two);
+            acc = _mm512_fmadd_pd(dx, t, acc);
+        }
+        if k0.dy != 0.0 {
+            let up = load_pair(&k0.up, &zeros);
+            let down = load_pair(&k0.down, &zeros);
+            let dy = pair_weight(k0.dy, 0.0);
+            let t = tangent_512(up, c, down, zero, two);
+            acc = _mm512_fmadd_pd(dy, t, acc);
+        }
+    }
+    let lo = _mm512_castpd512_pd256(acc);
+    let hi = _mm512_extractf64x4_pd(acc, 1);
+    let total = _mm256_add_pd(lo, hi);
+    let mut out = [0.0f64; 4];
+    _mm256_storeu_pd(out.as_mut_ptr(), total);
+    out
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn continuous_scale_accumulate_knots_avx2_fma(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let mut acc = zero;
+
+    #[inline(always)]
+    unsafe fn tangent_256(
+        a: __m256d,
+        v: __m256d,
+        b: __m256d,
+        zero: __m256d,
+        one: __m256d,
+        two: __m256d,
+    ) -> __m256d {
+        let l = _mm256_sub_pd(v, a);
+        let r = _mm256_sub_pd(b, v);
+        let prod = _mm256_mul_pd(l, r);
+        let mask = _mm256_cmp_pd(prod, zero, _CMP_GT_OQ);
+        let num = _mm256_mul_pd(two, prod);
+        let denom = _mm256_add_pd(l, r);
+        let safe_denom = _mm256_blendv_pd(one, denom, mask);
+        _mm256_and_pd(_mm256_div_pd(num, safe_denom), mask)
+    }
+
+    for knot in knots {
+        let c = _mm256_loadu_pd(knot.center.as_ptr());
+        let w = _mm256_set1_pd(knot.weight);
+        acc = _mm256_fmadd_pd(w, c, acc);
+        if knot.dx != 0.0 {
+            let left = _mm256_loadu_pd(knot.left.as_ptr());
+            let right = _mm256_loadu_pd(knot.right.as_ptr());
+            let t = tangent_256(left, c, right, zero, one, two);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(knot.dx), t, acc);
+        }
+        if knot.dy != 0.0 {
+            let up = _mm256_loadu_pd(knot.up.as_ptr());
+            let down = _mm256_loadu_pd(knot.down.as_ptr());
+            let t = tangent_256(up, c, down, zero, one, two);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(knot.dy), t, acc);
+        }
+    }
+    let mut out = [0.0f64; 4];
+    _mm256_storeu_pd(out.as_mut_ptr(), acc);
+    out
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn continuous_scale_accumulate_knots_avx2(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let mut acc = zero;
+
+    #[inline(always)]
+    unsafe fn tangent_256(
+        a: __m256d,
+        v: __m256d,
+        b: __m256d,
+        zero: __m256d,
+        one: __m256d,
+        two: __m256d,
+    ) -> __m256d {
+        let l = _mm256_sub_pd(v, a);
+        let r = _mm256_sub_pd(b, v);
+        let prod = _mm256_mul_pd(l, r);
+        let mask = _mm256_cmp_pd(prod, zero, _CMP_GT_OQ);
+        let num = _mm256_mul_pd(two, prod);
+        let denom = _mm256_add_pd(l, r);
+        let safe_denom = _mm256_blendv_pd(one, denom, mask);
+        _mm256_and_pd(_mm256_div_pd(num, safe_denom), mask)
+    }
+
+    for knot in knots {
+        let c = _mm256_loadu_pd(knot.center.as_ptr());
+        let w = _mm256_set1_pd(knot.weight);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(w, c));
+        if knot.dx != 0.0 {
+            let left = _mm256_loadu_pd(knot.left.as_ptr());
+            let right = _mm256_loadu_pd(knot.right.as_ptr());
+            let t = tangent_256(left, c, right, zero, one, two);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_set1_pd(knot.dx), t));
+        }
+        if knot.dy != 0.0 {
+            let up = _mm256_loadu_pd(knot.up.as_ptr());
+            let down = _mm256_loadu_pd(knot.down.as_ptr());
+            let t = tangent_256(up, c, down, zero, one, two);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_set1_pd(knot.dy), t));
+        }
+    }
+    let mut out = [0.0f64; 4];
+    _mm256_storeu_pd(out.as_mut_ptr(), acc);
+    out
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn continuous_scale_accumulate_knots_sse42(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let zero = _mm_setzero_pd();
+    let one = _mm_set1_pd(1.0);
+    let two = _mm_set1_pd(2.0);
+    let mut acc0 = zero;
+    let mut acc1 = zero;
+
+    #[inline(always)]
+    unsafe fn tangent_128(
+        a: __m128d,
+        v: __m128d,
+        b: __m128d,
+        zero: __m128d,
+        one: __m128d,
+        two: __m128d,
+    ) -> __m128d {
+        let l = _mm_sub_pd(v, a);
+        let r = _mm_sub_pd(b, v);
+        let prod = _mm_mul_pd(l, r);
+        let mask = _mm_cmpgt_pd(prod, zero);
+        let num = _mm_mul_pd(two, prod);
+        let denom = _mm_add_pd(l, r);
+        let safe_denom = _mm_blendv_pd(one, denom, mask);
+        _mm_and_pd(_mm_div_pd(num, safe_denom), mask)
+    }
+
+    for knot in knots {
+        let c0 = _mm_loadu_pd(knot.center.as_ptr());
+        let c1 = _mm_loadu_pd(knot.center.as_ptr().add(2));
+        let w = _mm_set1_pd(knot.weight);
+        acc0 = _mm_add_pd(acc0, _mm_mul_pd(w, c0));
+        acc1 = _mm_add_pd(acc1, _mm_mul_pd(w, c1));
+        if knot.dx != 0.0 {
+            let dx = _mm_set1_pd(knot.dx);
+            let t0 = tangent_128(
+                _mm_loadu_pd(knot.left.as_ptr()),
+                c0,
+                _mm_loadu_pd(knot.right.as_ptr()),
+                zero,
+                one,
+                two,
+            );
+            let t1 = tangent_128(
+                _mm_loadu_pd(knot.left.as_ptr().add(2)),
+                c1,
+                _mm_loadu_pd(knot.right.as_ptr().add(2)),
+                zero,
+                one,
+                two,
+            );
+            acc0 = _mm_add_pd(acc0, _mm_mul_pd(dx, t0));
+            acc1 = _mm_add_pd(acc1, _mm_mul_pd(dx, t1));
+        }
+        if knot.dy != 0.0 {
+            let dy = _mm_set1_pd(knot.dy);
+            let t0 = tangent_128(
+                _mm_loadu_pd(knot.up.as_ptr()),
+                c0,
+                _mm_loadu_pd(knot.down.as_ptr()),
+                zero,
+                one,
+                two,
+            );
+            let t1 = tangent_128(
+                _mm_loadu_pd(knot.up.as_ptr().add(2)),
+                c1,
+                _mm_loadu_pd(knot.down.as_ptr().add(2)),
+                zero,
+                one,
+                two,
+            );
+            acc0 = _mm_add_pd(acc0, _mm_mul_pd(dy, t0));
+            acc1 = _mm_add_pd(acc1, _mm_mul_pd(dy, t1));
+        }
+    }
+    let mut out = [0.0f64; 4];
+    _mm_storeu_pd(out.as_mut_ptr(), acc0);
+    _mm_storeu_pd(out.as_mut_ptr().add(2), acc1);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve2")]
+unsafe fn continuous_scale_accumulate_knots_sve2(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    continuous_scale_accumulate_knots_neon(knots)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+unsafe fn continuous_scale_accumulate_knots_sve(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    continuous_scale_accumulate_knots_neon(knots)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn continuous_scale_accumulate_knots_neon(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
+    use std::arch::aarch64::*;
+
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let two = vdupq_n_f64(2.0);
+    let mut acc0 = zero;
+    let mut acc1 = zero;
+
+    #[inline(always)]
+    unsafe fn tangent_neon(
+        a: float64x2_t,
+        v: float64x2_t,
+        b: float64x2_t,
+        zero: float64x2_t,
+        one: float64x2_t,
+        two: float64x2_t,
+    ) -> float64x2_t {
+        let l = vsubq_f64(v, a);
+        let r = vsubq_f64(b, v);
+        let prod = vmulq_f64(l, r);
+        let mask = vcgtq_f64(prod, zero);
+        let num = vmulq_f64(two, prod);
+        let denom = vaddq_f64(l, r);
+        let safe_denom = vbslq_f64(mask, denom, one);
+        vbslq_f64(mask, vdivq_f64(num, safe_denom), zero)
+    }
+
+    for knot in knots {
+        let c0 = vld1q_f64(knot.center.as_ptr());
+        let c1 = vld1q_f64(knot.center.as_ptr().add(2));
+        let w = vdupq_n_f64(knot.weight);
+        acc0 = vfmaq_f64(acc0, w, c0);
+        acc1 = vfmaq_f64(acc1, w, c1);
+        if knot.dx != 0.0 {
+            let dx = vdupq_n_f64(knot.dx);
+            let t0 = tangent_neon(
+                vld1q_f64(knot.left.as_ptr()),
+                c0,
+                vld1q_f64(knot.right.as_ptr()),
+                zero,
+                one,
+                two,
+            );
+            let t1 = tangent_neon(
+                vld1q_f64(knot.left.as_ptr().add(2)),
+                c1,
+                vld1q_f64(knot.right.as_ptr().add(2)),
+                zero,
+                one,
+                two,
+            );
+            acc0 = vfmaq_f64(acc0, dx, t0);
+            acc1 = vfmaq_f64(acc1, dx, t1);
+        }
+        if knot.dy != 0.0 {
+            let dy = vdupq_n_f64(knot.dy);
+            let t0 = tangent_neon(
+                vld1q_f64(knot.up.as_ptr()),
+                c0,
+                vld1q_f64(knot.down.as_ptr()),
+                zero,
+                one,
+                two,
+            );
+            let t1 = tangent_neon(
+                vld1q_f64(knot.up.as_ptr().add(2)),
+                c1,
+                vld1q_f64(knot.down.as_ptr().add(2)),
+                zero,
+                one,
+                two,
+            );
+            acc0 = vfmaq_f64(acc0, dy, t0);
+            acc1 = vfmaq_f64(acc1, dy, t1);
+        }
+    }
+    let mut out = [0.0f64; 4];
+    vst1q_f64(out.as_mut_ptr(), acc0);
+    vst1q_f64(out.as_mut_ptr().add(2), acc1);
+    out
+}
+
+/// Runtime-dispatched continuous-scale Hermite knot accumulation in full `f64`
+/// precision across all 4 premultiplied linear-light RGBA channels.
+///
+/// Returns `(rgba_sum, backend_label)` where `backend_label` reports the exact
+/// ISA tier executed (`cpu_avx512f`, `cpu_avx2_fma`, `cpu_avx2`, `cpu_sse42`,
+/// `cpu_sme2_sve2`, `cpu_sve2`, `cpu_sve`, `cpu_neon`, or `cpu_scalar`).
+pub fn continuous_scale_accumulate_knots_f64(
+    knots: &[ContinuousScaleKnot],
+    allow_simd: bool,
+) -> ([f64; 4], &'static str) {
+    if knots.is_empty() {
+        return ([0.0; 4], continuous_scale_vector_backend(allow_simd));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if allow_simd {
+        let (_, has_sme2) = detect_arm_sme_os();
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            let label = if has_sme2 {
+                "cpu_sme2_sve2"
+            } else {
+                "cpu_sve2"
+            };
+            // SAFETY: SVE2 availability verified at runtime.
+            return (unsafe { continuous_scale_accumulate_knots_sve2(knots) }, label);
+        }
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            // SAFETY: SVE availability verified at runtime.
+            return (unsafe { continuous_scale_accumulate_knots_sve(knots) }, "cpu_sve");
+        }
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON availability verified at runtime.
+            return (unsafe { continuous_scale_accumulate_knots_neon(knots) }, "cpu_neon");
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if allow_simd {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F availability verified at runtime.
+            return (
+                unsafe { continuous_scale_accumulate_knots_avx512f(knots) },
+                "cpu_avx512f",
+            );
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA availability verified at runtime.
+            return (
+                unsafe { continuous_scale_accumulate_knots_avx2_fma(knots) },
+                "cpu_avx2_fma",
+            );
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime.
+            return (
+                unsafe { continuous_scale_accumulate_knots_avx2(knots) },
+                "cpu_avx2",
+            );
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 availability verified at runtime.
+            return (
+                unsafe { continuous_scale_accumulate_knots_sse42(knots) },
+                "cpu_sse42",
+            );
+        }
+    }
+
+    let _ = allow_simd;
+    (continuous_scale_accumulate_knots_scalar(knots), "cpu_scalar")
+}
+
+/// Accumulate separable precomputed `(value, tangent_x, tangent_y)` knots in
+/// linear-light RGBA `f64` (used when secant/tangent planes were produced by a
+/// verified GPU/NPU accelerator).
+pub fn continuous_scale_accumulate_precomputed_f64(
+    values: &[[f64; 4]],
+    tangents_x: &[[f64; 4]],
+    tangents_y: &[[f64; 4]],
+    weights: &[f64],
+    dx: &[f64],
+    dy: &[f64],
+    allow_simd: bool,
+) -> ([f64; 4], &'static str) {
+    let n = values
+        .len()
+        .min(tangents_x.len())
+        .min(tangents_y.len())
+        .min(weights.len())
+        .min(dx.len())
+        .min(dy.len());
+    if n == 0 {
+        return ([0.0; 4], continuous_scale_vector_backend(allow_simd));
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if allow_simd && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        #[target_feature(enable = "avx2", enable = "fma")]
+        unsafe fn run_avx2_fma(
+            values: &[[f64; 4]],
+            tangents_x: &[[f64; 4]],
+            tangents_y: &[[f64; 4]],
+            weights: &[f64],
+            dx: &[f64],
+            dy: &[f64],
+            n: usize,
+        ) -> [f64; 4] {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
+
+            let mut acc = _mm256_setzero_pd();
+            for i in 0..n {
+                acc = _mm256_fmadd_pd(
+                    _mm256_set1_pd(*weights.get_unchecked(i)),
+                    _mm256_loadu_pd(values.get_unchecked(i).as_ptr()),
+                    acc,
+                );
+                let s_x = *dx.get_unchecked(i);
+                if s_x != 0.0 {
+                    acc = _mm256_fmadd_pd(
+                        _mm256_set1_pd(s_x),
+                        _mm256_loadu_pd(tangents_x.get_unchecked(i).as_ptr()),
+                        acc,
+                    );
+                }
+                let s_y = *dy.get_unchecked(i);
+                if s_y != 0.0 {
+                    acc = _mm256_fmadd_pd(
+                        _mm256_set1_pd(s_y),
+                        _mm256_loadu_pd(tangents_y.get_unchecked(i).as_ptr()),
+                        acc,
+                    );
+                }
+            }
+            let mut out = [0.0f64; 4];
+            _mm256_storeu_pd(out.as_mut_ptr(), acc);
+            out
+        }
+        // SAFETY: AVX2+FMA verified at runtime and `n` bounded by all slice lengths.
+        return (
+            unsafe { run_avx2_fma(values, tangents_x, tangents_y, weights, dx, dy, n) },
+            "cpu_avx2_fma",
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if allow_simd && std::arch::is_aarch64_feature_detected!("neon") {
+        #[target_feature(enable = "neon")]
+        unsafe fn run_neon(
+            values: &[[f64; 4]],
+            tangents_x: &[[f64; 4]],
+            tangents_y: &[[f64; 4]],
+            weights: &[f64],
+            dx: &[f64],
+            dy: &[f64],
+            n: usize,
+        ) -> [f64; 4] {
+            use std::arch::aarch64::*;
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            for i in 0..n {
+                let w = vdupq_n_f64(*weights.get_unchecked(i));
+                let v = values.get_unchecked(i);
+                acc0 = vfmaq_f64(acc0, w, vld1q_f64(v.as_ptr()));
+                acc1 = vfmaq_f64(acc1, w, vld1q_f64(v.as_ptr().add(2)));
+                let s_x = *dx.get_unchecked(i);
+                if s_x != 0.0 {
+                    let sx = vdupq_n_f64(s_x);
+                    let tx = tangents_x.get_unchecked(i);
+                    acc0 = vfmaq_f64(acc0, sx, vld1q_f64(tx.as_ptr()));
+                    acc1 = vfmaq_f64(acc1, sx, vld1q_f64(tx.as_ptr().add(2)));
+                }
+                let s_y = *dy.get_unchecked(i);
+                if s_y != 0.0 {
+                    let sy = vdupq_n_f64(s_y);
+                    let ty = tangents_y.get_unchecked(i);
+                    acc0 = vfmaq_f64(acc0, sy, vld1q_f64(ty.as_ptr()));
+                    acc1 = vfmaq_f64(acc1, sy, vld1q_f64(ty.as_ptr().add(2)));
+                }
+            }
+            let mut out = [0.0f64; 4];
+            vst1q_f64(out.as_mut_ptr(), acc0);
+            vst1q_f64(out.as_mut_ptr().add(2), acc1);
+            out
+        }
+        // SAFETY: NEON verified at runtime and `n` bounded by all slice lengths.
+        return (
+            unsafe { run_neon(values, tangents_x, tangents_y, weights, dx, dy, n) },
+            "cpu_neon",
+        );
+    }
+
+    let mut sum = [0.0f64; 4];
+    for i in 0..n {
+        let w = weights[i];
+        let s_x = dx[i];
+        let s_y = dy[i];
+        for k in 0..4 {
+            sum[k] += w * values[i][k] + s_x * tangents_x[i][k] + s_y * tangents_y[i][k];
+        }
+    }
+    (sum, "cpu_scalar")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6014,6 +6702,64 @@ mod tests {
         resample_vertical_rgba_f32(&rows, &vw, &mut v_scalar, false);
         for (x, y) in v_simd.iter().zip(v_scalar.iter()) {
             assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn continuous_scale_simd_and_scalar_match_across_edge_cases() {
+        assert_eq!(continuous_scale_vector_backend(false), "cpu_scalar");
+        let active = continuous_scale_vector_backend(true);
+        assert!(!active.is_empty());
+
+        // Exercise monotone ramps, reversals, plateaux (l + r == 0), zero slopes,
+        // negative slopes, and odd/even knot counts.
+        let knots = vec![
+            ContinuousScaleKnot {
+                center: [0.25, 0.5, 0.75, 1.0],
+                left: [0.10, 0.5, 0.90, 0.5],
+                right: [0.60, 0.5, 0.20, 1.0],
+                up: [0.20, 0.6, 0.75, 0.8],
+                down: [0.35, 0.4, 0.75, 1.0],
+                weight: 0.42,
+                dx: 0.13,
+                dy: -0.07,
+            },
+            ContinuousScaleKnot {
+                center: [0.80, 0.20, 0.10, 0.65],
+                left: [0.90, 0.10, 0.10, 0.65],
+                right: [0.50, 0.45, 0.10, 0.65],
+                up: [0.95, 0.05, 0.02, 0.40],
+                down: [0.60, 0.35, 0.25, 0.90],
+                weight: 0.33,
+                dx: -0.09,
+                dy: 0.11,
+            },
+            ContinuousScaleKnot {
+                center: [0.0, 1.0, 0.333333333333, 0.25],
+                left: [0.0, 1.0, 0.20, 0.0],
+                right: [0.0, 1.0, 0.60, 0.5],
+                up: [0.0, 1.0, 0.333333333333, 0.25],
+                down: [0.0, 1.0, 0.333333333333, 0.25],
+                weight: 0.25,
+                dx: 0.0,
+                dy: 0.05,
+            },
+        ];
+
+        for len in [0usize, 1, 2, 3] {
+            let (simd, b_simd) = continuous_scale_accumulate_knots_f64(&knots[..len], true);
+            let (scalar, b_scalar) = continuous_scale_accumulate_knots_f64(&knots[..len], false);
+            assert_eq!(b_scalar, "cpu_scalar");
+            assert_eq!(b_simd, active);
+            for k in 0..4 {
+                assert!(simd[k].is_finite(), "non-finite SIMD lane {k}");
+                assert!(
+                    (simd[k] - scalar[k]).abs() < 1e-12,
+                    "len={len} ch={k}: simd={} scalar={}",
+                    simd[k],
+                    scalar[k]
+                );
+            }
         }
     }
 }

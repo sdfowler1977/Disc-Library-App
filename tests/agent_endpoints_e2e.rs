@@ -98,7 +98,7 @@ where
         .expect("the port reads")
         .port();
     let mut child = ChildGuard(
-        Command::new(&copied_bin)
+        Command::new(workspace_binary::verified(&copied_bin))
             .args(["--serve", &port.to_string()])
             .env("DISC_LIBRARY_DATA", &data_dir)
             .stdout(Stdio::piped())
@@ -922,7 +922,7 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
         .local_addr()
         .unwrap()
         .port();
-    let output = Command::new(&copied_bin)
+    let output = Command::new(workspace_binary::verified(&copied_bin))
         .args(["--serve", &port.to_string()])
         .env("DISC_LIBRARY_DATA", &data_dir)
         .output()
@@ -936,7 +936,7 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
 
     // 2. CLI --settings-get / --settings-set for daemon.acp and daemon.a2a syncs both stores.
     for key_name in ["daemon.acp", "daemon.a2a"] {
-        let get_out = Command::new(&copied_bin)
+        let get_out = Command::new(workspace_binary::verified(&copied_bin))
             .args(["--settings-get", key_name])
             .env("DISC_LIBRARY_DATA", &data_dir)
             .output()
@@ -951,7 +951,7 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
         assert_eq!(row["value"], false);
     }
 
-    let set_acp = Command::new(&copied_bin)
+    let set_acp = Command::new(workspace_binary::verified(&copied_bin))
         .args(["--settings-set", "daemon.acp=true"])
         .env("DISC_LIBRARY_DATA", &data_dir)
         .output()
@@ -966,7 +966,7 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
     let legacy_key = "a".repeat(64);
     std::fs::write(data_dir.join("harness-v2.key"), &legacy_key).expect("seed legacy key");
     let mut child = ChildGuard(
-        Command::new(&copied_bin)
+        Command::new(workspace_binary::verified(&copied_bin))
             .args(["--serve", &port.to_string()])
             .env("DISC_LIBRARY_DATA", &data_dir)
             .stdout(Stdio::piped())
@@ -985,3 +985,6 @@ fn daemon_settings_cli_legacy_key_migration_and_all_off_refusal() {
     let hello = call(port, &legacy_key, "/acp", "initialize", json!({"protocolVersion": "1"}));
     assert_eq!(hello["result"]["protocolVersion"], "1");
 }
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;

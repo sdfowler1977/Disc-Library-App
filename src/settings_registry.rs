@@ -6688,8 +6688,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "continuous_scale_upscaling",
-        "Continuous-scale upscaling of images and video (source, output, width, height, detail_strength, antialiasing, workers, overwrite)",
-        r#"{"detail_strength":0.5,"antialiasing":true,"workers":0}"#,
+        "Continuous-scale upscaling of images and video (source, output, width, height, detail_strength, antialiasing, workers, accelerator, overwrite)",
+        r#"{"detail_strength":0.5,"antialiasing":true,"workers":0,"accelerator":"auto"}"#,
+    ),
+    (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
     ),
     (
         "tilt_shift",
@@ -7708,6 +7713,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "continuous_scale_upscaling.workers", "Reconstruction workers (zero selects the mode default)",
         ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "continuous_scale_upscaling.accelerator", "Compute accelerator route for continuous-scale upscaling",
+        ValueType::Text, Unit::Choice, SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "simd", "cpu"]), BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,

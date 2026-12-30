@@ -5,7 +5,7 @@ In Operations, choose **Continuous-scale upscaling**, supply the source and outp
 The same operation is available as `continuous_scale_upscaling` through the served interface. The following command uses its direct input object.
 
 ```sh
-disc-library --continuous-scale-upscaling '{"source":"scene.mov","output":"larger.mov","width":1365,"height":767,"detail_strength":0.55,"antialiasing":true,"workers":0}'
+disc-library --continuous-scale-upscaling '{"source":"scene.mov","output":"larger.mov","width":1365,"height":767,"detail_strength":0.55,"antialiasing":true,"workers":0,"accelerator":"auto"}'
 ```
 
 | Input | Meaning |
@@ -15,9 +15,12 @@ disc-library --continuous-scale-upscaling '{"source":"scene.mov","output":"large
 | `detail_strength` | Blend from 0 for a cubic transition to 1 for the full quintic edge correction. Defaults to 0.5. |
 | `antialiasing` | Enabled by default. Integrates the reconstructed signal over the destination footprint on each changed axis. Switch it off for centre samples. |
 | `workers` | Zero selects the CPU budget for the active memory mode. A positive integer requests exactly that many workers. Automatic Performance and YOLO use all available CPU cores. |
+| `accelerator` | Compute route (`auto`, `gpu`, `npu`, `simd`, `cpu`). Defaults to `auto`, which schedules compatible GPU/NPU accelerators or runtime-dispatched multicore CPU SIMD (`AVX-512F`, `AVX2+FMA`, `AVX2`, `SSE4.2`, `SME2/SVE2`, `SVE`, `NEON`) with deterministic multicore CPU fallback. |
 | `overwrite` | Off by default. Allow atomic replacement of this particular output only after a successful export. |
 
-Use the same keys under `continuous_scale_upscaling.` in Settings for dimensions, detail, antialiasing and workers. A saved dimension of zero clears its default. Explicit request fields take precedence. For example, `disc-library --settings-set continuous_scale_upscaling.workers=6` selects six workers. Paths and permission to replace a file belong to each request.
+Use the same keys under `continuous_scale_upscaling.` in Settings for dimensions, detail, antialiasing, workers and accelerator. A saved dimension of zero clears its default. Explicit request fields take precedence. For example, `disc-library --settings-set continuous_scale_upscaling.workers=6` selects six workers, and `disc-library --settings-set continuous_scale_upscaling.accelerator=simd` selects CPU SIMD directly. Paths and permission to replace a file belong to each request.
+
+Every run returns an `execution` measurement object reporting `requested`, `selected`, `device_name`, `device_class`, `cpu_isa`, `workers`, `unified_memory`, `resident_bytes`, `transfer_bytes`, `memory_mode`, `precision`, `elapsed_us`, `fallback`, and `discovered_accelerators`.
 
 ## Media and precision
 

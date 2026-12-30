@@ -135,6 +135,7 @@ fn settings_supply_missing_parameters_and_explicit_values_win() {
         "workers=2",
         "detail_strength=0.37",
         "antialiasing=false",
+        "accelerator=simd",
     ] {
         let out = work.run("--settings-set", &format!("{NAME}.{setting}"));
         assert!(
@@ -148,6 +149,7 @@ fn settings_supply_missing_parameters_and_explicit_values_win() {
         "width=-1",
         "height=4294967296",
         "workers=-1",
+        "accelerator=tpu",
     ] {
         assert!(!work
             .run("--settings-set", &format!("{NAME}.{invalid}"))
@@ -161,13 +163,18 @@ fn settings_supply_missing_parameters_and_explicit_values_win() {
     assert_eq!(result["height"], 14);
     assert_eq!(result["antialiasing"], false);
     assert_eq!(result["detail_strength"], 0.37);
+    assert_eq!(result["accelerator"], "simd");
+    assert_eq!(result["execution"]["requested"], "simd");
     let result = work.cli(
         json!({"source":source, "output":out,"width":22, "overwrite":true,
-        "workers":4, "detail_strength":0.8,"antialiasing":true}),
+        "workers":4, "detail_strength":0.8,"antialiasing":true,"accelerator":"cpu"}),
     );
     assert_eq!(result["workers"], 4);
     assert_eq!(result["detail_strength"], 0.8);
     assert_eq!(result["antialiasing"], true);
+    assert_eq!(result["accelerator"], "cpu");
+    assert_eq!(result["execution"]["requested"], "cpu");
+    assert_eq!(result["execution"]["selected"], "cpu_scalar");
     assert_eq!(read(&out, 0).width, 22);
 }
 
@@ -425,10 +432,15 @@ fn served_movie_survives_a_scoped_failure_and_matches_the_cli() {
         "workers",
         "detail_strength",
         "antialiasing",
+        "accelerator",
         "overwrite",
     ] {
         assert!(!schema["properties"][name].is_null(), "{name} absent");
     }
+    assert_eq!(
+        schema["properties"]["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"])
+    );
     let request = json!({"source":source,"output":out,"width":57,"height":23,"workers":2,
         "antialiasing":false,"detail_strength":0.75});
     fs::write(&out, b"existing movie").unwrap();
@@ -472,6 +484,7 @@ fn invalid_requests_and_late_corruption_preserve_existing_destination() {
         ("width", json!(1.5)),
         ("detail_strength", json!(1.1)),
         ("antialiasing", json!("yes")),
+        ("accelerator", json!("tpu")),
         ("unknown", json!(true)),
         ("overwrite", json!(false)),
     ] {
@@ -724,4 +737,116 @@ fn matroska_video_intervals_chapters_and_audio_reach_the_movie() {
     }
     let levels: Vec<_> = (0..5).map(|n| read(&output, n).rgba16[0]).collect();
     assert!(levels.windows(2).all(|p| p[0] < p[1]));
+}
+
+#[test]
+fn accelerator_routes_report_measured_execution_and_fallback_with_equivalent_output() {
+    let work = Work::new("accel");
+    let source = work.0.join("pattern.png");
+    let mut pixels = Vec::with_capacity(24 * 20 * 4);
+    for y in 0..20u16 {
+        for x in 0..24u16 {
+            pixels.extend_from_slice(&[
+                x * 2600 + y * 200,
+                y * 3100 + x * 100,
+                ((x * 5 + y * 3) % 13) * 5000,
+                if x == 0 && y == 0 { 0 } else { 40000 + x * 800 },
+            ]);
+        }
+    }
+    fs::write(
+        &source,
+        disc_library::snapshot_png::encode_rgba16(24, 20, &pixels),
+    )
+    .unwrap();
+
+    let cpu_out = work.0.join("cpu.png");
+    let cpu_report = work.cli(json!({
+        "source": source,
+        "output": cpu_out,
+        "width": 39,
+        "height": 31,
+        "workers": 2,
+        "accelerator": "cpu",
+    }));
+    assert_eq!(cpu_report["accelerator"], "cpu");
+    let cpu_exec = &cpu_report["execution"];
+    assert_eq!(cpu_exec["requested"], "cpu");
+    assert_eq!(cpu_exec["selected"], "cpu_scalar");
+    assert_eq!(cpu_exec["device_class"], "cpu");
+    assert_eq!(cpu_exec["precision"], "rgba16_f64");
+    assert_eq!(cpu_exec["workers"], 2);
+    assert_eq!(cpu_exec["transfer_bytes"], 0);
+    assert!(cpu_exec["resident_bytes"].as_u64().unwrap() > 0);
+    assert!(!cpu_exec["cpu_isa"].as_array().unwrap().is_empty());
+    assert!(cpu_exec["fallback"].is_null());
+    let cpu_bytes = fs::read(&cpu_out).unwrap();
+
+    let simd_out = work.0.join("simd.png");
+    let simd_report = work.cli(json!({
+        "source": source,
+        "output": simd_out,
+        "width": 39,
+        "height": 31,
+        "workers": 2,
+        "accelerator": "simd",
+    }));
+    assert_eq!(simd_report["accelerator"], "simd");
+    let expected_simd = disc_os_ffi::simd_kernels::continuous_scale_vector_backend(true);
+    assert_eq!(simd_report["execution"]["requested"], "simd");
+    assert_eq!(simd_report["execution"]["selected"], expected_simd);
+    assert_eq!(
+        simd_report["execution"]["device_class"],
+        if expected_simd == "cpu_scalar" { "cpu" } else { "cpu_vector" }
+    );
+    assert!(simd_report["execution"]["fallback"].is_null());
+    assert_eq!(fs::read(&simd_out).unwrap(), cpu_bytes);
+
+    let gpu_masked = std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|v| v.is_empty() || v == "-1");
+    for route in ["auto", "gpu", "npu"] {
+        let out = work.0.join(format!("{route}.png"));
+        let report = work.cli(json!({
+            "source": source,
+            "output": out,
+            "width": 39,
+            "height": 31,
+            "workers": 2,
+            "accelerator": route,
+        }));
+        assert_eq!(report["accelerator"], route);
+        let exec = &report["execution"];
+        assert_eq!(exec["requested"], route);
+        assert!(exec["resident_bytes"].as_u64().unwrap() > 0);
+        assert!(exec["elapsed_us"].is_u64());
+        assert!(exec["discovered_accelerators"].is_array());
+        if gpu_masked {
+            assert_eq!(exec["selected"], expected_simd);
+            if matches!(route, "gpu" | "npu") {
+                assert_eq!(exec["fallback"]["from"], route);
+                assert!(!exec["fallback"]["reason"].as_str().unwrap_or("").is_empty());
+            }
+            assert_eq!(fs::read(&out).unwrap(), cpu_bytes);
+        }
+    }
+
+    // Verify widget.disc-library.operations.dzv3 declares accelerator and valid digest.
+    let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let mut doc: Value = serde_json::from_str(raw).expect("operations.dzv3 parses");
+    let fields: Vec<&str> = doc["controls"]["continuous_scale_upscaling"]["fields"]
+        .as_array()
+        .expect("continuous_scale_upscaling fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        fields.contains(&"accelerator:choice:auto|gpu|npu|simd|cpu"),
+        "operations.dzv3 missing accelerator field: {fields:?}"
+    );
+    let declared = doc["content_digest"].as_str().unwrap().to_owned();
+    doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&doc).unwrap();
+    use sha2::Digest as _;
+    let computed = format!("sha256:{:x}", sha2::Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
 }

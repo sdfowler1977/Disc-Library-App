@@ -1918,6 +1918,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "kaleidoscope" => {
+            crate::kaleidoscope::validate_request_object(fields)?;
+        }
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
         }
@@ -8341,8 +8344,19 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
-    if name == "continuous_scale_upscaling" && values.contains_key("overwrite") {
-        return Err("Choose overwrite for the current output only".into());
+    if name == "continuous_scale_upscaling" {
+        if values.contains_key("overwrite") {
+            return Err("Choose overwrite for the current output only".into());
+        }
+        if let Some(accel) = values.get("accelerator") {
+            let text = accel
+                .as_str()
+                .ok_or("continuous_scale_upscaling.accelerator must be text")?;
+            disc_library::continuous_scale::AcceleratorMode::parse(text)?;
+        }
+    }
+    if name == "kaleidoscope" {
+        crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
@@ -8939,6 +8953,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "kaleidoscope"
             | "tilt_shift"
             | "watercolor_effect"
             | "psd_sequence"
@@ -9230,6 +9245,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "autopilot"
                 | "chroma_key"
                 | "continuous_scale_upscaling"
+                | "kaleidoscope"
         )
     {
         if name == "capture_studio_widgets" {
@@ -10476,7 +10492,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "tilt_shift" | "watercolor_effect"
+        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect"
         | "continuous_scale_upscaling" => {
             picture::operation(name, &x)
         }
@@ -10486,7 +10502,7 @@ fn run_operation_inner(
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
-        "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
@@ -10846,6 +10862,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the kaleidoscope
+/// operation panel.
+pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = merged_operation_fields("kaleidoscope", input, true, true)?;
+    crate::kaleidoscope::preview(&request)
 }
 
 /// Render a photo or video frame for the live preview of the tilt-shift
