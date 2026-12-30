@@ -8665,9 +8665,47 @@ pub(crate) fn teletext_operation(x: &Value, cancel: &std::sync::atomic::AtomicBo
         "cue_count":s.cues, "designation":s.designation,
     })).collect();
     let selected = report.selected.map(|i| &services[i]);
-    let sample = report.cues.first().map(|cue| json!({
-        "start_ticks":cue.start,"end_ticks":cue.end,"text":cue.text,
-    }));
+    let sample = report.cues.first().map(|cue| {
+        let lines: Vec<_> = cue
+            .lines
+            .iter()
+            .map(|line| {
+                let spans: Vec<_> = line
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        json!({
+                            "text": span.text,
+                            "color": span.style.foreground.to_ttml(),
+                            "background": span.style.background.to_ttml(),
+                            "size": span.style.size.key(),
+                            "underline": span.style.underline,
+                            "bold": span.style.bold,
+                            "italic": span.style.italic,
+                            "proportional": span.style.proportional,
+                            "flash": span.style.flash.key(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "row": line.row,
+                    "column": line.column,
+                    "width": line.width,
+                    "height": line.height,
+                    "row_background": line.row_background.to_ttml(),
+                    "rtl": line.rtl,
+                    "spans": spans,
+                })
+            })
+            .collect();
+        json!({
+            "start_ticks": cue.start,
+            "end_ticks": cue.end,
+            "text": cue.text,
+            "screen_background": cue.screen_background.to_ttml(),
+            "lines": lines,
+        })
+    });
     Ok(json!({
         "operation":"teletext_subtitles", "action":action, "source":source, "output":output,
         "format":if mode == Action::Embed { "dvb_ttml" } else { &cfg.format },

@@ -43,6 +43,92 @@ fn row(mag: u8, number: u8, text: &[u8]) -> [u8; 46] {
     }
     unit
 }
+fn codeword24(value: u32) -> [u8; 3] {
+    let mut word = 0u32;
+    let mut bit = 0;
+    for i in 1u32..24 {
+        if !i.is_power_of_two() {
+            word |= ((value >> bit) & 1) << (i - 1);
+            bit += 1;
+        }
+    }
+    for mask in [1, 2, 4, 8, 16] {
+        let count = (1..24)
+            .filter(|i| i & mask != 0 && word & (1 << (i - 1)) != 0)
+            .count();
+        if count % 2 == 0 {
+            word |= 1 << (mask - 1);
+        }
+    }
+    if word.count_ones() % 2 == 0 {
+        word |= 1 << 23;
+    }
+    let bytes = word.to_le_bytes();
+    [
+        bytes[0].reverse_bits(),
+        bytes[1].reverse_bits(),
+        bytes[2].reverse_bits(),
+    ]
+}
+fn enhancement(mag: u8, designation: u8, triplets: &[u32]) -> [u8; 46] {
+    let mut unit = line(mag, 26);
+    unit[6] = hamming(designation).reverse_bits();
+    for i in 0..13 {
+        let val = triplets.get(i).copied().unwrap_or(0x3ffff);
+        unit[7 + 3 * i..10 + 3 * i].copy_from_slice(&codeword24(val));
+    }
+    unit
+}
+fn packet28_0(
+    mag: u8,
+    primary: u8,
+    second: u8,
+    clut23: [u16; 16],
+    default_screen: u8,
+    default_row: u8,
+    black_bg_sub: bool,
+    remap: u8,
+) -> [u8; 46] {
+    let mut triplets = [0u32; 13];
+    triplets[0] = (u32::from(primary & 0x7f) << 7) | (u32::from(second & 0x0f) << 14);
+    let mut bits = [0u8; 234];
+    for i in 0..3 {
+        bits[i] = (second >> (4 + i)) & 1;
+    }
+    let mut pos = 10;
+    for &word in &clut23 {
+        for b in 0..12 {
+            bits[pos] = ((word >> b) & 1) as u8;
+            pos += 1;
+        }
+    }
+    for i in 0..5 {
+        bits[pos + i] = (default_screen >> i) & 1;
+    }
+    pos += 5;
+    for i in 0..5 {
+        bits[pos + i] = (default_row >> i) & 1;
+    }
+    pos += 5;
+    bits[pos] = u8::from(black_bg_sub);
+    pos += 1;
+    for i in 0..3 {
+        bits[pos + i] = (remap >> i) & 1;
+    }
+    for t in 0..12 {
+        let mut val = 0u32;
+        for b in 0..18 {
+            val |= u32::from(bits[t * 18 + b]) << b;
+        }
+        triplets[t + 1] = val;
+    }
+    let mut unit = line(mag, 28);
+    unit[6] = hamming(0).reverse_bits();
+    for (i, &t) in triplets.iter().enumerate() {
+        unit[7 + 3 * i..10 + 3 * i].copy_from_slice(&codeword24(t));
+    }
+    unit
+}
 
 fn pes(id: u8, pts: u64, body: &[u8]) -> Vec<u8> {
     let header_len = if id == 0xbd { 36 } else { 5 };
@@ -223,6 +309,108 @@ pub fn recording(origin: u64) -> Vec<u8> {
         if audio_time <= t {
             let frame = audio.next().unwrap();
             assert_eq!(&frame[..3], &[0xff, 0xf3, 0x68]);
+            stream.push(AUDIO, &pes(0xc0, origin + audio_time, frame), None);
+            audio_time += 3240;
+        }
+    }
+    stream.bytes
+}
+
+/// A real MPEG-2 + MP3 transport recording carrying Level 1, 2.5, and 3.5 styled
+/// teletext subtitles: custom X/28/0 CLUT2/3 entry, top-positioned banner with
+/// Full Row Colour, multi-span foreground/background colors, Double Height,
+/// Underline, and Level 3.5 Bold + Italic + Proportional font styling.
+#[allow(dead_code)]
+pub fn styled_recording(origin: u64) -> Vec<u8> {
+    let mut stream = Stream {
+        bytes: vec![],
+        counters: [0; 8192],
+    };
+    let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 160,
+        height: 96,
+        aspect: VideoAspect::Ratio16x9,
+        frame_count: 96,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 142,
+    });
+    let mut frames = vec![0];
+    let mut sequence = None;
+    for (offset, code) in video.windows(4).enumerate() {
+        if code == [0, 0, 1, 0xb3] {
+            sequence = Some(offset);
+        }
+        if code == [0, 0, 1, 0] {
+            let start = sequence.take().unwrap_or(offset);
+            if start != 0 {
+                frames.push(start);
+            }
+        }
+    }
+    frames.push(video.len());
+    let speech = include_bytes!("../fixtures/spoken_language/english_speech.mp3");
+    let start = speech
+        .windows(3)
+        .position(|b| b == [0xff, 0xf3, 0x68])
+        .unwrap()
+        + 216;
+    let mut audio = speech[start..].chunks_exact(216);
+    let mut audio_time = 0;
+
+    let mut clut23 = [0u16; 16];
+    // Custom CLUT 2 entry 2 (index 18): R=2, G=14, B=11 -> #22EEBB
+    clut23[2] = 2 | (14 << 4) | (11 << 8);
+    // Custom CLUT 3 entry 1 (index 25): R=13, G=4, B=8 -> #DD4488
+    clut23[9] = 13 | (4 << 4) | (8 << 8);
+    let p28 = packet28_0(0, 0, 127, clut23, 0, 0, false, 0);
+
+    // X/26:
+    // - Row 2 (addr 42): Full Row Colour CLUT 3 entry 1 (index 25, #DD4488), S1S0=00
+    // - Col 15: Foreground Colour CLUT 2 entry 2 (index 18, #22EEBB), Font Style proportional+bold (0x03)
+    // - Row 20 (addr 60): Set Active Position
+    // - Col 5: Display Attributes Boxing|Underline (0x22), Font Style proportional|italic (0x05)
+    let x26 = enhancement(
+        0,
+        0,
+        &[
+            42 | (1 << 6) | (25 << 11),
+            15 | (0 << 6) | (18 << 11),
+            15 | (14 << 6) | (0x03 << 11),
+            60 | (4 << 6),
+            5 | (12 << 6) | (0x22 << 11),
+            5 | (14 << 6) | (0x05 << 11),
+        ],
+    );
+
+    // Row 2: centered top caption (cols 15..24)
+    let top_row = row(0, 2, b"             \x0b\x0bTOP TITLE\x0a");
+    // Row 20: bottom multi-span: yellow on blue "Alert", then double-height cyan "Live"
+    let bottom_row = row(0, 20, b"\x0b\x0b\x04\x1d\x03Alert\x0d\x06Live\x0a");
+
+    let mut events = vec![
+        (22500, vec![header(0, 8, 0), p28, x26, top_row, bottom_row]),
+        (157500, vec![header(0, 8, 0)]),
+    ]
+    .into_iter()
+    .peekable();
+
+    for (i, pair) in frames.windows(2).enumerate() {
+        let t = i as u64 * 3003;
+        if i % 12 == 0 {
+            stream.programs();
+        }
+        if events.peek().is_some_and(|(when, _)| *when <= t) {
+            let (when, units) = events.next().unwrap();
+            stream.push(TEXT, &subtitles(origin + when, &units), None);
+        }
+        stream.push(
+            VIDEO,
+            &pes(0xe0, origin + t, &video[pair[0]..pair[1]]),
+            Some((origin + t).wrapping_sub(9000)),
+        );
+        if audio_time <= t {
+            let frame = audio.next().unwrap();
             stream.push(AUDIO, &pes(0xc0, origin + audio_time, frame), None);
             audio_time += 3240;
         }

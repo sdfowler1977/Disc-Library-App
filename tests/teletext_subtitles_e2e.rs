@@ -10,7 +10,7 @@ use disc_library::{
     },
     teletext_subtitles::{process, Action, Config},
 };
-use recording::{recording, AUDIO, PMT, TEXT, VIDEO};
+use recording::{recording, styled_recording, AUDIO, PMT, TEXT, VIDEO};
 use std::{
     collections::BTreeMap,
     fs,
@@ -593,5 +593,138 @@ fn served_rpc_discovery_export_scoped_failure_and_recovery() {
         &fs::read(home.0.join("source.ts")).unwrap(),
         &fs::read(home.0.join("recovered.ts")).unwrap(),
         430,
+    );
+}
+
+#[test]
+fn level25_and_35_styled_presentation_preserved_across_cli_ttml_embed_and_rpc() {
+    let home = Session::new("styled");
+    let styled_path = home.0.join("styled.ts");
+    let styled_bytes = styled_recording(90000);
+    verify_media(&styled_bytes);
+    fs::write(&styled_path, &styled_bytes).unwrap();
+
+    // 1. CLI inspect exposes structured line/span presentation metadata.
+    let inspect = home.cli(
+        &[
+            "--teletext-subtitles",
+            "inspect",
+            r#"{"source":"styled.ts","page":888}"#,
+        ],
+        true,
+    );
+    for expected in [
+        r##""row":2"##,
+        r##""row":20"##,
+        r##""color":"#22EEBB""##,
+        r##""row_background":"#DD4488""##,
+        r##""proportional":true"##,
+        r##""bold":true"##,
+        r##""italic":true"##,
+        r##""underline":true"##,
+        r##""size":"double_height""##,
+    ] {
+        assert!(inspect.contains(expected), "missing {expected} in {inspect}");
+    }
+
+    // 2. CLI TTML sidecar preserves per-span colors, custom CLUTs, font style, size, and positioned regions.
+    home.cli(
+        &[
+            "--teletext-subtitles",
+            "extract",
+            r#"{"source":"styled.ts","page":888,"format":"ttml","output":"styled.ttml"}"#,
+        ],
+        true,
+    );
+    let ttml = fs::read_to_string(home.0.join("styled.ttml")).unwrap();
+    for expected in [
+        r##"ttp:cellResolution="40 24""##,
+        r##"tts:color="#22EEBB""##,
+        r##"tts:backgroundColor="#DD4488""##,
+        r##"tts:color="#FFFF00""##,
+        r##"tts:backgroundColor="#0000FF""##,
+        r##"tts:color="#00FFFF""##,
+        r##"tts:fontFamily="proportionalSansSerif""##,
+        r##"tts:fontWeight="bold""##,
+        r##"tts:fontStyle="italic""##,
+        r##"tts:textDecoration="underline""##,
+        r##"tts:fontSize="1c 2c""##,
+        r##"tts:displayAlign="before""##,
+        r##"tts:displayAlign="after""##,
+        r##"<span style="##,
+        "TOP TITLE",
+        "Alert",
+        "Live",
+    ] {
+        assert!(ttml.contains(expected), "missing {expected} in {ttml}");
+    }
+    assert!(ttml.matches("<region ").count() == 2, "{ttml}");
+
+    // 3. CLI VTT and SRT preserve non-default color and inline styles.
+    home.cli(
+        &[
+            "--teletext-subtitles",
+            "extract",
+            r#"{"source":"styled.ts","page":888,"format":"vtt","output":"styled.vtt"}"#,
+        ],
+        true,
+    );
+    let vtt = fs::read_to_string(home.0.join("styled.vtt")).unwrap();
+    assert!(
+        vtt.contains("STYLE\n")
+            && vtt.contains("#22EEBB")
+            && vtt.contains("<b>")
+            && vtt.contains("<i>")
+            && vtt.contains("<u>"),
+        "{vtt}"
+    );
+
+    // 4. CLI DVB TTML embedding preserves full styled TTML inside the transport stream PES segments.
+    home.cli(
+        &[
+            "--teletext-subtitles",
+            "embed",
+            r#"{"source":"styled.ts","page":888,"output":"styled-embedded.ts","output_pid":440}"#,
+        ],
+        true,
+    );
+    let embedded = fs::read(home.0.join("styled-embedded.ts")).unwrap();
+    verify_media(&embedded);
+    let mut ttml_payloads = Vec::new();
+    for p in embedded.chunks_exact(188).filter(|p| pid(p) == 440) {
+        ttml_payloads.extend_from_slice(payload(p));
+    }
+    let embedded_text = String::from_utf8_lossy(&ttml_payloads);
+    for expected in [
+        r##"ttp:cellResolution="40 24""##,
+        r##"tts:color="#22EEBB""##,
+        r##"tts:backgroundColor="#DD4488""##,
+        r##"tts:fontFamily="proportionalSansSerif""##,
+        r##"tts:fontWeight="bold""##,
+        r##"tts:fontStyle="italic""##,
+        r##"tts:textDecoration="underline""##,
+        r##"tts:fontSize="1c 2c""##,
+        "TOP TITLE",
+        "Alert",
+        "Live",
+    ] {
+        assert!(
+            embedded_text.contains(expected),
+            "missing {expected} in embedded DVB TTML"
+        );
+    }
+
+    // 5. Served MCP RPC returns identical styled TTML output and structured inspection.
+    let server = Server::start(&home);
+    let rpc_res = server.call(
+        r#"{"action":"extract","source":"styled.ts","page":888,"format":"ttml","output":"rpc-styled.ttml"}"#,
+    );
+    assert!(
+        rpc_res.contains(r#""isError":false"#) && rpc_res.contains(r#"#22EEBB"#),
+        "{rpc_res}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.0.join("rpc-styled.ttml")).unwrap(),
+        ttml
     );
 }

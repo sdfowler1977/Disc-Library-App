@@ -104,12 +104,162 @@ pub struct Service {
     pub designation: u8,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+
+    pub const fn from_rgb4(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            r: (r & 0x0f) * 17,
+            g: (g & 0x0f) * 17,
+            b: (b & 0x0f) * 17,
+            a: 255,
+        }
+    }
+
+    pub const fn from_rgb12(word: u16) -> Self {
+        Self::from_rgb4(
+            (word & 0x0f) as u8,
+            ((word >> 4) & 0x0f) as u8,
+            ((word >> 8) & 0x0f) as u8,
+        )
+    }
+
+    pub fn to_ttml(self) -> String {
+        if self.a == 0 {
+            "transparent".into()
+        } else if self.a == 255 {
+            format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CharSize {
+    Normal,
+    DoubleHeight,
+    DoubleWidth,
+    DoubleSize,
+}
+
+impl CharSize {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::DoubleHeight => "double_height",
+            Self::DoubleWidth => "double_width",
+            Self::DoubleSize => "double_size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FlashMode {
+    Steady,
+    Normal,
+    Invert,
+    AdjacentClut,
+}
+
+impl FlashMode {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::Normal => "normal",
+            Self::Invert => "invert",
+            Self::AdjacentClut => "adjacent_clut",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpanStyle {
+    pub foreground: Rgba,
+    pub background: Rgba,
+    pub size: CharSize,
+    pub underline: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub proportional: bool,
+    pub flash: FlashMode,
+}
+
+impl Default for SpanStyle {
+    fn default() -> Self {
+        Self {
+            foreground: Rgba::WHITE,
+            background: Rgba::BLACK,
+            size: CharSize::Normal,
+            underline: false,
+            bold: false,
+            italic: false,
+            proportional: false,
+            flash: FlashMode::Steady,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextSpan {
+    pub text: String,
+    pub style: SpanStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CueLine {
+    /// Teletext display row index (1..=24).
+    pub row: u8,
+    /// Starting character column (0..=39) of the visible text on this row.
+    pub column: u8,
+    /// Width in teletext character columns spanned by the visible text (1..=40).
+    pub width: u8,
+    /// Row span height (1 for normal/double-width, 2 when double-height or double-size is present).
+    pub height: u8,
+    /// Resolved full-row background colour per EN 300 706 Annex A.5.
+    pub row_background: Rgba,
+    /// True when the line contains right-to-left script reordered into reading order.
+    pub rtl: bool,
+    /// Styled spans for this row in reading order.
+    pub spans: Vec<TextSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cue {
     /// Unwrapped presentation times in 90 kHz ticks on the chosen timeline.
     pub start: i64,
     pub end: i64,
+    /// Plain Unicode text representation (visible lines joined by '\n').
     pub text: String,
+    /// Typed line and span presentation model preserving color, font, size, and position.
+    pub lines: Vec<CueLine>,
+    /// Resolved full-screen background colour per EN 300 706 Annex A.5.
+    pub screen_background: Rgba,
 }
 
 #[derive(Debug)]
@@ -299,6 +449,8 @@ pub fn process(
                 .checked_sub(report.origin_pts)
                 .ok_or("Subtitle timestamp overflow")?,
             text: display.text,
+            lines: display.lines,
+            screen_background: display.screen_background,
         });
     }
     if report.cues.is_empty() {

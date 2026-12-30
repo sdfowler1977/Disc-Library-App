@@ -135,31 +135,43 @@ fn supplementary(set: u8, code: u8) -> char {
 // EN 300 706 sends cells in screen order. Unicode subtitle readers apply
 // their own bidirectional layout, so store RTL lines in reading order while
 // keeping numbers and embedded Latin names in their original order.
-pub(super) fn reading_order(line: &str) -> String {
-    let rtl = |c: char| matches!(c, 'א'..='ת' | 'ء'..='ي' | 'ﻻ');
-    if !line.chars().any(rtl) {
-        return line.to_owned();
+pub(super) fn is_rtl_char(c: char) -> bool {
+    matches!(c, 'א'..='ת' | 'ء'..='ي' | 'ﻻ')
+}
+
+pub(super) fn reorder_styled<T: Copy>(cells: &[(String, T)]) -> (Vec<(String, T)>, bool) {
+    if !cells.iter().any(|(s, _)| s.chars().any(is_rtl_char)) {
+        return (cells.to_vec(), false);
     }
-    let mut cells: Vec<_> = line.chars().rev().collect();
-    for run in cells.split_mut(|c| rtl(*c)) {
-        let Some(first) = run.iter().position(|c| c.is_alphanumeric()) else {
+    let mut ordered: Vec<(String, T)> = cells.iter().rev().cloned().collect();
+    for run in ordered.split_mut(|(s, _)| s.chars().any(is_rtl_char)) {
+        let Some(first) = run
+            .iter()
+            .position(|(s, _)| s.chars().any(char::is_alphanumeric))
+        else {
             continue;
         };
-        let last = run.iter().rposition(|c| c.is_alphanumeric()).unwrap();
+        let last = run
+            .iter()
+            .rposition(|(s, _)| s.chars().any(char::is_alphanumeric))
+            .unwrap();
         run[first..=last].reverse();
     }
-    let mut result = String::new();
-    for c in cells {
-        match c {
-            '(' => result.push(')'),
-            ')' => result.push('('),
-            '<' => result.push('>'),
-            '>' => result.push('<'),
-            'ﻻ' => result.push_str("لا"),
-            _ => result.push(c),
+    for (text, _) in &mut ordered {
+        let mut mapped = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '(' => mapped.push(')'),
+                ')' => mapped.push('('),
+                '<' => mapped.push('>'),
+                '>' => mapped.push('<'),
+                'ﻻ' => mapped.push_str("لا"),
+                _ => mapped.push(c),
+            }
         }
+        *text = mapped;
     }
-    result
+    (ordered, true)
 }
 
 // Combine common pairs directly. Retain an unlisted accent as a Unicode
