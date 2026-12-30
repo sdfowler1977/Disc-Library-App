@@ -90,6 +90,7 @@ pub mod kaleidoscope;
 pub mod tilt_shift;
 pub mod motion_blur;
 pub mod watercolor_effect;
+pub mod bloom_effect;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod source_scroll_filter;

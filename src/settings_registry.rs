@@ -7111,6 +7111,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "bloom_effect",
+        "Bloom on photos and video (source, output, threshold and softness in linear light, radius in pixels, intensity, tint #RRGGBB, blend from 0 to 1, workers with 0 for automatic)",
+        r##"{"threshold":0.7,"softness":0.2,"radius":12.0,"intensity":1.0,"tint":"#ffffff","blend":1.0,"workers":0}"##,
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
