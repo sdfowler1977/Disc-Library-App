@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 #[path = "movie_server.rs"]
 mod movie_server;
-pub use movie_server::{enable_mcp_settings, start_serve};
+pub use movie_server::*;
+
 pub fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
     rpc_reply(port, key, method, params)["result"].clone()
 }
