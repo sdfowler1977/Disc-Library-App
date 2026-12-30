@@ -16,6 +16,20 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "audio_bandwidth_extension" => {
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["sample_rate"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["crossover_hz"] = json!({"type":"number","minimum":0,
+                "description":"Zero uses the measured upper bandwidth of each track"});
+            props["threshold_db"] = json!({"type":"number","exclusiveMaximum":0});
+            props["fft_size"] = json!({"type":"integer","minimum":8,"description":"Power of two"});
+            props["sinc_radius"]["minimum"] = json!(2);
+            props["harmonic_decay"] = json!({"type":"number","exclusiveMinimum":0});
+            props["preview_start_s"] = json!({"type":"number","minimum":0});
+            props["preview_duration_s"] = json!({"type":"number","exclusiveMinimum":0});
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -494,6 +508,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let schema = &mut entry["inputSchema"];
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "audio_bandwidth_extension" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");

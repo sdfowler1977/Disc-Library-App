@@ -59,7 +59,7 @@ fn write_vint_track_num(out: &mut Vec<u8>, track_num: u64) {
     write_ebml_vint_size(out, track_num);
 }
 
-fn elem_bytes(id: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn elem_bytes(id: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 12);
     write_ebml_id(&mut out, id);
     write_ebml_vint_size(&mut out, payload.len() as u64);
@@ -67,13 +67,13 @@ fn elem_bytes(id: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn elem_uint(id: u32, val: u64) -> Vec<u8> {
+pub(super) fn elem_uint(id: u32, val: u64) -> Vec<u8> {
     let bytes = val.to_be_bytes();
     let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
     elem_bytes(id, &bytes[first..])
 }
 
-fn elem_f64(id: u32, val: f64) -> Vec<u8> {
+pub(super) fn elem_f64(id: u32, val: f64) -> Vec<u8> {
     elem_bytes(id, &val.to_be_bytes())
 }
 
@@ -3630,7 +3630,7 @@ fn elem(id: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_simple_block(track_num: u64, rel_ts: i16, keyframe: bool, data: &[u8]) -> Vec<u8> {
+pub(super) fn build_simple_block(track_num: u64, rel_ts: i16, keyframe: bool, data: &[u8]) -> Vec<u8> {
     let tn = encode_vint_size(track_num);
     let mut payload = Vec::with_capacity(tn.len() + 3 + data.len());
     payload.extend_from_slice(&tn);
@@ -4165,7 +4165,7 @@ pub fn read_vint_size(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
     Some((if all_ones { None } else { Some(val) }, pos + len))
 }
 
-fn read_vint_raw(data: &[u8], pos: usize) -> Option<(u64, usize, usize)> {
+pub(super) fn read_vint_raw(data: &[u8], pos: usize) -> Option<(u64, usize, usize)> {
     let first = *data.get(pos)?;
     if first == 0 {
         return None;
@@ -4182,7 +4182,7 @@ fn read_vint_raw(data: &[u8], pos: usize) -> Option<(u64, usize, usize)> {
     Some((val, pos + len, len))
 }
 
-fn read_be_uint(data: &[u8]) -> u64 {
+pub(super) fn read_be_uint(data: &[u8]) -> u64 {
     let mut v = 0u64;
     for &b in data.iter().take(8) {
         v = (v << 8) | u64::from(b);
@@ -4259,7 +4259,7 @@ pub fn find_unknown_ebml_end(id: u32, data: &[u8], start: usize, limit: usize) -
     bound
 }
 
-fn walk_ebml<'a>(data: &'a [u8], mut f: impl FnMut(u32, &'a [u8])) {
+pub(super) fn walk_ebml<'a>(data: &'a [u8], mut f: impl FnMut(u32, &'a [u8])) {
     let mut pos = 0usize;
     while pos < data.len() {
         // Skip zero padding bytes if present at tail of stream.

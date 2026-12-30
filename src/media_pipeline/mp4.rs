@@ -2261,7 +2261,7 @@ fn ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
     box_wrap(fourcc, &data)
 }
 
-fn box_wrap(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(super) fn box_wrap(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let total = (8 + body.len()) as u32;
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(&total.to_be_bytes());
@@ -2270,7 +2270,7 @@ fn box_wrap(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(super) fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut fb = Vec::with_capacity(4 + body.len());
     fb.push(version);
     fb.push(((flags >> 16) & 0xFF) as u8);
@@ -2280,7 +2280,7 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp(brand: Mp4Brand) -> Vec<u8> {
+pub(super) fn build_ftyp(brand: Mp4Brand) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
     match brand {
         Mp4Brand::Isom => {
@@ -2492,7 +2492,7 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     full_box(b"hdlr", 0, 0, &body)
 }
 
-fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
+pub(super) fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
     if force_co64 || offset > u64::from(u32::MAX) {
         let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&1u32.to_be_bytes());
@@ -2506,7 +2506,7 @@ fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
     }
 }
 
-fn write_stsc_single_chunk(sample_count: u32) -> Vec<u8> {
+pub(super) fn write_stsc_single_chunk(sample_count: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(16);
     body.extend_from_slice(&1u32.to_be_bytes());
     body.extend_from_slice(&1u32.to_be_bytes());
@@ -2541,7 +2541,7 @@ fn end_box_into(out: &mut AccountedVec<u8>, start: usize) -> R<()> {
     Ok(())
 }
 
-fn write_stts_into(
+pub(super) fn write_stts_into(
     out: &mut AccountedVec<u8>,
     durations: &[u32],
     sample_count: u32,
@@ -2566,7 +2566,7 @@ fn write_stts_into(
     end_box_into(out, stts_pos)
 }
 
-fn write_stsz_into(out: &mut AccountedVec<u8>, sizes: &[u32]) -> R<()> {
+pub(super) fn write_stsz_into(out: &mut AccountedVec<u8>, sizes: &[u32]) -> R<()> {
     let stsz_pos = begin_full_box_into(out, b"stsz", 0, 0)?;
     out.extend_from_slice(&0u32.to_be_bytes())?;
     out.extend_from_slice(&(sizes.len() as u32).to_be_bytes())?;
@@ -2846,7 +2846,7 @@ fn iter_boxes(data: &[u8]) -> BoxIter<'_> {
 
 /// The boxes inside a byte range, as a four character code and a payload range.
 /// Kept for callers added on master after this lane replaced the collector with iter_boxes.
-fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
+pub(super) fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
     iter_boxes(data).collect()
 }
 

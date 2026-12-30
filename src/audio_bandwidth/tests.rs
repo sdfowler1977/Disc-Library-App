@@ -1,0 +1,138 @@
+use super::*;
+use crate::media_pipeline::compute::ConversionSchedule;
+use std::f64::consts::TAU;
+
+fn options() -> Options {
+    let defaults = crate::settings_registry::OPERATIONS
+        .iter()
+        .find(|op| op.0 == "audio_bandwidth_extension")
+        .unwrap()
+        .2;
+    Options::parse(serde_json::from_str(defaults).unwrap()).unwrap()
+}
+
+fn tones(rate: u32, freq: f64, length: usize) -> Soundtrack {
+    Soundtrack::new(
+        rate,
+        2,
+        (0..length)
+            .flat_map(|i| {
+                let x = 0.25 * (freq * TAU * i as f64 / rate as f64).sin() as f32;
+                [x, -x]
+            })
+            .collect(),
+    )
+}
+
+fn amplitude(pcm: &[f64], freq: f64, rate: u32) -> f64 {
+    let middle = pcm.len() / 4;
+    let data = &pcm[middle..pcm.len() - middle];
+    let (mut x, mut y) = (0.0, 0.0);
+    for (i, &s) in data.iter().step_by(2).enumerate() {
+        let (a, b) = (TAU * i as f64 * freq / rate as f64).sin_cos();
+        x += s * a;
+        y += s * b;
+    }
+    4.0 * x.hypot(y) / data.len() as f64
+}
+
+#[test]
+fn off_bin_harmonics_preserve_phase_and_ignore_worker_order() {
+    let input = tones(16000, 3078.0, 16000);
+    let mut config = options();
+    config.sample_rate = 48000;
+    let run = |workers, options: &Options, cross| {
+        let schedule = ConversionSchedule::new(workers, 65536);
+        let stop = AtomicBool::new(false);
+        let engine = Spectrum::new(options, &schedule, &stop);
+        let edge = engine.edge(&input).unwrap();
+        assert!((edge - 3078.0).abs() < 8.0, "{edge}");
+        let dry = engine.resample(&input).unwrap();
+        assert_eq!(dry.len(), 96000);
+        assert!((amplitude(&dry, 3078.0, 48000) - 0.25).abs() < 0.0001);
+        let high = engine.extend(&dry, 2, cross, edge).unwrap();
+        assert_eq!(schedule.observed_workers(), workers);
+        high
+    };
+    let high = run(1, &config, 8000.);
+    assert_eq!(run(4, &config, 8000.), high);
+    assert!(amplitude(&high, 9234., 48000) > 0.015);
+    assert!(amplitude(&high, 6156., 48000) < 0.00001);
+    assert!(amplitude(&high, 3078., 48000) < 0.00001);
+    assert!(amplitude(&run(2, &config, 10000.), 9234., 48000) < 0.00001);
+    config.strength = 0.25;
+    let half = run(2, &config, 8000.);
+    assert!(half.iter().zip(high).all(|(a, b)| a * 2.0 == b));
+}
+
+#[test]
+fn silence_dc_and_bypass_add_no_tones() {
+    let mut opts = options();
+    opts.sample_rate = 44100;
+    let schedule = ConversionSchedule::new(3, 65536);
+    let stop = AtomicBool::new(false);
+    for value in [0.0, 0.25] {
+        let input = Soundtrack::new(44100, 1, vec![value; 5001]);
+        let engine = Spectrum::new(&opts, &schedule, &stop);
+        assert_eq!(engine.edge(&input).unwrap(), 0.0);
+        assert!(engine
+            .extend(&engine.resample(&input).unwrap(), 1, 0., 0.)
+            .unwrap()
+            .iter()
+            .all(|v| *v == 0.0));
+    }
+    opts.strength = 0.0;
+    let input = tones(44100, 5500., 6001);
+    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let dry = engine.resample(&input).unwrap();
+    assert!(dry.iter().zip(&input.samples).all(|(&a, &b)| a == b as f64));
+    assert!(engine
+        .extend(&dry, 2, 8000., 5500.)
+        .unwrap()
+        .iter()
+        .all(|v| *v == 0.0));
+}
+
+#[test]
+fn non_integer_conversion_preserves_duration_and_rejects_aliases() {
+    let mut opts = options();
+    opts.sample_rate = 22050;
+    let schedule = ConversionSchedule::new(3, 65536);
+    let stop = AtomicBool::new(false);
+    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let audio = tones(48000, 17000., 48001);
+    let dry = engine.resample(&audio).unwrap();
+    assert_eq!(dry.len(), 44100);
+    assert!(dry[300..dry.len() - 300].iter().all(|v| v.abs() < 0.00001));
+}
+
+#[test]
+fn cancellation_is_local_and_cannot_replace_a_delivery() {
+    let _lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("bandwidth-cancel");
+    let from = data.path.join("in.wav");
+    let to = data.path.join("out.wav");
+    crate::audio_mastering::write_wave(
+        &from,
+        &tones(24000, 4000., 2400),
+        crate::audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+    std::fs::write(&to, b"original").unwrap();
+    let request = json!({"source":from,"output":to,"overwrite":true,"workers":2});
+    let flag = AtomicBool::new(true);
+    let render = || {
+        crate::engine_cli::operation_cancellable(
+            "audio_bandwidth_extension",
+            &request.to_string(),
+            &flag,
+        )
+    };
+    let error = render().unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(std::fs::read(&to).unwrap(), b"original");
+    flag.store(false, Ordering::Release);
+    let result = render().unwrap();
+    assert_eq!(result["tracks"][0]["output_frames"], 9600);
+    assert!(crate::audio_mastering::read_wave(&to).is_ok());
+}

@@ -86,7 +86,7 @@ fn pcm_to_soundtrack(tr: PcmTrack) -> Soundtrack {
     s
 }
 
-fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
+pub(crate) fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
     PcmTrack {
         sample_rate: s.sample_rate,
         channels: s.channels,
@@ -646,7 +646,7 @@ fn read_media_inner(
 
 /// Encode decoded RGB24 frames into a `CompressedVideo` (H.264 AVCC) for
 /// muxing into MP4, MOV, or MKV.
-fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
+pub(crate) fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
     let fps_f = (f64::from(vid.fps.0.max(1)) / f64::from(vid.fps.1.max(1)))
         .round()
         .clamp(1.0, 120.0) as u32;
@@ -690,6 +690,19 @@ fn write_isobmff(
     default_flags: Option<&[bool]>,
     bitrate_kbps: u32,
 ) -> Result<(), String> {
+    write_movie_tracks(path, brand, prefer_alac, video, tracks, default_flags, bitrate_kbps, &[])
+}
+
+pub(crate) fn write_movie_tracks(
+    path: &Path,
+    brand: Mp4Brand,
+    prefer_alac: bool,
+    video: Option<&CompressedVideo>,
+    tracks: &[Soundtrack],
+    default_flags: Option<&[bool]>,
+    bitrate_kbps: u32,
+    audio_offsets_ms: &[u64],
+) -> Result<(), String> {
     let (w, h, fps_int) = match video {
         Some(v) => {
             let f = (f64::from(v.fps.0.max(1)) / f64::from(v.fps.1.max(1)))
@@ -706,6 +719,11 @@ fn write_isobmff(
         writer.set_video_codec(v.sample_fourcc, v.config_fourcc, v.config_record.clone());
         let avg_delta = v.durations.first().copied().unwrap_or(1000).max(1);
         let _ = writer.set_picture_rate(v.timescale.max(1), avg_delta);
+        if !audio_offsets_ms.is_empty() {
+            if let Some(&start) = v.pts_ms.as_ref().and_then(|pts| pts.iter().min()) {
+                writer.set_video_delay_ms(start)?;
+            }
+        }
         for (i, sample) in v.samples.iter().enumerate() {
             let kf = v.keyframes.get(i).copied().unwrap_or(i == 0);
             let cto = v.composition_offsets.get(i).copied().unwrap_or(0);
@@ -730,6 +748,9 @@ fn write_isobmff(
                 tr.channels as u16,
                 cookie,
             ));
+            if let Some(&start) = audio_offsets_ms.get(track_pos) {
+                writer.set_audio_lead_ms(idx, start);
+            }
             if let Some(is_default) = explicit_default {
                 writer.set_audio_default(idx, is_default);
             }
@@ -770,11 +791,12 @@ fn write_isobmff(
     writer.finish()
 }
 
-fn write_matroska(
+pub(crate) fn write_matroska(
     path: &Path,
     video: Option<&CompressedVideo>,
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
+    offsets_ms: &[u64],
 ) -> Result<(), String> {
     let mkv_video = video.map(|v| {
         let mut ts_ticks = 0u64;
@@ -827,7 +849,8 @@ fn write_matroska(
         let mut sample_pos = 0u64;
         let mut packets = Vec::with_capacity(frames.len());
         for (frame_bytes, frame_samples) in frames {
-            let ts_ms = (sample_pos.saturating_mul(1000)) / rate;
+            let ts_ms = offsets_ms.get(idx).copied().unwrap_or_default()
+                .saturating_add(sample_pos.saturating_mul(1000) / rate);
             let dur_ms = ((u64::from(frame_samples).saturating_mul(1000)) / rate).max(1);
             sample_pos = sample_pos.saturating_add(u64::from(frame_samples));
             packets.push(MkvPacket {
@@ -1330,7 +1353,7 @@ fn write_media_inner(
             default_flags,
             bitrate_kbps,
         ),
-        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags),
+        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags, &[]),
     };
 
     if let Err(err) = write_res {

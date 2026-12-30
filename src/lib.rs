@@ -156,6 +156,8 @@ pub mod media_pipeline {
     pub mod mp2;
     #[path = "mp4.rs"]
     pub mod mp4;
+    pub mod soundtrack;
+    pub mod matroska_soundtrack;
     #[path = "mpeg2.rs"]
     pub mod mpeg2;
     #[path = "mux.rs"]

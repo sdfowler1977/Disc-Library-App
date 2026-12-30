@@ -10815,6 +10815,29 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_bandwidth_extension" {
+            let mut lines = vec![format!("{} Hz  ·  Strength {:.2}  ·  {} workers ({})",
+                resp["sample_rate"], resp["strength"].as_f64().unwrap_or_default(),
+                resp["workers"], resp["resource_mode"].as_str().unwrap_or("auto"))];
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                lines.push(format!("Track {}  ·  {} channels  ·  {} Hz input  ·  {:.3} s",
+                    track["track"], track["channels"], track["input_sample_rate"],
+                    track["duration_s"].as_f64().unwrap_or_default()));
+                lines.push(format!("Detected {:.1} Hz  ·  Crossover {:.1} Hz",
+                    track["detected_bandwidth_hz"].as_f64().unwrap_or_default(),
+                    track["crossover_hz"].as_f64().unwrap_or_default()));
+                if let Some(rms) = track["added_rms"].as_f64() {
+                    lines.push(format!("Added RMS {rms:.6}  ·  {} frames", track["output_frames"]));
+                }
+            }
+            if resp["action"] == "preview" {
+                lines.push("Original first, then extended audio".into());
+            }
+            if let Some(output) = resp["output"].as_str() {
+                push_wrapped(&mut lines, output.to_owned());
+            }
+            return Some((lines, "Bandwidth"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11221,6 +11244,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_bandwidth_extension"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11799,12 +11823,16 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    bandwidth_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.bandwidth_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11903,6 +11931,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            bandwidth_stop: None,
             quality: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -11912,6 +11941,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_bandwidth_extension" {
+            fields.retain(|field| match field.split(':').next().unwrap_or_default() {
+                key if key.starts_with("preview_") => self.action == "preview",
+                "output" | "overwrite" | "sinc_radius" | "harmonic_decay" => self.action != "analyze",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13082,6 +13119,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_bandwidth_extension" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -13120,7 +13159,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_bandwidth_extension") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13211,6 +13250,7 @@ impl OperationPanel {
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "hdr_metadata"
+                | "audio_bandwidth_extension"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -14643,6 +14683,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-bandwidth" {
+            if let Some(stop) = &self.operation.bandwidth_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling audio processing…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15147,7 +15194,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "audio_bandwidth_extension" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::bandwidth_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16304,6 +16355,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "audio_bandwidth_extension" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.output.clear();
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16632,7 +16689,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let soundtrack = self.operation.kind == "audio_bandwidth_extension" && field == "output";
+            let folder = color_report || timecode_report || movie || soundtrack || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16699,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if soundtrack {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16709,21 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if soundtrack {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let extension = source.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let suffix = if self.operation.action == "preview" { "comparison.wav" } else {
+                        match extension.as_str() {
+                            "mp4" | "m4v" => "extended.mp4",
+                            "mov" => "extended.mov",
+                            "mkv" | "avi" | "ts" | "wmv" | "mpg" | "mpeg" | "webm" => "extended.mkv",
+                            _ => "extended.wav",
+                        }
+                    };
+                    path.push(format!("{stem}-{suffix}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16802,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_bandwidth_extension") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16811,16 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_bandwidth_extension" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bandwidth_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17068,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_bandwidth_extension" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" if self.operation.action == "preview" => "Before and after WAV".into(),
+                "output" => "WAV, FLAC, M4A, MP4, MOV or MKV".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "crossover_hz" if default == 0 => "Detected bandwidth (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17439,6 +17532,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.bandwidth_stop = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -18757,7 +18851,17 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_bandwidth_extension", "sample_rate") => "Output rate (Hz)".into(),
+                        ("audio_bandwidth_extension", "strength") => "Strength (0–1)".into(),
+                        ("audio_bandwidth_extension", "crossover_hz") => "Crossover (Hz)".into(),
+                        ("audio_bandwidth_extension", "threshold_db") => "Detection threshold (dB)".into(),
+                        ("audio_bandwidth_extension", "fft_size") => "FFT size (power of 2)".into(),
+                        ("audio_bandwidth_extension", "sinc_radius") => "Sinc radius (samples)".into(),
+                        ("audio_bandwidth_extension", "preview_track") => "Preview track (from 0)".into(),
+                        ("audio_bandwidth_extension", "preview_start_s") => "Start (s)".into(),
+                        ("audio_bandwidth_extension", "preview_duration_s") => "Excerpt length (s)".into(),
+                        ("audio_bandwidth_extension", "overwrite") => "Replace this output".into(),
+                        ("audio_bandwidth_extension" | "audio_reverb", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -19464,7 +19568,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.bandwidth_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bandwidth", "Cancel audio", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31044,80 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_bandwidth_extension_panel_renders_previews_and_cancels() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bandwidth-panel");
+        let source = data.path.join("Original.flac");
+        let track = disc_library::audio_codecs::PcmTrack::new(24000, 1, (0..12000)
+            .map(|i| 0.4 * (std::f32::consts::TAU * i as f32 / 6.).sin()).collect());
+        fs::write(&source, disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_bandwidth_extension").unwrap();
+        assert_eq!(app.operation.action, "render");
+        let mut controls = std::collections::BTreeSet::new();
+        for action in ["analyze", "preview", "render"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                controls.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+        }
+        for (spec, prefix) in [("source", "field"), ("output", "field"), ("sample_rate", "field"),
+            ("strength", "field"), ("crossover_hz", "field"), ("workers", "field"), ("threshold_db", "field"),
+            ("fft_size", "field"), ("harmonic_decay", "field"), ("sinc_radius", "field"),
+            ("preview_track", "field"), ("preview_start_s", "field"), ("preview_duration_s", "field"),
+            ("overwrite", "toggle"), ("analyze","action"), ("render","action"), ("preview","action")] {
+            assert!(controls.contains(&format!("op:{prefix}:{spec}")), "{spec} {controls:?}");
+        }
+        assert!(controls.iter().any(|key| key.starts_with("op:choice:resource_mode:")));
+        app.action("op:fields:0").unwrap();
+        for (field, value) in [("source", source.to_str().unwrap()), ("sample_rate", "48000"),
+            ("strength", "0.75"), ("crossover_hz", "7000"), ("workers", "3")] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let output = data.path.join("Delivery.wav");
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(output.exists(), "{}", app.operation.result);
+        let receipt = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(receipt["workers"], 3);
+        assert_eq!(receipt["strength"], 0.75);
+        assert_eq!(receipt["tracks"][0]["output_frames"], 24000);
+        assert!(receipt["tracks"][0]["added_rms"].as_f64().unwrap() > 0.01);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(receipt), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|s| s.contains("Crossover 7000.0 Hz")));
+        if let Ok(path) = std::env::var("BANDWIDTH_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            canvas.save_snapshot(&path, "Audio bandwidth extension");
+        }
+        let original = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-bandwidth").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), original);
+        app.action("op:action:preview").unwrap();
+        let preview = data.path.join("Comparison.wav");
+        app.operation.output = preview.display().to_string();
+        app.operation.fields.insert("preview_duration_s".into(), "0.25".into());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["comparison_split_frame"], 12000);
+        app.action("op:action:analyze").unwrap();
+        app.operation.source = data.path.join("Missing.wav").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Missing.wav"));
+        app.operation.source = source.display().to_string();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["action"], "analyze");
     }
 
     #[test]

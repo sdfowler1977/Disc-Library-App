@@ -7469,6 +7469,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "audio_bandwidth_extension"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -8014,6 +8015,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_bandwidth_extension" {
+        crate::audio_bandwidth::validate_defaults(&values)?;
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8505,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_bandwidth_extension" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_bandwidth::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8669,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn bandwidth_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_bandwidth_extension", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -10394,6 +10407,11 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_bandwidth_extension" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::audio_bandwidth::operation(&x, &stop)
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;
