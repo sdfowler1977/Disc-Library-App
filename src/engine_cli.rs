@@ -8081,6 +8081,9 @@ fn operation_defaults_inner(
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
+    if name == "intro_credits_markers" {
+        crate::intro_credits_markers::validate_defaults(&values)?;
+    }
     if name == "jpeg_sequence" {
         crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9172,6 +9175,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
+                | "intro_credits_markers"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -9200,6 +9204,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
+                "intro_credits_markers" => crate::intro_credits_markers::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -9235,6 +9240,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
+            }
+            if name == "intro_credits_markers" {
+                crate::intro_credits_markers::validate_defaults(&saved_map)?;
             }
         } else if matches!(
             name,
@@ -9348,6 +9356,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -9361,6 +9370,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
+        "intro_credits_markers" => Some("intro_credits_markers."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -10336,6 +10346,7 @@ fn run_operation_inner(
                 catalog.entries().values().map(|entry| entry.path.as_str()))
         }
         "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
+        "hdr_metadata" => crate::hdr_passthrough::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
@@ -10395,6 +10406,10 @@ fn run_operation_inner(
         "music_video_rip" => {
             sync_memory_budget_settings()?;
             crate::music_video_rip::operation(&x)
+        }
+        "intro_credits_markers" => {
+            sync_memory_budget_settings()?;
+            crate::intro_credits_markers::operation(&x)
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
@@ -10630,6 +10645,7 @@ fn run_operation_inner(
             crate::dlna::validate_request(action, &fields)?;
             crate::dlna::operation(&x)
         }
+        crate::bonus_extras::OPERATION => crate::bonus_extras::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

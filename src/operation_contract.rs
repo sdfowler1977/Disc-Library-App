@@ -891,4 +891,30 @@ mod tests {
             "contract must refuse min_face_size < 8"
         );
     }
+
+    #[test]
+    fn intro_credits_markers_contract_has_no_artificial_256_cap_on_workers() {
+        let entry = direct("intro_credits_markers", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "intro_credits_markers.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "intro_credits_markers",
+            &json!({"action": "analyze", "source": "ep01.mp4", "workers": 512}),
+            false,
+        )
+        .expect("contract accepts workers > 256");
+        assert!(
+            check(
+                "intro_credits_markers",
+                &json!({"action": "analyze", "source": "ep01.mp4", "workers": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse negative workers"
+        );
+    }
 }
