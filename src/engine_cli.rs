@@ -7512,6 +7512,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "camcorder_timestamp_recognition"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -8212,6 +8213,16 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == camcorder::NAME {
+        if values.contains_key("overwrite") {
+            return Err("Set overwrite only for this output".into());
+        }
+        for field in ["timestamp_regions", "title_regions"] {
+            if let Some(regions) = values.get(field) {
+                camcorder::validate_regions(regions)?;
+            }
+        }
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8260,6 +8271,9 @@ pub(crate) fn validate_dotted_operation_setting(
     key: &str,
     value: &crate::settings_registry::SettingValue,
 ) -> R<()> {
+    if matches!(key, "camcorder_timestamp_recognition.timestamp_regions" | "camcorder_timestamp_recognition.title_regions") {
+        camcorder::validate_regions(&value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
     }
@@ -8501,6 +8515,7 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        camcorder::NAME => camcorder::operation(&operation_input(name, input, false)?, Some(cancel)),
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8675,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn camcorder_panel_defaults() -> R<Value> {
+    merged_operation_fields(camcorder::NAME, &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9105,6 +9124,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
+                | "camcorder_timestamp_recognition"
                 | "target_quality_encoding"
                 | "beat_analysis"
                 | "radio_recorder"
@@ -9375,6 +9395,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        camcorder::NAME => Some("camcorder_timestamp_recognition."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -10358,6 +10379,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        camcorder::NAME => camcorder::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10647,6 +10669,9 @@ fn register_scope_codecs() {
 
 #[path = "video_stabilizer_media.rs"]
 mod video_stabilizer_media;
+
+#[path = "camcorder/mod.rs"]
+pub(crate) mod camcorder;
 
 /// Registers the streaming host media services the video stabilisation
 /// operation runs through.

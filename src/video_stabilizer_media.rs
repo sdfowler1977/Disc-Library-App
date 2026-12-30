@@ -2323,6 +2323,17 @@ impl ProgramSink for MkvStreamingSink {
 
 struct DiscLibraryStabilizerHost;
 
+/// Single-pass consumers share the same presentation-order readers. In
+/// particular, avoid decoding the legacy fallback twice just to probe it.
+pub(super) fn open_video(source: &Path) -> R<(SourceStreamInfo, Box<dyn FrameReader>)> {
+    if is_mp4_path(source) || is_avi_path(source) || is_mkv_path(source) {
+        let host = DiscLibraryStabilizerHost;
+        return Ok((host.probe(source)?, host.open_reader(source)?));
+    }
+    let (info, reader) = BudgetedFallbackReader::open(source)?;
+    Ok((info, Box::new(reader)))
+}
+
 impl StreamingHost for DiscLibraryStabilizerHost {
     fn probe(&self, source: &Path) -> R<SourceStreamInfo> {
         if is_mp4_path(source) {

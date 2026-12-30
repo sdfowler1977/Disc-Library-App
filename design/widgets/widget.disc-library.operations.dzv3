@@ -4,8 +4,33 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:8d34ae13a554a5e75a31d1550b5ce69416967c4c754cc2f3ce5863c1a2eaa236",
   "controls": {
+    "camcorder_timestamp_recognition": {
+      "label": "Camcorder timestamps",
+      "actions": ["analyze", "metadata", "chapters", "subtitles", "movie"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "date_order:choice:auto|mdy|dmy|ymd",
+        "timestamp_regions:text",
+        "title_regions:text",
+        "chapter_source:choice:both|dates|titles|none",
+        "write_dates:bool",
+        "overwrite:bool",
+        "year_start:uint",
+        "sample_step:uint",
+        "min_hits:uint",
+        "gap_samples:uint",
+        "polarity:choice:auto|light|dark",
+        "threshold:uint",
+        "contrast:uint",
+        "min_height:uint",
+        "min_confidence:uint",
+        "min_letters:uint",
+        "workers:uint"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [

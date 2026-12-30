@@ -16,6 +16,18 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "camcorder_timestamp_recognition" => {
+            for key in ["source", "output", "timestamp_regions", "title_regions"] {
+                props[key]["minLength"] = json!(1);
+            }
+            for key in ["year_start", "contrast", "min_height", "min_letters", "sample_step", "min_hits"] {
+                props[key]["minimum"] = json!(1);
+            }
+            props["year_start"]["maximum"] = json!(9900);
+            props["threshold"]["maximum"] = json!(255);
+            props["contrast"]["maximum"] = json!(255);
+            props["min_confidence"]["maximum"] = json!(100);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -492,6 +504,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "camcorder_timestamp_recognition" {
+        schema["required"] = json!(["source"]);
+    }
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
     }

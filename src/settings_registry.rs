@@ -6514,7 +6514,19 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
     r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
+pub const CAMCORDER_DEFAULTS: &str = concat!(
+    r#"{"timestamp_regions":"full","title_regions":"center","date_order":"auto","year_start":1970,"#,
+    r#""polarity":"auto","threshold":0,"contrast":40,"min_height":5,"min_confidence":78,"#,
+    r#""min_letters":3,"sample_step":1,"min_hits":2,"gap_samples":1,"#,
+    r#""chapter_source":"both","write_dates":true,"workers":0}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    (
+        "camcorder_timestamp_recognition",
+        "Camcorder timestamps and title cards. Analyze video or save metadata JSON, chapter text, subtitles or a chaptered MP4/MOV copy. Regions accept full, center, top, bottom, corners such as bottom_right or x,y,width,height percentages separated by semicolons.",
+        CAMCORDER_DEFAULTS,
+    ),
     (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
@@ -10206,6 +10218,38 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label, default) in [
+        ("camcorder_timestamp_recognition.timestamp_regions", "Date and time regions", "full"),
+        ("camcorder_timestamp_recognition.title_regions", "Title card regions", "center"),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(default.into()), Rule::Text, BOTH_MODES, 1));
+    }
+    for (key, label, choices) in [
+        ("camcorder_timestamp_recognition.date_order", "Date order", &["auto", "mdy", "dmy", "ymd"][..]),
+        ("camcorder_timestamp_recognition.polarity", "Letter brightness", &["auto", "light", "dark"][..]),
+        ("camcorder_timestamp_recognition.chapter_source", "Chapter points", &["both", "dates", "titles", "none"][..]),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::Choice,
+            SettingValue::Text(choices[0].into()), Rule::Choice(choices), BOTH_MODES, 1));
+    }
+    entries.push(descriptor("camcorder_timestamp_recognition.write_dates", "Save recording date metadata",
+        ValueType::Bool, Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 1));
+    for (key, label, default, min, max) in [
+        ("camcorder_timestamp_recognition.year_start", "First year of the two-digit year window", 1970, 1, 9900),
+        ("camcorder_timestamp_recognition.threshold", "Letter threshold (zero for automatic)", 0, 0, 255),
+        ("camcorder_timestamp_recognition.contrast", "Minimum contrast in eight-bit levels", 40, 1, 255),
+        ("camcorder_timestamp_recognition.min_height", "Minimum letter height in pixels", 5, 1, i64::MAX),
+        ("camcorder_timestamp_recognition.min_confidence", "Minimum glyph match in percent", 78, 0, 100),
+        ("camcorder_timestamp_recognition.min_letters", "Minimum letters on a title line", 3, 1, i64::MAX),
+        ("camcorder_timestamp_recognition.sample_step", "Frames per sample", 1, 1, i64::MAX),
+        ("camcorder_timestamp_recognition.min_hits", "Agreeing samples per reading", 2, 1, i64::MAX),
+        ("camcorder_timestamp_recognition.gap_samples", "Missed samples between readings", 1, 0, i64::MAX),
+        ("camcorder_timestamp_recognition.workers", "Recognition workers (zero for automatic)", 0, 0, i64::MAX),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
+    }
     entries.push(descriptor(
         "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
         ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,

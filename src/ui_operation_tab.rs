@@ -1,6 +1,7 @@
 use serde_json::Value as OperationValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+use crate::engine_cli::camcorder::NAME as CAMCORDER;
 
 const OPERATION_WIDGET: &str =
     include_str!("../design/widgets/widget.disc-library.operations.dzv3");
@@ -4682,6 +4683,34 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         _ => {}
+    }
+    lines
+}
+
+fn camcorder_lines(response: &OperationValue) -> Vec<String> {
+    let count = |key: &str| response[key].as_array().map_or(0, Vec::len);
+    let mut lines = vec![format!(
+        "{} frames sampled  ·  {} workers  ·  {} chapters",
+        response["sampled_frames"], response["workers_used"], count("chapters")
+    )];
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved to {path}"));
+    }
+    if response["estimated_date_order"] == true {
+        let order = response["date_order"].as_str().unwrap_or_default().to_uppercase();
+        lines.push(format!("Ambiguous day and month. Check the estimated {order} order."));
+    }
+    if count("dates") + count("titles") + count("times") == 0 {
+        lines.push("No confirmed text. Check the regions and letter contrast.".into());
+    }
+    for (key, name) in [("dates", "Date"), ("titles", "Title"), ("times", "Clock")] {
+        for item in response[key].as_array().into_iter().flatten() {
+            let value = item["value"].as_str().unwrap_or_default();
+            push_wrapped(&mut lines, format!(
+                "{name}   {value}  ·  {} ms  ·  {} readings  ·  {}% match",
+                item["start_ms"], item["hits"], item["confidence"]
+            ));
+        }
     }
     lines
 }
@@ -11000,6 +11029,9 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == CAMCORDER {
+            return Some((camcorder_lines(resp), "Readings"));
+        }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
@@ -11800,11 +11832,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    recognition_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.recognition_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11940,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            recognition_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -12899,6 +12936,9 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == CAMCORDER && self.action == "analyze" {
+            fields.retain(|spec| !matches!(*spec, "output:path" | "overwrite:bool"));
+        }
         if self.kind == "scene_cut" {
             if let Ok(allowed) = crate::scene_cut::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -13120,7 +13160,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | CAMCORDER) && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13212,6 +13252,7 @@ impl OperationPanel {
                 | "contact_sheet"
                 | "hdr_metadata"
                 | "target_quality_encoding"
+                | CAMCORDER
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -14643,6 +14684,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-recognition" {
+            if let Some(stop) = &self.operation.recognition_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Stopping recognition…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15131,7 +15179,7 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if value == "scene_cut" {
+            } else if matches!(value, "scene_cut" | CAMCORDER) {
                 "analyze"
             } else if value == "target_quality_encoding" {
                 "encode"
@@ -15147,7 +15195,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == CAMCORDER {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::camcorder_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -15166,6 +15218,10 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == CAMCORDER {
+                let enabled = self.operation.remap_defaults["write_dates"] == true;
+                self.operation.bool_defaults.insert("write_dates".into(), enabled);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16201,7 +16257,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | CAMCORDER) {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16304,6 +16360,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == CAMCORDER && self.operation.action != value {
+                self.operation.output.clear();
+                self.operation.fields.remove("overwrite");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16632,7 +16694,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let recognition = self.operation.kind == CAMCORDER && field == "output";
+            let folder = recognition || color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16704,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if recognition {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16714,18 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if recognition {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Recording");
+                    let suffix = match self.operation.action {
+                        "movie" => source.extension().and_then(|s| s.to_str()).unwrap_or("mp4"),
+                        "subtitles" => "srt",
+                        "chapters" => "txt",
+                        _ => "json",
+                    };
+                    path.push(format!("{stem}-timestamps.{suffix}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16804,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | CAMCORDER) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16813,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == CAMCORDER {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.recognition_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(CAMCORDER, &payload, true)
+                        .and_then(|x| crate::engine_cli::camcorder::operation(&x, Some(&stop)));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17069,19 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == CAMCORDER {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose a home video".into(),
+                "output" => match self.operation.action {
+                    "movie" => "New MP4 or MOV path", "chapters" => "Chapter file (.txt)",
+                    "subtitles" => "Subtitle file (.srt)", _ => "Metadata file (.json)",
+                }.into(),
+                "workers" | "threshold" if default == 0 => "Automatic".into(),
+                "timestamp_regions" | "title_regions" => default.as_str().unwrap_or_default().to_owned(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17179,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | CAMCORDER)
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17440,6 +17536,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.recognition_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17584,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == CAMCORDER {
+                            camcorder_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18156,6 +18255,11 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            (CAMCORDER, "movie") => "Save a chaptered MP4 or MOV copy. The original video and audio samples stay intact.",
+            (CAMCORDER, "chapters") => "Save chapter times and names for confirmed title cards and recording dates.",
+            (CAMCORDER, "metadata") => "Save recording dates, clock readings, titles and chapter points in a JSON file.",
+            (CAMCORDER, "subtitles") => "Save visible dates, times and titles as timed subtitles in an SRT file.",
+            (CAMCORDER, _) => "Regions accept full, top, bottom, center, off or x,y,width,height in percent. Separate areas with a semicolon.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18270,6 +18374,11 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                (CAMCORDER, "analyze") => "Analyze",
+                (CAMCORDER, "metadata") => "Metadata",
+                (CAMCORDER, "chapters") => "Chapters",
+                (CAMCORDER, "subtitles") => "Subtitles",
+                (CAMCORDER, "movie") => "Movie copy",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18668,7 +18777,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == CAMCORDER {
+                    let label = if key == "overwrite" { "Replace existing file" } else { "Save recording dates" };
+                    format!("{label}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18731,6 +18843,9 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        (CAMCORDER, "date_order") => "Date order".into(),
+                        (CAMCORDER, "chapter_source") => "Chapter points".into(),
+                        (CAMCORDER, "polarity") => "Letter brightness".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -18945,7 +19060,13 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == CAMCORDER {
+                        match *choice {
+                            "auto" => "Auto", "mdy" => "MDY", "dmy" => "DMY", "ymd" => "YMD",
+                            "titles" => "Titles", "dates" => "Dates", "both" => "Both", "none" => "Off",
+                            "light" => "Light", "dark" => "Dark", other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19080,7 +19201,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | CAMCORDER)
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19212,17 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == CAMCORDER {
+                    match key {
+                        "source" => "Source video", "output" => "Output file",
+                        "timestamp_regions" => "Date and time regions", "title_regions" => "Title card regions",
+                        "year_start" => "Two-digit years start at", "sample_step" => "Frames per sample",
+                        "min_hits" => "Agreeing samples", "gap_samples" => "Missed samples allowed",
+                        "threshold" => "Letter threshold (0 for auto)", "contrast" => "Minimum contrast (1–255)",
+                        "min_height" => "Letter height (pixels)", "min_confidence" => "Minimum match (%)",
+                        "min_letters" => "Letters per title line", "workers" => "Workers (0 for auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19449,6 +19580,11 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == CAMCORDER {
+                match self.operation.action {
+                    "movie" => "Save movie", "chapters" => "Save chapters", "metadata" => "Save metadata",
+                    "subtitles" => "Save subtitles", _ => "Analyze video",
+                }
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -19464,7 +19600,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.recognition_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-recognition", "Cancel scan", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -36426,6 +36564,88 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn camcorder_timestamp_recognition_panel_and_recovery() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("camcorder-panel");
+        let source = data.path.join("lake.mp4");
+        let output = data.path.join("chapters.txt");
+        crate::camcorder_movie::movie(&source);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("cfg:set:camcorder_timestamp_recognition.min_hits:3").unwrap();
+        let page = operation_names().iter().position(|k| *k == CAMCORDER).unwrap()/4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == format!("op:kind:{CAMCORDER}")));
+        app.action(&format!("op:kind:{CAMCORDER}")).unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.remap_defaults["min_hits"], 3);
+        assert!(app.operation.effective_bool("write_dates"));
+        app.action("op:action:chapters").unwrap();
+        let mut reached = BTreeSet::new();
+        for page in 0..3 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for field in widget_list(CAMCORDER, "fields") {
+            let (key, kind) = field.split_once(':').unwrap();
+            if let Some(choices) = kind.strip_prefix("choice:") {
+                for choice in choices.split('|') {
+                    assert!(reached.contains(&format!("op:choice:{key}:{choice}")), "{field}");
+                }
+            } else {
+                let cmd = if kind == "bool" { "toggle" } else { "field" };
+                assert!(reached.contains(&format!("op:{cmd}:{key}")), "{field}");
+            }
+        }
+        assert!(reached.contains("op:pick:output"));
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [("output",output.to_str().unwrap()),("source",source.to_str().unwrap()),
+            ("workers","2"),("min_hits","2"),("timestamp_regions","bottom")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:date_order:mdy").unwrap();
+        app.action("op:choice:chapter_source:titles").unwrap();
+        std::fs::write(&output, "previous file").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-recognition").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "previous file");
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.source = data.path.join("missing.mp4").display().to_string();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("missing.mp4"), "{}", app.operation.result);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "previous file");
+        app.operation.source = source.display().to_string();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["workers_used"], 2);
+        assert_eq!(result["chapters"][0]["label"], "LAKE TRIP", "{result}");
+        assert!(std::fs::read_to_string(&output).unwrap().contains("SUNSET"));
+        assert!(app.operation.result.contains("LAKE TRIP"));
+        if let Ok(dir) = std::env::var("DISC_LIBRARY_CAMCORDER_SNAPSHOTS") {
+            for page in 0..3 {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                let path = PathBuf::from(&dir).join(format!("camcorder-{page}.png"));
+                std::fs::write(path, crate::snapshot_png::encode(1440,900,canvas.data(),&[])).unwrap();
+            }
+        }
+        app.action("op:action:analyze").unwrap();
+        assert!(app.operation.output.is_empty());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["dates"][1]["value"],"1998-03-15");
     }
 
     #[test]
