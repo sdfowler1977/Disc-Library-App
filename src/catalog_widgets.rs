@@ -1239,6 +1239,8 @@ pub struct TitleRow {
     pub seasons: usize,
     /// How many episode numbers the group holds more than once.
     pub repeated: usize,
+    /// How many files in the group carry intro/credits marker sidecars.
+    pub marked: usize,
 }
 
 /// One duplicate badge as the widget draws it: the badge the basis earns,
@@ -1331,12 +1333,26 @@ pub fn library_view(catalog: &Catalog) -> R<LibraryView> {
     let titles = catalog
         .title_groups()
         .into_values()
-        .map(|group| TitleRow {
-            title: group.title,
-            episode: group.episode,
-            files: group.paths.len(),
-            seasons: group.seasons.len(),
-            repeated: group.repeated.len(),
+        .map(|group| {
+            // A file counts as marked when its sidecar carries at least one
+            // intro, recap, preview, or end-credits marker.
+            let marked = group
+                .paths
+                .iter()
+                .filter(|path| {
+                    crate::intro_credits_markers::markers_for(std::path::Path::new(path))
+                        .map(|store| !store.markers.is_empty())
+                        .unwrap_or(false)
+                })
+                .count();
+            TitleRow {
+                title: group.title,
+                episode: group.episode,
+                files: group.paths.len(),
+                seasons: group.seasons.len(),
+                repeated: group.repeated.len(),
+                marked,
+            }
         })
         .collect();
     let mut exact = Vec::new();

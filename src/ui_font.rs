@@ -7,7 +7,7 @@
 
 /// Base bitmap glyph cell: 6 columns x 9 rows (bit 5 = leftmost column, bit 0 = rightmost).
 /// Row 0 is top ascender, row 6 is baseline, rows 7..=8 are descenders.
-fn glyph_6x9(ch: char) -> (&'static [u8; 9], u8) {
+pub fn glyph_6x9(ch: char) -> (&'static [u8; 9], u8) {
     match ch {
         ' ' => (&[0, 0, 0, 0, 0, 0, 0, 0, 0], 4),
         '!' => (&[0x10, 0x10, 0x10, 0x10, 0x10, 0x00, 0x10, 0, 0], 3),
