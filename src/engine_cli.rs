@@ -9093,6 +9093,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
+                | "kaleidoscope"
         )
     {
         if name == "capture_studio_widgets" {
@@ -10683,7 +10684,8 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
 pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Preview> {
     sync_memory_budget_settings()?;
     register_scope_codecs();
-    crate::kaleidoscope::preview(input)
+    let request = merged_operation_fields("kaleidoscope", input, true, true)?;
+    crate::kaleidoscope::preview(&request)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour

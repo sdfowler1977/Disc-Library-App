@@ -7024,7 +7024,7 @@ fn format_kaleidoscope_lines(response: &OperationValue) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    let segments = report["segments"].as_u64().unwrap_or(6);
+    let segments = &report["segments"];
     let sampling = report["sampling"].as_str().unwrap_or("bicubic");
     let edge_mode = report["edge_mode"].as_str().unwrap_or("mirror");
     push_wrapped(
@@ -13470,6 +13470,15 @@ impl OperationPanel {
                     raw.parse::<i64>()
                         .map_err(|_| format!("{key} must be an integer"))?,
                 ),
+                "uint" if self.kind == "kaleidoscope" && key == "segments" => {
+                    let digits = raw.strip_prefix('+').unwrap_or(raw).trim_start_matches('0');
+                    let count = digits
+                        .parse::<serde_json::Number>()
+                        .ok()
+                        .filter(crate::kaleidoscope::is_segment_count)
+                        .ok_or("segments must be a positive whole number")?;
+                    OperationValue::Number(count)
+                }
                 "uint" => OperationValue::from(
                     raw.parse::<u64>()
                         .map_err(|_| format!("{key} must be a non-negative integer"))?,
@@ -32138,9 +32147,42 @@ mod operation_tests {
     }
 
     #[test]
+    fn kaleidoscope_preview_and_export_use_the_same_exact_saved_count() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("kaleidoscope-defaults");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("result.ppm");
+        let mut ppm = b"P6\n3 3\n255\n".to_vec();
+        ppm.extend(0u8..27);
+        fs::write(&source, ppm).unwrap();
+        let digits = "340282366920938463463374607431768211457";
+        let saved = format!(r#"{{"segments":{digits}}}"#);
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides": {"kaleidoscope": saved}}).to_string(),
+        )
+        .unwrap();
+        let preview = crate::engine_cli::kaleidoscope_preview(&json!({"source": source})).unwrap();
+        let request = json!({"source": source, "output": output});
+        let result = crate::engine_cli::gui_operation("kaleidoscope", &request.to_string()).unwrap();
+        assert_eq!(result["kaleidoscope"]["segments"].to_string(), digits);
+        let written = fs::read(output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n3 3\n255\n").unwrap();
+        assert_eq!(&pixels[3..6], &[15, 16, 17]);
+        for (preview, written) in preview.rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+    }
+
+    #[test]
     fn the_kaleidoscope_panel_exposes_controls_previews_and_reads_the_receipt() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("kaleidoscope-panel");
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides": {"kaleidoscope": r#"{"segments":7}"#}}).to_string(),
+        )
+        .unwrap();
         let source = data.path.join("source.ppm");
         let output = data.path.join("kaleidoscope.ppm");
         let mut ppm = b"P6\n8 8\n255\n".to_vec();
@@ -32222,6 +32264,12 @@ mod operation_tests {
 
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
+        let segments = "18446744073709551617";
+        app.action("op:field:segments").unwrap();
+        app.input(segments);
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["segments"].to_string(), segments);
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -32279,6 +32327,11 @@ mod operation_tests {
         )
         .expect("kaleidoscope receipt formats readable lines");
         assert!(lines[0].starts_with("Kaleidoscope"), "{lines:?}");
+        assert!(lines[0].contains(&format!("{segments} segments")), "{lines:?}");
+        if let Ok(path) = std::env::var("DISC_KALEIDOSCOPE_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            canvas.save_snapshot(&path, "Kaleidoscope");
+        }
         assert!(lines.iter().any(|l| l.starts_with("Geometry")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");

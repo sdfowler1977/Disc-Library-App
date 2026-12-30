@@ -7,7 +7,7 @@
 //! Video clips may keyframe center position, rotation, and zoom across time.
 
 use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
@@ -332,11 +332,19 @@ impl FrameParams {
     }
 }
 
+/// Only positive integer tokens are counts. Keep the digits intact even when
+/// the value exceeds every machine integer type.
+pub fn is_segment_count(number: &Number) -> bool {
+    let digits = number.as_str();
+    matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))
+        && digits.bytes().all(|digit| digit.is_ascii_digit())
+}
+
 /// Full runtime-configurable parameter set for one kaleidoscope request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// Number of mirrored dihedral segments around 360 degrees (`>= 1`).
-    pub segments: u32,
+    pub segments: Number,
     /// Base normalized horizontal center (`0.5` = image center).
     pub center_x: f64,
     /// Base normalized vertical center (`0.5` = image center).
@@ -364,7 +372,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            segments: 6,
+            segments: 6.into(),
             center_x: 0.5,
             center_y: 0.5,
             rotation: 0.0,
@@ -388,11 +396,10 @@ impl Settings {
             .ok_or("The kaleidoscope request must be a JSON object")?;
         let mut settings = Settings::default();
         if let Some(value) = map.get("segments") {
-            let number = value
-                .as_u64()
+            settings.segments = value
+                .as_number()
+                .cloned()
                 .ok_or_else(|| format!("segments must be a positive whole number, got {value}"))?;
-            settings.segments = u32::try_from(number)
-                .map_err(|_| format!("segments carries {number}, which is out of range"))?;
         }
         settings.center_x = number_field(request, "center_x", settings.center_x)?;
         settings.center_y = number_field(request, "center_y", settings.center_y)?;
@@ -444,8 +451,8 @@ impl Settings {
 
     /// Validate all parameter invariants without artificial upper caps.
     pub fn validate(&self) -> R<()> {
-        if self.segments == 0 {
-            return Err("segments must be at least 1".into());
+        if !is_segment_count(&self.segments) {
+            return Err("segments must be a positive whole number".into());
         }
         if !self.center_x.is_finite() {
             return Err("center_x must be a finite number".into());
@@ -824,6 +831,81 @@ fn memory_mode_label(policy: &BudgetPolicy) -> String {
     }
 }
 
+// A binary64 turn is an integer divided by at most 2^1074, including
+// subnormals. Higher bits of the count contribute only whole turns.
+const TURN_BITS: usize = (f64::MANTISSA_DIGITS as i32 - f64::MIN_EXP) as usize;
+
+struct Sectors {
+    width: f64,
+    words: [u64; TURN_BITS.div_ceil(64)],
+}
+
+impl Sectors {
+    fn new(count: &Number) -> Self {
+        let digits = count.as_str();
+        // Only the angular width needs a floating point approximation.
+        // Divide in two stages so a count above f64::MAX can still yield
+        // a nonzero subnormal width. All digits participate in the phase.
+        let (leading, scale) = digits.split_at(digits.len().min(f64::MAX_10_EXP as usize));
+        let mut width = TAU / leading.parse::<f64>().expect("validated segment digits");
+        if !scale.is_empty() {
+            width /= 10f64.powf(scale.len() as f64);
+        }
+        let mut words = [0u64; TURN_BITS.div_ceil(64)];
+        if let Some(n) = count.as_u64() {
+            words[0] = n;
+        } else if width != 0.0 {
+            for digit in digits.bytes() {
+                let mut carry = u128::from(digit - b'0');
+                for word in &mut words {
+                    let product = u128::from(*word) * 10 + carry;
+                    *word = product as u64;
+                    carry = product >> 64;
+                }
+            }
+        }
+        Self { width, words }
+    }
+
+    #[inline]
+    fn fold(&self, angle: f64) -> f64 {
+        if !angle.is_finite() {
+            return angle;
+        }
+        if self.width == 0.0 {
+            return 0.0;
+        }
+        if angle <= self.width * 0.5 {
+            return angle;
+        }
+        // Compute the fractional part of turns * count by integer
+        // multiplication modulo the turn's power-of-two denominator.
+        // Rounding the count first would lose even/odd symmetry above 2^53.
+        let bits = (angle / TAU).to_bits();
+        let exponent = (bits >> 52) as usize;
+        let implicit = 1u64 << 52;
+        let mantissa = (bits & (implicit - 1)) | if exponent == 0 { 0 } else { implicit };
+        let shift = TURN_BITS + 1 - exponent.max(1);
+        let top = (shift - 1) / 64;
+        let top_bits = shift - top * 64;
+        let mask = u64::MAX >> (64 - top_bits);
+        let mut carry = 0u64;
+        let mut tail = 0.0;
+        for &word in &self.words[..top] {
+            let product = u128::from(word) * u128::from(mantissa) + u128::from(carry);
+            carry = (product >> 64) as u64;
+            tail = (product as u64 as f64 + tail) / (1u128 << 64) as f64;
+        }
+        let phase = self.words[top].wrapping_mul(mantissa).wrapping_add(carry) & mask;
+        let distance = if phase <= mask / 2 {
+            phase as f64 + tail
+        } else {
+            (mask - phase) as f64 + (1.0 - tail)
+        };
+        self.width * (distance / (1u128 << top_bits) as f64)
+    }
+}
+
 /// Map an output pixel center `(x + 0.5, y + 0.5)` into continuous source pixel
 /// coordinates `(sx, sy)` where pixel `0` sits at `0.0`.
 #[inline]
@@ -832,7 +914,23 @@ pub fn map_pixel(
     y: usize,
     width: usize,
     height: usize,
-    segments: u32,
+    segments: impl Into<Number>,
+    params: FrameParams,
+) -> (f64, f64) {
+    let mut count = segments.into();
+    if !is_segment_count(&count) {
+        count = 1.into();
+    }
+    map_in_sectors(x, y, width, height, &Sectors::new(&count), params)
+}
+
+#[inline]
+fn map_in_sectors(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    sectors: &Sectors,
     params: FrameParams,
 ) -> (f64, f64) {
     let cx = params.center_x * width as f64;
@@ -846,11 +944,10 @@ pub fn map_pixel(
     let rot_rad = params.rotation.to_radians();
     let src_rot_rad = params.source_rotation.to_radians();
     let theta = dy.atan2(dx);
-    let theta_local = (theta - rot_rad).rem_euclid(TAU);
-    let sector = TAU / f64::from(segments.max(1));
-    let half = sector * 0.5;
-    let u = theta_local.rem_euclid(sector);
-    let folded = if u <= half { u } else { sector - u };
+    // Folding is even. Keep tiny negative offsets instead of rounding
+    // them to a full turn when adding TAU.
+    let theta_local = ((theta - rot_rad) % TAU).abs();
+    let folded = sectors.fold(theta_local);
     let src_angle = folded + rot_rad + src_rot_rad;
     let r_src = r / params.zoom;
     let (sin_a, cos_a) = src_angle.sin_cos();
@@ -1097,6 +1194,7 @@ fn render_band_rgba8(
     settings: &Settings,
     params: FrameParams,
 ) -> BandStats {
+    let sectors = Sectors::new(&settings.segments);
     let edge_rgb = [
         f64::from(settings.edge_color[0]) / 255.0,
         f64::from(settings.edge_color[1]) / 255.0,
@@ -1117,7 +1215,7 @@ fn render_band_rgba8(
     for local_y in 0..band_rows {
         let y = top + local_y;
         for x in 0..width {
-            let (sx, sy) = map_pixel(x, y, width, height, settings.segments, params);
+            let (sx, sy) = map_in_sectors(x, y, width, height, &sectors, params);
             if sx < 0.0 || sx > max_x || sy < 0.0 || sy > max_y {
                 stats.out_of_bounds_pixels += 1;
             }
@@ -1161,6 +1259,7 @@ fn render_band_samples16(
     settings: &Settings,
     params: FrameParams,
 ) -> BandStats {
+    let sectors = Sectors::new(&settings.segments);
     let edge_rgb = [
         f64::from(settings.edge_color[0]) / 255.0,
         f64::from(settings.edge_color[1]) / 255.0,
@@ -1181,7 +1280,7 @@ fn render_band_samples16(
     for local_y in 0..band_rows {
         let y = top + local_y;
         for x in 0..width {
-            let (sx, sy) = map_pixel(x, y, width, height, settings.segments, params);
+            let (sx, sy) = map_in_sectors(x, y, width, height, &sectors, params);
             if sx < 0.0 || sx > max_x || sy < 0.0 || sy > max_y {
                 stats.out_of_bounds_pixels += 1;
             }
@@ -1479,6 +1578,67 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn segment_counts_preserve_integer_tokens_and_reject_other_values() {
+        for digits in [
+            "1",
+            "4294967296",
+            "9007199254740993",
+            "18446744073709551617",
+            "340282366920938463463374607431768211457",
+        ] {
+            let request = json!({"segments": digits.parse::<Number>().unwrap()});
+            validate_defaults(&request).unwrap();
+            let settings = Settings::from_json(&request).unwrap();
+            assert_eq!(settings.segments.as_str(), digits);
+            assert_eq!(
+                Report::default().to_json(&settings)["segments"].to_string(),
+                digits
+            );
+        }
+        for bad in ["0", "-1", "1.5", "1e2", "true", "null", r#""4294967296""#] {
+            let request = json!({"segments": serde_json::from_str::<Value>(bad).unwrap()});
+            assert!(Settings::from_json(&request).is_err(), "{bad}");
+            assert!(validate_defaults(&request).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn exact_segment_phase_distinguishes_adjacent_counts() {
+        for (digits, half_turn, quarter_turn) in [
+            ("4294967296", 0.0, 0.0),
+            ("9007199254740993", 0.5, 0.25),
+            ("9007199254740994", 0.0, 0.5),
+            ("18446744073709551617", 0.5, 0.25),
+            ("340282366920938463463374607431768211457", 0.5, 0.25),
+        ] {
+            let sectors = Sectors::new(&digits.parse().unwrap());
+            assert!(sectors.width > 0.0);
+            assert_eq!(sectors.fold(PI), half_turn * sectors.width, "{digits}");
+            assert_eq!(
+                sectors.fold(PI / 2.0),
+                quarter_turn * sectors.width,
+                "{digits}"
+            );
+        }
+        // For 2^128 + 1 sectors, 3 * 2^-129 turns reach a mirrored tip.
+        let wide = Sectors::new(&"340282366920938463463374607431768211457".parse().unwrap());
+        assert_eq!(wide.fold(3.0 * TAU * 2f64.powi(-129)), wide.width * 0.5);
+        let tiny = Sectors::new(&format!("1{}1", "0".repeat(309)).parse().unwrap());
+        assert!(tiny.width.is_subnormal());
+        assert_eq!(tiny.fold(PI), tiny.width * 0.5);
+
+        // At the left-hand pixel, only the odd count maps off the axis.
+        let params = Settings::from_json(&json!({"zoom": 1e-9}))
+            .unwrap()
+            .evaluate_at(0, (30, 1));
+        let even = "18446744073709551616".parse::<Number>().unwrap();
+        let odd = "18446744073709551617".parse::<Number>().unwrap();
+        assert_eq!(map_pixel(0, 0, 3, 1, even, params).1, 0.0);
+        let y = map_pixel(0, 0, 3, 1, odd, params).1;
+        assert!((y - PI * 2f64.powi(-64) / params.zoom).abs() < 1e-15);
     }
 
     #[test]

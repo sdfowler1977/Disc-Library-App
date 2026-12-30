@@ -869,6 +869,26 @@ mod tests {
             false,
         )
         .expect("contract accepts uncapped segments, zoom, workers and valid keyframes");
+        let wide = "340282366920938463463374607431768211457";
+        let request = json!({
+            "source": "in.ppm", "output": "out.ppm",
+            "segments": wide.parse::<serde_json::Number>().unwrap(),
+        });
+        for args in [
+            request.clone(),
+            json!({"input": request}),
+            json!({"input": request.to_string()}),
+        ] {
+            let normalized = normalize_operation("kaleidoscope", &args).unwrap();
+            assert_eq!(normalized["segments"].to_string(), wide);
+            check("kaleidoscope", &normalized, false).unwrap();
+        }
+        for bad in [json!(0), json!(-1), json!(1.5), json!(wide)] {
+            let mut invalid = request.clone();
+            invalid["segments"] = bad;
+            let error = check("kaleidoscope", &invalid, false).unwrap_err();
+            assert!(error.contains("segments"), "{error}");
+        }
         assert!(check("kaleidoscope", &json!({"segments": 0}), false).is_err());
         assert!(check("kaleidoscope", &json!({"zoom": 0.0}), false).is_err());
         assert!(check("kaleidoscope", &json!({"blend": 1.5}), false).is_err());

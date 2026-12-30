@@ -993,6 +993,43 @@ fn playable_video_preserves_audio_timing_resolution_and_animates_keyframes() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn exact_segment_counts_survive_cli_and_served_rpc() {
+    let home = ScratchDir::new("segments");
+    let source = home.join("source.ppm");
+    let mut rows = vec![vec![[0, 0, 0]; 3]; 3];
+    rows[1][2] = [210, 120, 30];
+    write_ppm_rows(&source, &rows);
+    let server = ServeHarness::start(&home);
+    let huge = format!("1{}3", "0".repeat(400));
+    for (name, digits) in [
+        ("boundary", "4294967296"),
+        ("odd", "9007199254740993"),
+        ("wide", "18446744073709551617"),
+        ("huge", huge.as_str()),
+    ] {
+        let cli_out = home.join(format!("{name}-cli.ppm"));
+        let rpc_out = home.join(format!("{name}-rpc.ppm"));
+        let mut request = json!({
+            "source": source, "output": cli_out, "workers": 2,
+            "segments": serde_json::from_str::<Value>(digits).unwrap(),
+        });
+        let cli = cli_ok(&home, &request);
+        request["output"] = json!(rpc_out);
+        let rpc = server.call_ok(request);
+        for result in [&cli, &rpc] {
+            assert_eq!(result["kaleidoscope"]["segments"].to_string(), digits);
+            assert_eq!(result["kaleidoscope"]["pixels"], 9);
+        }
+        // Each cardinal neighbour folds onto the source pixel right of centre.
+        let (_, _, pixels) = read_ppm(&cli_out);
+        for index in [1, 3, 5, 7] {
+            assert_eq!(pixels[index], rows[1][2]);
+        }
+        assert_eq!(fs::read(cli_out).unwrap(), fs::read(rpc_out).unwrap());
+    }
+}
+
+#[test]
 fn served_rpc_matches_cli_honors_explicit_workers_and_isolates_scoped_failures() {
     let home = ScratchDir::new("rpc");
     let rows: Vec<Vec<[u8; 3]>> = (0..128usize)
