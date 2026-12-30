@@ -59,6 +59,8 @@ pub enum Format {
     Mpeg,
     Adts,
     Vorbis,
+    OggOpus,
+    OggFlac,
     Mp4,
 }
 
@@ -71,6 +73,8 @@ impl Format {
             Self::Mpeg => "MPEG audio",
             Self::Adts => "ADTS",
             Self::Vorbis => "Ogg Vorbis",
+            Self::OggOpus => "Ogg Opus",
+            Self::OggFlac => "Ogg FLAC",
             Self::Mp4 => "MP4",
         }
     }
@@ -150,7 +154,7 @@ pub fn edit(data: &[u8], replacement: Option<Tags>) -> R<Edit> {
     let (format, bytes) = if data.starts_with(b"fLaC") {
         (Format::Flac, flac(data, &mut fields)?)
     } else if data.starts_with(b"OggS") {
-        (Format::Vorbis, ogg::comments(data, &mut fields)?)
+        ogg::comments(data, &mut fields)?
     } else if matches!(data.get(4..8), Some(b"ftyp" | b"moov" | b"free" | b"mdat")) {
         (Format::Mp4, mp4::metadata(data, &mut fields)?)
     } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") {

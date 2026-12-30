@@ -220,7 +220,9 @@ fn read_track(source: &Path, format: Format, data: &[u8]) -> R<Soundtrack> {
         Format::Adts => {
             return crate::footage::decode_adts(disc_library::replay_gain::elementary_body(data)?)
         }
-        Format::Vorbis => ogg::decode_ogg(data)?.pop().ok_or("No Vorbis audio")?,
+        Format::Vorbis | Format::OggOpus | Format::OggFlac => {
+            ogg::decode_ogg(data)?.pop().ok_or("No Ogg audio")?
+        }
         Format::Mp4 => {
             let (mut program, _) = crate::audio_io::read_media_container_order(source)?;
             if program.audio.len() != 1 || program.has_video() {

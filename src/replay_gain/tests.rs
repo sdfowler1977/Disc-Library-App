@@ -100,6 +100,43 @@ fn flac_without_comments_keeps_stream_info_unknown_blocks_and_audio() {
     assert!(edit(&invalid, None).is_err());
 }
 
+fn ogg_tags_preserve_encoded_audio(bytes: Vec<u8>, expected: Format) {
+    let before = crate::audio_codecs::ogg::decode_ogg(&bytes).unwrap();
+    let tagged = edit(&bytes, Some(known())).unwrap();
+    assert_eq!(tagged.format, expected);
+    assert_eq!(edit(&tagged.bytes, None).unwrap().saved, known());
+    assert_eq!(
+        crate::audio_codecs::ogg::decode_ogg(&tagged.bytes).unwrap(),
+        before
+    );
+    let removed = edit(&tagged.bytes, Some(Tags::default())).unwrap();
+    assert_eq!(removed.bytes, bytes);
+    assert_eq!(
+        crate::audio_codecs::ogg::decode_ogg(&removed.bytes).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn ogg_opus_tags_are_written_read_and_removed_without_reencoding_audio() {
+    let mut track = PcmTrack::new(48_000, 1, vec![0.125; 12_000]);
+    track.name = "Opus title".into();
+    ogg_tags_preserve_encoded_audio(
+        crate::audio_codecs::opus::encode_ogg_opus(&[track], 96).unwrap(),
+        Format::OggOpus,
+    );
+}
+
+#[test]
+fn ogg_flac_tags_are_written_read_and_removed_without_reencoding_audio() {
+    let mut track = PcmTrack::new(48_000, 1, vec![0.125; 12_000]);
+    track.name = "FLAC title".into();
+    ogg_tags_preserve_encoded_audio(
+        crate::audio_codecs::ogg::encode_ogg_flac(&[track]).unwrap(),
+        Format::OggFlac,
+    );
+}
+
 #[test]
 fn trailing_gain_is_consolidated_without_losing_art_or_legacy_title() {
     let (_, _, audio) = id3_stream("-1.50");

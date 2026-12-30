@@ -3,7 +3,7 @@
 mod rpc;
 
 use disc_library::{
-    audio_codecs::{aiff, alac, flac, mpeg_audio, ogg, PcmTrack},
+    audio_codecs::{aiff, alac, flac, mpeg_audio, ogg, opus, PcmTrack},
     media_pipeline::{aac, mp4, types::MediaTags},
 };
 use serde_json::{json, Value};
@@ -227,7 +227,15 @@ fn mpeg_aiff_and_vorbis_keep_their_encoded_audio_and_other_tags() {
         ),
         ("theme.aiff", aiff::encode_aiff(&t, false).unwrap()),
         ("float.aifc", aiff::encode_aiff(&t, true).unwrap()),
-        ("show.ogg", ogg::encode_ogg_vorbis(&[t], 96).unwrap()),
+        (
+            "show.ogg",
+            ogg::encode_ogg_vorbis(&[t.clone()], 96).unwrap(),
+        ),
+        (
+            "show.opus",
+            opus::encode_ogg_opus(&[t.clone()], 96).unwrap(),
+        ),
+        ("show.oga", ogg::encode_ogg_flac(&[t]).unwrap()),
     ];
     for (name, bytes) in &cases {
         fs::write(w.path(name), bytes).unwrap();
@@ -241,7 +249,7 @@ fn mpeg_aiff_and_vorbis_keep_their_encoded_audio_and_other_tags() {
         let row = &reread["tracks"][i];
         assert_eq!(row["frames"], receipt["tracks"][i]["frames"]);
         assert_eq!(row["tags"], receipt["tracks"][i]["tags"]);
-        if name.ends_with(".ogg") {
+        if name.ends_with(".ogg") || name.ends_with(".opus") || name.ends_with(".oga") {
             assert_eq!(
                 ogg::decode_ogg(&after).unwrap(),
                 ogg::decode_ogg(before).unwrap()
