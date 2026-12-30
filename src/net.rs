@@ -3480,6 +3480,7 @@ pub fn listen_with_endpoints(
     }
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
+    disc_os_ffi::fs::ensure_system_env();
     let mut bound_port = port;
     for host in addresses {
         let sock = TcpListener::bind((host, bound_port)).s()?;
