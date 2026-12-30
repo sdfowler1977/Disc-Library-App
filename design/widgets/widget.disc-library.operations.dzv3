@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8e88a0b8edb97eb8402aa6be6d6889d32b52cecd22301b2700f4935eeb961748",
+  "content_digest": "sha256:0ee0e4a475589cba68bec6c57d394ab18d67f5925a0f4d6c22f1221caf3f8e38",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -323,6 +323,29 @@
         "preview_frame:uint",
         "keyframes:list:time_seconds.float|position.float|angle.float|focus_width.float|transition_width.float|max_blur.float|saturation.float|contrast.float|easing.text",
         "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "motion_blur": {
+      "label": "Motion blur",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:directional|radial|zoom",
+        "strength:float",
+        "angle:float",
+        "center_x:float",
+        "center_y:float",
+        "sample_quality:choice:draft|balanced|high|ultra|custom",
+        "samples:uint",
+        "shutter_angle:float",
+        "blend:float",
+        "temporal:bool",
+        "temporal_frames:uint",
+        "temporal_decay:float",
+        "keyframes:list:frame.uint|strength.float|angle.float|center_x.float|center_y.float",
+        "workers:uint",
+        "max_cached_frames:uint",
         "bitrate_kbps:uint"
       ]
     },

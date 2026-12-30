@@ -79,6 +79,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type KaleidoscopeFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type MotionBlurFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -137,6 +138,24 @@ fn kaleidoscope_frame_for_canvas(
 fn tilt_shift_frame_for_canvas(
     preview: crate::tilt_shift::Preview,
 ) -> Result<TiltShiftFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
+fn motion_blur_frame_for_canvas(
+    preview: crate::motion_blur::Preview,
+) -> Result<MotionBlurFrame, String> {
     let count = preview
         .width
         .checked_mul(preview.height)
@@ -7646,6 +7665,78 @@ fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format a `motion_blur` operation response as human-readable summary lines.
+fn format_motion_blur_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("motion_blur") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mode = report["mode"].as_str().unwrap_or("directional");
+    let strength = report["strength"].as_f64().unwrap_or(0.0);
+    let angle = report["angle"].as_f64().unwrap_or(0.0);
+    let shutter = report["shutter_angle"].as_f64().unwrap_or(180.0);
+    let blend = report["blend"].as_f64().unwrap_or(1.0);
+    let quality = report["sample_quality"].as_str().unwrap_or("balanced");
+    let samples = report["samples"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Motion blur  ·  {mode}  ·  strength {strength:.1}  ·  shutter {shutter:.1}°"),
+    );
+    let cx = report["center_x"].as_f64().unwrap_or(0.5);
+    let cy = report["center_y"].as_f64().unwrap_or(0.5);
+    push_wrapped(
+        &mut lines,
+        format!("Geometry  ·  angle {angle:.1}°  ·  center ({cx:.2}, {cy:.2})  ·  blend {:.0}%", blend * 100.0),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Sampling  ·  {quality} ({samples} taps)"),
+    );
+    if report["temporal"].as_bool().unwrap_or(false) {
+        let applied = if report["temporal_applied"].as_bool().unwrap_or(false) {
+            "active"
+        } else {
+            "single-frame"
+        };
+        let window = report["temporal_window"].as_u64().unwrap_or(1);
+        let decay = report["temporal_decay"].as_f64().unwrap_or(0.5);
+        push_wrapped(
+            &mut lines,
+            format!("Temporal  ·  {applied}  ·  window {window} frames  ·  decay {decay:.2}"),
+        );
+    }
+    let kf = report["keyframes"].as_u64().unwrap_or(0);
+    if kf > 0 {
+        push_wrapped(&mut lines, format!("Keyframes  ·  {kf}"));
+    }
+    let frames = report["frames_processed"].as_u64().unwrap_or(1);
+    let workers = report["workers"].as_u64().unwrap_or(1);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    let mode_label = report["memory_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Processed  ·  {frames} frame(s)  ·  {workers} worker(s)  ·  {elapsed} ms ({mode_label})"),
+    );
+    if let Some(cache) = report["max_cached_frames"].as_u64().filter(|&n| n > 0) {
+        push_wrapped(
+            &mut lines,
+            format!("Reader cache  ·  {cache} frame(s)"),
+        );
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        let alpha = if response["alpha"].as_bool().unwrap_or(false) {
+            "with alpha"
+        } else {
+            "opaque"
+        };
+        push_wrapped(&mut lines, format!("Format  ·  {bit_depth}-bit  ·  {alpha}"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 /// The lines a watercolour receipt is read as.
 fn format_watercolor_effect_lines(response: &OperationValue) -> Vec<String> {
     let Some(report) = response.get("watercolor_effect") else {
@@ -11801,6 +11892,12 @@ fn operation_result_lines(
                 return Some((lines, "Tilt-shift"));
             }
         }
+        if kind == "motion_blur" {
+            let lines = format_motion_blur_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Blur"));
+            }
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -12133,6 +12230,7 @@ fn operation_result_lines(
                 | "halftone_print"
                 | "kaleidoscope"
                 | "tilt_shift"
+                | "motion_blur"
                 | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
@@ -12704,6 +12802,12 @@ struct OperationPanel {
     tilt_shift_preview_key: String,
     tilt_shift_preview_pending: String,
     tilt_shift_preview_error: String,
+    motion_blur_frame: Option<MotionBlurFrame>,
+    motion_blur_view: bool,
+    motion_blur_preview_rx: Option<Receiver<Result<MotionBlurFrame, String>>>,
+    motion_blur_preview_key: String,
+    motion_blur_preview_pending: String,
+    motion_blur_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -12837,6 +12941,12 @@ impl Default for OperationPanel {
             tilt_shift_preview_key: String::new(),
             tilt_shift_preview_pending: String::new(),
             tilt_shift_preview_error: String::new(),
+            motion_blur_frame: None,
+            motion_blur_view: false,
+            motion_blur_preview_rx: None,
+            motion_blur_preview_key: String::new(),
+            motion_blur_preview_pending: String::new(),
+            motion_blur_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -15702,6 +15812,11 @@ impl App {
         if key == "op:tilt-shift-close" || key == "op:tilt-shift-view" {
             self.operation.tilt_shift_view =
                 key == "op:tilt-shift-view" && self.operation.tilt_shift_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:motion-blur-close" || key == "op:motion-blur-view" {
+            self.operation.motion_blur_view =
+                key == "op:motion-blur-view" && self.operation.motion_blur_frame.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -18915,6 +19030,71 @@ impl App {
             self.operation.tilt_shift_frame = None;
             self.operation.tilt_shift_view = false;
         }
+        if let Some(rx) = &self.operation.motion_blur_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.motion_blur_preview_rx = None;
+                if self.operation.motion_blur_preview_key
+                    == self.operation.motion_blur_preview_pending
+                {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.motion_blur_frame = Some(frame);
+                            self.operation.motion_blur_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.motion_blur_frame = None;
+                            self.operation.motion_blur_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.motion_blur_preview_key.clear();
+                }
+            }
+        }
+        let mb_request = (self.operation.kind == "motion_blur")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = mb_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.motion_blur_preview_pending {
+                self.operation.motion_blur_frame = None;
+                self.operation.motion_blur_view = false;
+                self.operation.motion_blur_preview_error.clear();
+                self.operation.motion_blur_preview_pending = key.clone();
+            }
+            if self.operation.motion_blur_preview_rx.is_none()
+                && key != self.operation.motion_blur_preview_key
+            {
+                self.operation.motion_blur_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::motion_blur_preview(&value)
+                        .and_then(|preview| motion_blur_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.motion_blur_preview_rx = Some(rx),
+                    Err(e) => self.operation.motion_blur_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.motion_blur_preview_pending.clear();
+            self.operation.motion_blur_preview_key.clear();
+            self.operation.motion_blur_preview_error.clear();
+            self.operation.motion_blur_frame = None;
+            self.operation.motion_blur_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -19384,6 +19564,14 @@ impl App {
                     if focus_on { 2 } else { 0 },
                 );
                 self.btn(c, x + width - 140, 102, 116, 38, "op:tilt-shift-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.motion_blur_view && self.operation.kind == "motion_blur" {
+            if let Some(frame) = &self.operation.motion_blur_frame {
+                c.txt(x + 24, 107, width - 200, "Motion blur preview", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:motion-blur-close", "Back", 0);
                 return;
             }
         }
@@ -21273,6 +21461,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 176, 40,
                 if self.operation.tilt_shift_frame.is_some() { "op:tilt-shift-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "motion_blur" {
+            let label = if self.operation.motion_blur_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.motion_blur_frame.is_some() { "View preview" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.motion_blur_frame.is_some() { "op:motion-blur-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -21569,6 +21763,9 @@ impl App {
             }
             if self.operation.kind == "tilt_shift" && !self.operation.tilt_shift_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.tilt_shift_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "motion_blur" && !self.operation.motion_blur_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.motion_blur_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -33634,19 +33831,27 @@ mod operation_tests {
         assert!(phaser.contains("op:field:stages"), "{phaser:?}");
         assert!(!phaser.contains("op:field:bass_mono_hz"), "{phaser:?}");
         assert!(!phaser.contains("op:field:index_path"), "{phaser:?}");
-        // Every kind stays on the operation kind list, so every request carries
-        // the action the operation needs.
-        for kind in [
-            "audio_fingerprint",
-            "audio_stereo_widening",
-            "combing_detection",
-            "audio_tremolo",
-            "audio_phaser",
-        ] {
+        // Every kind stays on the operation kind list, so each one can be
+        // selected and its request carries the fields that kind owns.
+        for kind in ["audio_fingerprint", "audio_stereo_widening", "combing_detection"] {
             app.action(&format!("op:kind:{kind}")).unwrap();
             let payload = app.operation.payload().unwrap();
             assert!(payload.contains("\"action\""), "{kind}: {payload}");
         }
+        app.action("op:kind:audio_tremolo").unwrap();
+        app.action("op:field:rate_hz").unwrap();
+        app.input("3");
+        let tremolo = app.operation.payload().unwrap();
+        assert!(tremolo.contains("\"rate_hz\""), "{tremolo}");
+        assert!(!tremolo.contains("bass_mono_hz"), "{tremolo}");
+        assert!(!tremolo.contains("index_path"), "{tremolo}");
+        app.action("op:kind:audio_phaser").unwrap();
+        app.action("op:field:stages").unwrap();
+        app.input("4");
+        let phaser = app.operation.payload().unwrap();
+        assert!(phaser.contains("\"stages\""), "{phaser}");
+        assert!(!phaser.contains("bass_mono_hz"), "{phaser}");
+        assert!(!phaser.contains("index_path"), "{phaser}");
     }
 
     #[test]
@@ -35212,6 +35417,257 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn motion_blur_panel_exposes_all_controls_previews_and_reads_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("motion-blur-panel");
+        let source = data.path.join("bar.ppm");
+        let output = data.path.join("blurred.ppm");
+
+        // 16x8 image with a vertical white bar at x == 8.
+        let mut ppm = b"P6\n16 8\n255\n".to_vec();
+        for _y in 0..8 {
+            for x in 0..16 {
+                let v = if x == 8 { 255u8 } else { 0u8 };
+                ppm.extend_from_slice(&[v, v, v]);
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:motion_blur").unwrap();
+        app.draw(&mut canvas);
+
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:choice:mode:directional",
+            "op:choice:mode:radial",
+            "op:choice:mode:zoom",
+            "op:field:strength",
+            "op:field:angle",
+            "op:field:center_x",
+            "op:field:center_y",
+            "op:choice:sample_quality:draft",
+            "op:field:samples",
+            "op:field:shutter_angle",
+            "op:field:blend",
+            "op:toggle:temporal",
+            "op:field:temporal_frames",
+            "op:field:temporal_decay",
+            "op:list:keyframes",
+            "op:field:workers",
+            "op:field:max_cached_frames",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| hit == action),
+                "motion_blur panel missing control {action}; saw {controls:?}"
+            );
+        }
+        // Cycling the 5-option sample_quality control reaches every quality level.
+        for choice in ["draft", "balanced", "high", "ultra", "custom", "balanced"] {
+            app.action(&format!("op:choice:sample_quality:{choice}")).unwrap();
+            assert_eq!(app.operation.field("sample_quality"), choice);
+        }
+
+        // Keyframe list popup allows adding a structured keyframe row.
+        app.action("op:list:keyframes").unwrap();
+        for (name, value) in [
+            ("frame", "0"),
+            ("strength", "8"),
+            ("angle", "0"),
+            ("center_x", "0.5"),
+            ("center_y", "0.5"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        app.action("op:choice:mode:directional").unwrap();
+        app.action("op:field:shutter_angle").unwrap();
+        app.input("360");
+        app.action("op:field:samples").unwrap();
+        app.input("9");
+        app.action("op:field:max_cached_frames").unwrap();
+        app.input("12");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["keyframes"][0]["frame"], 0);
+        assert_eq!(payload["keyframes"][0]["strength"], 8.0);
+        assert_eq!(payload["shutter_angle"], 360.0);
+        assert_eq!(payload["samples"], 9);
+        assert_eq!(payload["max_cached_frames"], 12);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.motion_blur_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (fw, fh, frame_rgba) = {
+            let frame = app.operation.motion_blur_frame.as_ref().unwrap_or_else(|| {
+                panic!("motion blur preview failed: {}", app.operation.motion_blur_preview_error)
+            });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((fw, fh), (16, 8));
+        // Horizontal directional blur spreads x=8 into x=7 and x=9.
+        assert!(frame_rgba[(4 * 16 + 7) * 4] > 0, "preview must smear left of bar");
+        assert!(frame_rgba[(4 * 16 + 9) * 4] > 0, "preview must smear right of bar");
+
+        app.action("op:motion-blur-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:motion-blur-close"),
+            "motion blur preview overlay must offer a close action"
+        );
+        app.action("op:motion-blur-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.motion_blur_view);
+
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "motion blur operation did not finish");
+        assert!(output.is_file(), "motion blur did not write output picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n16 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        let (lines, tab_label) = operation_result_lines(
+            "motion_blur",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("motion blur receipt formats readable lines");
+        assert_eq!(tab_label, "Blur");
+        assert!(lines[0].starts_with("Motion blur"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Keyframes")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+        let with_cache = serde_json::json!({
+            "output": output,
+            "motion_blur": {
+                "mode": "directional",
+                "strength": 8.0,
+                "angle": 0.0,
+                "shutter_angle": 360.0,
+                "blend": 1.0,
+                "sample_quality": "custom",
+                "samples": 9,
+                "center_x": 0.5,
+                "center_y": 0.5,
+                "frames_processed": 4,
+                "workers": 2,
+                "elapsed_ms": 10,
+                "memory_mode": "standard",
+                "max_cached_frames": 12
+            }
+        });
+        let (cache_lines, _) = operation_result_lines("motion_blur", Some(&with_cache), "")
+            .expect("high-depth motion blur receipt formats reader cache line");
+        assert!(
+            cache_lines.iter().any(|l| l.starts_with("Reader cache") && l.contains("12")),
+            "{cache_lines:?}"
+        );
+    }
+
+    #[test]
+    fn motion_blur_saved_defaults_validate_and_yield_to_panel_overrides() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("motion-blur-defaults");
+        let mut app = App::new(start(true));
+        app.action(r#"cfg:set:motion_blur:{"mode":"radial","strength":30.0,"shutter_angle":270.0,"workers":2,"max_cached_frames":6}"#)
+            .unwrap();
+        for invalid in [
+            r#"cfg:set:motion_blur:{"source":"a.png"}"#,
+            r#"cfg:set:motion_blur:{"output":"b.png"}"#,
+            r#"cfg:set:motion_blur:{"blend":1.5}"#,
+            r#"cfg:set:motion_blur:{"temporal_frames":0}"#,
+            r#"cfg:set:motion_blur:{"max_cached_frames":-1}"#,
+            r#"cfg:set:motion_blur:{"bitrate_kbps":0}"#,
+            "cfg:set:motion_blur.max_cached_frames:-2",
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "settings tab must refuse invalid motion_blur default: {invalid}"
+            );
+        }
+        let source = data.path.join("in.ppm");
+        let out_inherited = data.path.join("out-inherited.ppm");
+        let out_dotted = data.path.join("out-dotted.ppm");
+        let out_override = data.path.join("out-override.ppm");
+        let mut ppm = b"P6\n16 16\n255\n".to_vec();
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if y == 8 && x > 8 { 255u8 } else { 0u8 };
+                ppm.extend_from_slice(&[v, v, v]);
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let inherited_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({"source": source, "output": out_inherited}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(inherited_res["motion_blur"]["mode"], "radial");
+        assert_eq!(inherited_res["motion_blur"]["strength"], 30.0);
+        assert_eq!(inherited_res["motion_blur"]["shutter_angle"], 270.0);
+        assert_eq!(inherited_res["motion_blur"]["workers"], 2);
+        assert_eq!(inherited_res["motion_blur"]["requested_max_cached_frames"], 6);
+
+        app.action("cfg:set:motion_blur.max_cached_frames:10").unwrap();
+        let dotted_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({"source": source, "output": out_dotted}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(dotted_res["motion_blur"]["requested_max_cached_frames"], 10);
+
+        let override_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({
+                "source": source,
+                "output": out_override,
+                "mode": "zoom",
+                "strength": 18.0,
+                "workers": 1,
+                "max_cached_frames": 14
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(override_res["motion_blur"]["mode"], "zoom");
+        assert_eq!(override_res["motion_blur"]["strength"], 18.0);
+        assert_eq!(override_res["motion_blur"]["workers"], 1);
+        assert_eq!(override_res["motion_blur"]["requested_max_cached_frames"], 14);
     }
 
     #[test]
