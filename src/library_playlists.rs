@@ -161,6 +161,10 @@ fn normalize_absolute(path: &Path) -> PathBuf {
 }
 
 /// Resolves an M3U8 URI against the directory the playlist file lives in.
+///
+/// The result is spelled the way the platform spells a path, so a caller that
+/// hands in a native path gets that same path back rather than a rewritten
+/// one with foreign separators.
 fn resolve_uri(uri: &str, base: Option<&Path>) -> String {
     let uri = uri.trim();
     if uri.contains("://") {
@@ -168,12 +172,52 @@ fn resolve_uri(uri: &str, base: Option<&Path>) -> String {
     }
     let candidate = Path::new(uri);
     let absolute = if candidate.is_absolute() {
-        candidate.to_path_buf()
+        normalize_absolute(candidate)
     } else {
         let joined = base.unwrap_or(Path::new(".")).join(candidate);
         normalize_absolute(&std::path::absolute(&joined).unwrap_or(joined))
     };
-    absolute.to_string_lossy().replace('\\', "/")
+    absolute.to_string_lossy().to_string()
+}
+
+/// Compares two paths the way the platform reads them: the separator is
+/// interchangeable and Windows ignores case. A remote URI is compared as it
+/// stands, because it names a stream rather than a file on disk.
+fn same_path(left: &str, right: &str) -> bool {
+    if left.contains("://") || right.contains("://") {
+        return left == right;
+    }
+    let left: Vec<String> = Path::new(left)
+        .components()
+        .map(|component| comparable_component(component.as_os_str()))
+        .collect();
+    let right: Vec<String> = Path::new(right)
+        .components()
+        .map(|component| comparable_component(component.as_os_str()))
+        .collect();
+    left == right
+}
+
+/// Renders one path component in the spelling the platform compares by.
+fn comparable_component(text: &std::ffi::OsStr) -> String {
+    let text = text.to_string_lossy();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+/// Renders a path for an M3U8 document, where the separator is a forward
+/// slash on every platform. A Linux file name may carry a backslash of its
+/// own, so only Windows rewrites the separator.
+fn m3u8_path_text(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
 }
 
 /// Parses M3U8 text into resolved item paths.
@@ -228,14 +272,14 @@ pub fn write_m3u8(items: &[String], output: &Path) -> Result<Value, String> {
         let displayed = match Path::new(item).strip_prefix(base) {
             Ok(rel) if !rel.as_os_str().is_empty() => {
                 relative += 1;
-                let name = rel.to_string_lossy().replace('\\', "/");
+                let name = m3u8_path_text(rel);
                 if name.starts_with('#') || name.starts_with(' ') {
                     format!("./{name}")
                 } else {
                     name
                 }
             }
-            _ => item.clone(),
+            _ => m3u8_path_text(Path::new(item)),
         };
         let title = Path::new(item)
             .file_name()
@@ -859,7 +903,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     store.playlists[at]
                         .items
                         .iter()
-                        .position(|item| item == &resolved)
+                        .position(|item| same_path(item, &resolved))
                         .ok_or_else(|| format!("The playlist does not carry {path:?}"))?
                 }
                 None => read_index(fields.get("index"), store.playlists[at].items.len(), "item")?,
@@ -909,7 +953,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     store.playlists[at]
                         .items
                         .iter()
-                        .position(|item| item == &resolved)
+                        .position(|item| same_path(item, &resolved))
                         .ok_or_else(|| format!("The playlist does not carry {:?}", path.trim()))?
                 }
                 None => read_index(fields.get("from").or(fields.get("index")), len, "from")?,
@@ -1243,9 +1287,86 @@ mod tests {
 
     #[test]
     fn m3u8_import_resolves_relative_paths_against_the_playlist_file() {
-        let text = "#EXTM3U\n#EXTINF:12,First\nmovies/one.mp4\n#EXTINF:-1,Second\n/two.mp4\n";
-        let items = parse_m3u8(text, Some(Path::new("/media"))).unwrap();
-        assert_eq!(items, vec!["/media/movies/one.mp4", "/two.mp4"]);
+        with_store("m3u8-relative", |dir| {
+            let base = dir.join("lists");
+            let absolute = dir.join("two.mp4");
+            let text = format!(
+                "#EXTM3U\n#EXTINF:12,First\nmovies/one.mp4\n#EXTINF:-1,Second\n{}\n",
+                absolute.to_string_lossy()
+            );
+            let items = parse_m3u8(&text, Some(&base)).unwrap();
+            assert_eq!(
+                items[0],
+                base.join("movies").join("one.mp4").to_string_lossy()
+            );
+            assert_eq!(items[1], absolute.to_string_lossy());
+            // A rooted entry names a path from the filesystem root, which
+            // every platform reads as an absolute path.
+            let rooted = parse_m3u8("#EXTM3U\n/two.mp4\n", Some(&base)).unwrap();
+            assert!(Path::new(&rooted[0]).is_absolute());
+        });
+    }
+
+    #[test]
+    fn resolved_paths_keep_the_platform_spelling() {
+        with_store("spelling", |dir| {
+            let native = dir.join("clip.mp4").to_string_lossy().to_string();
+            // The same path spelled with forward slashes names the same file
+            // on Windows and must come back in the platform spelling.
+            let foreign = native.replace('\\', "/");
+            assert_eq!(resolve_uri(&native, None), native);
+            assert_eq!(resolve_uri(&foreign, None), native);
+        });
+    }
+
+    #[test]
+    fn stored_items_keep_the_platform_spelling() {
+        with_store("stored", |dir| {
+            let native = dir.join("clip.mp4").to_string_lossy().to_string();
+            let foreign = native.replace('\\', "/");
+            operation(&json!({"action":"create","name":"Native"})).unwrap();
+            operation(&json!({"action":"add_item","name":"Native","items":[foreign]})).unwrap();
+            let status = operation(&json!({})).unwrap();
+            assert_eq!(status["playlists"][0]["items"], json!([native]));
+        });
+    }
+
+    #[test]
+    fn items_are_found_by_any_spelling_of_their_path() {
+        with_store("lookup", |dir| {
+            let native = dir.join("clip.mp4").to_string_lossy().to_string();
+            let foreign = native.replace('\\', "/");
+            operation(&json!({"action":"create","name":"Spelled"})).unwrap();
+            operation(&json!({"action":"add_item","name":"Spelled","items":[native]})).unwrap();
+            let removed =
+                operation(&json!({"action":"remove_item","name":"Spelled","path":foreign})).unwrap();
+            assert_eq!(removed["item_count"], json!(0));
+            operation(&json!({"action":"add_item","name":"Spelled","items":[native]})).unwrap();
+            let moved = operation(
+                &json!({"action":"move_item","name":"Spelled","path":foreign,"to":0}),
+            )
+            .unwrap();
+            assert_eq!(moved["items"], json!([native]));
+        });
+    }
+
+    #[test]
+    fn m3u8_export_writes_absolute_paths_with_forward_slashes() {
+        with_store("absolute-export", |dir| {
+            let item = media_file(dir, "far.mp4");
+            let lists = dir.join("lists");
+            fs::create_dir_all(&lists).unwrap();
+            let output = lists.join("playlist.m3u8");
+            let report = write_m3u8(std::slice::from_ref(&item), &output).unwrap();
+            assert_eq!(report["relative"], json!(0));
+            assert_eq!(report["absolute"], json!(1));
+            let text = fs::read_to_string(&output).unwrap();
+            // A portable document carries no native separator.
+            assert!(!text.contains('\\'));
+            assert!(text.contains(&item.replace('\\', "/")));
+            // The document reads back to the very same path.
+            assert_eq!(parse_m3u8(&text, Some(&lists)).unwrap(), vec![item]);
+        });
     }
 
     #[test]

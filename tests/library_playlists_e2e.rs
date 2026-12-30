@@ -195,6 +195,32 @@ fn a_list_of_real_media_plays_exports_as_m3u8_and_imports_back() {
 }
 
 #[test]
+fn a_path_keeps_the_platform_spelling_and_is_found_by_any_spelling() {
+    let scratch = Scratch::new("spelling");
+    let root = scratch.path();
+    let data = scratch.data();
+    let one = root.join("one.mp4");
+    write_movie(&one, 3);
+    // The same path spelled with forward slashes names the same file on
+    // Windows, so every answer carries the platform spelling.
+    let foreign = one.to_string_lossy().replace('\\', "/");
+
+    cli_ok(&data, json!({"action": "create", "name": "Spelled"}));
+    let added = cli_ok(&data, json!({"action": "add_item", "name": "Spelled", "items": [foreign]}));
+    assert_eq!(added["added"][0], json!(one.to_string_lossy()));
+
+    let played = cli_ok(&data, json!({"action": "play", "name": "Spelled"}));
+    assert_eq!(played["item"]["path"], json!(one.to_string_lossy()));
+
+    // The item is found again by the other spelling of the same path.
+    let removed = cli_ok(
+        &data,
+        json!({"action": "remove_item", "name": "Spelled", "path": one.to_string_lossy()}),
+    );
+    assert_eq!(removed["item_count"], json!(0));
+}
+
+#[test]
 fn relative_input_keeps_audio_and_video_playable_from_a_different_directory() {
     use disc_library::audio_codecs::{aiff, PcmTrack};
     let scratch = Scratch::new("relative");
