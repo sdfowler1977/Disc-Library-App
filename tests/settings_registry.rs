@@ -3238,6 +3238,153 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
 }
 
 #[test]
+fn audio_fingerprint_track_selection_round_trips_and_rejects_invalid_positions() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_fingerprint.audio_track";
+    assert_eq!(registry.get_text(key).unwrap(), "primary");
+    for selection in ["2", "all", "primary", "1234"] {
+        registry.set_user(key, SettingValue::Text(selection.into())).unwrap();
+        let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        assert_eq!(saved.get_text(key).unwrap(), selection);
+        assert!(saved.audit().is_empty());
+    }
+    for bad in ["", "0", "-1", "1.5", "1,2", "second", "18446744073709551616"] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    assert_eq!(registry.get_text(key).unwrap(), "1234");
+}
+
+#[test]
+fn audio_fingerprint_operational_parameters_register_validate_and_audit_cleanly() {
+    let mut reg = SettingsRegistry::new();
+
+    // Every newly exposed peak-selection, hashing, and alignment parameter is
+    // registered with its exact documented built-in default.
+    assert_eq!(reg.get_float("audio_fingerprint.min_freq_hz").unwrap(), 70.0);
+    assert_eq!(
+        reg.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.92
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.relative_floor").unwrap(),
+        0.30
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.frame_dynamic_floor").unwrap(),
+        0.001
+    );
+    assert_eq!(reg.get_int("audio_fingerprint.peak_neighbours").unwrap(), 2);
+    assert_eq!(
+        reg.get_int("audio_fingerprint.floor_window_bins").unwrap(),
+        16
+    );
+    assert_eq!(
+        reg.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1,2,4"
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        4
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        32
+    );
+    assert_eq!(reg.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 16.0);
+    assert_eq!(reg.get_float("audio_fingerprint.offset_hz").unwrap(), 64.0);
+
+    // Valid overrides are accepted across all 11 settings.
+    reg.set_user("audio_fingerprint.min_freq_hz", SettingValue::Float(100.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.8))
+        .unwrap();
+    reg.set_user("audio_fingerprint.relative_floor", SettingValue::Float(0.45))
+        .unwrap();
+    reg.set_user("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(0.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.peak_neighbours", SettingValue::Int(3))
+        .unwrap();
+    reg.set_user("audio_fingerprint.floor_window_bins", SettingValue::Int(24))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.pair_frame_distances",
+        SettingValue::Text("1, 3, 6".into()),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(0))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        SettingValue::Int(16),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.hash_dt_hz", SettingValue::Float(32.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.offset_hz", SettingValue::Float(128.0))
+        .unwrap();
+
+    assert!(reg.audit().is_empty(), "valid audio_fingerprint settings audit cleanly");
+
+    // Persistence round-trip preserves all 11 overrides.
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_fingerprint.min_freq_hz").unwrap(), 100.0);
+    assert_eq!(
+        reloaded.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.8
+    );
+    assert_eq!(
+        reloaded.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1, 3, 6"
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        0
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        16
+    );
+    assert_eq!(reloaded.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 32.0);
+    assert_eq!(reloaded.get_float("audio_fingerprint.offset_hz").unwrap(), 128.0);
+
+    // Invalid values are refused by every setting's rule.
+    for (key, bad) in [
+        ("audio_fingerprint.min_freq_hz", SettingValue::Float(-1.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(1.1)),
+        ("audio_fingerprint.relative_floor", SettingValue::Float(-0.5)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(-0.1)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(1.1)),
+        ("audio_fingerprint.peak_neighbours", SettingValue::Int(0)),
+        ("audio_fingerprint.floor_window_bins", SettingValue::Int(0)),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text(String::new()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("0,2".into()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("1,abc".into()),
+        ),
+        ("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(-1)),
+        (
+            "audio_fingerprint.frequency_bins_per_bucket",
+            SettingValue::Int(0),
+        ),
+        ("audio_fingerprint.hash_dt_hz", SettingValue::Float(0.0)),
+        ("audio_fingerprint.offset_hz", SettingValue::Float(-4.0)),
+    ] {
+        assert!(
+            reg.set_user(key, bad.clone()).is_err(),
+            "{key}={bad:?} must be refused"
+        );
+    }
+}
+
+#[test]
 fn frame_interpolation_crf_and_audio_bit_depth_share_engine_validation() {
     let mut registry = SettingsRegistry::new();
     assert!(registry.audit().is_empty());
