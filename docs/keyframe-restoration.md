@@ -55,6 +55,7 @@ belong to the current request.
 | `consistency`, `color_tolerance` | Reject a round-trip displacement error above 1.5 pixels or an aligned channel error above 0.2 of full scale. Color disagreement also reduces the transported correction. |
 | `read_cache_frames` | 2 decoded frames minimum and default. Larger caches reduce repeated decoding during backward passes. |
 | `workers` | 0 uses available CPU parallelism, including in YOLO mode. Positive values request a specific pool size. Only nonempty work is dispatched. |
+| `accelerator` | `auto` schedules compatible native GPUs and NPUs for motion-pyramid convolutions by default. `gpu` or `npu` requests that device class, and `cpu` keeps motion analysis on the CPU. Failed or unavailable accelerator work falls back to the multicore CPU. The result separates discovered devices from devices that actually completed work and reports dispatch counts and fallback reasons. |
 
 Each row requires a unique `frame`. A row can override `denoise`, `sharpen`,
 `brightness` and `contrast`. Its optional `strength` (0–1, default 1)

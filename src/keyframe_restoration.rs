@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 type R<T> = Result<T, String>;
 
+/// Optional native 3x3 convolution used to filter motion pyramid levels.
+/// Returning `None` selects the identical multicore CPU kernel for the pass.
+pub type MotionConvolution<'a> =
+    dyn Fn(&[f32], usize, usize, &[f32; 9]) -> Option<Vec<f32>> + Sync + 'a;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Correction {
     pub strength: f64,
@@ -162,6 +167,7 @@ struct Engine<'a> {
     settings: &'a Settings,
     pool: ConversionSchedule,
     cancel: &'a AtomicBool,
+    convolution: Option<&'a MotionConvolution<'a>>,
     width: usize,
     height: usize,
 }
@@ -368,6 +374,24 @@ pub fn restore(
     settings: &Settings,
     cancel: &AtomicBool,
     scratch: &mut (impl Read + Write + Seek),
+    read: impl FnMut(usize) -> R<Picture>,
+    emit: impl FnMut(usize, &Picture, &Picture) -> R<()>,
+) -> R<Report> {
+    restore_with_convolution(
+        dimensions, count, settings, cancel, scratch, None, read, emit,
+    )
+}
+
+/// Restore pictures while optionally routing motion pyramid convolution
+/// through a verified native accelerator. Failed or rejected device work
+/// falls back to the deterministic multicore CPU kernel for that pass.
+pub fn restore_with_convolution(
+    dimensions: (usize, usize),
+    count: usize,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    scratch: &mut (impl Read + Write + Seek),
+    convolution: Option<&MotionConvolution<'_>>,
     mut read: impl FnMut(usize) -> R<Picture>,
     mut emit: impl FnMut(usize, &Picture, &Picture) -> R<()>,
 ) -> R<Report> {
@@ -403,6 +427,7 @@ pub fn restore(
     let engine = Engine {
         settings,
         cancel,
+        convolution,
         width,
         height,
         pool: ConversionSchedule::new(workers, std::mem::size_of::<Colour>().saturating_mul(width)),
@@ -608,6 +633,68 @@ mod tests {
         assert_eq!(out[5], frames[5]);
         s.workers = 1;
         assert_eq!(run(&frames, &s).unwrap().1, out);
+    }
+
+    #[test]
+    fn supplied_motion_convolution_runs_for_pyramid_levels_and_matches_cpu() {
+        let mut frames = Vec::new();
+        for shift in 0..2 {
+            let mut picture = solid(18000);
+            for y in 7..18 {
+                for x in 4..20 {
+                    let value = (12000 + (x * 811 + y * 1493 + x * y * 131) % 35000) as u16;
+                    picture.set(x + shift, y, Colour::new(value, value, value));
+                }
+            }
+            frames.push(picture);
+        }
+        let mut settings = Settings {
+            workers: 2,
+            ..Settings::default()
+        };
+        settings.keyframes.insert(0, tint(0.2));
+        let expected = run(&frames, &settings).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let convolution = |input: &[f32], width: usize, height: usize, kernel: &[f32; 9]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let mut output = vec![0.0; input.len()];
+            for y in 0..height {
+                for x in 0..width {
+                    let mut sum = 0.0;
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let sx = x as isize + kx as isize - 1;
+                            let sy = y as isize + ky as isize - 1;
+                            if sx >= 0 && sy >= 0 && sx < width as isize && sy < height as isize {
+                                sum +=
+                                    input[sy as usize * width + sx as usize] * kernel[ky * 3 + kx];
+                            }
+                        }
+                    }
+                    output[y * width + x] = sum;
+                }
+            }
+            Some(output)
+        };
+        let mut actual = Vec::new();
+        let report = restore_with_convolution(
+            (32, 24),
+            frames.len(),
+            &settings,
+            &AtomicBool::new(false),
+            &mut Cursor::new(Vec::new()),
+            Some(&convolution),
+            |i| Ok(frames[i].clone()),
+            |i, _, output| {
+                assert_eq!(actual.len(), i);
+                actual.push(output.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(calls.load(Ordering::Relaxed) > 0);
+        assert!(report.flow_pairs > 0);
+        assert_eq!(actual, expected.1);
     }
 
     #[test]

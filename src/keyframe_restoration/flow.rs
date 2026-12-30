@@ -61,10 +61,27 @@ impl Engine<'_> {
             if w.min(h) <= self.settings.window_radius.saturating_mul(2) {
                 break;
             }
+            const SMOOTH_HORIZONTAL: [f32; 9] = [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0];
+            let filtered = self
+                .convolution
+                .and_then(|convolve| convolve(&p.samples, p.w, p.h, &SMOOTH_HORIZONTAL))
+                .filter(|values| {
+                    values.len() == p.samples.len() && values.iter().all(|v| v.is_finite())
+                });
+            let filtered = match filtered {
+                Some(values) => values,
+                None => self.map(p.w * p.h, |i| {
+                    let (x, y) = (i % p.w, i / p.w);
+                    let left = if x == 0 { 0.0 } else { p.at(x - 1, y) };
+                    let right = if x + 1 == p.w { 0.0 } else { p.at(x + 1, y) };
+                    left * 0.25 + p.at(x, y) * 0.5 + right * 0.25
+                })?,
+            };
             let samples = self.map(w * h, |i| {
                 let (x, y) = (2 * (i % w), 2 * (i / w));
                 let (xx, yy) = ((x + 1).min(p.w - 1), (y + 1).min(p.h - 1));
-                (p.at(x, y) + p.at(xx, y) + p.at(x, yy) + p.at(xx, yy)) * 0.25
+                let at = |px: usize, py: usize| filtered[py * p.w + px];
+                (at(x, y) + at(xx, y) + at(x, yy) + at(xx, yy)) * 0.25
             })?;
             levels.push(Plane { w, h, samples });
             radius = radius.div_ceil(2);

@@ -225,6 +225,59 @@ fn motion_audio_cuts_and_explicit_workers() {
 }
 
 #[test]
+fn accelerator_choice_is_configurable_and_reports_the_executed_route() {
+    let movie = Movie::new();
+    let request = movie.request("cpu-route.mp4", &format!(r#"{EDIT},"accelerator":"cpu""#));
+    let reply = movie.cli(&[FLAG, &request], true);
+    let Json::Object(fields) = parse_json(&reply).unwrap() else {
+        panic!("{reply}");
+    };
+    let Json::Object(compute) = &fields["compute"] else {
+        panic!("missing compute receipt: {reply}");
+    };
+    assert_eq!(compute["requested"], Json::Str("cpu".into()));
+    assert_eq!(compute["selected"], Json::Str("cpu".into()));
+    assert_eq!(compute["fallback_used"], Json::Bool(false));
+    assert_eq!(compute["dispatches"], Json::Int(0));
+    assert!(matches!(compute["discovered_devices"], Json::Array(_)));
+    assert!(matches!(compute["executed_devices"], Json::Array(_)));
+    movie.verify("cpu-route.mp4", 0..6);
+}
+
+#[test]
+fn automatic_accelerator_route_reports_discovery_and_truthful_fallback() {
+    let movie = Movie::new();
+    let request = movie.request("auto-route.mp4", &format!(r#"{EDIT},"accelerator":"auto""#));
+    let reply = movie.cli(&[FLAG, &request], true);
+    let Json::Object(fields) = parse_json(&reply).unwrap() else {
+        panic!("{reply}");
+    };
+    let Json::Object(compute) = &fields["compute"] else {
+        panic!("missing compute receipt: {reply}");
+    };
+    assert_eq!(compute["requested"], Json::Str("auto".into()));
+    assert!(matches!(compute["discovered_devices"], Json::Array(_)));
+    assert!(matches!(compute["executed_devices"], Json::Array(_)));
+    let Json::Int(dispatches) = compute["dispatches"] else {
+        panic!("dispatch count is missing: {reply}");
+    };
+    assert!(dispatches >= 0);
+    let Json::Int(fallback_dispatches) = compute["fallback_dispatches"] else {
+        panic!("fallback count is missing: {reply}");
+    };
+    assert!(fallback_dispatches >= 0);
+    assert_eq!(
+        compute["fallback_used"],
+        Json::Bool(fallback_dispatches > 0 || dispatches == 0)
+    );
+    if dispatches == 0 {
+        assert_eq!(compute["selected"], Json::Str("cpu".into()));
+        assert!(matches!(compute["fallback_reason"], Json::Str(_)));
+    }
+    movie.verify("auto-route.mp4", 0..6);
+}
+
+#[test]
 fn automatic_shot_restoration_and_damaged_sample_recovery() {
     let m = Movie::new();
     let source = m.0.join("source.mp4");
@@ -542,7 +595,11 @@ fn served_rpc_failure_is_scoped_and_recovery_preserves_the_movie() {
         server::post(port, &key, &body)
     };
     let list = rpc("tools/list", "{}");
-    assert!(list.contains(r#""name":"keyframe_restoration""#) && list.contains("color_tolerance"));
+    assert!(
+        list.contains(r#""name":"keyframe_restoration""#)
+            && list.contains("color_tolerance")
+            && list.contains("accelerator")
+    );
     let call = |name: &str, args: &str| {
         rpc(
             "tools/call",

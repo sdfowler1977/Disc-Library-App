@@ -13,6 +13,7 @@ use crate::time_remap::{ChromaSubsampling, Picture, YuvPicture};
 use disc_library::keyframe_restoration::{self, Correction, Propagation, Report, Settings};
 use std::cell::RefCell;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -158,13 +159,12 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(h: &PrecisionHeader, workers: usize) -> R<(Self, scope_movie::VideoEntry)> {
+    fn new(h: &PrecisionHeader, workers: usize) -> R<(Self, scope_movie::IntraFormat)> {
         let (w, height) = (h.width, h.height);
-        let mut entry = scope_movie::VideoEntry {
+        let mut entry = scope_movie::IntraFormat {
             dimensions: (w as u32, height as u32, 24),
             codec: *b"b64a",
-            config: [0; 4],
-            record: Vec::new(),
+            config: None,
         };
         let encoder = if h.has_alpha || !h.is_native_yuv {
             entry.dimensions.2 = 32;
@@ -185,9 +185,10 @@ impl Encoder {
             config.full_range = h.color.full_range;
             let codec = RealH264Encoder::with_config(config);
             entry.codec = *b"avc1";
-            entry.config = *b"avcC";
-            entry.record = codec.avcc_record();
-            let mut topology = crate::media_pipeline::active_topology(false);
+            entry.config = Some((*b"avcC", codec.avcc_record()));
+            let mut topology = crate::media_pipeline::active_topology(
+                crate::overrides::accelerators_enabled(),
+            );
             if workers > 0 {
                 topology.default_workers = workers;
             }
@@ -196,8 +197,7 @@ impl Encoder {
             let codec =
                 HevcPrecisionIntraEncoder::new(w, height, h.fps, h.bit_depth, h.chroma, h.color)?;
             entry.codec = *b"hvc1";
-            entry.config = *b"hvcC";
-            entry.record = codec.hvcc();
+            entry.config = Some((*b"hvcC", codec.hvcc()));
             Self::Hevc(Box::new(codec))
         };
         Ok((encoder, entry))
@@ -275,16 +275,18 @@ fn pictures(
     cancel: &AtomicBool,
     progress: Option<&Progress>,
     work: &mut File,
+    convolution: Option<&keyframe_restoration::MotionConvolution<'_>>,
     write: &mut dyn FnMut(&[u8]) -> R<()>,
 ) -> R<Report> {
     let h = reader.header().clone();
     let planes = RefCell::new(None);
-    keyframe_restoration::restore(
+    keyframe_restoration::restore_with_convolution(
         (h.width, h.height),
         h.frame_count,
         settings,
         cancel,
         work,
+        convolution,
         |i| {
             check_cancel(cancel)?;
             match reader.load_frame(i)? {
@@ -355,6 +357,14 @@ pub(crate) fn operation(
 ) -> R<Value> {
     check_cancel(cancel)?;
     let s = settings(input)?;
+    let accelerator_choice = input
+        .get("accelerator")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let motion_accelerator = crate::sound::KeyframeMotionConvolver::new(accelerator_choice)?;
+    let convolution = |pixels: &[f32], width, height, kernel: &[f32; 9]| {
+        motion_accelerator.convolve(pixels, width, height, kernel)
+    };
     let cache_frames = input
         .get("read_cache_frames")
         .map(index)
@@ -465,15 +475,16 @@ pub(crate) fn operation(
     let cancelled = || stopped(cancel);
     let report = if iso {
         let mut measured = None;
-        scope_movie::render_iso(
+        scope_movie::rewrite_iso(
             &source,
             &mut file,
             quicktime,
             &cancelled,
-            |_, count, write| {
+            |_, out, count| {
                 if count != h.frame_count {
                     return Err("Source picture tables disagree".into());
                 }
+                let mut sizes = Vec::with_capacity(count);
                 measured = Some(pictures(
                     &mut reader,
                     &mut encoder,
@@ -481,9 +492,15 @@ pub(crate) fn operation(
                     cancel,
                     progress,
                     &mut work,
-                    write,
+                    Some(&convolution),
+                    &mut |bytes| {
+                        sizes.push(
+                            u32::try_from(bytes.len()).map_err(|_| "Video sample exceeds 4 GiB")?,
+                        );
+                        out.write_all(bytes).map_err(|e| e.to_string())
+                    },
                 )?);
-                Ok(entry)
+                Ok((entry, sizes))
             },
         )?;
         measured.ok_or("The source contained no video")?
@@ -503,7 +520,8 @@ pub(crate) fn operation(
         } else {
             Mp4Brand::Isom
         });
-        movie.set_video_codec(entry.codec, entry.config, entry.record);
+        let (config_tag, config_record) = entry.config.unwrap_or_default();
+        movie.set_video_codec(entry.codec, config_tag, config_record);
         movie.set_video_sample_depth(entry.dimensions.2);
         movie.set_color_info(
             h.color.primaries,
@@ -518,6 +536,7 @@ pub(crate) fn operation(
             cancel,
             progress,
             &mut work,
+            Some(&convolution),
             &mut |data| movie.write_video_sample(data, true),
         )?;
         timeline(&mut movie, &h)?;
@@ -552,7 +571,7 @@ pub(crate) fn operation(
         "scene_count":report.cuts.len()+1,"cuts":report.cuts,"keyframes":report.keyframes,
         "propagated_frames":report.propagated_frames,"changed_pixels":report.changed_pixels,
         "flow_pairs":report.flow_pairs,"workers_requested":s.workers,"workers":report.workers,
-        "workers_used":report.workers_used,"settings":input});
+        "workers_used":report.workers_used,"compute":motion_accelerator.receipt(),"settings":input});
     check_cancel(cancel)?;
     if overwrite {
         fs::rename(&stage.0, &output)
