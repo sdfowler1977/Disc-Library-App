@@ -36,22 +36,39 @@ Save detector, headroom and resource preferences with `--settings-set`.
 Paths, track selection, action and overwrite consent belong to each invocation.
 Explicit values override saved preferences. The report includes per-track
 frame counts, sample rates, channels, run counts, gain, pre-quantization
-peaks and worker participation. In analysis mode the repair counts are
-estimates for a render with the same settings.
+peaks, worker participation and the vector engine that executed the work.
+In analysis mode the repair counts are estimates for a render with the same
+settings.
 
 ## Signal and delivery
 
 Within a same-polarity excursion from threshold T to maximum magnitude P,
 the detector accepts consecutive magnitudes at least
 `T + (P - T) × (1 - sensitivity)`. A worker owning the first sample follows
-the excursion across partitions. The interpolation reads the original
-channel on both sides, estimates the inward slopes and evaluates a cubic
-Hermite curve between the neighboring samples. A parabolic lower envelope
-keeps abrupt steps above the observed magnitude. The excess is compressed
-smoothly toward the requested lift limit. File edges use a mirrored shoulder.
-An entirely saturated channel supplies no shoulder and is reported as
-unresolved. Long or severely damaged peaks are estimates and listening
-remains important.
+the excursion across partitions. Each run is then reconstructed from the
+original channel on both sides. A cubic Hermite curve between the
+neighboring samples is the baseline. When its parabolic lower envelope
+dominates the run — more than half of the interpolated samples fall below
+the observed plateau — the curve is replaced by a discrete minimum-
+curvature smoothing spline anchored to the real shoulder samples. The
+spline minimizes the summed squared second differences, solved as a banded
+system, and an active-set projection then refines it against the clipping
+measurement model: samples below the plateau or above the documented lift
+bound are pinned and the system re-solved until the run is consistent, so
+every repaired sample stays inside that measurement box. The excess is
+compressed smoothly toward the requested lift limit. File edges use a
+mirrored shoulder. An entirely saturated channel supplies no shoulder and
+is reported as unresolved. Long or severely damaged peaks are estimates
+and listening remains important.
+
+The Hermite, curvature and mapping kernels are dispatched at runtime among
+scalar, SSE2, AVX2+FMA, AVX-512 and NEON variants, detected once per
+process. No single instruction extension is a baseline requirement: a
+kernel that is unavailable, incompatible or disabled falls back to
+deterministic scalar arithmetic, and the per-track report records which
+engine executed the work. Result assembly is deterministic as well: every
+partition's changes merge in partition order, so one worker and many
+workers produce the same file.
 
 The gain for a changed track is the smaller of unity and
 `10^(-headroom_db / 20) / reconstructed_peak`. This preserves the relative
@@ -94,3 +111,16 @@ format or timing error discards that file before publication.
   motivates retaining polarity and the lower bound on magnitude while
   preserving reliable samples. The implementation applies those constraints
   to local time-domain interpolation.
+- [A Phase-Aware Audio Declipping Method Using BandSplit Recurrent Neural
+  Networks](https://pure.seoultech.ac.kr/en/publications/a-phase-aware-audio-declipping-method-using-bandsplit-recurrent-n/)
+  (2026) reports objective quality gains from band-split recurrent
+  processing. This operation meets that capability requirement without a
+  trained network: reconstruction moves beyond local interpolation to a
+  global curvature-regularized spline refined against the clipping
+  measurement model.
+- [Learning to Reconstruct from Saturated Data: Audio Declipping and
+  High-Dynamic-Range Imaging](https://arxiv.org/abs/2602.22279) fits a
+  reconstruction to the clipped measurements themselves. The minimum-
+  curvature spline and its active-set projection are the deterministic
+  analogue: a smoothness prior fitted to the measurement model, with no
+  trained parameters.

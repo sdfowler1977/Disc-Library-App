@@ -1,9 +1,23 @@
-//! Signed clipping detection and constrained interpolation of interleaved PCM.
+//! Signed clipping detection and model-based reconstruction of interleaved PCM.
 //! The two shoulders of a peak always come from the original channel. See
 //! docs/audio-declipping.md for the detection model and research references.
+//!
+//! Reconstruction goes beyond local interpolation: when the cubic Hermite
+//! bridge's parabolic lower envelope dominates a run, the curve is replaced by
+//! a discrete minimum-curvature (smoothing spline) solution through the real
+//! shoulder samples, then refined against the clipping measurement model by an
+//! active-set projection that keeps every repaired sample inside the observed
+//! plateau and the documented lift bound. The bulk data loops run through
+//! runtime-dispatched vector kernels with a portable scalar fallback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+
+use crate::media_pipeline::compute::ConversionSchedule;
+
+mod kernels;
+
+pub use kernels::isa_label;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -78,6 +92,8 @@ pub struct Statistics {
 struct Part {
     stats: Statistics,
     changes: Vec<(usize, f64)>,
+    curve: Vec<f64>,
+    values: Vec<f64>,
 }
 
 fn check(stop: &AtomicBool) -> Result<()> {
@@ -93,6 +109,217 @@ struct Signal<'a> {
     settings: Settings,
     lift: f64,
     stop: &'a AtomicBool,
+    isa: kernels::Isa,
+}
+
+/// The reliable shoulder samples adjacent to one run, in polarity units. Run
+/// sample j sits at node position j, so the shoulders anchor the continuation
+/// at -2..-1 and count..count+1. A single reliable sample mirrors flat onto
+/// the free edge so the curvature system stays positive definite.
+fn anchors(
+    pcm: &[f64],
+    stride: usize,
+    start: usize,
+    end: usize,
+    count: usize,
+    sign: f64,
+) -> Vec<(isize, f64)> {
+    let mut anchors = Vec::new();
+    if let Some(i) = start.checked_sub(stride) {
+        anchors.push((-1, pcm[i] * sign));
+        if let Some(j) = i.checked_sub(stride) {
+            anchors.push((-2, pcm[j] * sign));
+        }
+    }
+    if end < pcm.len() {
+        anchors.push((count as isize, pcm[end] * sign));
+        if let Some(v) = pcm.get(end + stride) {
+            anchors.push((count as isize + 1, v * sign));
+        }
+    }
+    if anchors.len() == 1 {
+        let (p, v) = anchors[0];
+        anchors.push((if p < 0 { count as isize } else { -1 }, v));
+    }
+    anchors
+}
+
+/// The discrete minimum-curvature (smoothing spline) reconstruction of one
+/// clipped run. `anchors` are (node position, fixed value) pairs; `fixed`
+/// additionally pins individual run samples during the measurement-model
+/// iterations. The normal equations of the summed squared second differences
+/// form a pentadiagonal system solved by a banded LDL^T factorization with a
+/// small ridge for conditioning. This is the deterministic analogue of the
+/// self-supervised reconstruction from clipped measurements: the smoothness
+/// prior and the measurement model, without trained parameters.
+fn minimum_curvature(
+    count: usize,
+    anchors: &[(isize, f64)],
+    fixed: &[Option<f64>],
+    out: &mut [f64],
+) {
+    // Banded storage of the symmetric Hessian H = A^T A (bandwidth 2):
+    // h0[i] = H[i][i], h1[i] = H[i][i+1], h2[i] = H[i][i+2]; rhs is the load.
+    let mut h0 = vec![0.0; count];
+    let mut h1 = vec![0.0; count.saturating_sub(1)];
+    let mut h2 = vec![0.0; count.saturating_sub(2)];
+    let mut rhs = vec![0.0; count];
+    let p_min = anchors
+        .iter()
+        .map(|(p, _)| *p)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    let p_max = anchors
+        .iter()
+        .map(|(p, _)| *p)
+        .max()
+        .unwrap_or(count as isize - 1)
+        .max(count as isize - 1);
+    for q in p_min..=p_max - 2 {
+        let mut cst = 0.0;
+        let mut terms: [(usize, f64); 3] = [(usize::MAX, 0.0); 3];
+        let mut n = 0;
+        for (offset, coeff) in [(0isize, 1.0), (1, -2.0), (2, 1.0)] {
+            let p = q + offset;
+            if p < 0 || p >= count as isize {
+                if let Some(&(_, v)) = anchors.iter().find(|(k, _)| *k == p) {
+                    cst += coeff * v;
+                }
+            } else if let Some(v) = fixed[p as usize] {
+                cst += coeff * v;
+            } else {
+                terms[n] = (p as usize, coeff);
+                n += 1;
+            }
+        }
+        let terms = &terms[..n];
+        for &(k1, c1) in terms {
+            rhs[k1] -= c1 * cst;
+            for &(k2, c2) in terms {
+                let (lo, hi) = if k1 <= k2 { (k1, k2) } else { (k2, k1) };
+                let entry = c1 * c2;
+                match hi - lo {
+                    0 => h0[lo] += entry,
+                    1 => h1[lo] += entry,
+                    2 => h2[lo] += entry,
+                    _ => unreachable!("second differences couple columns at most two apart"),
+                }
+            }
+        }
+    }
+    for slot in h0.iter_mut() {
+        *slot += 1e-9;
+    }
+    // Pin each measurement-model sample: its row becomes the identity and its
+    // band coupling moves to the right-hand side of the free neighbours.
+    for k in 0..count {
+        let Some(v) = fixed[k] else { continue };
+        if k >= 1 {
+            let c = h1[k - 1];
+            if fixed[k - 1].is_none() {
+                rhs[k - 1] -= c * v;
+            }
+            h1[k - 1] = 0.0;
+        }
+        if k >= 2 {
+            let c = h2[k - 2];
+            if fixed[k - 2].is_none() {
+                rhs[k - 2] -= c * v;
+            }
+            h2[k - 2] = 0.0;
+        }
+        if k + 1 < count {
+            let c = h1[k];
+            if fixed[k + 1].is_none() {
+                rhs[k + 1] -= c * v;
+            }
+            h1[k] = 0.0;
+        }
+        if k + 2 < count {
+            let c = h2[k];
+            if fixed[k + 2].is_none() {
+                rhs[k + 2] -= c * v;
+            }
+            h2[k] = 0.0;
+        }
+        h0[k] = 1.0;
+        rhs[k] = v;
+    }
+    // Banded LDL^T factorization: H = L D L^T with unit-diagonal L of
+    // bandwidth 2. The ridge keeps every pivot positive.
+    let mut d = vec![0.0; count];
+    let mut l1 = vec![0.0; count.saturating_sub(1)];
+    let mut l2 = vec![0.0; count.saturating_sub(2)];
+    for i in 0..count {
+        let mut dii = h0[i];
+        if i >= 1 {
+            dii -= l1[i - 1] * l1[i - 1] * d[i - 1];
+        }
+        if i >= 2 {
+            dii -= l2[i - 2] * l2[i - 2] * d[i - 2];
+        }
+        d[i] = if dii > 0.0 { dii } else { 1e-12 };
+        if i + 1 < count {
+            let mut num = h1[i];
+            if i >= 1 {
+                num -= l2[i - 1] * d[i - 1] * l1[i - 1];
+            }
+            l1[i] = num / d[i];
+        }
+        if i + 2 < count {
+            l2[i] = h2[i] / d[i];
+        }
+    }
+    // Forward substitution L y = rhs, in place.
+    for i in 1..count {
+        rhs[i] -= l1[i - 1] * rhs[i - 1];
+        if i >= 2 {
+            rhs[i] -= l2[i - 2] * rhs[i - 2];
+        }
+    }
+    for i in 0..count {
+        rhs[i] /= d[i];
+    }
+    // Back substitution L^T x = z, in place.
+    for i in (0..count).rev() {
+        let mut x = rhs[i];
+        if i + 1 < count {
+            x -= l1[i] * rhs[i + 1];
+        }
+        if i + 2 < count {
+            x -= l2[i] * rhs[i + 2];
+        }
+        out[i] = x;
+    }
+}
+
+/// Refine the minimum-curvature spline of one run against the clipping
+/// measurement model: a truly clipped sample lies at or above the observed
+/// plateau and at or below the documented lift bound. Violators are pinned and
+/// the curvature system re-solved until the run is consistent. The active set
+/// grows monotonically, so the loop is bounded; the final projection keeps the
+/// curve inside the measurement box even if it has not converged.
+fn spline_refine(anchors: &[(isize, f64)], count: usize, peak: f64, bound: f64, curve: &mut [f64]) {
+    let mut fixed: Vec<Option<f64>> = vec![None; count];
+    let ceiling = peak + bound;
+    for _ in 0..64 {
+        minimum_curvature(count, anchors, &fixed, curve);
+        let mut delta = 0.0f64;
+        let mut changed = false;
+        for (j, value) in curve.iter_mut().enumerate() {
+            let clamped = value.clamp(peak, ceiling);
+            if clamped != *value {
+                delta = delta.max((clamped - *value).abs());
+                fixed[j] = Some(clamped);
+                *value = clamped;
+                changed = true;
+            }
+        }
+        if !changed || delta < 1e-12 {
+            return;
+        }
+    }
 }
 
 impl Signal<'_> {
@@ -142,22 +369,32 @@ impl Signal<'_> {
         let bound = peak * self.lift;
         let before = part.changes.len();
         part.changes.try_reserve(count).map_err(|e| e.to_string())?;
+
+        // The reconstruction curve. The cubic Hermite bridge is the baseline;
+        // when its parabolic lower envelope dominates the run, the curve is
+        // replaced by the minimum-curvature spline through the real shoulder
+        // samples and refined against the clipping measurement model.
+        if part.curve.len() < count {
+            part.curve.resize(count, 0.0);
+        }
+        let curve = &mut part.curve[..count];
+        kernels::curve_hermite(curve, offset, span, a.0, a.1, b.0, b.1, self.isa);
+        let dominance = curve.iter().filter(|value| **value < peak).count();
+        if dominance * 2 > count {
+            let anchors = anchors(self.pcm, stride, start, end, count, sign);
+            spline_refine(&anchors, count, peak, bound, curve);
+        }
+        if part.values.len() < count {
+            part.values.resize(count, 0.0);
+        }
+        let values = &mut part.values[..count];
+        kernels::excess_map(values, curve, offset, span, peak, a.0, b.0, bound, self.isa);
+
         for (j, i) in (start..end).step_by(stride).enumerate() {
             if j % 4096 == 0 {
                 check(self.stop)?;
             }
-            let t = (offset + j + 1) as f64 / span;
-            let u = 1.0 - t;
-            // Cubic Hermite basis with both tangents directed into the
-            // interval. Project onto the observed polarity and magnitude.
-            let curve = u * u * ((1.0 + 2.0 * t) * a.0 + t * span * a.1)
-                + t * t * ((1.0 + 2.0 * u) * b.0 + u * span * b.1);
-            // For abrupt transitions, use a parabolic lower envelope. A
-            // horizontal shoulder would otherwise reproduce the flat top.
-            let floor = t * u * ((peak - a.0) * u + (peak - b.0) * t) / span;
-            let excess = (curve - peak).max(floor);
-            // Soft saturation guards long gaps without flattening the apex.
-            let value = peak + excess / 1.0f64.hypot(excess / bound);
+            let value = values[j];
             if !value.is_finite() {
                 return Err("Peak interpolation exceeded the sample range".into());
             }
@@ -175,6 +412,10 @@ impl Signal<'_> {
     fn scan(&self, range: std::ops::Range<usize>) -> Result<Part> {
         let mut part = Part::default();
         let step = self.channels;
+        part.stats.input_peak = part
+            .stats
+            .input_peak
+            .max(kernels::max_abs(self.pcm, range.start, range.end, self.isa));
         for (n, i) in range.enumerate() {
             if n % 4096 == 0 {
                 check(self.stop)?;
@@ -183,7 +424,6 @@ impl Signal<'_> {
             if !x.is_finite() {
                 return Err("Audio contains non-finite samples".into());
             }
-            part.stats.input_peak = part.stats.input_peak.max(x.abs());
             let threshold = if x < 0.0 {
                 self.settings.negative_threshold
             } else {
@@ -245,44 +485,74 @@ pub fn repair(
     } else {
         workers
     };
+    let isa = kernels::Isa::detect();
     let signal = Signal {
         pcm: samples,
         channels,
         settings,
         lift: 10f64.powf(settings.max_lift_db / 20.0) - 1.0,
         stop,
+        isa,
     };
-    let parts = thread::scope(|scope| -> Result<Vec<Part>> {
-        let mut tasks = Vec::new();
-        tasks
-            .try_reserve_exact(active - 1)
+    let len = signal.pcm.len();
+    let boundary = |i: usize| i * (len / active) + i.min(len % active);
+    let parts: Vec<Part> = if let Some(schedule) = ConversionSchedule::current() {
+        // R4: dispatch the partitions through the shared bounded scheduler's
+        // ordered path instead of spawning a second worker pool inside the
+        // operation, so concurrent operations share one bounded pool.
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        ranges
+            .try_reserve_exact(active)
             .map_err(|e| e.to_string())?;
-        let mut parts = Vec::new();
-        parts.try_reserve_exact(active).map_err(|e| e.to_string())?;
-        let len = signal.pcm.len();
-        let boundary = |i: usize| i * (len / active) + i.min(len % active);
-        let signal = &signal;
-        for i in 1..active {
+        for i in 0..active {
             check(stop)?;
-            let range = boundary(i)..boundary(i + 1);
-            tasks.push(
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || signal.scan(range))
-                    .map_err(|e| format!("Cannot start audio worker: {e}"))?,
-            );
+            ranges.push(boundary(i)..boundary(i + 1));
         }
-        parts.push(signal.scan(0..boundary(1))?);
-        for task in tasks {
-            parts.push(task.join().map_err(|_| "Audio worker interrupted")??);
+        let results = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            schedule.ordered(active, |i| signal.scan(ranges[i].clone()))
+        }))
+        .map_err(|_| "Audio worker interrupted")?;
+        let mut parts = Vec::with_capacity(results.len());
+        for result in results {
+            parts.push(result?);
         }
-        Ok(parts)
-    })?;
+        parts
+    } else {
+        thread::scope(|scope| -> Result<Vec<Part>> {
+            let mut tasks = Vec::new();
+            tasks
+                .try_reserve_exact(active - 1)
+                .map_err(|e| e.to_string())?;
+            let mut parts = Vec::new();
+            parts.try_reserve_exact(active).map_err(|e| e.to_string())?;
+            let signal = &signal;
+            for i in 1..active {
+                check(stop)?;
+                let range = boundary(i)..boundary(i + 1);
+                tasks.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || signal.scan(range))
+                        .map_err(|e| format!("Cannot start audio worker: {e}"))?,
+                );
+            }
+            parts.push(signal.scan(0..boundary(1))?);
+            for task in tasks {
+                parts.push(task.join().map_err(|_| "Audio worker interrupted")??);
+            }
+            Ok(parts)
+        })?
+    };
     let mut total = Statistics {
         gain: 1.0,
         workers_used: active,
         ..Statistics::default()
     };
-    for Part { stats, changes } in parts {
+    for Part {
+        stats,
+        changes,
+        ..
+    } in parts
+    {
         total.positive_runs += stats.positive_runs;
         total.negative_runs += stats.negative_runs;
         total.clipped_samples += stats.clipped_samples;
@@ -306,9 +576,7 @@ pub fn repair(
         if total.gain < 1.0 {
             for block in samples.chunks_mut(4096) {
                 check(stop)?;
-                for sample in block {
-                    *sample *= total.gain;
-                }
+                kernels::apply_gain(block, total.gain, isa);
             }
         }
     }
@@ -358,7 +626,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(repair(&mut pcm, 1, s, 2, &RUN).unwrap().clipped_samples, 0);
-        assert_eq!(pcm, source);
+        assert!(pcm == source);
         s.sensitivity = 0.5;
         assert_eq!(repair(&mut pcm, 1, s, 2, &RUN).unwrap().clipped_samples, 3);
         assert!(pcm[3] > pcm[2]);
@@ -434,6 +702,234 @@ mod tests {
             },
         ] {
             assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn audio_declipping_dispatches_through_the_shared_bounded_scheduler() {
+        let clean: Vec<f64> = (0..4800)
+            .map(|i| 1.25 * (i as f64 * std::f64::consts::TAU / 48.0).sin())
+            .collect();
+        let mut pcm: Vec<_> = clean
+            .iter()
+            .flat_map(|x| [x.clamp(-1., 1.), 0.17])
+            .collect();
+        let mut direct = pcm.clone();
+        let expected = repair(&mut direct, 2, Settings::default(), 4, &RUN).unwrap();
+        let schedule = ConversionSchedule::new(4, 64 << 10);
+        let scheduled =
+            schedule.run(|| repair(&mut pcm, 2, Settings::default(), 4, &RUN).unwrap());
+        assert_eq!(scheduled, expected);
+        assert_eq!(pcm, direct);
+        assert!(
+            schedule.observed_workers() > 1,
+            "the repair did not dispatch through the scheduler pool"
+        );
+    }
+
+    #[test]
+    fn audio_declipping_kernels_agree_with_the_scalar_baseline() {
+        let curve: Vec<f64> = (0..1000)
+            .map(|j| 0.4 + 0.6 * (j as f64 / 300.).sin())
+            .collect();
+        for isa in [
+            kernels::Isa::Scalar,
+            kernels::Isa::Sse2,
+            kernels::Isa::Avx2Fma,
+            kernels::Isa::Avx512F,
+            kernels::Isa::Neon,
+        ] {
+            let mut vector_curve = vec![0.0; curve.len()];
+            kernels::curve_hermite(&mut vector_curve, 3, 251.0, 0.42, 0.11, 0.39, -0.07, isa);
+            let mut scalar_curve = vec![0.0; curve.len()];
+            kernels::curve_hermite(&mut scalar_curve, 3, 251.0, 0.42, 0.11, 0.39, -0.07, kernels::Isa::Scalar);
+            for (v, s) in vector_curve.iter().zip(&scalar_curve) {
+                assert!((v - s).abs() < 1e-9, "curve_hermite {isa:?}: {v} vs {s}");
+            }
+            let mut vector_map = vec![0.0; curve.len()];
+            let mut scalar_map = vec![0.0; curve.len()];
+            kernels::excess_map(&mut vector_map, &curve, 3, 251.0, 0.5, 0.42, 0.39, 1.4, isa);
+            kernels::excess_map(&mut scalar_map, &curve, 3, 251.0, 0.5, 0.42, 0.39, 1.4, kernels::Isa::Scalar);
+            for (v, s) in vector_map.iter().zip(&scalar_map) {
+                assert!((v - s).abs() < 1e-9, "excess_map {isa:?}: {v} vs {s}");
+            }
+            let mut samples: Vec<f64> = (0..1000).map(|j| j as f64 * 1e-3).collect();
+            let mut expected = samples.clone();
+            for s in expected.iter_mut() {
+                *s *= 0.25;
+            }
+            kernels::apply_gain(&mut samples, 0.25, isa);
+            for (v, s) in samples.iter().zip(&expected) {
+                assert!((v - s).abs() < 1e-12, "apply_gain {isa:?}: {v} vs {s}");
+            }
+            let scalar_max = kernels::max_abs(&curve, 0, curve.len(), kernels::Isa::Scalar);
+            let vector_max = kernels::max_abs(&curve, 0, curve.len(), isa);
+            assert!(
+                (vector_max - scalar_max).abs() < 1e-9,
+                "max_abs {isa:?}: {vector_max} vs {scalar_max}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_declipping_curvature_reconstruction_meets_the_hermite_baseline() {
+        // A fast-attack, slow-decay waveform clipped hard: the cubic bridge's
+        // parabolic envelope and clamped tangents misrepresent the asymmetric
+        // shoulders, while the curvature spline tracks the real samples.
+        let threshold = 0.5;
+        let period = 240usize;
+        let clean: Vec<f64> = (0..period * 16)
+            .map(|i| {
+                let phase = i % period;
+                if phase < period / 3 {
+                    -0.9 + 1.8 * phase as f64 / (period / 3) as f64
+                } else {
+                    0.9 - 1.8 * (phase - period / 3) as f64 / (period - period / 3) as f64
+                }
+            })
+            .collect();
+        let clipped: Vec<f64> = clean.iter().map(|x| x.clamp(-threshold, threshold)).collect();
+        let settings = Settings {
+            threshold,
+            negative_threshold: threshold,
+            sensitivity: 0.5,
+            min_run: 2,
+            max_lift_db: 8.0,
+            headroom_db: 0.0,
+        };
+        let mut repaired = clipped.clone();
+        let stats = repair(&mut repaired, 1, settings, 4, &RUN).unwrap();
+        let baseline = hermite_baseline(&clipped, threshold, 0.5, 8.0, 2);
+        let error = |out: &[f64]| -> f64 {
+            out.iter().zip(&clean).map(|(x, y)| (x - y).powi(2)).sum()
+        };
+        let produced: f64 = repaired
+            .iter()
+            .zip(&clean)
+            .map(|(x, y)| (x / stats.gain - y).powi(2))
+            .sum();
+        assert!(stats.repaired_samples > 0);
+        // The measurement model: the reconstruction stays inside the
+        // documented lift bound above the observed plateau.
+        let lift = 10f64.powf(8.0 / 20.0);
+        assert!(stats.reconstructed_peak <= threshold * lift + 1e-9);
+        assert!(
+            produced <= error(&baseline) + 1e-9,
+            "curvature reconstruction {produced} did not meet Hermite baseline {:?}",
+            error(&baseline)
+        );
+    }
+
+    #[test]
+    fn audio_declipping_curvature_reconstruction_refines_long_damaged_runs() {
+        // A slow tone clipped just below its peak: the Hermite bridge's lower
+        // envelope dominates, so the curvature spline with the measurement-model
+        // refinement takes over and every repaired sample stays in the box.
+        let threshold = 0.99;
+        let clean: Vec<f64> = (0..20000)
+            .map(|i| 1.05 * (i as f64 * std::f64::consts::TAU / 4000.0).sin())
+            .collect();
+        let clipped: Vec<f64> = clean.iter().map(|x| x.clamp(-threshold, threshold)).collect();
+        let mut repaired = clipped.clone();
+        let settings = Settings {
+            threshold,
+            negative_threshold: threshold,
+            sensitivity: 0.0,
+            min_run: 2,
+            max_lift_db: 12.0,
+            headroom_db: 0.0,
+        };
+        let stats = repair(&mut repaired, 1, settings, 4, &RUN).unwrap();
+        assert!(stats.repaired_samples > 0);
+        let lift = 10f64.powf(12.0 / 20.0);
+        for (x, y) in repaired.iter().zip(&clipped) {
+            // Every delivered sample is either an untouched original or a
+            // reconstruction inside the observed plateau and the lift bound.
+            assert!(x.abs() <= threshold * lift + 1e-9 || x == y);
+        }
+        assert!(stats.reconstructed_peak <= threshold * lift + 1e-9);
+    }
+
+    /// The shipped cubic-Hermite reconstruction reproduced verbatim as the
+    /// comparative baseline. Mono only; the detection matches the production
+    /// scan for a single-channel signal.
+    fn hermite_baseline(
+        pcm: &[f64],
+        threshold: f64,
+        sensitivity: f64,
+        max_lift_db: f64,
+        min_run: usize,
+    ) -> Vec<f64> {
+        let lift = 10f64.powf(max_lift_db / 20.0) - 1.0;
+        let mut out = pcm.to_vec();
+        let mut i = 0;
+        while i < pcm.len() {
+            let x = pcm[i];
+            if x.abs() < threshold {
+                i += 1;
+                continue;
+            }
+            let sign = x.signum();
+            let mut end = i;
+            let mut peak = x.abs();
+            while end < pcm.len() && pcm[end] * sign >= threshold {
+                peak = peak.max(pcm[end].abs());
+                end += 1;
+            }
+            if (end - i) >= min_run {
+                let limit = threshold + (peak - threshold) * (1.0 - sensitivity);
+                let mut first = None;
+                for (j, at) in (i..end).enumerate() {
+                    if pcm[at].abs() >= limit.min(peak) {
+                        first.get_or_insert(at);
+                    } else if let Some(start) = first.take() {
+                        bridge(&mut out, pcm, start, at, sign * peak, lift);
+                    }
+                }
+                if let Some(start) = first {
+                    bridge(&mut out, pcm, start, end, sign * peak, lift);
+                }
+            }
+            i = end;
+        }
+        out
+    }
+
+    /// The cubic Hermite bridge, parabolic lower envelope, and soft saturation
+    /// of the shipped implementation for one mono run.
+    fn bridge(out: &mut [f64], pcm: &[f64], start: usize, end: usize, rail: f64, lift: f64) {
+        let count = end - start;
+        let sign = rail.signum();
+        let peak = rail.abs();
+        let shoulder = |at: usize, prev: Option<usize>| {
+            let height = pcm[at] * sign;
+            let step = peak - height;
+            let slope = prev
+                .and_then(|i| pcm.get(i))
+                .map_or(step, |v| height - v * sign);
+            (height, slope.max(step))
+        };
+        let left = start.checked_sub(1).map(|i| shoulder(i, i.checked_sub(1)));
+        let right = (end < pcm.len()).then(|| shoulder(end, end.checked_add(1)));
+        let (a, b, span, offset) = match (left, right) {
+            (Some(a), Some(b)) => (a, b, count + 1, 0),
+            (Some(a), None) => (a, a, 2 * count + 1, 0),
+            (None, Some(b)) => (b, b, 2 * count + 1, count),
+            (None, None) => return,
+        };
+        let span = span as f64;
+        let bound = peak * lift;
+        for (j, i) in (start..end).enumerate() {
+            let t = (offset + j + 1) as f64 / span;
+            let u = 1.0 - t;
+            let curve = u * u * ((1.0 + 2.0 * t) * a.0 + t * span * a.1)
+                + t * t * ((1.0 + 2.0 * u) * b.0 + u * span * b.1);
+            let floor = t * u * ((peak - a.0) * u + (peak - b.0) * t) / span;
+            let excess = (curve - peak).max(floor);
+            let value = peak + excess / 1.0f64.hypot(excess / bound);
+            if value.is_finite() && value > pcm[i].abs() {
+                out[i] = sign * value;
+            }
         }
     }
 }

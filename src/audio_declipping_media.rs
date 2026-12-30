@@ -248,6 +248,7 @@ impl Job<'_> {
             "unresolved_runs": stats.unresolved_runs, "input_peak": stats.input_peak,
             "reconstructed_peak": stats.reconstructed_peak, "gain": stats.gain,
             "output_peak": stats.reconstructed_peak * stats.gain, "workers_used": stats.workers_used,
+            "isa": audio_declipping::isa_label(),
         }));
         Ok(stats.repaired_samples != 0)
     }
