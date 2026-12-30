@@ -9,7 +9,8 @@ use crate::audio_io::{
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
 use crate::studio_audio_mixer::{
-    Block, BusSettings, EqBand, EqKind, EqSettings, Mixer, Route, TrackSettings,
+    channel_side, downmix_frame_to_mono, pan_gains, Block, BusSettings, ChannelSide, EqBand,
+    EqKind, EqSettings, Mixer, PanLaw, Route, TrackSettings,
 };
 use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Value};
@@ -39,6 +40,47 @@ fn number(x: &Value, key: &str, default: f64) -> Result<f64, String> {
         Ok(n)
     } else {
         Err(format!("Invalid {key}"))
+    }
+}
+fn parse_optional_bool(x: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| format!("Invalid {key}: expected boolean")),
+    }
+}
+fn parse_mixer_balance(x: &Value) -> Result<f64, String> {
+    let has_pan = x.get("pan").is_some_and(|v| !v.is_null());
+    let has_balance = x.get("balance").is_some_and(|v| !v.is_null());
+    let val = if has_balance {
+        let b = number(x, "balance", 0.0)?;
+        if has_pan {
+            let p = number(x, "pan", 0.0)?;
+            if (b - p).abs() > 1e-9 {
+                return Err("Specify either balance or pan, or matching values".into());
+            }
+        }
+        b
+    } else {
+        number(x, "pan", 0.0)?
+    };
+    if !(-1.0..=1.0).contains(&val) {
+        return Err("balance/pan must be between -1.0 and 1.0".into());
+    }
+    Ok(val)
+}
+fn parse_mixer_pan_law(x: &Value) -> Result<PanLaw, String> {
+    match x.get("pan_law") {
+        None | Some(Value::Null) => Ok(PanLaw::Balance),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or("Invalid pan_law: expected balance, constant_power, or equal_power_balance")?;
+            PanLaw::parse(raw).ok_or_else(|| {
+                format!(
+                    "Unknown pan_law {raw:?}; use one of: balance, constant_power, equal_power_balance"
+                )
+            })
+        }
     }
 }
 fn bounded_number(
@@ -825,10 +867,21 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
     let count = frames
         .checked_mul(channels)
         .ok_or("Output length overflow")?;
+    let bytes = (count as u64)
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .ok_or("Output buffer byte count overflows memory accounting")?;
+    let policy = disc_library::memory_budget::shared_system_policy();
+    if !policy.mode.is_yolo() && policy.bounded() && bytes > policy.system_ceiling() {
+        return Err(format!(
+            "Mixer output buffer ({frames} frames x {channels} ch) requires {bytes} bytes, exceeding the active {} memory budget ceiling ({} bytes); reduce sync_offset_ms, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+            policy.mode.label(),
+            policy.system_ceiling()
+        ));
+    }
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(count)
-        .map_err(|_| "Output allocation failed")?;
+        .map_err(|err| format!("Output allocation failed ({bytes} bytes): {err}"))?;
     samples.resize(count, 0.0);
     Ok(samples)
 }
@@ -901,10 +954,30 @@ fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
     let input = source(x)?;
     match name {
         "studio_audio_mixer" | "mixer_widgets" => {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let pan = parse_mixer_balance(x)?;
+            let pan_law = parse_mixer_pan_law(x)?;
+            let mono_downmix = parse_optional_bool(x, "mono_downmix", false)?;
+            let sync_offset_ms = number(x, "sync_offset_ms", 0.0)?;
+            let smoothing_ms = number(x, "smoothing_ms", 0.0)?;
+            if smoothing_ms < 0.0 {
+                return Err("smoothing_ms must be non-negative".into());
+            }
+            let out_channels = match x.get("output_channels") {
+                None | Some(Value::Null) => input.channels,
+                Some(v) => {
+                    let ch = v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or("output_channels must be a positive integer")?;
+                    ch
+                }
+            };
             let mut mixer = Mixer::new(input.sample_rate);
             let bus = mixer
                 .add_bus(BusSettings {
-                    channels: input.channels,
+                    channels: out_channels,
                     ..Default::default()
                 })
                 .map_err(|e| e.to_string())?;
@@ -912,9 +985,13 @@ fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
             let mut settings = TrackSettings {
                 channels: input.channels,
                 gain_db: number(x, "gain_db", 0.0)?,
-                pan: number(x, "pan", 0.0)?,
+                pan,
+                pan_law,
+                mono_downmix,
+                smoothing_ms,
                 mute: x["mute"].as_bool().unwrap_or(false),
                 solo: x["solo"].as_bool().unwrap_or(false),
+                sync_offset_ms,
                 ..Default::default()
             };
             if let Some(bands) = x.get("eq_bands") {
@@ -933,7 +1010,7 @@ fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
             let report = mixer.mix(&[block]).map_err(|e| e.to_string())?;
             let output = Soundtrack::new(
                 input.sample_rate,
-                input.channels,
+                out_channels,
                 report.output.samples().to_vec(),
             );
             let loudness = if name == "mixer_widgets" {
@@ -954,7 +1031,16 @@ fn operation_inner(name: &str, x: &Value) -> Result<Value, String> {
             save(
                 x,
                 &output,
-                json!({"true_peak": crate::studio_audio_mixer::true_peak(&report.output), "loudness_lufs": loudness}),
+                json!({
+                    "true_peak": crate::studio_audio_mixer::true_peak(&report.output),
+                    "loudness_lufs": loudness,
+                    "balance": pan,
+                    "pan_law": pan_law.as_str(),
+                    "mono_downmix": mono_downmix,
+                    "sync_offset_ms": sync_offset_ms,
+                    "smoothing_ms": smoothing_ms,
+                    "channels": out_channels,
+                }),
             )
         }
         "audio_restoration" => {
@@ -2330,6 +2416,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
                 gate: None,
                 compressor: None,
                 routes: vec![Route::post_fader(bus, 0.0)],
+                ..Default::default()
             })
             .map_err(|e| e.to_string())?;
     }
@@ -2400,6 +2487,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
                             gate: None,
                             compressor: None,
                             routes: vec![Route::post_fader(bus, 0.0)],
+                            ..Default::default()
                         })
                         .map_err(|e| e.to_string())?;
                     let mut samples = tr.samples.clone();
@@ -3189,6 +3277,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     }
     let result: Clip = match name {
         "studio_audio_mixer" | "mixer_widgets" => {
+            crate::engine_cli::sync_memory_budget_settings()?;
             let tracks = x.get("tracks").and_then(Value::as_array);
             let mut specs: Vec<&Value> = tracks
                 .map(|tracks| tracks.iter().collect())
@@ -3232,30 +3321,45 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     .ok_or("Missing mixer track")?
                     .2;
                 let rate = reference.sample_rate;
-                let channels = reference.channels;
+                let channels = match x.get("output_channels") {
+                    None | Some(Value::Null) => loaded
+                        .iter()
+                        .filter(|(_, idx, _)| *idx == track_index)
+                        .map(|(_, _, sound)| sound.channels)
+                        .max()
+                        .unwrap_or(reference.channels),
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or("output_channels must be a positive integer")?,
+                };
                 let mut frames = 0usize;
                 for (spec, index, sound) in &loaded {
                     if *index != track_index {
                         continue;
                     }
-                    if sound.sample_rate != rate || sound.channels != channels {
-                        return Err(
-                            "Mixer tracks require matching sample rates and channels".into()
-                        );
+                    if sound.sample_rate != rate {
+                        return Err("Mixer tracks require matching sample rates".into());
                     }
                     let offset = number(spec, "offset_seconds", 0.0)?;
                     if offset < 0.0 {
                         return Err("offset_seconds must be nonnegative".into());
                     }
-                    let start = (offset * rate as f64).round();
-                    if !start.is_finite() || start > usize::MAX as f64 {
+                    let sync_ms = number(spec, "sync_offset_ms", 0.0)?;
+                    let total_shift_frames = (offset * rate as f64 + sync_ms * 0.001 * rate as f64).round();
+                    if !total_shift_frames.is_finite() || total_shift_frames.abs() > isize::MAX as f64 {
                         return Err("Track offset overflow".into());
                     }
-                    frames = frames.max(
-                        (start as usize)
+                    let end_frames = if total_shift_frames >= 0.0 {
+                        (total_shift_frames as usize)
                             .checked_add(sound.frames())
-                            .ok_or("Mix duration overflow")?,
-                    );
+                            .ok_or("Mix duration overflow")?
+                    } else {
+                        let advance = (-total_shift_frames) as usize;
+                        sound.frames().saturating_sub(advance)
+                    };
+                    frames = frames.max(end_frames.max(sound.frames()));
                 }
                 let mut samples = output_samples(frames, channels)?;
                 let any_solo = loaded.iter().any(|(spec, index, _)| {
@@ -3272,26 +3376,83 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     }
                     let gain_db = number(spec, "gain_db", 0.0)?;
                     check_gain(x, gain_db)?;
-                    let gain = 10_f64.powf(gain_db / 20.0) as f32;
-                    let pan = number(spec, "pan", 0.0)?;
-                    if !(-1.0..=1.0).contains(&pan) {
-                        return Err("pan must be between -1 and 1".into());
-                    }
-                    let start =
-                        (number(spec, "offset_seconds", 0.0)? * rate as f64).round() as usize;
-                    for frame in 0..sound.frames() {
-                        for channel in 0..channels {
-                            let balance = if channels == 2 {
-                                if channel == 0 {
-                                    (1.0 - pan.max(0.0)) as f32
-                                } else {
-                                    (1.0 + pan.min(0.0)) as f32
-                                }
+                    let gain = 10_f64.powf(gain_db / 20.0);
+                    let pan = parse_mixer_balance(spec)?;
+                    let pan_law = parse_mixer_pan_law(spec)?;
+                    let mono_downmix = parse_optional_bool(spec, "mono_downmix", false)?;
+                    let (left, right) = if sound.channels == 1 && pan_law == PanLaw::Balance {
+                        pan_gains(pan, PanLaw::ConstantPower)
+                    } else {
+                        pan_gains(pan, pan_law)
+                    };
+                    let offset = number(spec, "offset_seconds", 0.0)?;
+                    let sync_ms = number(spec, "sync_offset_ms", 0.0)?;
+                    let shift_frames =
+                        (offset * rate as f64 + sync_ms * 0.001 * rate as f64).round() as isize;
+                    let in_ch = sound.channels;
+                    let mut frame_f64 = vec![0.0f64; in_ch];
+                    for src_frame in 0..sound.frames() {
+                        let dst_frame = src_frame as isize + shift_frames;
+                        if dst_frame < 0 || dst_frame as usize >= frames {
+                            continue;
+                        }
+                        let dst_base = dst_frame as usize * channels;
+                        for c in 0..in_ch {
+                            frame_f64[c] = f64::from(sound.samples[src_frame * in_ch + c]);
+                        }
+                        if mono_downmix || channels == 1 {
+                            let mono = downmix_frame_to_mono(&frame_f64);
+                            if channels == 1 {
+                                samples[dst_base] += (mono * gain) as f32;
                             } else {
-                                1.0
-                            };
-                            samples[(start + frame) * channels + channel] +=
-                                sound.samples[frame * channels + channel] * gain * balance;
+                                samples[dst_base] += (mono * gain * left) as f32;
+                                samples[dst_base + 1] += (mono * gain * right) as f32;
+                            }
+                        } else if in_ch == 1 {
+                            samples[dst_base] += (frame_f64[0] * gain * left) as f32;
+                            samples[dst_base + 1] += (frame_f64[0] * gain * right) as f32;
+                        } else if in_ch == channels {
+                            for c in 0..channels {
+                                let side_g = match channel_side(c, in_ch) {
+                                    ChannelSide::Left => left,
+                                    ChannelSide::Right => right,
+                                    ChannelSide::Center => 1.0,
+                                };
+                                samples[dst_base + c] += (frame_f64[c] * gain * side_g) as f32;
+                            }
+                        } else if channels == 2 {
+                            const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+                            let mut l = frame_f64[0];
+                            let mut r = frame_f64[1];
+                            if in_ch >= 5 {
+                                let c = frame_f64[2] * INV_SQRT_2;
+                                l += c;
+                                r += c;
+                            }
+                            if in_ch == 4 {
+                                l += frame_f64[2] * INV_SQRT_2;
+                                r += frame_f64[3] * INV_SQRT_2;
+                            } else if in_ch == 5 {
+                                l += frame_f64[3] * INV_SQRT_2;
+                                r += frame_f64[4] * INV_SQRT_2;
+                            } else if in_ch == 6 {
+                                l += frame_f64[4] * INV_SQRT_2;
+                                r += frame_f64[5] * INV_SQRT_2;
+                            } else if in_ch >= 8 {
+                                l += 0.5 * (frame_f64[4] + frame_f64[6]);
+                                r += 0.5 * (frame_f64[5] + frame_f64[7]);
+                            }
+                            samples[dst_base] += (l * gain * left) as f32;
+                            samples[dst_base + 1] += (r * gain * right) as f32;
+                        } else {
+                            for c in 0..in_ch.min(channels) {
+                                let side_g = match channel_side(c, in_ch) {
+                                    ChannelSide::Left => left,
+                                    ChannelSide::Right => right,
+                                    ChannelSide::Center => 1.0,
+                                };
+                                samples[dst_base + c] += (frame_f64[c] * gain * side_g) as f32;
+                            }
                         }
                     }
                 }
@@ -3301,6 +3462,7 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                     .ok_or("Missing mixer track")?
                     .2
                     .clone();
+                soundtrack.channels = channels;
                 soundtrack.samples = samples;
                 output_tracks.push(soundtrack);
             }
