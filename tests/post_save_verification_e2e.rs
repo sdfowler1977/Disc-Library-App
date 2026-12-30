@@ -822,6 +822,54 @@ fn uncapped_tolerances_samples_and_workers_run_across_settings_cli_and_rpc() {
     assert_eq!(rpc_receipt["settings"]["workers"], 8_192);
 }
 
+/// Verification record IDs derived from long output filenames keep every
+/// character: the removed 96-character truncation would have clipped the stem.
+#[test]
+fn verification_ids_from_long_filenames_are_not_truncated() {
+    let scratch = Scratch::new("long-id");
+    let data = scratch.0.clone();
+    let source = data.join("movie.mp4");
+    movie(&source, 1, true, 4);
+    let long_stem = format!("episode-{}", "x".repeat(140));
+    let saved = data.join(format!("{long_stem}.mp4"));
+    fs::copy(&source, &saved).expect("the saved copy is made");
+
+    let receipt = scratch.verify(json!({
+        "action": "verify",
+        "source": source,
+        "output": saved,
+        "job": "long-id-cli",
+    }));
+    assert_eq!(receipt["status"], "passed", "{receipt}");
+    let id = receipt["id"].as_str().expect("the receipt carries an id");
+    assert!(id.starts_with(&long_stem), "the id keeps the full stem: {id}");
+    assert!(
+        scratch.verification_queue().join(format!("{id}.json")).is_file(),
+        "the record persists under the full-length id"
+    );
+
+    let mut named = json!({
+        "action": "verify",
+        "source": source,
+        "output": saved,
+        "job": "long-id-named",
+    });
+    named["id"] = json!(format!("{long_stem}-named"));
+    let named_receipt = scratch.verify(named);
+    assert_eq!(
+        named_receipt["id"],
+        json!(format!("{long_stem}-named")),
+        "{named_receipt}"
+    );
+
+    let reverified = scratch.verify(json!({
+        "action": "reverify",
+        "id": named_receipt["id"],
+    }));
+    assert_eq!(reverified["id"], named_receipt["id"], "{reverified}");
+    assert_eq!(reverified["status"], "passed", "{reverified}");
+}
+
 /// Streaming audio conversions (WAV -> FLAC) invoke automatic post-save
 /// verification, probe both containers truthfully, and honor `auto_verify`.
 #[test]

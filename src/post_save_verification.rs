@@ -1332,7 +1332,7 @@ fn ms_now() -> u64 {
 }
 
 fn sanitize_id(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(96));
+    let mut cleaned = String::with_capacity(raw.len());
     let mut previous_was_separator = false;
     for character in raw.trim().chars() {
         if character.is_ascii_alphanumeric() || character == '.' || character == '_' || character == '-'
@@ -1347,7 +1347,6 @@ fn sanitize_id(raw: &str) -> String {
     while cleaned.ends_with('-') {
         cleaned.pop();
     }
-    cleaned.truncate(96);
     if cleaned.is_empty() {
         return "verification".into();
     }
@@ -2563,5 +2562,38 @@ mod tests {
             .find(|check| check["name"] == "languages")
             .expect("the languages check runs");
         assert_eq!(languages["status"], "passed", "{languages}");
+    }
+
+    #[test]
+    fn verification_ids_keep_the_full_stem_without_a_length_cap() {
+        assert_eq!(sanitize_id(&"a".repeat(300)), "a".repeat(300));
+        let mixed = format!("{} tail", "b".repeat(200));
+        assert_eq!(sanitize_id(&mixed), format!("{}-tail", "b".repeat(200)));
+
+        let dir = scratch("long-id");
+        let queue = dir.join("queue");
+        let source = dir.join("source.mp4");
+        fixture(&source, 1, true);
+        let long_stem = format!("episode-{}", "x".repeat(120));
+        let output = dir.join(format!("{long_stem}.mp4"));
+        std::fs::copy(&source, &output).expect("the copy is made");
+
+        let record = operation(&verify_request(&source, &output, &queue))
+            .expect("the verification runs");
+        let id = record["id"].as_str().expect("the record carries an id");
+        assert!(id.starts_with(&long_stem), "the generated id keeps the full stem: {id}");
+        assert!(queue.join(format!("{id}.json")).is_file(), "the record persists under the full id");
+
+        let mut explicit = verify_request(&source, &output, &queue);
+        explicit["id"] = json!(format!("{long_stem}-named"));
+        let named = operation(&explicit).expect("the named verification runs");
+        assert_eq!(named["id"], json!(format!("{long_stem}-named")));
+        let reverified = operation(&json!({
+            "action": "reverify",
+            "id": named["id"],
+            "queue_dir": queue,
+        }))
+        .expect("the re-verification runs");
+        assert_eq!(reverified["id"], named["id"]);
     }
 }
