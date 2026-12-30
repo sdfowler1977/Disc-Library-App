@@ -218,6 +218,28 @@ fn png_size(p: &[u8]) -> R<(u32, u32, u16)> {
     }
     Ok((w, h, depth * channels))
 }
+// A QuickTime video sample description can end with one four-byte zero
+// terminator. Try the complete atoms first, since a valid payload may
+// itself end in zeros. Other atom tables do not allow this terminator.
+fn video_extensions(data: &[u8]) -> R<Vec<([u8; 4], usize, usize)>> {
+    children(data).or_else(|error| match data.strip_suffix(&[0; 4]) {
+        Some(body) => children(body),
+        None => Err(error),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn video_colorization_sample_entry_preserves_zero_payload_and_optional_terminator() {
+    let mut data = atom(b"clap", &[0; 32]).unwrap();
+    let expected = vec![(*b"clap", 8, data.len())];
+    assert_eq!(video_extensions(&data).unwrap(), expected);
+    data.extend([0; 4]);
+    assert_eq!(video_extensions(&data).unwrap(), expected);
+    data.pop();
+    assert!(video_extensions(&data).is_err());
+}
+
 fn video_stbl(
     old: &[u8],
     sizes: &[u32],
@@ -245,7 +267,7 @@ fn video_stbl(
     let descriptions = full(find(old, b"stsd")?)?.get(4..).ok_or("Missing video description")?;
     if let Some(&(_, start, end)) = children(descriptions)?.first() {
         if let Some(extensions) = descriptions[start..end].get(78..) {
-            for (tag, begin, finish) in children(extensions)? {
+            for (tag, begin, finish) in video_extensions(extensions)? {
                 let data = &extensions[begin..finish];
                 match &tag {
                     b"pasp" | b"clap" | b"fiel" | b"gama" | b"mdcv" | b"clli" => {

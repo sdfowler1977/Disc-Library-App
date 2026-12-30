@@ -2,8 +2,8 @@
 
 Open **Operations → Video colorization**. Choose a grayscale picture or
 recording and a new output name. Keep references empty for automatic color.
-**Before and after** compares the first presentation frame with the proposed
-result. **Save colorized copy** processes the whole recording. **Cancel export**
+**Compare** compares the first presentation frame with the proposed
+result. **Save copy** processes the whole recording. **Cancel export**
 discards the staged copy. Existing files are never replaced.
 
 Use PNG for an image with transparency. Opaque pictures can also use binary
@@ -111,3 +111,7 @@ then the green code is rounded against the source luma. The reported
 luma after quantization. Alpha stays on its original sample grid. RGB
 pictures use full range and identity matrix signaling as specified in
 [PNG color information](https://www.w3.org/TR/png-3/#11cICP).
+
+The [video sample description](https://developer.apple.com/documentation/quicktime-file-format/video_sample_description)
+defines the optional four-byte terminator after the last MOV extension.
+Playback metadata is extracted from complete atoms before checking for that terminator.

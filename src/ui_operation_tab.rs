@@ -17193,7 +17193,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "video_colorization")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19490,10 +19490,11 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = self.operation.kind == "target_quality_encoding" || colorization;
+            if numbered {
+                let group = if colorization { "Page" } else { "Fields" };
                 c.txt(x + width - 307, top - 33, 125,
-                    &format!("Fields {} of {pages}", self.operation.field_page + 1),
+                    &format!("{group} {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
             }
             let previous_fields =
@@ -19510,7 +19511,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19524,7 +19525,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19591,7 +19592,7 @@ impl App {
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else if colorization {
-                "Save colorized copy"
+                "Save copy"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19618,8 +19619,11 @@ impl App {
         } else if self.operation.watch_folder_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
         } else if colorization || (self.operation.kind == "color_scopes" && self.operation.action == "grade") {
-            let label = if self.operation.color_preview_rx.is_some() { "Updating preview…" }
-                else if colorization && self.operation.color_frames.is_some() { "Before and after" }
+            let label = if colorization {
+                if self.operation.color_preview_rx.is_some() { "Updating…" }
+                else if self.operation.color_frames.is_some() { "Compare" }
+                else { "No preview" }
+            } else if self.operation.color_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.color_frames.is_some() { "View grade + scopes" }
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
@@ -32114,12 +32118,17 @@ mod operation_tests {
             assert!(actions.contains(&format!("op:field:{key}")), "{key}");
         }
         for key in ["op:choice:reference_selection:blend", "op:choice:reference_selection:nearest",
-            "op:choice:reference_selection:previous", "op:list:references"] {
+            "op:choice:reference_selection:previous", "op:list:references", "op:pick:source",
+            "op:pick:reference", "op:pick:output", "op:fields:0", "op:fields:1"] {
             assert!(actions.contains(key), "{key}");
         }
         app.action("op:fields:0").unwrap();
         app.action("op:list:references").unwrap();
         app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:file:path"));
+        if let Ok(folder) = std::env::var("DISC_COLORIZATION_SCREENSHOTS") {
+            canvas.save_snapshot(&format!("{folder}/references.png"), "Reference timeline");
+        }
         for (key,value) in [("at","0"),("path",reference.to_str().unwrap()),("frame","0")] {
             app.action(&format!("op:cell:{key}")).unwrap();
             app.input(value);
@@ -32151,6 +32160,9 @@ mod operation_tests {
         app.action("op:color-view").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:color-close"));
+        if let Ok(folder) = std::env::var("DISC_COLORIZATION_SCREENSHOTS") {
+            canvas.save_snapshot(&format!("{folder}/comparison.png"), "Color comparison");
+        }
         app.action("op:color-close").unwrap();
         app.action("op:execute").unwrap();
         app.action("op:cancel-colorization").unwrap();

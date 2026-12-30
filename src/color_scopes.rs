@@ -3672,7 +3672,7 @@ fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
     }
 }
 
-/// Decodes still-picture bytes (PNG, JPEG, BMP, or P6 PPM) into a 16-bit
+/// Decodes still-picture bytes (PNG, JPEG, BMP, P5 PGM, or P6 PPM) into a 16-bit
 /// [`Frame`] and canonical format tag.
 pub(crate) fn decode_still_picture(
     path: &Path,
@@ -3693,12 +3693,12 @@ pub(crate) fn decode_still_picture(
         return Ok(decoded);
     }
     Err(format!(
-        "The picture at {} has a truncated or unrecognized PNG, JPEG, BMP, or P6 PPM header",
+        "The picture at {} has a truncated or unrecognized PNG, JPEG, BMP, P5 PGM, or P6 PPM header",
         path.display()
     ))
 }
 
-/// Decodes still-picture bytes (PNG, JPEG, BMP, or P6 PPM) directly to an
+/// Decodes still-picture bytes (PNG, JPEG, BMP, P5 PGM, or P6 PPM) directly to an
 /// 8-bit BT.601 studio-range luma plane `(luma, width, height)`.
 pub(crate) fn decode_still_luma8(path: &Path, bytes: &[u8]) -> R<(Vec<u8>, usize, usize)> {
     let (frame, _) = decode_still_picture(path, bytes, false)?;
@@ -3753,7 +3753,7 @@ pub(crate) fn still_source(path: &Path) -> R<bool> {
     Ok(is_still_header)
 }
 
-/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
+/// Reads a still picture (PNG, JPEG, BMP, P5 PGM, or P6 PPM) or a selected frame from
 /// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
 pub(crate) fn read_source(
     path: &Path,
@@ -3838,7 +3838,7 @@ pub(crate) fn read_source(
         });
     }
     Err(format!(
-        "The source at {} is not a supported PNG, JPEG, BMP, P6 PPM, MP4, MOV, or MKV file",
+        "The source at {} is not a supported PNG, JPEG, BMP, P5 PGM, P6 PPM, MP4, MOV, or MKV file",
         path.display()
     ))
 }

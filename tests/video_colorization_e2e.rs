@@ -252,6 +252,24 @@ fn automatic_pgm_has_multiple_hues_and_exact_rounded_lightness() {
 }
 
 #[test]
+fn grayscale_line_endings_keep_whitespace_valued_samples() {
+    let job = Job::new();
+    let source = job.path("scan.pgm");
+    for (ending, name) in [("\r", "cr.png"), ("\r\n", "crlf.png"), ("\n", "lf.png")] {
+        fs::write(&source, format!("P5\n3 1\n255{ending}\n\r ")).unwrap();
+        let output = job.path(name);
+        job.execute(json!({"source":source,"output":output,"workers":1}));
+        let image = decode(&output);
+        for (sample, pixel) in [10.0, 13.0, 32.0]
+            .into_iter()
+            .zip(image.rgba16.chunks_exact(4))
+        {
+            assert_eq!((luma(pixel) / 257.0).round(), sample);
+        }
+    }
+}
+
+#[test]
 fn selected_reference_video_frame_preserves_straight_alpha_and_precision() {
     let job = Job::new();
     let source = job.path("source.png");
@@ -332,6 +350,41 @@ fn movie_reference_timeline_controls_interpolation_and_keeps_each_alpha_plane() 
     }
     assert!(samples[0].windows(2).all(|w| w[0] > w[1]), "{samples:?}");
     assert!(samples[1][3] < 0 && samples[2][3] > 0, "{samples:?}");
+}
+
+#[test]
+fn propagation_reduces_chroma_flicker_without_smoothing_luma_or_crossing_a_cut() {
+    let job = Job::new();
+    let source = job.path("flicker.mov");
+    let levels = [35000u16, 36000, 35000, 36000, 61000];
+    rgba_movie(&source, &levels.map(|v| [v; 3]));
+    let render = |name: &str, propagation: f64| {
+        let output = job.path(name);
+        let result = job.execute(json!({
+            "source":source, "output":output, "workers":2,
+            "propagation":propagation, "scene_threshold":0.2
+        }));
+        assert_eq!(result["scene_cuts"], 1);
+        let mut chroma = Vec::new();
+        for (i, &level) in levels.iter().enumerate() {
+            let frame = job.video_frame(&output, i);
+            let p = &frame.rgba16[32..36];
+            assert_eq!(luma(p).round(), f64::from(level));
+            chroma.push(i32::from(p[0]) - i32::from(p[2]));
+        }
+        chroma
+    };
+    let independent = render("independent.mov", 0.0);
+    let propagated = render("propagated.mov", 1.0);
+    let variation = |samples: &[i32]| {
+        samples[..4]
+            .windows(2)
+            .map(|p| p[0].abs_diff(p[1]))
+            .sum::<u32>()
+    };
+    assert!(variation(&propagated) < variation(&independent));
+    assert_eq!(propagated[0], independent[0]);
+    assert_eq!(propagated[4], independent[4]);
 }
 
 #[test]

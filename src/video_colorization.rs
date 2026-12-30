@@ -288,20 +288,31 @@ impl Reference {
         let mut weight = 1.0;
         let mut local = l;
         let mut texture = 0.0;
-        for n in self
-            .cross(i, radius)
-            .into_iter()
-            .chain(self.cross(i, radius.saturating_mul(3)))
-        {
-            let delta = (l - n).abs();
-            let affinity = (1.0 / (1.0 + (f64::from(delta) / tolerance).powi(2))) as f32;
-            local += n * affinity;
-            weight += affinity;
-            texture += delta.sqrt();
+        let affinity = |d: f32| (1.0 / (1.0 + (f64::from(d) / tolerance).powi(2))) as f32;
+        for spacing in [radius, radius.saturating_mul(3)] {
+            let cross = self.cross(i, spacing);
+            for n in cross {
+                let share = affinity(l - n);
+                local += n * share;
+                weight += share;
+            }
+            // Opposite slopes of a linear ramp cancel. A one-sided step
+            // is an edge, whereas a peak or valley has support on both
+            // sides, even when the local contrast is high.
+            for [a, b] in [[cross[0], cross[1]], [cross[2], cross[3]]] {
+                let (u, v) = (a - l, b - l);
+                let ridge = if u * v > 0.0 {
+                    u.abs().min(v.abs())
+                } else {
+                    0.0
+                };
+                let bend = (u + v).abs() * 0.5 * affinity(u.abs().max(v.abs()));
+                texture += ridge.max(bend).sqrt();
+            }
         }
         let tone = local / weight;
         let elevation = 1.0 - (i / self.width) as f32 / self.height as f32;
-        let detail = (texture * 0.5).min(1.0);
+        let detail = texture.min(1.0);
         let smooth = |v: f32| {
             let t = v.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
@@ -595,6 +606,21 @@ mod tests {
         engine.apply(&mut next, &[], false, &stop).unwrap();
         assert_eq!(first, next);
         assert_eq!(engine.stats.propagated_pixels, 48 * 32);
+    }
+
+    #[test]
+    fn flat_shadows_and_highlights_keep_their_hue_at_a_sharp_boundary() {
+        let mut scene = Frame::solid(64, 2, 8000).unwrap();
+        for i in 64..128 {
+            [scene.red[i], scene.green[i], scene.blue[i]] = [58000; 3];
+        }
+        Colorizer::new(options())
+            .unwrap()
+            .apply(&mut scene, &[], false, &AtomicBool::new(false))
+            .unwrap();
+        for i in [32, 96] {
+            assert!(scene.blue[i] > scene.red[i]);
+        }
     }
 
     #[test]

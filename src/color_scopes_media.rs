@@ -1,6 +1,6 @@
 //! Pure-Rust still-picture codecs and broadcast scope rendering for `color_scopes`.
 //!
-//! Decodes and encodes PNG, JPEG, BMP, and binary P6 PPM images in safe Rust
+//! Reads binary P5 PGM and decodes and encodes PNG, JPEG, BMP, and P6 PPM in safe Rust
 //! with zero external crates or subprocesses, and renders RGB parade, luma
 //! waveform, chroma vectorscope, and RGB/luma histogram scope images.
 
@@ -62,7 +62,7 @@ fn looks_like_netpbm(bytes: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// P6 PPM decoder & encoder (8-bit peak=255 and 16-bit peak=65535)
+// P5 PGM decoder and P6 PPM decoder & encoder
 // ---------------------------------------------------------------------------
 
 pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
@@ -138,6 +138,14 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
         .checked_mul(if gray { 1 } else { 3 })
         .and_then(|n| n.checked_mul(bytes_per_sample))
         .ok_or_else(|| format!("The picture at {} overflows host byte length", path.display()))?;
+    // Accept a CRLF separator without discarding a first sample of 10
+    // following a lone CR. Raster bytes themselves may be whitespace.
+    if bytes[at - 1] == b'\r'
+        && bytes.get(at) == Some(&b'\n')
+        && bytes.len() - at - 1 == need_bytes
+    {
+        at += 1;
+    }
     if bytes.len() - at != need_bytes {
         return Err(format!(
             "The picture at {} carries {} sample bytes and holds room for {}",
