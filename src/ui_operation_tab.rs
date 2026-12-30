@@ -5440,6 +5440,48 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+// Source and sidecar often share a long directory. Fit the filenames first,
+// keeping the complete editable path and the operation payload independent.
+fn generation_path_caption(path: &str, width: i32) -> String {
+    let reversed: String = path.chars().rev().collect();
+    crate::ui_font::fit_text(&reversed, width, 13, true).chars().rev().collect()
+}
+
+fn generation_loss_report_path(directory: &std::path::Path) -> PathBuf {
+    crate::radio_podcast::unique_output_path(directory, "generation-loss", "json")
+}
+
+fn format_generation_loss_lines(response: &OperationValue) -> Vec<String> {
+    let affected = response["affected_shots"].as_array().map_or(0, Vec::len);
+    let mut lines = vec![
+        format!("{}  ·  Frames {}  ·  Affected shots {}/{}  ·  Suspected double encodes {}  ·  Workers {}",
+            response["codec"].as_str().unwrap_or_default(), response["frames"], affected,
+            response["shot_count"], response["double_compression_shots"], response["workers"]),
+        response["recommendation"].as_str().unwrap_or_default().to_owned(),
+    ];
+    for (index, shot) in response["shots"].as_array().into_iter().flatten().enumerate() {
+        let status = if shot["suspected_double_compression"] == true { "Possible double compression" }
+            else if shot["affected"] == true { "Visible artifacts" } else { "Below threshold" };
+        let q = shot["quantization"]["mean"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_else(|| "–".into());
+        lines.push(format!("Shot {}  ·  Frames {}–{}  ·  {status}  ·  Severity {:.1}/100",
+            index+1, shot["start_frame"], shot["end_frame"].as_u64().unwrap_or(1).saturating_sub(1),
+            shot["severity"].as_f64().unwrap_or_default()));
+        let advice = &shot["recommendation"];
+        let treatment = if advice["mode"] == "restoration_preview" {
+            format!("Preview deblock {}% and dering {}%", advice["deblock_percent"], advice["dering_percent"])
+        } else { "Stream copy".into() };
+        lines.push(format!("Mean quantizer {q}  ·  Keyframes {}  ·  Double compression score {:.1}/100",
+            shot["gop"]["keyframes"].as_array().map_or(0, Vec::len),
+            shot["double_compression_score"].as_f64().unwrap_or_default()));
+        let artifacts = &shot["artifacts"];
+        let peak = ["block_excess_4","block_excess_8","block_excess_16"].iter()
+            .filter_map(|&key| artifacts[key].as_f64()).fold(0.0, f64::max);
+        lines.push(format!("Block excess {peak:.2}  ·  Ringing {:.2}  ·  {treatment}",
+            artifacts["ringing"].as_f64().unwrap_or_default()));
+    }
+    lines
+}
+
 fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(warning) = response["warning"].as_str() {
@@ -13010,6 +13052,9 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "generation_loss_detection" {
+            return Some((format_generation_loss_lines(resp), "Shots"));
+        }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
@@ -13943,6 +13988,7 @@ struct OperationPanel {
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -13960,6 +14006,9 @@ impl Drop for OperationPanel {
         }
         if let Some(stop) = &self.subtitle_cancel {
             stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(progress) = &self.generation {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
             progress
@@ -14106,6 +14155,7 @@ impl Default for OperationPanel {
             bloom_cancel: None,
             subtitle_cancel: None,
             quality: None,
+            generation: None,
             combing: None,
             tremolo_stop: None,
             silence_stop: None,
@@ -15560,11 +15610,12 @@ impl OperationPanel {
         };
         if (matches!(
             self.kind,
-                "per_app_audio"
-                    | "target_quality_encoding"
-                    | "audio_tremolo"
-                    | "audio_phaser"
-                    | "audio_vibrato"
+            "per_app_audio"
+                | "target_quality_encoding"
+                | "audio_tremolo"
+                | "audio_phaser"
+                | "audio_vibrato"
+                | "generation_loss_detection"
         ) && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report"))
         {
@@ -15668,6 +15719,7 @@ impl OperationPanel {
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "hdr_metadata"
+                | "generation_loss_detection"
                 | "job_notifications"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -17508,6 +17560,9 @@ impl App {
             return Ok(());
         }
         if key == "op:cancel-analysis" {
+            if let Some(progress) = &self.operation.generation {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
             if let Some(progress) = &self.operation.combing {
                 progress
                     .cancel
@@ -18195,7 +18250,10 @@ impl App {
                 "track"
             } else if matches!(
                 value,
-                "scene_cut" | "combing_detection" | "silence_splitting"
+                "scene_cut"
+                    | "combing_detection"
+                    | "silence_splitting"
+                    | "generation_loss_detection"
             ) {
                 "analyze"
             } else if value == "job_notifications" {
@@ -18214,7 +18272,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "combing_detection" {
+            self.operation.remap_defaults = if value == "generation_loss_detection" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::generation_panel_defaults()?
+            } else if value == "combing_detection" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::combing_panel_defaults()?
@@ -18264,6 +18326,10 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "generation_loss_detection" {
+                let yolo = self.operation.remap_defaults["yolo"] == true;
+                self.operation.bool_defaults.insert("yolo".into(), yolo);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -19944,6 +20010,8 @@ impl App {
                 clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let vibrato = self.operation.kind == "audio_vibrato" && field == "output";
+            let generation_report =
+                self.operation.kind == "generation_loss_detection" && field == "output";
             let movie = matches!(
                 self.operation.kind,
                 "photo_slideshow"
@@ -19959,6 +20027,7 @@ impl App {
                 || silence_output
                 || color_report
                 || timecode_report
+                || generation_report
                 || analysis_report
                 || movie
                 || phaser_output
@@ -19996,7 +20065,7 @@ impl App {
                 "Choose the output folder".into()
             } else if movie {
                 "Choose the movie folder".into()
-            } else if color_report || timecode_report || analysis_report {
+            } else if color_report || timecode_report || generation_report || analysis_report {
                 "Choose the report folder".into()
             } else {
                 format!("Choose {field}")
@@ -20072,8 +20141,13 @@ impl App {
                         "Slideshow.mp4"
                     });
                 }
+                if generation_report {
+                    self.operation.fields.remove("overwrite");
+                }
                 if let Some(target) = self.operation.field_mut(field) {
-                    if color_report || timecode_report {
+                    if generation_report {
+                        *target = generation_loss_report_path(&path).to_string_lossy().into_owned();
+                    } else if color_report || timecode_report {
                         let stem = if timecode_report {
                             "timecode-slate-report"
                         } else if clip_report {
@@ -20081,12 +20155,7 @@ impl App {
                         } else {
                             "color-report"
                         };
-                        let mut candidate = path.join(format!("{stem}.json"));
-                        let mut index = 1usize;
-                        while std::fs::symlink_metadata(&candidate).is_ok() {
-                            candidate = path.join(format!("{stem}-{index}.json"));
-                            index += 1;
-                        }
+                        let candidate = crate::radio_podcast::unique_output_path(&path, stem, "json");
                         *target = candidate.to_string_lossy().into_owned();
                     } else {
                         *target = path.to_string_lossy().into_owned();
@@ -20151,6 +20220,7 @@ impl App {
                     | "combing_detection"
                     | "silence_splitting"
                     | "audio_vibrato"
+                    | "generation_loss_detection"
             ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -20194,6 +20264,14 @@ impl App {
                             crate::silence_splitting::operation(&fields, Some(&stop))
                         });
                     let _ = tx.send(result);
+                });
+            } else if name == "generation_loss_detection" {
+                let progress = std::sync::Arc::new(crate::generation_loss_operation::Progress::default());
+                self.operation.generation = Some(progress.clone());
+                self.operation.last_response = None;
+                self.operation.job_page = 0;
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_generation_loss(&payload, &progress));
                 });
             } else if name == "audio_phaser" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -20511,6 +20589,15 @@ impl App {
                 "tint" => default.as_str().unwrap_or_default().to_owned(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "generation_loss_detection" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" => "Optional JSON path".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "frame_count" if default == 0 => "To end of video".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "audio_phaser" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -20683,6 +20770,7 @@ impl App {
                         | "combing_detection"
                         | "silence_splitting"
                         | "audio_vibrato"
+                        | "generation_loss_detection"
                 )
                 || (self.operation.kind == "library_export"
                     && self.operation.action != "embed_art"));
@@ -20690,7 +20778,9 @@ impl App {
         let entry_width = if browse || rate_presets { w - 76 } else { w };
         // Paths often share a long parent. Keep the file name and the
         // insertion point visible without shortening the underlying value.
-        let value = if self.operation.kind == "audio_tremolo" && path_field {
+        let value = if self.operation.kind == "generation_loss_detection" && path_field && !active {
+            generation_path_caption(&value, entry_width - 18)
+        } else if self.operation.kind == "audio_tremolo" && path_field {
             let reversed = value.chars().rev().collect::<String>();
             disc_library::ui_font::fit_text(&reversed, entry_width - 12, 13, true)
                 .chars()
@@ -20956,6 +21046,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.generation {
+            self.operation.result = progress.status();
+        }
         if let Some(progress) = &self.operation.combing {
             self.operation.result = progress.status();
         }
@@ -21357,6 +21450,7 @@ impl App {
                 self.operation.subtitle_cancel = None;
                 self.operation.quality = None;
                 self.operation.prompter_cancel = None;
+                self.operation.generation = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
                 self.operation.silence_stop = None;
@@ -21412,6 +21506,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "generation_loss_detection" {
+                            format_generation_loss_lines(&v).join("\n")
                         } else if self.operation.kind == "combing_detection" {
                             format_combing_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
@@ -22475,6 +22571,7 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("job_notifications", "configure") if self.operation.field_page > 0 =>
                 "The Start menu shortcut identifies desktop alerts. Path storage grows as needed. Zero retries means one write.",
             ("job_notifications", "configure") => "Quiet hours use local time. Matching times mute the whole day. History stays available.",
@@ -23149,6 +23246,9 @@ impl App {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
                     format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "generation_loss_detection" {
+                    let caption = if key == "yolo" { "YOLO resources" } else { "Replace report" };
+                    format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
                     format!(
                         "Replace existing file  ·  {}",
@@ -23784,6 +23884,14 @@ impl App {
                         "bitrate_kbps" => "Audio bitrate (kbps)", "workers" => "CPU workers (0 for auto)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "generation_loss_detection" {
+                    match key {
+                        "source" => "Source video", "output" => "Report (.json)",
+                        "frame_start" => "First frame (from 0)", "frame_count" => "Frame count (0 for rest)",
+                        "sensitivity" => "Sensitivity (0–100)", "cut_threshold" => "Shot change threshold (%)",
+                        "min_repetitions" => "Recurring peaks (at least 3)", "workers" => "Workers (0 for auto)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -24259,6 +24367,7 @@ impl App {
                     | "dpx_sequence_export"
                     | "audio_vibrato"
                     | "teletext_subtitles"
+                    | "generation_loss_detection"
             );
             if numbered {
                 c.txt(
@@ -24390,6 +24499,8 @@ impl App {
                 "Apply phaser"
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "generation_loss_detection" {
+                "Analyze video"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
@@ -24452,7 +24563,7 @@ impl App {
                 "Cancel",
                 0,
             );
-        } else if self.operation.combing.is_some() {
+        } else if self.operation.generation.is_some() || self.operation.combing.is_some() {
             self.btn(
                 c,
                 x + 198,
@@ -46027,6 +46138,117 @@ mod operation_tests {
             lines.iter().any(|l| l.contains("deflate_legacy")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn generation_loss_report_collision_paths_are_sequence_free() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("generation-report-collision");
+        let initial = generation_loss_report_path(&data.path);
+        assert_eq!(initial.file_name().unwrap().to_str().unwrap(), "generation-loss.json");
+        std::fs::write(&initial, b"existing report").unwrap();
+
+        let collision = generation_loss_report_path(&data.path);
+        assert_ne!(collision, initial);
+        let collision_name = collision.file_name().unwrap().to_str().unwrap();
+        assert!(collision_name.starts_with("generation-loss__"), "{collision_name}");
+        assert!(!collision.exists());
+        std::fs::write(&collision, b"another report").unwrap();
+
+        let repeated = generation_loss_report_path(&data.path);
+        assert_ne!(repeated, initial);
+        assert_ne!(repeated, collision);
+        let repeated_name = repeated.file_name().unwrap().to_str().unwrap();
+        assert!(repeated_name.starts_with("generation-loss__"), "{repeated_name}");
+        assert!(!repeated.exists());
+    }
+
+    #[test]
+    fn generation_loss_detection_panel_analyzes_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("generation-panel");
+        let source = data.path.join("sample.m2v");
+        let report = data.path.join("shots.json");
+        let movie = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 160, height: 96, aspect: VideoAspect::Ratio4x3,
+            frame_count: 52, telecined: false, letterboxed: false, luma_level: 90,
+        });
+        fs::write(&source, &movie).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:generation_loss_detection").unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.remap_defaults["sensitivity"], 50.0);
+        let mut actions = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            actions.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("generation_loss_detection", "fields") {
+            let (key,kind) = spec.split_once(':').unwrap();
+            let control = if kind == "bool" { "toggle" } else { "field" };
+            assert!(actions.contains(&format!("op:{control}:{key}")), "{spec}");
+        }
+        for key in ["op:pick:source","op:pick:output","op:execute"] {
+            assert!(actions.contains(key), "{key}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()), ("output", report.to_str().unwrap()),
+            ("frame_start","2"), ("frame_count","16"), ("workers","3"),
+            ("sensitivity","62.5"), ("cut_threshold","25"), ("min_repetitions","4"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:toggle:yolo").unwrap();
+        fs::write(&report,b"previous report").unwrap();
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("already exists"),"{}",app.operation.result);
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.generation.is_some());
+        app.action("op:cancel-analysis").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}",app.operation.result);
+        assert!(app.operation.generation.is_none() && app.operation.last_response.is_none());
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app,&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        for (field, value) in [("workers",3), ("start_frame",2), ("end_frame",18), ("min_repetitions",4)] {
+            assert_eq!(response[field], value, "{field}");
+        }
+        assert_eq!(response["cut_threshold"],25.0);
+        assert_eq!(response["sensitivity"],62.5);
+        assert_eq!(response["yolo"],true);
+        assert_eq!(response, &serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap());
+        assert!(app.operation.result.contains("Severity") && app.operation.result.contains("Mean quantizer"));
+        for label in ["Double compression score", "Block excess", "Ringing", "Keyframes 1"] {
+            assert!(app.operation.result.contains(label), "{}", app.operation.result);
+        }
+        for path in [&source, &report] {
+            let caption = generation_path_caption(path.to_str().unwrap(), 165);
+            assert!(caption.ends_with(path.file_name().unwrap().to_str().unwrap()), "{caption}");
+        }
+        assert_eq!(fs::read(source).unwrap(),movie);
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_LIBRARY_GENERATION_PANEL_PNG") {
+            fs::write(path, crate::snapshot_png::encode(canvas.w as usize,canvas.h as usize,canvas.data(),&[])).unwrap();
+        }
+        // Open a longer range and exercise the on-screen shot navigator.
+        *app.operation.field_mut("cut_threshold").unwrap() = "0".into();
+        *app.operation.field_mut("frame_count").unwrap() = "0".into();
+        app.operation.output.clear();
+        execute(&mut app,&mut canvas);
+        app.draw(&mut canvas);
+        assert!(app.operation.result.contains("Shot 5"), "{}", app.operation.result);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
     }
 
     #[test]

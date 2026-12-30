@@ -98,6 +98,17 @@ fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_generation_loss_detection(_name: &str, props: &mut Value) {
+            for key in ["sensitivity", "cut_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["output"]["description"] = json!("Optional JSON report path");
+            props["min_repetitions"]["minimum"] = json!(3);
+}
+
+#[inline(never)]
 fn properties_webp_sequence(_name: &str, props: &mut Value) {
     props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
     props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
@@ -786,6 +797,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
     ("teleprompter_overlay", properties_teleprompter_overlay),
+    ("generation_loss_detection", properties_generation_loss_detection),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
     (
@@ -880,7 +892,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     if matches!(name, "target_quality_encoding" | "bloom_effect") {
         schema["required"] = json!(["source", "output"]);
     }
-    if name == "combing_detection" {
+    if matches!(name, "generation_loss_detection" | "combing_detection") {
         schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
     }
