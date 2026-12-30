@@ -24,8 +24,10 @@ use disc_library::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use disc_library::media_pipeline::analysis;
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{DecodedYuvFrame, H264EncoderConfig, RealH264Encoder};
+use disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder;
 use disc_library::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
+use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 360;
@@ -189,6 +191,60 @@ fn write_recording(dir: &Path) -> PathBuf {
     path
 }
 
+/// Writes a short playable 10-bit HEVC recording with the product encoder.
+fn write_ten_bit_recording(dir: &Path) -> PathBuf {
+    let path = dir.join("ten-bit-source.mp4");
+    let (width, height) = (320usize, 180usize);
+    let color = ColorMetadata::bt709();
+    let mut encoder = HevcPrecisionIntraEncoder::new(
+        width,
+        height,
+        (FPS, 1),
+        10,
+        ChromaSubsampling::Yuv420,
+        color,
+    )
+    .expect("the product creates a 10-bit encoder");
+    let mut writer = Mp4Writer::create(
+        &path,
+        width as u32,
+        height as u32,
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("the 10-bit recording writer creates");
+    writer.set_picture_rate(FPS, 1).expect("picture rate");
+    writer.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+    for frame in 0..2usize {
+        let y = (0..width * height)
+            .map(|index| (211 + (index * 13 + frame * 17) % 700) as u16)
+            .collect();
+        let u = vec![493 + frame as u16; (width / 2) * (height / 2)];
+        let v = vec![547 + frame as u16; (width / 2) * (height / 2)];
+        let picture = YuvPicture::new(
+            width as u32,
+            height as u32,
+            10,
+            ChromaSubsampling::Yuv420,
+            color,
+            y,
+            u,
+            v,
+            None,
+        )
+        .expect("the source picture matches 10-bit 4:2:0 geometry");
+        let (sample, _) = encoder
+            .encode_idr_hvcc_rc(&picture)
+            .expect("the source picture encodes");
+        writer
+            .write_video_sample(&sample, true)
+            .expect("the source picture is written");
+    }
+    writer.finish().expect("the 10-bit source finishes");
+    path
+}
+
 /// Counts the bright pixels of the lower part of one decoded picture.
 fn bright_pixels(frame: &DecodedYuvFrame) -> usize {
     let top = frame.height * 4 / 5;
@@ -261,7 +317,11 @@ fn short_movie(dir: &Path, clock: u32, durations: &[u32], sound: bool) -> PathBu
     if sound {
         let aac = AacEncoder::new(48_000, 1, 128);
         let main = writer.add_audio(AudioTrackSpec::aac(
-            "Dialogue", *b"eng", 48_000, 1, aac.audio_specific_config(),
+            "Dialogue",
+            *b"eng",
+            48_000,
+            1,
+            aac.audio_specific_config(),
         ));
         writer.set_audio_default(main, false);
         let mut stream = AacPcmStream::new(aac);
@@ -272,13 +332,19 @@ fn short_movie(dir: &Path, clock: u32, durations: &[u32], sound: bool) -> PathBu
             writer.write_audio_sample(main, &packet.data).unwrap();
         }
         let alternate = writer.add_audio(AudioTrackSpec::pcm(
-            "Commentary", *b"fra", 44_100, 2, mp4::PcmDepth::Bits24,
+            "Commentary",
+            *b"fra",
+            44_100,
+            2,
+            mp4::PcmDepth::Bits24,
         ));
         writer.set_audio_default(alternate, true);
         writer.set_audio_lead_ms(alternate, 7);
         writer.set_audio_media_start(alternate, 10).unwrap();
         for frames in [1000, 1010, 900] {
-            writer.write_pcm_samples(alternate, &vec![0.375; 2 * frames]).unwrap();
+            writer
+                .write_pcm_samples(alternate, &vec![0.375; 2 * frames])
+                .unwrap();
         }
     }
     writer.finish().unwrap();
@@ -426,15 +492,7 @@ fn the_operation_reports_its_configuration() {
     assert_eq!(
         receipt["actions"],
         json!([
-            "report",
-            "preview",
-            "render",
-            "start",
-            "pause",
-            "resume",
-            "restart",
-            "status",
-            "stop"
+            "report", "preview", "render", "start", "pause", "resume", "restart", "status", "stop"
         ])
     );
     assert_eq!(receipt["alignments"], json!(["left", "center", "right"]));
@@ -622,6 +680,66 @@ fn the_prompter_is_burned_into_a_video_that_keeps_the_original() {
 }
 
 #[test]
+fn ten_bit_hevc_render_keeps_precision_and_h264_refusal_stays_scoped() {
+    let dir = scratch("precision");
+    let source = write_ten_bit_recording(dir.path());
+    let decoded_source = disc_library::media_pipeline::video_track::decode_video_planar(&source)
+        .expect("the product reads its 10-bit source");
+    assert_eq!(
+        decoded_source.bit_depth,
+        disc_os_ffi::video_decode::BitDepth::Ten,
+        "the fixture carries native 10-bit samples"
+    );
+
+    let output = dir.path().join("ten-bit-overlay.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action":"render", "source":source, "output":output,
+            "text":"CUE", "font_size":3, "codec":"hevc"
+        }),
+    );
+    assert_eq!(receipt["frames"], 2);
+    let rendered = disc_library::media_pipeline::video_track::decode_video_planar(&output)
+        .expect("the product reads the rendered HEVC stream");
+    assert_eq!(rendered.bit_depth, disc_os_ffi::video_decode::BitDepth::Ten);
+    assert_eq!(rendered.frames.len(), 2);
+    let disc_os_ffi::video_decode::Planes::Ten { y, .. } = &rendered.frames[0].planes else {
+        panic!("the rendered stream must carry native 10-bit planes");
+    };
+    assert!(
+        y.iter().any(|sample| sample % 4 != 0),
+        "rendered samples retain information that cannot survive an 8-bit round trip"
+    );
+
+    let refused_output = dir.path().join("unsupported-eight-bit-output.mp4");
+    let error = refused(
+        dir.path(),
+        json!({
+            "action":"render", "source":source, "output":refused_output,
+            "text":"CUE", "font_size":3, "codec":"h264"
+        }),
+    );
+    assert!(
+        error.contains("cannot preserve this 10-bit source"),
+        "{error}"
+    );
+    assert!(
+        !refused_output.exists(),
+        "the scoped refusal publishes no output"
+    );
+    assert!(
+        process(dir.path())
+            .arg("--settings-describe")
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "an unrelated settings workflow stays available"
+    );
+}
+
+#[test]
 fn the_render_honours_the_worker_count_it_is_given() {
     let dir = scratch("render-workers");
     let source = write_recording(dir.path());
@@ -699,17 +817,28 @@ fn export_preserves_each_soundtrack_and_its_clock() {
     let dir = scratch("soundtracks");
     let source = short_movie(&dir, 30, &[1, 1, 1], true);
     let output = dir.join("overlay.mp4");
-    let result = operation(&dir, json!({
-        "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
-    }));
-    let sound = |path: &Path| mp4::read_tracks(path).unwrap().into_iter()
-        .filter(mp4::Mp4Track::is_audio).collect::<Vec<_>>();
+    let result = operation(
+        &dir,
+        json!({
+            "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+        }),
+    );
+    let sound = |path: &Path| {
+        mp4::read_tracks(path)
+            .unwrap()
+            .into_iter()
+            .filter(mp4::Mp4Track::is_audio)
+            .collect::<Vec<_>>()
+    };
     let before = sound(&source);
     let after = sound(&output);
     assert_eq!(before.len(), 2);
     assert_eq!(after.len(), before.len());
     assert_eq!(result["audio_tracks"], before.len());
-    assert_eq!(result["audio_samples"], before.iter().map(|t| t.sizes.len()).sum::<usize>());
+    assert_eq!(
+        result["audio_samples"],
+        before.iter().map(|t| t.sizes.len()).sum::<usize>()
+    );
     for (a, b) in before.iter().zip(&after) {
         assert_eq!(a.name, b.name);
         assert_eq!(a.language, b.language);
@@ -725,8 +854,10 @@ fn export_preserves_each_soundtrack_and_its_clock() {
         assert_eq!(a.sample_durations, b.sample_durations);
         assert_eq!(a.sizes, b.sizes);
     }
-    assert_eq!(analysis::audio_track_digests(&source).unwrap(),
-        analysis::audio_track_digests(&output).unwrap());
+    assert_eq!(
+        analysis::audio_track_digests(&source).unwrap(),
+        analysis::audio_track_digests(&output).unwrap()
+    );
 }
 
 #[test]
@@ -735,12 +866,24 @@ fn export_choices_control_the_bitstream_and_container() {
     let source = short_movie(&dir, 600, &[20, 23, 17], true);
     let server = Serve::start_in(&dir);
     for (key, value) in [("codec", "hevc"), ("container", "mov")] {
-        let saved = process(&dir).arg("--settings-set")
-            .arg(format!("teleprompter_overlay.{key}={value}")).output().unwrap();
-        assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+        let saved = process(&dir)
+            .arg("--settings-set")
+            .arg(format!("teleprompter_overlay.{key}={value}"))
+            .output()
+            .unwrap();
+        assert!(
+            saved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
         assert_eq!(operation(&dir, json!({}))["config"][key], value);
     }
-    for (codec, container) in [("hevc","mov"), ("hevc","mp4"), ("h264","mov"), ("h264","mp4")] {
+    for (codec, container) in [
+        ("hevc", "mov"),
+        ("hevc", "mp4"),
+        ("h264", "mov"),
+        ("h264", "mp4"),
+    ] {
         let output = dir.join(format!("{codec}.{container}"));
         let mut request = json!({
             "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
@@ -756,17 +899,23 @@ fn export_choices_control_the_bitstream_and_container() {
         assert_eq!(result["codec"], codec);
         assert_eq!(result["container"], container);
         assert_eq!(result["bytes"], fs::metadata(&output).unwrap().len());
-        assert_eq!(&fs::read(&output).unwrap()[8..12],
-            if container == "mov" { b"qt  " } else { b"isom" });
+        assert_eq!(
+            &fs::read(&output).unwrap()[8..12],
+            if container == "mov" { b"qt  " } else { b"isom" }
+        );
         let track = video_track(&output);
         assert_eq!(track.codec, if codec == "hevc" { "hvc1" } else { "avc1" });
         assert_eq!(track.sample_durations, [20, 23, 17]);
         assert_eq!(track.timescale, 600);
-        let frames = disc_library::media_pipeline::video_track::decode_video(&output).unwrap().frames;
+        let frames = disc_library::media_pipeline::video_track::decode_video(&output)
+            .unwrap()
+            .frames;
         assert_eq!(frames.len(), 3);
         assert!(frames[0].y.iter().filter(|&&v| v > 160).count() > 60);
-        assert_eq!(analysis::audio_track_digests(&source).unwrap(),
-            analysis::audio_track_digests(&output).unwrap());
+        assert_eq!(
+            analysis::audio_track_digests(&source).unwrap(),
+            analysis::audio_track_digests(&output).unwrap()
+        );
     }
 }
 
@@ -800,21 +949,37 @@ fn export_refusals_are_local_and_never_replace_the_source() {
     collision["overwrite"] = json!(true);
     assert!(refused(&dir, collision).contains("source"));
     assert_eq!(fs::read(&source).unwrap(), original);
-    assert_eq!(server.structured("teleprompter_overlay", request)["frames"], 2);
-    assert_eq!(server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"], 0);
+    assert_eq!(
+        server.structured("teleprompter_overlay", request)["frames"],
+        2
+    );
+    assert_eq!(
+        server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"],
+        0
+    );
 }
 
 fn render_scratch(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir).unwrap().filter_map(|entry| {
-        let path = entry.unwrap().path();
-        path.file_name().unwrap().to_string_lossy().contains(".teleprompter-").then_some(path)
-    }).collect()
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".teleprompter-")
+                .then_some(path)
+        })
+        .collect()
 }
 
 fn wait_for_staging(dir: &Path) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while render_scratch(dir).is_empty() {
-        assert!(std::time::Instant::now() < deadline, "render never began staging");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "render never began staging"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -830,8 +995,12 @@ fn export_rechecks_the_source_content_before_replacing_output() {
         "action":"render", "source":source, "output":output, "text":"CUE",
         "font_size":3, "fps":24, "overwrite":true,
     });
-    let child = process(&dir).args(["--teleprompter-overlay", &request.to_string()])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let child = process(&dir)
+        .args(["--teleprompter-overlay", &request.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     wait_for_staging(&dir);
     // Change a compatible-brand byte, leaving the size and decodable payload intact.
     bytes[19] ^= 1;
@@ -839,7 +1008,11 @@ fn export_rechecks_the_source_content_before_replacing_output() {
     fs::write(&replacement, bytes).unwrap();
     fs::rename(replacement, &source).unwrap();
     let result = child.wait_with_output().unwrap();
-    assert!(!result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+    assert!(
+        !result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
     assert!(String::from_utf8_lossy(&result.stderr).contains("source"));
     assert_eq!(fs::read(output).unwrap(), b"previous movie");
     assert!(render_scratch(&dir).is_empty());
@@ -853,9 +1026,12 @@ fn export_audio_read_failure_cleans_all_staged_files() {
     file.set_len(file.metadata().unwrap().len() - 1).unwrap();
     drop(file);
     let output = dir.join("overlay.mp4");
-    let error = refused(&dir, json!({
-        "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
-    }));
+    let error = refused(
+        &dir,
+        json!({
+            "action":"render", "source":source, "output":output, "text":"CUE", "font_size":3,
+        }),
+    );
     assert!(error.contains("audio"), "{error}");
     assert!(!output.exists());
     assert!(render_scratch(&dir).is_empty());
@@ -875,9 +1051,11 @@ fn export_rpc_cancellation_preserves_the_destination_and_allows_retry() {
     std::thread::scope(|scope| {
         let render = scope.spawn(|| server.call("teleprompter_overlay", request.clone()));
         wait_for_staging(&dir);
-        assert!(server.exchange(json!({
-            "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1},
-        })).is_empty());
+        assert!(server
+            .exchange(json!({
+                "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":1},
+            }))
+            .is_empty());
         let result = render.join().unwrap();
         assert_eq!(result["isError"], true, "{result}");
         assert!(result.to_string().contains("cancelled"), "{result}");
@@ -886,9 +1064,15 @@ fn export_rpc_cancellation_preserves_the_destination_and_allows_retry() {
     assert_eq!(fs::read(&output).unwrap(), b"held");
     let mut retry = request;
     retry["fps"] = json!(0);
-    assert_eq!(server.structured("teleprompter_overlay", retry)["frames"], 1);
+    assert_eq!(
+        server.structured("teleprompter_overlay", retry)["frames"],
+        1
+    );
     assert_eq!(decode(&output).frames.len(), 1);
-    assert_eq!(server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"], 0);
+    assert_eq!(
+        server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"],
+        0
+    );
 }
 
 #[test]
@@ -1006,7 +1190,10 @@ fn the_prompter_previews_as_a_still_picture() {
     assert_eq!(replaced["height"], json!(HEIGHT));
     let updated_bytes = fs::read(&preview).unwrap();
     assert_eq!(&updated_bytes[..8], b"\x89PNG\r\n\x1a\n");
-    assert_ne!(updated_bytes, bytes, "overwrite must replace the preview image");
+    assert_ne!(
+        updated_bytes, bytes,
+        "overwrite must replace the preview image"
+    );
 
     let source_bytes = fs::read(&source).unwrap();
     let collision = refused(
@@ -1067,7 +1254,10 @@ fn render_with_duration_ms_trims_video_and_soundtracks_together() {
         .sum::<u64>()
         * 1000)
         / u64::from(out_video.timescale);
-    assert_eq!(video_dur_ms, 500, "500 ms limit at 30 fps must produce exact 500 ms");
+    assert_eq!(
+        video_dur_ms, 500,
+        "500 ms limit at 30 fps must produce exact 500 ms"
+    );
     let audio_dur_ms = (out_audio
         .sample_durations
         .iter()
@@ -1359,7 +1549,10 @@ fn the_live_session_runs_pauses_and_resumes() {
     let moving = operation(&dir, json!({"action":"status","session":"prompter"}));
     assert!(first_row(&live_pixels(&moving)) < first_row(&first));
 
-    let paused = operation(dir.path(), json!({"action": "pause", "session": "prompter"}));
+    let paused = operation(
+        dir.path(),
+        json!({"action": "pause", "session": "prompter"}),
+    );
     assert_eq!(paused["session"]["state"], json!("paused"));
     let held = paused["session"]["elapsed_ms"].as_u64().unwrap();
     let frozen = live_pixels(&paused);
@@ -1367,7 +1560,10 @@ fn the_live_session_runs_pauses_and_resumes() {
     fs::remove_file(&path).unwrap();
     std::thread::sleep(Duration::from_millis(75));
 
-    let status = operation(dir.path(), json!({"action": "status", "session": "prompter"}));
+    let status = operation(
+        dir.path(),
+        json!({"action": "status", "session": "prompter"}),
+    );
     assert!(live_pixels(&status) == frozen);
     assert_eq!(status["session"]["state"], json!("paused"));
     assert_eq!(
@@ -1376,14 +1572,20 @@ fn the_live_session_runs_pauses_and_resumes() {
         "a paused session must not travel"
     );
 
-    let resumed = operation(dir.path(), json!({"action": "resume", "session": "prompter"}));
+    let resumed = operation(
+        dir.path(),
+        json!({"action": "resume", "session": "prompter"}),
+    );
     assert_eq!(resumed["session"]["state"], json!("running"));
     assert!(live_pixels(&resumed) == frozen);
     std::thread::sleep(Duration::from_millis(100));
     let again = operation(&dir, json!({"action":"status","session":"prompter"}));
     assert!(live_pixels(&again) != frozen);
 
-    let restarted = operation(dir.path(), json!({"action": "restart", "session": "prompter"}));
+    let restarted = operation(
+        dir.path(),
+        json!({"action": "restart", "session": "prompter"}),
+    );
     assert_eq!(restarted["session"]["state"], json!("running"));
     assert!(live_pixels(&restarted) == first);
     assert!(
@@ -1394,7 +1596,10 @@ fn the_live_session_runs_pauses_and_resumes() {
     let stopped = operation(dir.path(), json!({"action": "stop", "session": "prompter"}));
     assert_eq!(stopped["stopped"], json!(true));
     assert!(!path.exists());
-    let refusal = refused(dir.path(), json!({"action": "status", "session": "prompter"}));
+    let refusal = refused(
+        dir.path(),
+        json!({"action": "status", "session": "prompter"}),
+    );
     assert!(
         refusal.contains("session"),
         "a stopped session must be gone: {refusal}"
@@ -1456,7 +1661,11 @@ fn the_operation_refuses_a_scoped_failure() {
         }),
     );
     assert!(held.contains("already exists"), "{held}");
-    assert_eq!(fs::read(&output).unwrap(), b"held", "the output is untouched");
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        b"held",
+        "the output is untouched"
+    );
 
     // With overwrite the output is replaced.
     operation(
@@ -1514,15 +1723,7 @@ fn the_operation_is_served_over_rpc() {
     assert_eq!(
         tool["inputSchema"]["properties"]["action"]["enum"],
         json!([
-            "report",
-            "preview",
-            "render",
-            "start",
-            "pause",
-            "resume",
-            "restart",
-            "status",
-            "stop"
+            "report", "preview", "render", "start", "pause", "resume", "restart", "status", "stop"
         ]),
         "the served schema must carry the actions: {tool}"
     );
@@ -1700,15 +1901,7 @@ fn the_operations_widget_carries_the_operation() {
     assert_eq!(
         entry["actions"],
         json!([
-            "report",
-            "preview",
-            "render",
-            "start",
-            "pause",
-            "resume",
-            "restart",
-            "status",
-            "stop"
+            "report", "preview", "render", "start", "pause", "resume", "restart", "status", "stop"
         ])
     );
     let fields = entry["fields"].as_array().unwrap();
