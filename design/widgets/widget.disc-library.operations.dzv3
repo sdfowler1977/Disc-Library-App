@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:dbc3d6b7bbf947e48c4b5917cfb8d224e38e1820a6bfe51d1c47e1e221cb70b2",
+  "content_digest": "sha256:9fda3cc8401669a48fc1210f3a57d4249b97e34d64e5c076ffd66b9576c0cb4f",
   "controls": {
     "multi_copy_video_fusion": {
       "label": "Multi-copy video fusion",
@@ -613,6 +613,30 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "job_notifications": {
+      "label": "Job notifications",
+      "actions": [
+        "history",
+        "configure",
+        "clear"
+      ],
+      "fields": [
+        "success:bool",
+        "failure:bool",
+        "desktop:bool",
+        "sound:bool",
+        "quiet_enabled:bool",
+        "quiet_start:text",
+        "quiet_end:text",
+        "bus_timeout_ms:uint",
+        "shortcut_path_units:uint",
+        "shortcut_retries:uint",
+        "shortcut_retry_delay_ms:uint",
+        "offset:uint",
+        "limit:uint",
+        "confirm_clear:bool"
       ]
     },
     "contact_sheet": {

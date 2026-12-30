@@ -213,7 +213,11 @@ pub fn operation(input: &Value) -> R<Value> {
         "drives" => drives(),
         "inspect" => inspect(&request),
         "cdtext" => cd_text_action(&request),
-        "rip" => rip(&request, &settings),
+        "rip" => {
+            let outcome = rip(&request, &settings);
+            disc_library::job_notifications::disc(input, &outcome);
+            outcome
+        }
         other => Err(format!(
             "cd_rip: unknown action {other:?}; expected status, drives, inspect, cdtext or rip"
         )),
