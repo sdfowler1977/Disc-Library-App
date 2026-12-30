@@ -12187,7 +12187,6 @@ fn operation_tool_crate_chroma_key_operation(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_media_version_grouping(entry: &mut V) {
     let percent = json!({"type":"number","minimum":0,"maximum":100});
-    entry["inputSchema"]["required"] = json!(["root"]);
     entry["inputSchema"]["additionalProperties"] = json!(false);
     entry["inputSchema"]["properties"] = json!({
         "input":{"type":["object","string"]},
