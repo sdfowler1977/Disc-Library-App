@@ -7271,6 +7271,7 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7425,6 +7426,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_phaser" {
+        return crate::audio_phaser::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8127,6 +8131,16 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_phaser" {
+        if values.is_empty() {
+            return Err("Provide at least one audio_phaser setting".into());
+        }
+        for key in ["track", "overwrite"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the operation, not as a saved default"));
+            }
+        }
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
@@ -8659,6 +8673,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tremolo_media::operation(&x, cancel)
         }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_phaser::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8843,6 +8862,10 @@ pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video
 
 pub(crate) fn tremolo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_tremolo", &json!({}), true, true)
+}
+
+pub(crate) fn phaser_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_phaser", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9249,7 +9272,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
                 | "audio_tremolo"
                 | "watch_state"
                 | "dvd_nav"
@@ -10607,6 +10630,11 @@ fn run_operation_inner(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::audio_phaser::operation(&x, &stop)
         }
         "audio_reverb" => {
             sync_memory_budget_settings()?;

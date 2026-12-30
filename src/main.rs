@@ -44,6 +44,7 @@ mod tilt_shift;
 mod watercolor_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
+mod audio_phaser;
 mod audio_reverb;
 mod tremolo_media;
 mod surround_upmix;
