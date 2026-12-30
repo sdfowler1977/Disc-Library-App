@@ -2764,6 +2764,34 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn keyframe_restoration_controls_keep_their_domains_and_large_worker_counts() {
+    let mut registry = SettingsRegistry::new();
+    let key = "keyframe_restoration.workers";
+    assert_eq!(registry.get_u64(key).unwrap(), 0);
+    registry.set_user(key, SettingValue::Int(513)).unwrap();
+    assert_eq!(registry.get_u64(key).unwrap(), 513);
+    for (name, invalid) in [
+        ("workers", SettingValue::Int(-1)),
+        ("max_distance", SettingValue::Int(-1)),
+        ("read_cache_frames", SettingValue::Int(1)),
+        ("search_radius", SettingValue::Int(0)),
+        ("window_radius", SettingValue::Int(0)),
+        ("decay", SettingValue::Float(1.01)),
+        ("scene_cut_threshold", SettingValue::Float(-0.1)),
+        ("correction_strength", SettingValue::Float(1.01)),
+        ("brightness", SettingValue::Float(-1.01)),
+        ("propagation", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(registry.set_user(&format!("keyframe_restoration.{name}"), invalid).is_err(), "{name}");
+    }
+    assert_eq!(registry.get_u64(key).unwrap(), 513);
+    assert_eq!(registry.get_float("keyframe_restoration.correction_strength").unwrap(), 1.);
+    for direction in ["none", "forward", "backward", "bidirectional"] {
+        registry.set_user("keyframe_restoration.propagation", SettingValue::Text(direction.into())).unwrap();
+    }
+}
+
+#[test]
 fn intro_credits_markers_workers_has_no_256_cap() {
     let mut registry = SettingsRegistry::new();
     let descriptor = registry

@@ -355,6 +355,11 @@ pub(crate) fn operation(
 ) -> R<Value> {
     check_cancel(cancel)?;
     let s = settings(input)?;
+    let cache_frames = input
+        .get("read_cache_frames")
+        .map(index)
+        .transpose()?
+        .unwrap_or(2);
     let source = operation_path(input, "source")?.ok_or("Choose a source video")?;
     let output = operation_path(input, "output")?.ok_or("Choose an output movie")?;
     let overwrite = input["overwrite"].as_bool().unwrap_or(false);
@@ -401,6 +406,10 @@ pub(crate) fn operation(
     let working = pixels
         .checked_mul(256)
         .ok_or("Restoration workspace overflow")?;
+    // The base workspace includes the two frames needed for a motion pair.
+    let additional_cache = pixels
+        .saturating_mul(8)
+        .saturating_mul(cache_frames.min(probe.frame_count).saturating_sub(2) as u64);
     let retained = if probe.supports_streaming {
         0
     } else {
@@ -417,12 +426,13 @@ pub(crate) fn operation(
     let _lease = BudgetLease::reserve(
         "keyframe_restoration",
         working
+            .saturating_add(additional_cache)
             .saturating_add(retained)
             .saturating_add(audio)
             .saturating_add((probe.frame_count as u64).saturating_mul(128)),
         yolo,
     )?;
-    let mut reader = PrecisionVideoReader::open(&source, 2)?;
+    let mut reader = PrecisionVideoReader::open(&source, cache_frames)?;
     let h = reader.header().clone();
     if h.width == 0
         || h.height == 0

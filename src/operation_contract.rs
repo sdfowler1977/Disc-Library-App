@@ -27,6 +27,7 @@ fn properties(name: &str, props: &mut Value) {
             }
             for key in ["sharpen", "contrast", "consistency"] { props[key] = gain.clone(); }
             for key in ["search_radius", "window_radius"] { props[key] = positive.clone(); }
+            props["read_cache_frames"] = json!({"type":"integer","minimum":2});
             props["brightness"] = offset.clone();
             let mut keyframe = record(json!({
                 "frame":uint, "strength":fraction, "denoise":fraction,

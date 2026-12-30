@@ -727,9 +727,11 @@ struct ConversionPool {
 
 impl ConversionPool {
     fn start(workers: usize) -> Option<Self> {
+        let mut threads = Vec::new();
+        threads.try_reserve_exact(workers).ok()?;
         let mut group = Self {
             pool: ThreadPool::empty(workers),
-            threads: Vec::with_capacity(workers),
+            threads,
         };
         for lane in 1..=workers {
             let pool = group.pool.clone();

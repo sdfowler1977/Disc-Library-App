@@ -6636,8 +6636,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "keyframe_restoration",
-        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, workers, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
-        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"workers":0}"#,
+        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, read_cache_frames, workers, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
+        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"read_cache_frames":2,"workers":0}"#,
     ),
     (
         "frame_interpolation",
@@ -7609,6 +7609,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("keyframe_restoration.window_radius", "Patch radius in pixels", 3, Rule::MinInt { min: 1 }),
         ("keyframe_restoration.refinements", "Subpixel motion refinements", 2, Rule::NonNegativeU64),
         ("keyframe_restoration.workers", "Restoration workers (zero for all available cores)", 0, Rule::NonNegativeU64),
+        ("keyframe_restoration.read_cache_frames", "Decoded picture cache in frames", 2, Rule::MinInt { min: 2 }),
     ] {
         entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
             SettingValue::Int(default), rule, BOTH_MODES, 2));

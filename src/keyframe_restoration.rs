@@ -204,6 +204,12 @@ impl Engine<'_> {
             }
             Ok(stripe)
         });
+        if self.settings.workers != 0 && self.pool.observed_workers() < lanes {
+            return Err(format!(
+                "Could not start the requested {} CPU workers",
+                self.settings.workers
+            ));
+        }
         let mut result = Vec::new();
         result.try_reserve_exact(count).map_err(|e| e.to_string())?;
         for stripe in stripes {
@@ -367,7 +373,7 @@ pub fn restore(
 ) -> R<Report> {
     settings.validate()?;
     let (width, height) = dimensions;
-    let pixels = width
+    width
         .checked_mul(height)
         .filter(|&n| n > 0 && count > 0)
         .ok_or("No video pictures")?;
@@ -399,7 +405,7 @@ pub fn restore(
         cancel,
         width,
         height,
-        pool: ConversionSchedule::new(workers.min(pixels), std::mem::size_of::<Colour>() * width),
+        pool: ConversionSchedule::new(workers, std::mem::size_of::<Colour>().saturating_mul(width)),
     };
     let mut report = Report {
         workers,
@@ -657,6 +663,39 @@ mod tests {
         s.interval = 0;
         let (_, out) = run(&frames, &s).unwrap();
         assert_eq!(out[4..], frames[4..]);
+    }
+
+    #[test]
+    fn explicit_pool_allocation_failure_is_reported_without_a_serial_substitute() {
+        let s = Settings {
+            workers: usize::MAX,
+            ..Settings::default()
+        };
+        assert!(run(&[solid(3000)], &s).unwrap_err().contains("CPU workers"));
+    }
+
+    #[test]
+    fn cancellation_during_delivery_stops_before_the_next_frame() {
+        let stop = AtomicBool::new(false);
+        let mut delivered = Vec::new();
+        let result = restore(
+            (32, 24),
+            5,
+            &Settings {
+                workers: 2,
+                ..Settings::default()
+            },
+            &stop,
+            &mut Cursor::new(Vec::new()),
+            |_| Ok(solid(10000)),
+            |i, _, _| {
+                delivered.push(i);
+                stop.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(delivered, [0]);
     }
 
     #[test]
