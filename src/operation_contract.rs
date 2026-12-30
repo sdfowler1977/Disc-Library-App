@@ -559,14 +559,14 @@ fn properties(name: &str, props: &mut Value) {
                 ]
             });
         }
-        "verified_copy_repair" => {
+        "copy_repair" => {
             props["source"] = json!({
                 "type": "string",
                 "minLength": 1,
                 "description": "The damaged media file or disc folder to repair."
             });
             props["copies"] = json!({
-                "description": "Verified duplicate copies: one path, or a list of paths. A folder copy supplies the file named after each damaged file.",
+                "description": "Candidate duplicate copies: one path, or a list of paths. A folder copy supplies the file named after each damaged file.",
                 "type": ["string", "array"],
                 "minLength": 1,
                 "minItems": 1,
@@ -595,7 +595,6 @@ fn properties(name: &str, props: &mut Value) {
             props["block_size"] = json!({
                 "type": "integer",
                 "minimum": 512,
-                "maximum": 67108864,
                 "description": "The measured sector size in bytes."
             });
             props["min_match_percent"] = json!({

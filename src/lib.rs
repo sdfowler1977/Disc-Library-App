@@ -257,7 +257,7 @@ pub mod title_set;
 pub mod scene_collections;
 pub mod web_page;
 pub mod text_input;
-pub mod verified_copy_repair;
+pub mod copy_repair;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.

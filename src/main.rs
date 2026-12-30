@@ -173,6 +173,7 @@ mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
 mod verified_copy_repair;
+use disc_library::copy_repair;
 mod jpegxl;
 mod captions_operation;
 mod midi_control_operation;

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:445a45b472dd0fded3aebb061f1d393e7d6ab9b88ab3633ae23c0d4ac8b1240b",
+  "content_digest": "sha256:bc6f28ba1a3ba1d62e0b1f1112edac625e68eeac6ce44cd6f8aeb23960ef4ae4",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -4072,6 +4072,23 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "copy_repair": {
+      "label": "Copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     }
   }

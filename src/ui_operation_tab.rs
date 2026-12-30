@@ -14065,6 +14065,7 @@ impl OperationPanel {
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "verified_copy_repair"
+                | "copy_repair"
                 | "hdr_metadata"
                 | "job_notifications"
                 | "target_quality_encoding"
