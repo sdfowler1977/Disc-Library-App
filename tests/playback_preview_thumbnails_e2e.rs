@@ -1949,3 +1949,158 @@ fn millisecond_fields_exceeding_u32_max_work_across_cli_settings_and_served_rpc(
     let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_ok);
     assert!(!is_error, "served lookup after scoped failure must succeed: {text}");
 }
+
+#[test]
+fn same_size_edit_outside_sampled_windows_invalidates_previews_and_regenerates() {
+    let scratch = Scratch::new("unsampled-edit");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let out = root.join("previews");
+
+    let write_with_single_frame_tint = |path: &Path, target_frame: usize, target_tint: u16| {
+        let chapters = fixture_chapters();
+        let mut writer =
+            Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &chapters)
+                .expect("the writer starts");
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..FRAMES {
+            let tint = if frame == target_frame { target_tint } else { 0 };
+            let picture = fixture_picture(frame, tint);
+            let mut sample = Vec::with_capacity(picture.pixels().len() * 8);
+            for (index, colour) in picture.pixels().iter().enumerate() {
+                let alpha = picture
+                    .alpha()
+                    .and_then(|plane| plane.get(index))
+                    .copied()
+                    .unwrap_or(65_535);
+                sample.extend_from_slice(&alpha.to_be_bytes());
+                sample.extend_from_slice(&colour.r.to_be_bytes());
+                sample.extend_from_slice(&colour.g.to_be_bytes());
+                sample.extend_from_slice(&colour.b.to_be_bytes());
+            }
+            writer
+                .write_video_sample(&sample, true)
+                .expect("the frame is written");
+        }
+        writer.finish().expect("the movie is closed");
+    };
+
+    // Frame 4 (48 KiB at ~192 KiB..240 KiB inside the ~592 KiB 12-frame MOV)
+    // lies strictly in the unsampled gap between the head [0..64 KiB) and
+    // middle [~264 KiB..328 KiB) sampled windows, AND is an interval preview.
+    let edited_frame = 4usize;
+    let new_tint = 12_000u16;
+    write_with_single_frame_tint(&source, edited_frame, 0);
+    let size_before = fs::metadata(&source).expect("metadata reads").len();
+    assert!(
+        size_before > 3 * 64 * 1024,
+        "fixture must exceed 3 * 64 KiB to have unsampled regions, got {size_before}"
+    );
+    let sampled_before =
+        disc_library::content_fingerprint::fingerprint(&source, size_before).unwrap();
+
+    let generated = preview(&data, &base_request(&source, &out));
+    assert_eq!(generated["previews"], json!(4));
+    let before_img = readback(&out.join(entry_file(&generated, 1)), "png");
+    assert_colour(
+        &before_img.2,
+        before_img.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(edited_frame, 0),
+        0,
+        "initial frame 4 preview",
+    );
+
+    // Rewrite ONLY frame 4 with a different colour while keeping the exact same
+    // container layout and byte length.
+    write_with_single_frame_tint(&source, edited_frame, new_tint);
+    let size_after = fs::metadata(&source).expect("metadata reads").len();
+    assert_eq!(size_before, size_after, "same-size edit must keep file size");
+    let sampled_after =
+        disc_library::content_fingerprint::fingerprint(&source, size_after).unwrap();
+    assert_eq!(
+        sampled_before, sampled_after,
+        "sampled structural fingerprint must be unchanged so the test proves full-file digest validation"
+    );
+
+    // Status must immediately mark the cached set out of date.
+    let mut status_req = base_request(&source, &out);
+    status_req["action"] = json!("status");
+    let st = preview(&data, &status_req);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["up_to_date"], json!(false));
+
+    // Lookup and export must refuse stale thumbnails via CLI.
+    let mut lookup_req = base_request(&source, &out);
+    lookup_req["action"] = json!("lookup");
+    lookup_req["position_ms"] = json!(166);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &lookup_req.to_string()],
+    );
+    assert!(err.contains("fingerprint mismatch"), "{err}");
+
+    let mut export_req = base_request(&source, &out);
+    export_req["action"] = json!("export");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &export_req.to_string()],
+    );
+    assert!(err.contains("fingerprint mismatch"), "{err}");
+    assert!(
+        !out.join("source_preview_sheet_01.png").exists(),
+        "stale export refusal must not write a sheet"
+    );
+
+    // Served RPC lookup must also refuse the stale cache and stay healthy.
+    let server = Server::start(&data);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", lookup_req.clone());
+    assert!(is_error, "served lookup on unsampled-region edit must fail: {text}");
+    assert!(text.contains("fingerprint mismatch"), "{text}");
+
+    // Regenerate (without force) must detect the unsampled-region edit and rebuild.
+    let mut regen_req = base_request(&source, &out);
+    regen_req["action"] = json!("regenerate");
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", regen_req.clone());
+    assert!(!is_error, "served regenerate must succeed: {text}");
+    let rebuilt: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rebuilt["regenerated"], json!(true));
+    assert_eq!(rebuilt["up_to_date"], json!(false));
+    assert_eq!(rebuilt["reason"], json!("the source changed"));
+
+    // The regenerated frame-4 preview must carry the edited colour while frame 0 is unchanged.
+    let after_img = readback(&out.join(entry_file(&rebuilt, 1)), "png");
+    assert_colour(
+        &after_img.2,
+        after_img.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(edited_frame, new_tint),
+        0,
+        "regenerated frame 4 preview after unsampled-region edit",
+    );
+    let ch0_img = readback(&out.join(entry_file(&rebuilt, 0)), "png");
+    assert_colour(
+        &ch0_img.2,
+        ch0_img.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 0),
+        0,
+        "chapter 0 remains unchanged",
+    );
+
+    // Subsequent status, lookup, export, and regenerate confirm the new cache is current.
+    let st_after = preview(&data, &status_req);
+    assert_eq!(st_after["up_to_date"], json!(true));
+    let looked_up = preview(&data, &lookup_req);
+    assert_eq!(looked_up["preview"]["timestamp_ms"], json!(166));
+    let exported = preview(&data, &export_req);
+    assert_eq!(exported["sheets"], json!(1));
+    let second_regen = preview(&data, &regen_req);
+    assert_eq!(second_regen["regenerated"], json!(false));
+    assert_eq!(second_regen["up_to_date"], json!(true));
+}

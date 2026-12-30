@@ -27,7 +27,7 @@ use crate::contact_sheet::{
     pack, precision_picture, to8, Fit, Format, ScaleFilter,
 };
 use crate::footage::{probe_precision_header, PrecisionHeader, PrecisionVideoReader};
-use disc_library::content_fingerprint::fingerprint;
+use disc_library::content_fingerprint::content_digest;
 use disc_library::interchange_atoms::Chapter;
 use disc_library::live_chapter_markers::read_chapters;
 use disc_library::media_pipeline::{active_topology, compute};
@@ -493,7 +493,7 @@ fn same_source_path(requested: &Path, recorded: &Path) -> bool {
 }
 
 /// Whether an index matches the requested source file's path, size, and
-/// structural fingerprint.
+/// full content digest.
 fn index_matches_source(
     index: &Index,
     source: &Path,
@@ -507,7 +507,7 @@ fn index_matches_source(
 }
 
 /// Whether an index is complete and matches the requested source file's path,
-/// size, and structural fingerprint.
+/// size, and full content digest.
 fn index_is_current(
     index: &Index,
     source: &Path,
@@ -519,7 +519,7 @@ fn index_is_current(
 }
 
 /// Validates that a preview index belongs to the requested source file and
-/// still matches its current content fingerprint.
+/// still matches its current full content digest.
 fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> R<()> {
     if !same_source_path(source, &index.source) {
         let recorded = if index.source.as_os_str().is_empty() {
@@ -536,7 +536,7 @@ fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> 
     let source_size = fs::metadata(source)
         .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", source.display()))?
         .len();
-    let current = source_fingerprint(source, source_size)?;
+    let current = source_fingerprint(source)?;
     if index.source_fingerprint.is_empty()
         || index.source_fingerprint != current
         || index.source_size != source_size
@@ -1205,10 +1205,11 @@ fn split_jobs(jobs: &[PreviewJob], workers: usize) -> Vec<Vec<PreviewJob>> {
     chunks
 }
 
-/// The source fingerprint that says whether the source changed: its size and
-/// the digest of the head, middle, and tail it holds.
-fn source_fingerprint(source: &Path, size: u64) -> R<String> {
-    fingerprint(source, size)
+/// The full content digest that says whether the source changed: the SHA-256
+/// of every byte in the source file so same-size edits anywhere in the file
+/// invalidate cached previews.
+fn source_fingerprint(source: &Path) -> R<String> {
+    content_digest(source)
         .map_err(|e| format!("{OPERATION}: cannot fingerprint {}: {e}", source.display()))
 }
 
@@ -1284,6 +1285,10 @@ fn generate(
         })
         .collect();
     let planned_previews = jobs.len();
+    let source_size = fs::metadata(&options.source)
+        .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
+        .len();
+    let source_fp = source_fingerprint(&options.source)?;
     let cell_h = resolve_thumbnail_height(options, header);
     let cell_w = options.thumbnail_width as usize;
     let duration_ms =
@@ -1338,16 +1343,6 @@ fn generate(
         }));
     }
 
-    let source_size = fs::metadata(&options.source)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    let source_fp = match source_fingerprint(&options.source, source_size) {
-        Ok(fp) => fp,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-    };
     let index = Index {
         source: options.source.clone(),
         source_size,
@@ -1419,7 +1414,7 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
     let source_size = fs::metadata(&options.source)
         .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
         .len();
-    let current = source_fingerprint(&options.source, source_size)?;
+    let current = source_fingerprint(&options.source)?;
     let existing = read_index(directory, &options.index_name);
     let up_to_date = existing
         .as_ref()
@@ -1738,7 +1733,7 @@ fn status(options: &Options, directory: &Path) -> R<Value> {
     let source_size = fs::metadata(&options.source)
         .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
         .len();
-    let current = source_fingerprint(&options.source, source_size)?;
+    let current = source_fingerprint(&options.source)?;
     let index = read_index(directory, &options.index_name);
     let running = read_state(directory)
         .is_some_and(|state| state["state"].as_str() == Some("running"));
@@ -1934,7 +1929,7 @@ mod tests {
         let out_dir = base.join("previews");
         fs::create_dir_all(&out_dir).unwrap();
         let size_a = fs::metadata(&source_a).unwrap().len();
-        let fp_a = source_fingerprint(&source_a, size_a).unwrap();
+        let fp_a = source_fingerprint(&source_a).unwrap();
         let index = Index {
             source: source_a.clone(),
             source_size: size_a,
@@ -2029,7 +2024,7 @@ mod tests {
         let source = base.join("source.mov");
         fs::write(&source, b"source-payload-for-completion-check").unwrap();
         let size = fs::metadata(&source).unwrap().len();
-        let fp = source_fingerprint(&source, size).unwrap();
+        let fp = source_fingerprint(&source).unwrap();
         let out_dir = base.join("previews");
         fs::create_dir_all(&out_dir).unwrap();
 
@@ -2277,6 +2272,110 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_size_edit_outside_sampled_windows_invalidates_cached_previews() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
+            .join(format!("ppt-unit-unsampled-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 512 KiB leaves large unsampled gaps between the three 64 KiB windows
+        // ([0..64 KiB), [224 KiB..288 KiB), [448 KiB..512 KiB)).
+        let source = base.join("large_source.mov");
+        let mut payload = vec![0x2au8; 512 * 1024];
+        fs::write(&source, &payload).unwrap();
+        let size = fs::metadata(&source).unwrap().len();
+        let sampled_before =
+            disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
+        let digest_before = source_fingerprint(&source).unwrap();
+
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+        let index = Index {
+            source: source.clone(),
+            source_size: size,
+            source_fingerprint: digest_before.clone(),
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 48,
+            height: 32,
+            complete: true,
+            cancelled: false,
+            planned_previews: 1,
+            entries: vec![PreviewEntry {
+                timestamp_ms: 0,
+                kind: PreviewKind::Chapter,
+                chapter: Some(0),
+                title: Some("Opening".to_string()),
+                file: "chapter_000.png".to_string(),
+            }],
+        };
+        fs::write(
+            index_path(&out_dir, DEFAULT_INDEX_NAME),
+            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
+        )
+        .unwrap();
+
+        assert!(validate_index_for_source(&index, &source, &out_dir).is_ok());
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
+
+        // Mutate bytes at 128 KiB (strictly outside all three 64 KiB sampled windows)
+        // while preserving the exact file length.
+        for byte in &mut payload[128 * 1024..128 * 1024 + 64] {
+            *byte ^= 0xff;
+        }
+        fs::write(&source, &payload).unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().len(), size);
+
+        // Confirm the sampled structural fingerprint did NOT notice this edit,
+        // proving this test specifically guards against the sampled-window blind spot.
+        let sampled_after =
+            disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
+        assert_eq!(sampled_before, sampled_after);
+
+        let digest_after = source_fingerprint(&source).unwrap();
+        assert_ne!(digest_before, digest_after);
+
+        assert!(validate_index_for_source(&index, &source, &out_dir).is_err());
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+
+        let status_res = operation(&json!({
+            "action": "status",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        }))
+        .unwrap();
+        assert_eq!(status_res["exists"], json!(true));
+        assert_eq!(status_res["up_to_date"], json!(false));
+
+        let lookup_err = operation(&json!({
+            "action": "lookup",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "position_ms": 0,
+        }))
+        .unwrap_err();
+        assert!(lookup_err.contains("fingerprint mismatch"), "{lookup_err}");
+
+        let export_err = operation(&json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        }))
+        .unwrap_err();
+        assert!(export_err.contains("fingerprint mismatch"), "{export_err}");
 
         let _ = fs::remove_dir_all(&base);
     }
