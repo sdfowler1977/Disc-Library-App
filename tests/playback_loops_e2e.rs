@@ -1121,3 +1121,148 @@ fn mp4_export_handles_reordered_bframes_edit_lists_and_active_subtitles() {
     let (ok, _, err) = run(&work, &["--probe".into(), offset_out.to_string_lossy().into_owned()]);
     assert!(ok, "elst+subtitle clip probes: {err}");
 }
+
+#[test]
+fn mp4_audio_only_loop_export_enforces_r16_budget_and_span_decode() {
+    use disc_library::media_pipeline::{
+        aac::AacEncoder,
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        mp4::{AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let work = work_dir("mp4-r16-budget");
+    let source = work.join("eight_sec_av.mp4");
+    let (w, h) = (64usize, 48usize);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let u = vec![128u8; (w / 2) * (h / 2)];
+    let v = vec![128u8; (w / 2) * (h / 2)];
+
+    // Build an 8-second MP4 with stereo 48 kHz AAC audio (~3.07 MB full decoded PCM)
+    // and video so MP4->WAV routes through the audio-only loop renderer.
+    {
+        let mut enc = RealH264Encoder::new(w, h, 4, 400);
+        let mut writer =
+            Mp4Writer::create(&source, w as u32, h as u32, 4, &MediaTags::default(), &[]).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for i in 0..32usize {
+            let y = vec![(80 + (i * 3) % 120) as u8; w * h];
+            let (sample, _) =
+                enc.encode_yuv420p(&cpu, &y, &u, &v, i as u64 * 250_000, i % 4 == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        let audio = AacEncoder::new(48_000, 2, 128);
+        let frames = 8 * 48_000usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (((i % 100) as i16) - 50) * 300;
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        let packets = audio.encode_pcm(&pcm, 0);
+        let aid = writer.add_audio(AudioTrackSpec::aac(
+            "English",
+            *b"eng",
+            48_000,
+            2,
+            audio.audio_specific_config(),
+        ));
+        for packet in &packets {
+            writer
+                .write_audio_sample_with_duration(aid, &packet.data, packet.samples_per_channel)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    loops_call(
+        &work,
+        json!({"action":"set","source":source,"name":"tail","start_ms":7000,"end_ms":7500}),
+    );
+
+    // 1. Standard mode with 1-byte ceiling refuses before decoding or output writing.
+    call(
+        &work,
+        "memory_budget",
+        json!({"action":"configure","mode":"standard","ceiling_bytes":1}),
+    );
+    let refused_one = work.join("refused_one.wav");
+    let err = refuse(
+        &work,
+        json!({"action":"export","source":source,"name":"tail","output":refused_one}),
+    );
+    assert!(
+        err.contains("memory budget") && !err.contains("Standard conversion needs"),
+        "1-byte ceiling must refuse before full decode and output writer, got: {err}"
+    );
+    assert!(!refused_one.exists());
+
+    // 2. Standard mode with 100 KiB ceiling (fits moov, smaller than 192 KiB span PCM)
+    //    refuses in the MP4 AAC decode preflight, not in the downstream output writer.
+    call(
+        &work,
+        "memory_budget",
+        json!({"action":"configure","mode":"standard","ceiling_bytes":102400}),
+    );
+    let refused_mid = work.join("refused_mid.wav");
+    let err = refuse(
+        &work,
+        json!({"action":"export","source":source,"name":"tail","output":refused_mid}),
+    );
+    assert!(
+        err.contains("MP4 AAC audio track exceeds the current memory budget"),
+        "100 KiB ceiling must refuse during MP4 AAC span decode, got: {err}"
+    );
+    assert!(!refused_mid.exists());
+
+    // Store remains intact after scoped budget refusals.
+    let listed = loops_call(&work, json!({"action":"list"}));
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["loops"][0]["name"], "tail");
+
+    // 3. Standard mode with 1.8 MiB ceiling (smaller than the 3.07 MB full track,
+    //    large enough for the 500 ms span + WAV writer) succeeds cleanly.
+    call(
+        &work,
+        "memory_budget",
+        json!({"action":"configure","mode":"standard","ceiling_bytes":1800000}),
+    );
+    let span_wav = work.join("tail_span.wav");
+    let exported = loops_call(
+        &work,
+        json!({"action":"export","source":source,"name":"tail","output":span_wav}),
+    );
+    assert_eq!(exported["tracks"], 1);
+    assert_eq!(exported["duration_ms"], 500);
+    assert!(span_wav.is_file());
+    let layout = disc_library::playback_loops::wav_layout(fs::File::open(&span_wav).unwrap())
+        .expect("exported clip is a valid PCM WAV");
+    assert_eq!(layout.rate, 48_000);
+    assert_eq!(layout.channels, 2);
+    assert_eq!(layout.total_frames, 24_000);
+
+    // 4. YOLO mode lifts software memory ceilings even when ceiling_bytes=1.
+    call(
+        &work,
+        "memory_budget",
+        json!({"action":"configure","mode":"yolo","ceiling_bytes":1}),
+    );
+    let yolo_wav = work.join("tail_yolo.wav");
+    let exported = loops_call(
+        &work,
+        json!({"action":"export","source":source,"name":"tail","output":yolo_wav}),
+    );
+    assert_eq!(exported["tracks"], 1);
+    assert_eq!(exported["duration_ms"], 500);
+    assert!(yolo_wav.is_file());
+
+    // 5. Unrelated probe still works after budget refusals and exports.
+    let (ok, _, err) = run(
+        &work,
+        &["--probe".into(), source.to_string_lossy().into_owned()],
+    );
+    assert!(ok, "probe still succeeds after loop budget tests: {err}");
+}

@@ -750,11 +750,14 @@ fn write_clip(
             b"M4A " | b"M4B " => AudioFormat::M4a,
             _ => AudioFormat::Mp4,
         };
+        let yolo = crate::memory_budget::effective_config().mode.is_yolo();
         if no_extension
             || format == Some(brand)
             || brand == AudioFormat::M4a
                 && format == Some(AudioFormat::Alac)
-                && mp4::read_tracks(source)?.iter().all(|t| t.codec == "alac")
+                && mp4::read_tracks_budgeted(source, yolo)?
+                    .iter()
+                    .all(|t| t.codec == "alac")
         {
             return export_mp4(source, start, end, output);
         }
@@ -771,8 +774,9 @@ fn write_clip(
                     })
         }
         (Some(SourceKind::Mp4), Some(AudioFormat::Mkv)) => {
+            let yolo = crate::memory_budget::effective_config().mode.is_yolo();
             !audio_only
-                && mp4::read_tracks(source)?
+                && mp4::read_tracks_budgeted(source, yolo)?
                     .iter()
                     .any(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
         }
@@ -838,7 +842,8 @@ fn render_audio(source: &Path, start: u64, end: u64, output: &Path) -> R<Exporte
 /// and the subtitles line up with that real start, which is what keeps
 /// picture and sound aligned across the clip.
 fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exported> {
-    let tracks = mp4::read_tracks(source)?;
+    let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+    let tracks = mp4::read_tracks_budgeted(source, yolo)?;
     let (movie_clock, edits) = mp4::read_track_edits(source)?;
     if tracks.len() != edits.len() {
         return Err("The movie holds tracks its edit lists do not describe".into());
