@@ -11046,7 +11046,7 @@ fn operation_result_lines(
             }
         }
         if kind == "lip_sync_correction" {
-            return Some((format_lip_sync_lines(resp), "Speech timing"));
+            return Some((format_lip_sync_lines(resp), "Lag"));
         }
         if kind == "video_stabilizer" {
             let lines = format_video_stabilizer_lines(resp);
@@ -16406,6 +16406,10 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "lip_sync_correction" {
+                self.operation.editing = "";
+                self.operation.dynamic_editing.clear();
+            }
             if self.operation.kind == "ab_compare" && matches!(field, "reference" | "alignment") {
                 self.operation.ab_pair = None;
                 crate::comparison::clear_preview();
@@ -17253,6 +17257,15 @@ impl App {
             w - 76
         } else {
             w
+        };
+        // Source and destination commonly share a long directory prefix.
+        // Keep the filename visible without shortening the editable value.
+        let value = if self.operation.kind == "lip_sync_correction" && path_field && !active {
+            let reversed: String = value.chars().rev().collect();
+            disc_library::ui_font::fit_text(&reversed, entry_width - 14, 13, true)
+                .chars().rev().collect()
+        } else {
+            value
         };
         self.btn(
             c,
@@ -24646,6 +24659,7 @@ mod operation_tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"existing");
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:choice:offset_mode:auto").unwrap();
+        assert!(app.operation.dynamic_editing.is_empty());
         execute(&mut app, &mut canvas);
         let result = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(result["workers"], 2);
@@ -24654,6 +24668,18 @@ mod operation_tests {
         assert!(app.operation.result.contains("Confidence"));
         assert!(std::fs::metadata(&output).unwrap().len()>1000);
         snapshot(&mut canvas, "correction");
+        let (_, label) = operation_result_lines("lip_sync_correction", Some(result), "").unwrap();
+        for arrow in ["‹", "›"] {
+            assert!(disc_library::ui_font::measure_width(&format!("{label} {arrow}"), 13, true) <= 62);
+        }
+        for page in [1, 0] {
+            let key = format!("op:jobs:{page}");
+            assert!(app.hits.iter().any(|hit| hit.action == key));
+            app.action(&key).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.operation.job_page, page);
+            if page == 1 { snapshot(&mut canvas, "observations"); }
+        }
     }
 
     #[test]

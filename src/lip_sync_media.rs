@@ -163,6 +163,7 @@ fn audio_packets(
     file: &mut File,
     track: &Mp4Track,
     pcm: &mut Vec<f64>,
+    expected: usize,
     check: &dyn Fn() -> R<()>,
 ) -> R<()> {
     let channels = track.channels as usize;
@@ -193,6 +194,9 @@ fn audio_packets(
     let mut decoded = Vec::new();
     let max = track.sizes.iter().copied().max().unwrap_or_default();
     let _packet = BudgetLease::reserve("lip_sync:packet", u64::from(max), false)?;
+    packet
+        .try_reserve_exact(max as usize)
+        .map_err(|_| "Audio packet allocation failed")?;
     for i in 0..track.sizes.len() {
         if i % 128 == 0 {
             check()?;
@@ -200,6 +204,9 @@ fn audio_packets(
         mp4::read_sample_into(file, track, i, &mut packet)?;
         decoded.clear();
         if let Some(format) = track.pcm {
+            if packet.len() / usize::from(format.depth.bits() / 8) > expected - pcm.len() {
+                return Err("PCM data exceeds its declared duration".into());
+            }
             format.decode_f64(&packet, channels, pcm)?;
         } else if let Some(decoder) = &mut aac {
             decoder.decode_frame(&packet, &mut decoded)?;
@@ -208,7 +215,15 @@ fn audio_packets(
         } else if let Some(decoder) = &mut ac3 {
             decoder.decode_chunk(&packet, &mut decoded)?;
         }
-        pcm.extend(decoded.iter().map(|&v| v as f64));
+        // A partial final access unit can include padding. A clock that
+        // discards whole packets would silently lose part of the dialogue.
+        let remaining = expected - pcm.len();
+        if !decoded.is_empty()
+            && (remaining == 0 || (decoded.len() > remaining && i + 1 != track.sizes.len()))
+        {
+            return Err("Audio packet timing exceeds its declared duration".into());
+        }
+        pcm.extend(decoded.iter().take(remaining).map(|&v| v as f64));
     }
     if let Some(mut decoder) = ac3 {
         decoder.finish()?;
@@ -244,6 +259,20 @@ impl Movie {
         let yolo = memory_budget::effective_config().mode.is_yolo();
         let moov = mp4::top_level_box_budgeted(source, b"moov", yolo)?;
         let tracks = mp4::tracks_from_header_budgeted(&moov, yolo)?;
+        let file_size = file.metadata().map_err(io)?.len();
+        for track in tracks.iter() {
+            if track.sizes.len() != track.offsets.len()
+                || track
+                    .offsets
+                    .iter()
+                    .zip(&track.sizes)
+                    .any(|(&offset, &size)| {
+                        offset > file_size || u64::from(size) > file_size - offset
+                    })
+            {
+                return Err("Movie sample extends outside the source file".into());
+            }
+        }
         let (vi, video) = tracks
             .iter()
             .enumerate()
@@ -291,7 +320,7 @@ impl Movie {
         samples
             .try_reserve_exact(count)
             .map_err(|_| "Soundtrack allocation failed")?;
-        audio_packets(&mut file, sound, &mut samples, check)?;
+        audio_packets(&mut file, sound, &mut samples, raw_frames * channels, check)?;
         if samples.len() < raw_frames * channels || skip >= raw_frames {
             return Err("Movie audio does not cover its declared duration".into());
         }
@@ -384,6 +413,20 @@ impl Movie {
 }
 
 struct Staged(PathBuf);
+
+impl Staged {
+    fn publish(self, output: &Path, overwrite: bool, cancel: &AtomicBool) -> R<()> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Lip-sync correction cancelled".into());
+        }
+        if overwrite {
+            fs::rename(&self.0, output).map_err(io)
+        } else {
+            fs::hard_link(&self.0, output).map_err(io)
+        }
+    }
+}
+
 impl Drop for Staged {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -499,17 +542,13 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
     if audio.samples.iter().any(|v| !v.is_finite()) {
         return Err("Non-finite sample in soundtrack".into());
     }
-    let estimate = lip_sync::estimate(pictures.as_slice(), audio, opts.analysis, cancel);
-    let (measured, note) = match estimate {
-        Ok(e) => (Some(e), None),
-        Err(error)
-            if opts.manual.is_some()
-                && !analyze
-                && (error.starts_with("Insufficient matching") || pictures.len() < 6) =>
-        {
-            (None, Some(error))
+    let measurement = lip_sync::measure(pictures.as_slice(), audio, opts.analysis, cancel)?;
+    let (measured, note) = match measurement {
+        lip_sync::Measurement::Match(e) => (Some(e), None),
+        lip_sync::Measurement::Inconclusive(reason) if opts.manual.is_some() && !analyze => {
+            (None, Some(reason))
         }
-        Err(error) => return Err(error),
+        lip_sync::Measurement::Inconclusive(reason) => return Err(reason),
     };
     check()?;
     let detected = measured.as_ref();
@@ -546,7 +585,7 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         if x["mode"] == "constant" {
             lag.drift_ppm = 0.;
         }
-        lag.offset_ms -= opts.target;
+        let lag = lag.correction(opts.target);
         let corrected = lip_sync::correct(audio, lag, opts.grain, opts.search, cancel)?;
         check()?;
         let (path, file) = mp4::open_unique_scratch_file(&output, "movie")?;
@@ -558,12 +597,84 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         report["applied_drift_ppm"] = json!(lag.drift_ppm);
         // No fallible post-publication work. A failed, conflicting or
         // cancelled render drops only the exclusively created sibling.
-        check()?;
-        if x["overwrite"] == true {
-            fs::rename(&stage.0, &output).map_err(io)?;
-        } else {
-            fs::hard_link(&stage.0, &output).map_err(io)?;
-        }
+        stage.publish(&output, x["overwrite"] == true, cancel)?;
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio_mastering::Soundtrack,
+        legacy_footage::{write_avi, AviVideoCodec},
+    };
+
+    #[test]
+    fn lip_sync_avi_keeps_unselected_track_and_pcm_precision() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("speech-avi");
+        let source = data.path.join("speech.avi");
+        let output = data.path.join("timed.avi");
+        let pcm: Vec<_> = (0..16000)
+            .map(|i| ((i % 207) - 103) as f32 / 8_388_608.)
+            .collect();
+        let voice = Soundtrack::new(16000, 1, pcm.clone());
+        let ambient = Soundtrack::new(16000, 1, vec![-0.25; 16000]);
+        write_avi(
+            &source,
+            32,
+            24,
+            (25, 1),
+            AviVideoCodec::Rgb24,
+            &vec![vec![172; 32 * 24 * 3]; 25],
+            &[(&ambient, 16), (&voice, 24)],
+        )
+        .unwrap();
+        let mut fields: Value = serde_json::from_str(LIP_SYNC_DEFAULTS).unwrap();
+        fields["source"] = json!(source);
+        fields["output"] = json!(output);
+        fields["audio_track"] = json!(1);
+        fields["offset_mode"] = json!("manual");
+        fields["offset_ms"] = json!(25);
+        let report = operation(&fields, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report["frames"], 25);
+        let read = |path: &Path, index| {
+            let mut f = File::open(path).unwrap();
+            AudioLayout::open(&mut f, index)
+                .unwrap()
+                .decode(&mut f, &|| Ok(()))
+                .unwrap()
+        };
+        assert_eq!(read(&source, 0), read(&output, 0));
+        let corrected = read(&output, 1);
+        assert!(corrected[..15600]
+            .iter()
+            .zip(&pcm[400..])
+            .all(|(&a, &b)| a == b as f64));
+        assert!(corrected[15600..].iter().all(|&x| x == 0.));
+        assert_eq!(
+            fs::metadata(&source).unwrap().len(),
+            fs::metadata(&output).unwrap().len()
+        );
+    }
+    #[test]
+    fn lip_sync_staged_file_is_discarded_on_cancel_or_publication_conflict() {
+        use std::io::Write;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("speech-publication");
+        let output = data.path.join("playback.mov");
+        for cancel in [true, false] {
+            let (path, mut file) = mp4::open_unique_scratch_file(&output, "movie").unwrap();
+            let staged = Staged(path.clone());
+            file.write_all(b"replacement").unwrap();
+            drop(file);
+            fs::write(&output, b"existing").unwrap();
+            let flag = AtomicBool::new(cancel);
+            let error = staged.publish(&output, cancel, &flag).unwrap_err();
+            assert_eq!(error.contains("cancelled"), cancel);
+            assert!(!path.exists());
+            assert_eq!(fs::read(&output).unwrap(), b"existing");
+        }
+    }
 }

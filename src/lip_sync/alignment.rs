@@ -164,13 +164,15 @@ fn score(
         return Ok(0.);
     }
     let floor = (1. - sensitivity).powi(2) / 128.;
-    let a = opening.value(floor);
+    // Depending on the lighting and visible teeth, an opening can expose
+    // either a dark cavity or a bright surface. Motion is polarity independent.
+    let a = opening.value(floor).abs();
     let m = motion.value(floor);
     let d = change.value(floor);
     // Aperture follows vocal energy. Frame differences can instead follow
     // energy changes (closures) or sustained articulation during speech.
-    Ok((0.8 * a + 0.2 * d.max(0.))
-        .max(0.75 * m + 0.25 * a.max(0.))
+    Ok(a.max(0.8 * a + 0.2 * d.max(0.))
+        .max(0.75 * m + 0.25 * a)
         .max(0.8 * d)
         * (opening.n / pictures.len() as f64).sqrt())
 }
@@ -262,20 +264,42 @@ pub fn estimate(
     settings: Analysis,
     cancel: &AtomicBool,
 ) -> R<Estimate> {
+    match measure(pictures, audio, settings, cancel)? {
+        Measurement::Match(estimate) => Ok(estimate),
+        Measurement::Inconclusive(reason) => Err(reason),
+    }
+}
+
+/// A manual timing decision can still be applied to a valid movie without
+/// usable articulation. Decoder failures and cancellation are always errors.
+pub enum Measurement {
+    Match(Estimate),
+    Inconclusive(String),
+}
+
+pub fn measure(
+    pictures: &[Picture],
+    audio: Audio<'_>,
+    settings: Analysis,
+    cancel: &AtomicBool,
+) -> R<Measurement> {
     check(cancel)?;
     settings.validate()?;
     audio.validate()?;
-    if pictures.len() < 6
-        || pictures.iter().any(|p| {
-            !p.start_ms.is_finite()
-                || !p.end_ms.is_finite()
-                || p.end_ms <= p.start_ms
-                || !p.aperture.is_finite()
-                || !p.motion.is_finite()
-        })
-        || pictures.windows(2).any(|p| p[1].start_ms < p[0].end_ms)
+    if pictures.iter().any(|p| {
+        !p.start_ms.is_finite()
+            || !p.end_ms.is_finite()
+            || p.end_ms <= p.start_ms
+            || !p.aperture.is_finite()
+            || !p.motion.is_finite()
+    }) || pictures.windows(2).any(|p| p[1].start_ms < p[0].end_ms)
     {
-        return Err("Mouth analysis requires at least six ordered presentation intervals".into());
+        return Err("Mouth analysis requires ordered presentation intervals".into());
+    }
+    if pictures.len() < 6 {
+        return Ok(Measurement::Inconclusive(
+            "Mouth analysis needs six displayed pictures".into(),
+        ));
     }
     let start = pictures[0].start_ms;
     let end = pictures.last().unwrap().end_ms;
@@ -364,6 +388,21 @@ pub fn estimate(
         drift_ppm: 0.,
     };
     let mut confidence = global.confidence;
+    let fixed = score(pictures, &envelope, lag, settings.sensitivity, cancel)?;
+    if observations.len() >= 3 {
+        // Agreement across windows lends support to a broad global peak.
+        // A repeated gesture with inconsistent local lags earns no such credit.
+        let agreeing = observations
+            .iter()
+            .filter(|p| {
+                p.confidence > 0. && (p.lag_ms - global.lag_ms).abs() <= 2. * period.max(step)
+            })
+            .count();
+        if agreeing >= 3 {
+            confidence +=
+                (fixed - confidence).max(0.) * agreeing as f64 / observations.len() as f64;
+        }
+    }
     let reliable: Vec<_> = observations
         .iter()
         .copied()
@@ -404,10 +443,9 @@ pub fn estimate(
                 }
                 radius *= 0.5;
             }
-            let fixed = score(pictures, &envelope, lag, settings.sensitivity, cancel)?;
             // Prefer a single translation unless the extra degree of freedom
-            // improves the measured alignment beyond numerical peak jitter.
-            if fitted > fixed + 1. / pictures.len() as f64 {
+            // improves correlation by more than its estimated sampling error.
+            if fitted > fixed + (1. - fixed * fixed) / (pictures.len() as f64).sqrt() {
                 lag = line;
                 let evidence =
                     reliable.iter().map(|p| p.confidence).sum::<f64>() / reliable.len() as f64;
@@ -416,15 +454,15 @@ pub fn estimate(
         }
     }
     if confidence <= 0. || confidence < settings.min_confidence {
-        return Err(format!(
+        return Ok(Measurement::Inconclusive(format!(
             "Insufficient matching mouth motion and speech activity (confidence {confidence:.3})"
-        ));
+        )));
     }
-    Ok(Estimate {
+    Ok(Measurement::Match(Estimate {
         lag,
         constant_ms: global.lag_ms,
         confidence,
         observations,
         workers: receipt.threads,
-    })
+    }))
 }

@@ -266,3 +266,103 @@ fn served_rpc_missing_movie_is_local_then_automatic_correction_succeeds() {
         "{checked}"
     );
 }
+
+#[test]
+fn lossless_audio_edits_and_variable_picture_times_are_applied_once() {
+    use disc_library::audio_codecs::alac::{AlacStreamDecoder, AlacStreamEncoder};
+    use disc_library::media_pipeline::{
+        mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer},
+        types::MediaTags,
+    };
+    let data = Workspace::new("edits");
+    let source = data.0.join("edits.mov");
+    let output = data.0.join("aligned.mov");
+    let mut writer = Mp4Writer::create(&source, 32, 24, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(1000, 40).unwrap();
+    writer.set_video_codec(*b"b64a", *b"    ", Vec::new());
+    writer.set_video_sample_depth(64);
+    writer.set_color_info(1, 1, 1, true);
+    let mut encoder = AlacStreamEncoder::new(16000, 1).unwrap();
+    let id = writer.add_audio(AudioTrackSpec::alac(
+        "Voice",
+        *b"eng",
+        16000,
+        1,
+        encoder.magic_cookie(),
+    ));
+    writer.set_audio_lead_ms(id, 100);
+    writer.set_audio_media_start(id, 800).unwrap();
+    let mut audio: Vec<_> = (0..15200).map(|i| ((i % 100) - 50) as f32 / 128.).collect();
+    audio[..800].fill(0.5);
+    let mut packets = encoder.push_f32(&audio).unwrap();
+    packets.extend(encoder.finish().unwrap());
+    for (bytes, frames) in packets {
+        writer
+            .write_audio_sample_with_duration(id, &bytes, frames)
+            .unwrap();
+    }
+    for _ in 0..20 {
+        writer
+            .write_video_sample(&vec![128; 32 * 24 * 8], true)
+            .unwrap();
+    }
+    writer.set_video_durations(&[30, 70].repeat(10)).unwrap();
+    writer.finish().unwrap();
+    fs::write(&output, b"saved").unwrap();
+    data.fail(json!({"source":source,"output":output,"overwrite":true}));
+    assert_eq!(fs::read(&output).unwrap(), b"saved");
+    let report=data.run(json!({"source":source,"output":output,"overwrite":true,"offset_mode":"manual","offset_ms":100,"mode":"constant"}));
+    assert!(report["confidence"].is_null());
+    assert!(report["analysis_note"]
+        .as_str()
+        .unwrap()
+        .contains("Insufficient"));
+    assert_eq!(report["audio_codec"], "alac");
+    assert_eq!(report["audio_frames"], 16000);
+    let before = mp4::read_tracks(&source).unwrap();
+    let after = mp4::read_tracks(&output).unwrap();
+    assert_eq!(before[0].sample_durations, after[0].sample_durations);
+    assert_ne!(after[0].sample_durations[0], after[0].sample_durations[1]);
+    assert_eq!(before[0].color_nclx, after[0].color_nclx);
+    assert_eq!(after[1].media_start, 0);
+    assert_eq!(after[1].edit_delay_ticks, 0);
+    let mut file = File::open(&output).unwrap();
+    let decoder = AlacStreamDecoder::new(&after[1].alac_cookie).unwrap();
+    let mut samples = Vec::new();
+    for i in 0..after[1].sizes.len() {
+        let packet = mp4::read_sample(&mut file, &after[1], i).unwrap();
+        decoder.decode_packet(&packet, &mut samples).unwrap();
+    }
+    assert_eq!(samples.len(), 16000);
+    assert!(samples[..14400]
+        .iter()
+        .zip(&audio[800..])
+        .all(|(a, b)| (a - b).abs() < 0.000001));
+    assert!(samples[14400..].iter().all(|&x| x == 0.));
+
+    // A file claiming a single clock tick for each complete audio packet
+    // would otherwise truncate nearly the entire soundtrack in manual mode.
+    let invalid = data.0.join("invalid-clock.mov");
+    let mut bytes = fs::read(&source).unwrap();
+    let stts = bytes.windows(4).rposition(|tag| tag == b"stts").unwrap();
+    assert_eq!(&bytes[stts + 16..stts + 20], &4096u32.to_be_bytes());
+    bytes[stts + 16..stts + 20].copy_from_slice(&1u32.to_be_bytes());
+    fs::write(&invalid, bytes).unwrap();
+    let saved = fs::read(&output).unwrap();
+    let out = data
+        .command()
+        .arg(
+            json!({
+                "source":invalid, "output":output, "overwrite":true,
+                "offset_mode":"manual", "offset_ms":0
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let reason = String::from_utf8_lossy(&out.stderr);
+    assert!(reason.contains("declared duration"), "{reason}");
+    assert_eq!(fs::read(&output).unwrap(), saved);
+}

@@ -60,6 +60,7 @@ pub struct MouthTracker {
     current: Vec<f32>,
     integral: Vec<[f32; 2]>,
     seen: bool,
+    exposure: f64,
 }
 
 impl MouthTracker {
@@ -118,12 +119,32 @@ impl MouthTracker {
             current: storage(w * h, 0.)?,
             integral: storage((w + 1) * (h + 1), [0.; 2])?,
             seen: false,
+            exposure: 0.,
         })
+    }
+
+    // Include surrounding skin when measuring an automatically detected
+    // centre line. An explicitly selected rectangle is already the full ROI.
+    fn measurement_region(&self) -> Rect {
+        let r = self.region;
+        if self.fixed {
+            return r;
+        }
+        let (w, h) = self.grid;
+        let (cx, cy) = r.center();
+        let width = (r.w * 3 / 2).min(w);
+        let height = (r.h * 3 / 2).min(h);
+        Rect {
+            x: (cx as usize).saturating_sub(width / 2).min(w - width),
+            y: (cy as usize).saturating_sub(height / 2).min(h - height),
+            w: width,
+            h: height,
+        }
     }
 
     pub fn region(&self) -> Region {
         let (w, h) = self.grid;
-        let r = self.region;
+        let r = self.measurement_region();
         Region {
             x: r.x as f64 / w as f64,
             y: r.y as f64 / h as f64,
@@ -148,32 +169,43 @@ impl MouthTracker {
         while 3 * half <= w && 2 * half <= h {
             let band = (half / 4).max(1);
             let stride = (band / 2).max(1);
-            for y in (half..=h - half).step_by(stride) {
-                for x in (half + half / 2..=w - half - half / 2).step_by(stride) {
+            // Restrict subsequent searches to the neighbourhood of the lips.
+            // Keep the sampling grid aligned to the original image.
+            let range = |edge: usize, extent: usize, start: usize, end: usize| {
+                let first = edge + start.saturating_sub(edge).div_ceil(stride) * stride;
+                (first..=end.min(extent - edge)).step_by(stride)
+            };
+            let search = previous.unwrap_or(Rect { x: 0, y: 0, w, h });
+            for y in range(half, h, search.y, search.y + search.h) {
+                for x in range(half + half / 2, w, search.x, search.x + search.w) {
                     let line = self.mean(x - half, y - band, 2 * half, 2 * band, 0);
                     let upper = self.mean(x - half, y - 2 * band, 2 * half, band, 0);
                     let lower = self.mean(x - half, y + band, 2 * half, band, 0);
                     let left = self.mean(x - half - half / 2, y - band, half / 2, 2 * band, 0);
                     let right = self.mean(x + half, y - band, half / 2, 2 * band, 0);
-                    let contrast =
-                        (upper.min(lower) - line).max(0.) + (left.min(right) - line).max(0.);
+                    let vertical = upper.min(lower) - line;
+                    let cheeks = left.min(right) - line;
+                    let contrast = vertical.min(cheeks).max(0.);
                     if contrast <= 0. {
                         continue;
                     }
                     let red = self.mean(x - half, y - band, 2 * half, 2 * band, 1);
-                    let skin = self.mean(x - half, y - 2 * band, 2 * half, band, 1);
+                    let skin = (self.mean(x - half, y - 2 * band, 2 * half, band, 1)
+                        + self.mean(x - half, y + band, 2 * half, band, 1))
+                        / 2.;
+                    let redness = (red - skin).max(0.);
                     let prior = if let Some(r) = previous {
                         let (px, py) = r.center();
                         let distance = ((x as f64 - px).hypot(y as f64 - py)
-                            + r.w.abs_diff(2 * half) as f64)
+                            + r.w.abs_diff(2 * half + 2 * (half / 2)) as f64)
                             / r.w as f64;
-                        1. + 2. / (1. + 8. * distance)
+                        1. / (1. + 8. * distance * distance)
                     } else {
                         let dx = x as f64 / w as f64 - 0.5;
                         let dy = y as f64 / h as f64 - 0.66;
-                        1. / (1. + dx * dx + 4. * dy * dy)
+                        1. / (1. + 3. * dx * dx + 12. * dy * dy)
                     };
-                    let score = prior * (contrast + (red - skin).max(0.)) * (half as f64).sqrt();
+                    let score = prior * (contrast + 2. * redness) * (half as f64).sqrt().sqrt();
                     if score > best.0 {
                         best = (
                             score,
@@ -210,7 +242,7 @@ impl MouthTracker {
                 self.current[y * w + x] = luma;
                 global_change += (self.previous[y * w + x] - luma).abs() as f64;
                 sum[0] += luma;
-                sum[1] += red - green;
+                sum[1] += red - 2. * green + rgb[pos + 2] as f32;
                 let i = (y + 1) * (w + 1) + x + 1;
                 for (p, &s) in sum.iter().enumerate() {
                     self.integral[i][p] = self.integral[i - w - 1][p] + s;
@@ -220,13 +252,30 @@ impl MouthTracker {
         global_change /= (w * h) as f64;
         let old = self.region;
         if !self.fixed {
-            self.region = self.locate((self.seen && global_change < 50.).then_some(old));
+            let prev = (self.seen && global_change < 50.).then_some(old);
+            let mut next = self.locate(prev);
+            if let Some(r) = prev {
+                // A wider opening must increase measured area, even if the
+                // best matching detection scale changes during a syllable.
+                let (x, y) = next.center();
+                next.x = (x as usize).saturating_sub(r.w / 2).min(w - r.w);
+                next.y = (y as usize).saturating_sub(r.h / 2).min(h - r.h);
+                next.w = r.w;
+                next.h = r.h;
+            }
+            self.region = next;
         }
-        let r = self.region;
+        let r = self.measurement_region();
         let border = (r.h / 6).max(1);
         let reference = 0.5
             * (self.mean(r.x, r.y, r.w, border, 0)
                 + self.mean(r.x, r.y + r.h - border, r.w, border, 0));
+        if !self.seen || global_change >= 50. {
+            self.exposure = reference;
+        } else {
+            self.exposure += 0.1 * (reference - self.exposure);
+        }
+        let edge = (self.exposure * 0.45).max(1.);
         let mut area = 0.;
         let mut motion = 0.;
         for v in 0..r.h {
@@ -234,8 +283,8 @@ impl MouthTracker {
                 let pixel = self.current[(r.y + v) * w + r.x + u] as f64;
                 // Integrate the dark cavity relative to nearby skin. Bound
                 // the contribution of an exceptionally dark individual pixel.
-                area += ((reference - pixel) / reference.max(1.)).clamp(0., 1.);
-                let last = self.previous[(old.y + v * old.h / r.h) * w + old.x + u * old.w / r.w];
+                area += ((edge - pixel) / (edge * 0.5)).clamp(0., 1.);
+                let last = self.previous[(r.y + v) * w + r.x + u];
                 motion += (pixel - last as f64).abs();
             }
         }

@@ -5,7 +5,7 @@ mod alignment;
 mod mouth;
 mod timing;
 
-pub use alignment::{estimate, Estimate, Observation};
+pub use alignment::{estimate, measure, Estimate, Measurement, Observation};
 pub use mouth::{MouthTracker, Picture};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub use timing::correct;
@@ -74,6 +74,15 @@ impl Lag {
     pub fn at(self, ms: f64) -> f64 {
         self.offset_ms + ms * (self.drift_ppm * 1e-6)
     }
+
+    /// An event seen at t should be heard at t + target. In the source it
+    /// occurs at t + lag(t), even when the two clocks run at different rates.
+    pub fn correction(self, target_ms: f64) -> Self {
+        Self {
+            offset_ms: self.at(-target_ms) - target_ms,
+            drift_ppm: self.drift_ppm,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +147,20 @@ mod tests {
             speech_low_hz: 100.,
             speech_high_hz: 3500.,
             workers: 0,
+        }
+    }
+
+    #[test]
+    fn target_lag_is_on_the_presentation_clock_even_with_drift() {
+        let detected = Lag {
+            offset_ms: 100.,
+            drift_ppm: 15000.,
+        };
+        for target in [-200., 160.] {
+            let correction = detected.correction(target);
+            for t in [0., 1_000., 90_000.] {
+                assert!((target + correction.at(t + target) - detected.at(t)).abs() < 1e-9);
+            }
         }
     }
 
@@ -273,5 +296,36 @@ mod tests {
         assert!(estimate(&pictures, voice(&samples), options(), &cancel)
             .unwrap_err()
             .contains("cancelled"));
+    }
+
+    #[test]
+    fn tracking_favors_the_moving_lips_over_a_dark_eye_line() {
+        let mut tracker = MouthTracker::new(96, 112, 0, None).unwrap();
+        for frame in 0usize..50 {
+            let mut pixels = [212u8, 155, 120].repeat(96 * 112);
+            let x = 44 + frame / 5;
+            for row in 45..51 {
+                for col in x - 17..x + 17 {
+                    if col.abs_diff(x) > 4 {
+                        pixels[(row * 96 + col) * 3..][..3].copy_from_slice(&[42, 33, 28]);
+                    }
+                }
+            }
+            for row in 66usize..74 {
+                for col in x - 9..x + 9 {
+                    let color = if row.abs_diff(70) < (frame / 3) % 4 {
+                        [66, 26, 30]
+                    } else {
+                        [160, 72, 83]
+                    };
+                    pixels[(row * 96 + col) * 3..][..3].copy_from_slice(&color);
+                }
+            }
+            let time = frame as f64 * 40.;
+            tracker.measure(&pixels, time, time + 40.).unwrap();
+            let r = tracker.region();
+            assert!(((r.y + r.height / 2.) * 112. - 70.).abs() < 6., "{r:?}");
+            assert!(((r.x + r.width / 2.) * 96. - x as f64).abs() < 6., "{r:?}");
+        }
     }
 }

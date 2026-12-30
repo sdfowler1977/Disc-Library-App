@@ -3458,3 +3458,24 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
+    let key = "lip_sync_correction";
+    let mut registry = SettingsRegistry::new();
+    let mut options: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(options["offset_mode"], "auto");
+    assert_eq!(options["mode"], "drift");
+    assert_eq!(options["workers"], 0);
+    for transient in ["source", "output", "overwrite"] {
+        assert!(options.get(transient).is_none());
+    }
+    options["offset_mode"] = json!("manual");
+    options["offset_ms"] = json!(-17.125);
+    options["drift_ppm"] = json!(-512.0625);
+    options["workers"] = json!(521);
+    registry.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let loaded: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();
+    assert_eq!(loaded, options);
+}
