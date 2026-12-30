@@ -47,11 +47,11 @@ Search returns `status` of `matches` or `no_matches`, a readable `message`, the 
 |---|---|
 | `source` | Required path to an existing video with a readable duration. |
 | `title`, `year` | Blank fields use movie tags, then the file name, including a trailing year in parentheses. A year of zero removes the year filter. Title comparison ignores case and separates words at punctuation. |
-| `language` | Defaults to `en`. A primary code allows regional variations. A specific tag such as `pt-BR` requires that variation. |
+| `language` | Defaults to `en`. A primary code allows regional variations. A specific tag such as `pt-BR` requires that variation. Every part of the tag follows the RFC 5646 subtag grammar, so a primary code is one to eight alphanumerics. |
 | `service`, `online` | A local JSON file or an HTTP(S) search endpoint. Network requests require `online: true`. No service is preselected. |
 | `identity` | `prefer` ranks exact files first and excludes conflicting fingerprints. `require` also excludes records without a fingerprint. `off` skips fingerprinting and omits both file fields from network requests. Title, language and any specified year still apply. |
 | `workers`, `resource_mode` | Zero uses all available CPU cores. Positive values set the worker count. Modes are `auto` (application settings), `standard`, `performance` and `yolo`. |
-| `timeout_ms`, `max_bytes` | The socket timeout defaults to 15000 ms. Zero bytes follows the memory policy. A positive size sets a limit per response, including the catalog. |
+| `timeout_ms`, `max_bytes` | The socket timeout defaults to 15000 ms. Zero bytes follows the memory policy. A positive size sets a limit per response, including the catalog, and is applied exactly as requested rather than reduced to the memory policy. |
 | `match_id`, `delivery` | Downloads require a match ID. Delivery defaults to `sidecar`. Use `embed` for a new movie. |
 | `output`, `overwrite` | The default name uses the movie stem, matched language and extension, such as `video.fr.srt` or `video.fr.mp4`. Specify a separate file with the corresponding extension. Replacing an existing file requires explicit permission on that download. |
 
@@ -92,4 +92,5 @@ Sidecars retain the supplied SRT, VTT, ASS, SSA or TTML bytes after validation. 
 ## Standards references
 
 - The [ISO 639-2 language code list](https://www.loc.gov/standards/iso639-2/php/code_list.php) identifies the primary language of the track.
+- [RFC 5646](https://www.rfc-editor.org/rfc/rfc5646) (BCP 47) section 2.1 defines the subtag grammar used for the language tag. A subtag is one to eight alphanumerics, and the primary language subtag follows that same grammar.
 - [RFC 4396](https://www.rfc-editor.org/rfc/rfc4396) describes timed-text samples and clearing displayed text.

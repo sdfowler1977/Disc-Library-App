@@ -677,6 +677,43 @@ fn online_search_checks_file_identity_and_downloads_only_selected_release() {
 }
 
 #[test]
+fn the_language_tag_follows_the_rfc_5646_subtag_grammar() {
+    let lib = Library::new("grammar");
+    lib.settings();
+    // RFC 5646 section 2.1 gives one to eight alphanumerics for a subtag, so
+    // a primary language code outside two or three letters is accepted.
+    for language in ["english", "12", "e"] {
+        let search = lib.request("search", &format!(r#","language":"{language}""#));
+        assert_eq!(string(&search, "status"), "no_matches", "{language}");
+    }
+    // A tag outside that grammar is still refused.
+    let args = format!(
+        r#"{{"source":{},"language":"abcdefghi"}}"#,
+        quoted(&lib.source)
+    );
+    let error = lib.cli(&["--subtitle-search", "search", &args], false);
+    assert!(error.contains("language"), "{error}");
+}
+
+#[test]
+fn an_explicit_response_limit_applies_exactly() {
+    let lib = Library::new("limit");
+    lib.settings();
+    let size = fs::metadata(&lib.catalog).unwrap().len();
+    // A positive limit is the caller's own setting and applies exactly: the
+    // catalog is read at its own size and refused one byte below it.
+    let search = lib.request("search", &format!(r#","max_bytes":{size}"#));
+    assert_eq!(results(&search).len(), 2);
+    let args = format!(
+        r#"{{"source":{},"max_bytes":{}}}"#,
+        quoted(&lib.source),
+        size - 1
+    );
+    let error = lib.cli(&["--subtitle-search", "search", &args], false);
+    assert!(error.contains("response size limit"), "{error}");
+}
+
+#[test]
 fn network_failure_and_cross_origin_result_preserve_destination() {
     let lib = Library::new("truncation");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -70,7 +70,7 @@ impl App {
 
     fn subtitle_action(&mut self, command: &str) -> R<()> {
         if command == "cancel" {
-            if let Some(cancel) = &self.operation.subtitle_cancel {
+            if let Some(cancel) = &self.operation.subtitle_search_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
                 self.operation.result = "Cancelling…".into();
             }

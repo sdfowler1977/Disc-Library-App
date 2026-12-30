@@ -88,17 +88,19 @@ impl<'a> Service<'a> {
             return Err("Subtitle timeout must be positive".into());
         }
         // Allow for both the raw and decoded response and the parsed record
-        // or cue structures. An explicit transport limit applies in all modes.
-        let policy = memory_budget::effective_config().to_policy(memory_budget::measure_system());
-        let budget = if policy.bounded() {
-            usize::try_from(policy.system_ceiling() / 12).unwrap_or(usize::MAX)
-        } else {
-            usize::MAX
-        };
+        // or cue structures when the memory policy sizes the response. An
+        // explicit transport limit is the caller's own operational setting
+        // and applies exactly as requested in every mode.
         let limit = if request.max_bytes == 0 {
-            budget
+            let policy =
+                memory_budget::effective_config().to_policy(memory_budget::measure_system());
+            if policy.bounded() {
+                usize::try_from(policy.system_ceiling() / 12).unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            }
         } else {
-            request.max_bytes.min(budget)
+            request.max_bytes
         };
         Ok(Self {
             location,
@@ -348,4 +350,49 @@ fn candidate(
         exact_file,
         location: text("url")?.into(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request<'a>(service: &'a str, max_bytes: usize) -> Request<'a> {
+        Request {
+            source: Path::new("unused"),
+            service,
+            online: false,
+            title: None,
+            year: None,
+            language: "en",
+            identity: "off",
+            workers: 1,
+            resource_mode: "auto",
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_bytes,
+            download: None,
+        }
+    }
+
+    #[test]
+    fn an_explicit_response_limit_is_not_reduced_to_the_memory_policy() {
+        let dir = std::env::temp_dir().join(format!("subtitle-service-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let catalog = dir.join("catalog.json");
+        fs::write(&catalog, b"[]").unwrap();
+        // A small bounded ceiling, so the memory policy budget is far below
+        // the explicit limit under test.
+        let _guard = memory_budget::enter_local_config(memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(4096),
+            reserve: Some(0),
+        });
+        let cancel = AtomicBool::new(false);
+        let explicit = 1_000_000;
+        let service = Service::new(&request(catalog.to_str().unwrap(), explicit), &cancel).unwrap();
+        assert_eq!(service.limit, explicit);
+        // A zero limit follows the memory policy instead.
+        let service = Service::new(&request(catalog.to_str().unwrap(), 0), &cancel).unwrap();
+        assert!(service.limit < explicit);
+        fs::remove_dir_all(&dir).ok();
+    }
 }

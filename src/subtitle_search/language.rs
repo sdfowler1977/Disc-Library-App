@@ -1,14 +1,23 @@
 use super::R;
 
+/// RFC 5646 (BCP 47) section 2.1 gives the subtag production shared by
+/// every part of a language tag:
+///
+/// ```text
+/// subtag = ALPHA / DIGIT / (ALPHA / DIGIT) *0..5(ALPHA / DIGIT)
+/// ```
+///
+/// A subtag is therefore one to eight alphanumerics. The primary language
+/// subtag is checked against this same grammar.
+fn subtag_ok(part: &str) -> bool {
+    (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub fn language_tag(tag: &str) -> R<String> {
     let tag = tag.trim().to_ascii_lowercase().replace('_', "-");
     let mut parts = tag.split('-');
     let primary = parts.next().unwrap_or_default();
-    if !matches!(primary.len(), 2 | 3)
-        || !primary.bytes().all(|b| b.is_ascii_alphabetic())
-        || !parts
-            .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+    if !subtag_ok(primary) || !parts.all(subtag_ok) {
         return Err("Use a subtitle language code such as en, spa or pt-BR".into());
     }
     Ok(tag)

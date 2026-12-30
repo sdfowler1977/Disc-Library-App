@@ -96,8 +96,32 @@ fn subtitle_tags_cannot_escape_the_sidecar_directory() {
     assert!(!same_language("pt-br", "pt-pt"));
     assert!(!same_language("en", "es"));
     assert_eq!(language_tag("ZH_Hant").unwrap(), "zh-hant");
+    for invalid in ["en/../fr", "en-", "en--ca", "en.SRT", "de\\fr", "../en"] {
+        assert!(language_tag(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn language_tags_follow_the_rfc_5646_subtag_grammar() {
+    // RFC 5646 section 2.1: a subtag is one to eight alphanumerics, and the
+    // primary language subtag is checked against that same grammar.
+    for valid in [
+        "e", "en", "eng", "english", "abcdefgh", "12", "zh-hant", "pt-br", "ZH_Hant",
+    ] {
+        assert_eq!(
+            language_tag(valid).unwrap(),
+            valid.to_ascii_lowercase().replace('_', "-")
+        );
+    }
     for invalid in [
-        "en/../fr", "12", "en-", "en--ca", "en.SRT", "de\\fr", "../en",
+        "",
+        "abcdefghi",
+        "en-",
+        "en--ca",
+        "en.SRT",
+        "de\\fr",
+        "../en",
+        "en/../fr",
     ] {
         assert!(language_tag(invalid).is_err(), "{invalid}");
     }
