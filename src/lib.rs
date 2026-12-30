@@ -33,6 +33,7 @@ pub mod timeline_edl;
 pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
+pub mod generation_loss;
 pub mod video_filters;
 pub mod video_stabilizer;
 pub mod studio_audio_mixer;

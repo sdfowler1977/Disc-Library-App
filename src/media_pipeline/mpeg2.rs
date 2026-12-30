@@ -2011,8 +2011,25 @@ const MAX_HEAVY_RUN: u32 = 90;
 /// Picture packets that may be skipped before the source is declared damaged.
 const MAX_SKIPPED_PACKETS: u64 = 240;
 
+/// Slice header scales and payload sizes, paired with the displayed picture
+/// across B-picture reordering and across the two fields of a frame.
+#[derive(Default)]
+pub struct MpegCodingStats {
+    pub scales: std::collections::BTreeMap<u8, u64>,
+    pub slice_bytes: u64,
+    pub frame_rate: (u32, u32),
+}
+
+#[derive(Default)]
+struct CodingQueue {
+    field: MpegCodingStats,
+    anchor: Option<MpegCodingStats>,
+    displayed: Vec<MpegCodingStats>,
+}
+
 #[derive(Default)]
 struct Decoder {
+    coding: Option<Box<CodingQueue>>,
     anchor: u32,
     picture_index: usize,
     seq: Option<Sequence>,
@@ -2116,6 +2133,11 @@ impl Decoder {
         }
         if let (Some(frame), Some(info)) = (self.latest.take(), self.geometry.take()) {
             let shown = visible(&frame, info)?;
+            if let Some(q) = &mut self.coding {
+                if let Some(stats) = q.anchor.take() {
+                    q.displayed.push(stats);
+                }
+            }
             let meta = self.latest_meta;
             self.emit(out, shown, meta);
         }
@@ -2339,6 +2361,25 @@ impl Decoder {
                 return Err(format!("picture {} ({kind}): {msg}", self.picture_index));
             }
         }
+        if let Some(q) = &mut self.coding {
+            q.field.frame_rate = (info.frame_rate_num, info.frame_rate_den);
+            for (_, data) in &slices {
+                let mut bits = BitReader::new(data);
+                if info.height > 2800 {
+                    bits.skip(3)?;
+                }
+                *q.field.scales.entry(p.quant(&mut bits)? as u8).or_default() += 1;
+                q.field.slice_bytes += data.len() as u64;
+            }
+            if !p.field() || self.pending.is_some() {
+                let stats = std::mem::take(&mut q.field);
+                if p.kind == 3 {
+                    q.displayed.push(stats);
+                } else if let Some(prev) = q.anchor.replace(stats) {
+                    q.displayed.push(prev);
+                }
+            }
+        }
         if p.field() && self.pending.is_none() {
             self.pending = Some((p, frame));
             return Ok(());
@@ -2508,6 +2549,16 @@ pub struct Mpeg2Reader {
     decoded_any: bool,
 }
 impl Mpeg2Reader {
+    pub fn with_coding_stats() -> Self {
+        let mut reader = Self::new();
+        reader.decoder.coding = Some(Box::default());
+        reader
+    }
+
+    pub fn take_coding_stats(&mut self) -> Vec<MpegCodingStats> {
+        self.decoder.coding.as_mut().map(|q| std::mem::take(&mut q.displayed)).unwrap_or_default()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

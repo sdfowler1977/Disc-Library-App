@@ -3615,6 +3615,11 @@ pub struct HvccStreamDecoder {
 }
 
 impl HvccStreamDecoder {
+    /// Quantizers for the last submitted access unit, before DPB reordering.
+    pub fn coding_units(&self) -> Option<(&[i8], &[bool])> {
+        self.dec.active.as_ref().map(|p| (p.cb_qp_y.as_slice(), p.cb_skip.as_slice()))
+    }
+
     pub fn from_hvcc(configuration: &[u8]) -> R<Self> {
         let config = parse_hvcc(configuration)?;
         let mut dec = HevcMainDecoder::new();

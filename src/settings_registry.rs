@@ -6906,6 +6906,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
     ),
     (
+        "generation_loss_detection",
+        "Generation loss detection (analyze). Inspect video GOPs, quantization and decoded artifacts per shot. Optional output is a JSON report. Frame positions start at zero and frame_count=0 runs to the end.",
+        r#"{"frame_start":0,"frame_count":0,"sensitivity":50.0,"cut_threshold":30.0,"min_repetitions":3,"workers":0,"yolo":false}"#,
+    ),
+    (
         "target_quality_encoding",
         "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
         TARGET_QUALITY_DEFAULTS_JSON,
@@ -10205,6 +10210,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Positive,
         BOTH_MODES,
         1,
+    ));
+    for (key, label, default) in [
+        ("generation_loss_detection.sensitivity", "Detection sensitivity (0–100)", 50.0),
+        ("generation_loss_detection.cut_threshold", "Shot change threshold (%)", 30.0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::None,
+            SettingValue::Float(default), Rule::Percentage, BOTH_MODES, 1));
+    }
+    for (key, label, min) in [
+        ("generation_loss_detection.frame_start", "First displayed frame (zero-based)", 0),
+        ("generation_loss_detection.frame_count", "Frames to analyze (zero for rest)", 0),
+        ("generation_loss_detection.min_repetitions", "Minimum recurring prediction peaks", 3),
+        ("generation_loss_detection.workers", "Analysis workers (zero for automatic)", 0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(i128::from(min)), Rule::BoundedInt { min, max: i64::MAX }, BOTH_MODES, 1));
+    }
+    entries.push(descriptor(
+        "generation_loss_detection.yolo", "Unrestricted analysis resources", ValueType::Bool,
+        Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
         "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
@@ -13805,6 +13830,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "generation_loss_detection"
+        || key.starts_with("generation_loss_detection.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"

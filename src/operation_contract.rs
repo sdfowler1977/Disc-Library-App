@@ -21,6 +21,15 @@ fn properties(name: &str, props: &mut Value) {
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["source"]["minLength"] = json!(1);
         }
+        "generation_loss_detection" => {
+            for key in ["sensitivity", "cut_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["output"]["description"] = json!("Optional JSON report path");
+            props["min_repetitions"]["minimum"] = json!(3);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -494,6 +503,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let schema = &mut entry["inputSchema"];
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "generation_loss_detection" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");

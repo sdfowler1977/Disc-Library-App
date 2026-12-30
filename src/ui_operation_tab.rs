@@ -4686,6 +4686,31 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_generation_loss_lines(response: &OperationValue) -> Vec<String> {
+    let affected = response["affected_shots"].as_array().map_or(0, Vec::len);
+    let mut lines = vec![
+        format!("{}  ·  {} frames  ·  {} of {} shots affected  ·  {} suspected double encodes  ·  {} workers",
+            response["codec"].as_str().unwrap_or_default(), response["frames"], affected,
+            response["shot_count"], response["double_compression_shots"], response["workers"]),
+        response["recommendation"].as_str().unwrap_or_default().to_owned(),
+    ];
+    for (index, shot) in response["shots"].as_array().into_iter().flatten().enumerate() {
+        let status = if shot["suspected_double_compression"] == true { "Possible double compression" }
+            else if shot["affected"] == true { "Visible artifacts" } else { "Below threshold" };
+        let q = shot["quantization"]["mean"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_else(|| "–".into());
+        lines.push(format!("Shot {}  ·  Frames {}–{}  ·  {status}  ·  Severity {:.1}/100",
+            index+1, shot["start_frame"], shot["end_frame"].as_u64().unwrap_or(1).saturating_sub(1),
+            shot["severity"].as_f64().unwrap_or_default()));
+        let advice = &shot["recommendation"];
+        let treatment = if advice["mode"] == "restoration_preview" {
+            format!("Preview deblock {}% and dering {}%", advice["deblock_percent"], advice["dering_percent"])
+        } else { "Stream copy".into() };
+        lines.push(format!("Mean quantizer {q}  ·  {} keyframes  ·  {treatment}",
+            shot["gop"]["keyframes"].as_array().map_or(0, Vec::len)));
+    }
+    lines
+}
+
 fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(warning) = response["warning"].as_str() {
@@ -11000,6 +11025,9 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "generation_loss_detection" {
+            return Some((format_generation_loss_lines(resp), "Shots"));
+        }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
@@ -11800,11 +11828,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.generation {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11936,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            generation: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13120,7 +13153,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "generation_loss_detection") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13211,6 +13244,7 @@ impl OperationPanel {
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "hdr_metadata"
+                | "generation_loss_detection"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -14643,6 +14677,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-analysis" {
+            if let Some(progress) = &self.operation.generation {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15131,7 +15171,7 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if value == "scene_cut" {
+            } else if matches!(value, "scene_cut" | "generation_loss_detection") {
                 "analyze"
             } else if value == "target_quality_encoding" {
                 "encode"
@@ -15147,7 +15187,11 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "generation_loss_detection" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::generation_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -15166,6 +15210,10 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "generation_loss_detection" {
+                let yolo = self.operation.remap_defaults["yolo"] == true;
+                self.operation.bool_defaults.insert("yolo".into(), yolo);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16631,8 +16679,9 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
+            let generation_report = self.operation.kind == "generation_loss_detection" && field == "output";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let folder = color_report || timecode_report || generation_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16643,7 +16692,7 @@ impl App {
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
                 "Choose the movie folder".into()
-            } else if color_report || timecode_report {
+            } else if color_report || timecode_report || generation_report {
                 "Choose the report folder".into()
             } else {
                 format!("Choose {field}")
@@ -16663,9 +16712,14 @@ impl App {
                         || self.operation.field("codec") == "prores";
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
                 }
+                if generation_report {
+                    self.operation.fields.remove("overwrite");
+                }
                 if let Some(target) = self.operation.field_mut(field) {
-                    if color_report || timecode_report {
-                        let stem = if timecode_report {
+                    if color_report || timecode_report || generation_report {
+                        let stem = if generation_report {
+                            "generation-loss"
+                        } else if timecode_report {
                             "timecode-slate-report"
                         } else if clip_report {
                             "clip-match-report"
@@ -16728,7 +16782,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "generation_loss_detection") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16791,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "generation_loss_detection" {
+                let progress = std::sync::Arc::new(crate::generation_loss_operation::Progress::default());
+                self.operation.generation = Some(progress.clone());
+                self.operation.last_response = None;
+                self.operation.job_page = 0;
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_generation_loss(&payload, &progress));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17047,16 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "generation_loss_detection" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" => "Optional JSON path".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "frame_count" if default == 0 => "To end of video".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17154,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "generation_loss_detection")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17254,6 +17325,9 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(progress) = &self.operation.generation {
+            self.operation.result = progress.status();
+        }
         if let Some(progress) = &self.operation.quality {
             self.operation.result = progress.status();
         }
@@ -17440,6 +17514,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.generation = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17562,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "generation_loss_detection" {
+                            format_generation_loss_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18156,6 +18233,7 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18668,7 +18746,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "generation_loss_detection" {
+                    let caption = if key == "yolo" { "YOLO resources" } else { "Replace report" };
+                    format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19091,7 +19172,15 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "generation_loss_detection" {
+                    match key {
+                        "source" => "Source video", "output" => "Report (.json)",
+                        "frame_start" => "First frame (from 0)", "frame_count" => "Frame count (0 for rest)",
+                        "sensitivity" => "Sensitivity (0–100)", "cut_threshold" => "Shot change threshold (%)",
+                        "min_repetitions" => "Recurring peaks (at least 3)", "workers" => "Workers (0 for auto)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19436,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "generation_loss_detection");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19447,6 +19536,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "generation_loss_detection" {
+                "Analyze video"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19555,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.generation.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -36426,6 +36519,76 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn generation_loss_detection_panel_analyzes_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("generation-panel");
+        let source = data.path.join("sample.m2v");
+        let report = data.path.join("shots.json");
+        let movie = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 160, height: 96, aspect: VideoAspect::Ratio4x3,
+            frame_count: 22, telecined: false, letterboxed: false, luma_level: 90,
+        });
+        fs::write(&source, &movie).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:generation_loss_detection").unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.remap_defaults["sensitivity"], 50.0);
+        let mut actions = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            actions.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("generation_loss_detection", "fields") {
+            let (key,kind) = spec.split_once(':').unwrap();
+            let control = if kind == "bool" { "toggle" } else { "field" };
+            assert!(actions.contains(&format!("op:{control}:{key}")), "{spec}");
+        }
+        for key in ["op:pick:source","op:pick:output","op:execute"] {
+            assert!(actions.contains(key), "{key}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()), ("output", report.to_str().unwrap()),
+            ("frame_start","2"), ("frame_count","16"), ("workers","3"),
+            ("sensitivity","62.5"), ("cut_threshold","25"), ("min_repetitions","4"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:toggle:yolo").unwrap();
+        fs::write(&report,b"previous report").unwrap();
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("already exists"),"{}",app.operation.result);
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.generation.is_some());
+        app.action("op:cancel-analysis").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}",app.operation.result);
+        assert!(app.operation.generation.is_none() && app.operation.last_response.is_none());
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app,&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        for (field, value) in [("workers",3), ("start_frame",2), ("end_frame",18), ("min_repetitions",4)] {
+            assert_eq!(response[field], value, "{field}");
+        }
+        assert_eq!(response["cut_threshold"],25.0);
+        assert_eq!(response["sensitivity"],62.5);
+        assert_eq!(response["yolo"],true);
+        assert_eq!(response, &serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap());
+        assert!(app.operation.result.contains("Severity") && app.operation.result.contains("Mean quantizer"));
+        assert_eq!(fs::read(source).unwrap(),movie);
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_LIBRARY_GENERATION_PANEL_PNG") {
+            fs::write(path, crate::snapshot_png::encode(canvas.w as usize,canvas.h as usize,canvas.data(),&[])).unwrap();
+        }
     }
 
     #[test]
