@@ -7074,6 +7074,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "motion_blur",
+        "Directional, radial, zoom, and temporal motion blur with keyframe animation (source, output, mode, strength, angle, center_x, center_y, sample_quality, samples, shutter_angle, blend, temporal, temporal_frames, temporal_decay, keyframes, workers, max_cached_frames, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "bloom_effect",
+        "Bloom on photos and video (source, output, threshold and softness in linear light, radius in pixels, intensity, tint #RRGGBB, blend from 0 to 1, workers with 0 for automatic)",
+        r##"{"threshold":0.7,"softness":0.2,"radius":12.0,"intensity":1.0,"tint":"#ffffff","blend":1.0,"workers":0}"##,
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
@@ -12045,6 +12055,16 @@ static STUDIO_SPECS_14: &[DescriptorSpec] = &[
         1,
     ),
     DescriptorSpec::new(
+        "motion_blur.max_cached_frames",
+        "Motion blur high-depth video reader frame cache capacity (zero follows the active resource mode)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
         "png_sequence.name_pattern",
         "PNG sequence file name pattern (index, frame or time placeholders)",
         ValueType::Text,
@@ -15138,6 +15158,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "dds_sequence"
         || key.starts_with("dds_sequence.")
         || key == "keyframe_motion"
+        || key == "motion_blur"
+        || key.starts_with("motion_blur.")
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")

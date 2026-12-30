@@ -2378,6 +2378,9 @@ fn validate_strict_operation_fields(
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
         }
+        "motion_blur" => {
+            crate::motion_blur::validate_request_object(fields)?;
+        }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
@@ -9093,6 +9096,12 @@ fn operation_defaults_inner(
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "motion_blur" {
+        crate::motion_blur::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "bloom_effect" {
+        bloom_media::settings(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9465,6 +9474,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_phaser::operation(&x, cancel)
         }
+        "bloom_effect" => {
+            let x = operation_input(name, input, false)?;
+            bloom_operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9651,6 +9664,24 @@ pub(crate) fn phaser_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_phaser", &json!({}), true, true)
 }
 
+#[path = "bloom_media.rs"]
+mod bloom_media;
+
+pub(crate) fn bloom_operation(input: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    bloom_media::operation(input, Some(cancel))
+}
+
+pub(crate) fn bloom_panel_defaults() -> R<Value> {
+    merged_operation_fields("bloom_effect", &json!({}), true, true)
+}
+
+pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
+    sync_memory_budget_settings()?;
+    let request = merged_operation_fields("bloom_effect", input, true, true)?;
+    bloom_media::preview(&request)
+}
+
 pub(crate) fn gui_target_quality(
     input: &str,
     progress: &crate::scene_cut::target_quality::Progress,
@@ -9793,6 +9824,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "halftone_print"
             | "kaleidoscope"
             | "tilt_shift"
+            | "motion_blur"
             | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
@@ -10063,6 +10095,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
                 | "audio_tremolo"
+                | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10089,6 +10122,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "autopilot"
                 | "chroma_key"
                 | "kaleidoscope"
+                | "motion_blur"
         )
     {
         if name == "capture_studio_widgets" {
@@ -10382,6 +10416,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "motion_blur" => Some("motion_blur."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
@@ -10661,7 +10696,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if matches!(name, "premiere_ingest" | "png_sequence")
+                None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
@@ -11366,9 +11401,10 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
@@ -11771,6 +11807,14 @@ pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview>
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::tilt_shift::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the motion blur
+/// operation panel.
+pub(crate) fn motion_blur_preview(input: &Value) -> R<crate::motion_blur::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::motion_blur::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour

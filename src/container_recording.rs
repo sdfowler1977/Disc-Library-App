@@ -11921,6 +11921,18 @@ pub struct TimedPacket<'a> {
     pub keyframe: bool,
 }
 
+/// Pack a block of interleaved samples for the integer PCM track.
+pub(crate) fn pcm_le_packet(samples: &[f32], bits: u16) -> Vec<u8> {
+    let bytes = if bits >= 24 { 3 } else { 2 };
+    let scale = 1i32 << (8 * bytes - 1);
+    let mut packet = Vec::with_capacity(samples.len() * bytes);
+    for &sample in samples {
+        let v = (f64::from(sample) * f64::from(scale)).round() as i32;
+        packet.extend_from_slice(&v.clamp(-scale, scale - 1).to_le_bytes()[..bytes]);
+    }
+    packet
+}
+
 impl PrecisionMatroskaSink {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
@@ -11932,14 +11944,31 @@ impl PrecisionMatroskaSink {
     ) -> R<Self> {
         validate_safe_new_output_path(path)?;
         let file = open_exclusive_new_file(path)?;
+        Self::create_with_file(file, options, v_fourcc, v_config, audio_meta)
+    }
+
+    /// Stream into an already exclusively staged file, without reopening
+    /// the user-selected destination during encoding.
+    pub(crate) fn create_with_file(
+        file: std::fs::File,
+        options: &ContainerEncodeOptions,
+        v_fourcc: [u8; 4],
+        v_config: &[u8],
+        audio_meta: &[(u32, usize, [u8; 3], String)],
+    ) -> R<Self> {
         let make_audio_coder = |sample_rate: u32, channels: usize| -> R<(u32, u16, AudioCoder)> {
             let ch = match options.audio_codec {
                 RecordingAudioCodec::Ac3 => channels.clamp(1, 6),
                 RecordingAudioCodec::Aac => channels.clamp(1, 6),
-                RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => channels.clamp(1, 8),
+                RecordingAudioCodec::Pcm => {
+                    u16::try_from(channels).map_err(|_| "PCM channel count exceeds track format")?;
+                    channels
+                }
+                RecordingAudioCodec::Flac => channels.clamp(1, 8),
             };
             let sr = match options.audio_codec {
                 RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac if sample_rate > 0 => sample_rate,
+                RecordingAudioCodec::Aac if matches!(sample_rate, 7_350 | 11_025 | 12_000) => sample_rate,
                 RecordingAudioCodec::Ac3 => ac3::resolve_sample_rate(sample_rate),
                 _ if matches!(
                     sample_rate,
@@ -12112,22 +12141,10 @@ impl PrecisionMatroskaSink {
                         }
                     }
                     AudioCoder::Pcm { bits_per_sample, .. } => {
-                        let is_24 = *bits_per_sample >= 24;
                         let chunk_samples = 1024 * out_ch;
                         for chunk in frames_f32.chunks(chunk_samples) {
                             let spc = (chunk.len() / out_ch) as u32;
-                            let mut raw = Vec::with_capacity(chunk.len() * if is_24 { 3 } else { 2 });
-                            if is_24 {
-                                for &s in chunk {
-                                    let v = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
-                                    raw.extend_from_slice(&v.to_le_bytes()[..3]);
-                                }
-                            } else {
-                                for &s in chunk {
-                                    let v = (f64::from(s.clamp(-1.0, 1.0)) * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
-                                    raw.extend_from_slice(&v.to_le_bytes());
-                                }
-                            }
+                            let raw = pcm_le_packet(chunk, *bits_per_sample);
                             emit(&raw, spc)?;
                         }
                     }
