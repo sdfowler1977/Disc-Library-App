@@ -507,6 +507,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "music_video_rip"
                 | "intro_credits_markers"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
