@@ -6234,6 +6234,20 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    match descriptor.key {
+        "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
+            disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
+        }
+        "job_notifications.bus_timeout_ms" if value.as_u64().is_none() => {
+            return Err("Desktop bus timeout must fit in an unsigned millisecond count".into());
+        }
+        "job_notifications" => {
+            let raw = value.as_text().ok_or("Expected notification settings")?;
+            let settings = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            disc_library::job_notifications::Preferences::parse(settings)?;
+        }
+        _ => {}
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6693,6 +6707,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "job_notifications",
+        "Local job notifications and history (history, configure, clear with confirm_clear). Quiet hours use local HH:MM. Equal times mute the full day.",
         "{}",
     ),
     (
@@ -8149,6 +8168,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
+    let notices = disc_library::job_notifications::Preferences::default();
+    for (key, label, enabled) in [
+        ("job_notifications.success", "Notifications for successful jobs", notices.success),
+        ("job_notifications.failure", "Notifications for failed jobs", notices.failure),
+        ("job_notifications.desktop", "Local desktop notifications in addition to history", notices.desktop),
+        ("job_notifications.sound", "Request the desktop notification sound", notices.sound),
+        ("job_notifications.quiet_enabled", "Quiet hours for desktop notifications and sound", notices.quiet_enabled),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(enabled), Rule::Boolean, BOTH_MODES, 2));
+    }
+    for (key, label, value) in [
+        ("job_notifications.quiet_start", "Quiet hours start (local HH:MM, inclusive)", notices.quiet_start),
+        ("job_notifications.quiet_end", "Quiet hours end (local HH:MM, exclusive, equal for all day)", notices.quiet_end),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(value), Rule::Text, BOTH_MODES, 2));
+    }
+    entries.push(descriptor("job_notifications.bus_timeout_ms", "Local notification bus timeout in milliseconds (Linux)",
+        ValueType::Int, Unit::Milliseconds, SettingValue::Int(notices.bus_timeout_ms.into()), Rule::Positive, BOTH_MODES, 2));
+    for (key, label, unit, value) in [
+        ("job_notifications.shortcut_path_units", "Shortcut path initial UTF-16 units (0 for automatic growth)", Unit::Count, notices.shortcut_path_units),
+        ("job_notifications.shortcut_retries", "Shortcut write retries after the first attempt (0 for none)", Unit::Count, notices.shortcut_retries),
+        ("job_notifications.shortcut_retry_delay_ms", "Delay between shortcut write attempts (0 for immediate retry)", Unit::Milliseconds, notices.shortcut_retry_delay_ms),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value.into()), Rule::NonNegativeU64, BOTH_MODES, 2));
+    }
     entries.push(descriptor(
         "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
         SettingValue::Text("interval".into()),
@@ -14219,6 +14266,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key == "autopilot"
+        || key == "job_notifications"
+        || key.starts_with("job_notifications.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
