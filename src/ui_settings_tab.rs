@@ -1693,6 +1693,8 @@ impl App {
                     | crate::settings_registry::Rule::SourceFiltersJson
                     | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::ScrollSourcesJson
+                    | crate::settings_registry::Rule::ScrollBoundsJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern

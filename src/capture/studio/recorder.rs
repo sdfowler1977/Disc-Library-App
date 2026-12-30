@@ -52,6 +52,7 @@ use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 use disc_library::render_delay_filter::RenderDelayControl;
+use disc_library::source_scroll_filter::ScrollControl;
 
 /// Independent streaming encoder configuration resolved from the `stream.*`
 /// keys in `SettingsRegistry`, completely decoupled from local recording
@@ -2035,6 +2036,21 @@ fn run(
         }
     }
     disc_library::render_delay_filter::register_active(&delay_control);
+    // The scroll each source carries. The control is published the same way
+    // the delay control is, so a scroll, a pause or a reset set while the
+    // capture runs reaches the compositor on its next frame.
+    let scroll_control = Arc::new(Mutex::new(ScrollControl::new()));
+    if let Some(reg) = runtime_reg.as_ref() {
+        let default = disc_library::settings_registry::source_scroll_spec(reg)?;
+        let sources = disc_library::settings_registry::source_scroll_sources(reg)?;
+        if let Ok(mut held) = scroll_control.lock() {
+            held.set_default(default);
+            for (id, spec) in sources {
+                held.set(&id, spec);
+            }
+        }
+    }
+    disc_library::source_scroll_filter::register_active(&scroll_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
@@ -2797,6 +2813,8 @@ fn run(
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut step_iters = 0u64;
     let mut delay_applied: Option<(u64, usize)> = None;
+    let mut scroll_applied: Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)> =
+        None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         if role == Output::Stream && count == 0 && stop.load(Ordering::Acquire) {
             return Err("Stream start cancelled".into());
@@ -2849,6 +2867,7 @@ fn run(
                 runtime_reg.as_ref(),
             )?);
             delay_applied = None;
+            scroll_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
                     pts_ms: pts,
@@ -2865,6 +2884,9 @@ fn run(
         // A delay set while the capture runs reaches the compositor here, on
         // the next frame.
         apply_render_delay(session.registry_mut(), &delay_control, &mut delay_applied);
+        // A scroll, a pause or a reset set while the capture runs reaches the
+        // compositor here too, on the next frame.
+        apply_scroll(session.registry_mut(), &scroll_control, &mut scroll_applied);
         let (loopback_chunk, mut mic_chunk) =
             audio.as_mut().map(AudioSource::read_inputs).transpose()?.unwrap_or_default();
         let app_frame = if let Some(app) = &mut applications {
@@ -3563,6 +3585,8 @@ fn run(
         .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
     // The capture is over, so the delays it carried are no longer live.
     disc_library::render_delay_filter::clear_active(&delay_control);
+    // The capture is over, so the scrolls it carried are no longer live.
+    disc_library::source_scroll_filter::clear_active(&scroll_control);
     Ok(StudioSummary {
         output,
         frames: count,
@@ -6961,6 +6985,73 @@ fn apply_render_delay(
     }
     // The state of the delays is what the surfaces report.
     let reports = registry.render_delay_reports();
+    if let Ok(mut held) = control.lock() {
+        held.set_reports(reports);
+    }
+}
+
+/// Give every registered source the scroll it carries.
+///
+/// The scrolls come from the control the operation writes to, so a scroll, a
+/// pause or a reset set while the capture runs reaches the compositor on the
+/// next frame. A reset takes the pictures back to their start; the scroll
+/// they carry is kept. The work is skipped when neither the scrolls, the
+/// resets nor the set of sources has changed since the last frame.
+fn apply_scroll(
+    registry: &mut SourceRegistry,
+    control: &Arc<Mutex<ScrollControl>>,
+    applied: &mut Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)>,
+) {
+    let (generation, reset_epoch, source_epochs, count) = {
+        let Ok(held) = control.lock() else {
+            return;
+        };
+        (
+            held.generation(),
+            held.reset_epoch(),
+            held.source_reset_epochs().clone(),
+            registry.len(),
+        )
+    };
+    let (seen_generation, seen_reset, seen_source_epochs, seen_count) = applied
+        .as_ref()
+        .cloned()
+        .unwrap_or((0, 0, std::collections::BTreeMap::new(), 0));
+    // The first frame always applies, so a scroll the settings carry is on
+    // the sources before the first picture goes out.
+    let first = applied.is_none();
+    let specs_changed =
+        first || generation != seen_generation || count != seen_count;
+    let reset_all = reset_epoch > seen_reset;
+    let mut resets: Vec<String> = Vec::new();
+    for (id, epoch) in &source_epochs {
+        if *epoch > seen_source_epochs.get(id).copied().unwrap_or(0) {
+            resets.push(id.clone());
+        }
+    }
+    if specs_changed || reset_all || !resets.is_empty() {
+        if specs_changed {
+            let (default, sources) = {
+                let Ok(held) = control.lock() else {
+                    return;
+                };
+                (*held.default_spec(), held.specs().clone())
+            };
+            for id in registry.ids() {
+                let spec = sources.get(&id).copied().unwrap_or(default);
+                registry.set_scroll(&id, &spec);
+            }
+        }
+        for id in &resets {
+            registry.reset_scroll(id);
+        }
+        if reset_all {
+            registry.reset_all_scroll();
+        }
+        *applied = Some((generation, reset_epoch, source_epochs, count));
+    }
+    // The state of the scrolls is what the surfaces report.
+    let reports = registry.scroll_reports();
     if let Ok(mut held) = control.lock() {
         held.set_reports(reports);
     }

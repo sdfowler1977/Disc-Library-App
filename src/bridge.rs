@@ -11449,8 +11449,18 @@ fn operation_tool_render_delay(entry: &mut V) {
                 // it does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-
 }
+
+#[inline(never)]
+fn operation_tool_source_scroll(entry: &mut V) {
+                // The source scroll tool is strict on the wire the same way:
+                // the shipped DZV3 widget injects its typed field properties
+                // into this schema and the engine refuses fields and actions
+                // it does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+}
+
 
 #[inline(never)]
 fn operation_tool_streaming_outputs(entry: &mut V) {
@@ -12486,6 +12496,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("captions", operation_tool_captions),
     ("timecode_slate", operation_tool_timecode_slate),
     ("render_delay", operation_tool_render_delay),
+    ("source_scroll", operation_tool_source_scroll),
     ("streaming_outputs", operation_tool_streaming_outputs),
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),

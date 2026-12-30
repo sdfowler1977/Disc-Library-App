@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:21affd76bf1f664952a7a5ec613d636d4ae0a7cca0a95b6f104a6bf72748f8b0",
+  "content_digest": "sha256:dc4b9b546adcb1d609be9a3a5b8460d4d5fe4180ff2361ca07775bce56a56911",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -2718,6 +2718,28 @@
         "enabled:bool",
         "frame_rate_num:uint",
         "frame_rate_den:uint"
+      ]
+    },
+    "source_scroll": {
+      "label": "Source scroll",
+      "actions": [
+        "set",
+        "clear",
+        "pause",
+        "resume",
+        "reset",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "speed_x:float",
+        "speed_y:float",
+        "edge_mode:choice:wrap|transparent",
+        "bounds_x:object",
+        "bounds_y:object",
+        "paused:bool",
+        "enabled:bool"
       ]
     },
     "conversion_profiles": {
