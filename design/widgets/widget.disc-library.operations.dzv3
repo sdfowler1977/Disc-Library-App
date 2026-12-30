@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ced038ad75087712dc724b8d86d41fa9d93377f1bcbd986c4aa260677338d92b",
+  "content_digest": "sha256:19a8d6576c22037a3ddb4366de00002327b8978e5187501facb0d7a17ccc9f7c",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",

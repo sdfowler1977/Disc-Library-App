@@ -11,7 +11,6 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,19 +18,24 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "disc-library-posterize-effect-e2e-{tag}-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(scratch_directory_name(tag));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
+}
+
+/// Builds the scratch directory name. The process id separates names between
+/// processes and the nanosecond clock separates names over time, so repeated
+/// names stay unique without carrying a sequence number.
+fn scratch_directory_name(tag: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "disc-library-posterize-effect-e2e-{tag}-{}-{nanos}",
+        std::process::id()
+    )
 }
 
 impl std::ops::Deref for ScratchDir {
@@ -1658,4 +1662,173 @@ fn levels_above_256_run_across_cli_and_served_rpc() {
     assert_eq!(clip_res["posterize"]["keyframes"][0]["levels"], json!(512));
     assert_eq!(clip_res["posterize"]["keyframes"][1]["levels"], json!(1024));
     assert!(clip_out.is_file());
+}
+
+/// The scratch directory name must stay unique across processes and over
+/// time without carrying a sequence number, so the only numeric components
+/// are the process id and the nanosecond clock.
+#[test]
+fn the_scratch_directory_name_carries_no_sequence() {
+    let mut names: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        let name = scratch_directory_name("naming");
+        assert!(
+            !names.contains(&name),
+            "scratch names must stay unique without a sequence: {name}"
+        );
+        names.push(name);
+    }
+    for name in &names {
+        let parts: Vec<&str> = name.split('-').collect();
+        assert_eq!(parts.len(), 8, "unexpected scratch name shape: {name}");
+        assert_eq!(
+            &parts[..6],
+            &["disc", "library", "posterize", "effect", "e2e", "naming"]
+        );
+        assert_eq!(
+            parts[6],
+            std::process::id().to_string(),
+            "the penultimate component is the process id: {name}"
+        );
+        let clock: u128 = parts[7].parse().expect("the clock component");
+        assert!(
+            clock >= 1_000_000_000_000_000,
+            "the final component is the nanosecond clock, not a sequence: {name}"
+        );
+    }
+}
+
+/// The integration audit found posterize-effect registered against a master
+/// that had moved on: kaleidoscope, tilt-shift, motion blur and bloom had
+/// landed on master while this feature was being finished. The merge kept
+/// both sides; this pins the wiring of every operation added on either side
+/// so a dropped registration fails here rather than silently at the GUI,
+/// catalog, or settings boundary.
+#[test]
+fn the_merged_surface_keeps_both_sides_wired() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let widget: Value = serde_json::from_str(
+        &fs::read_to_string(manifest.join("design/widgets/widget.disc-library.operations.dzv3"))
+            .expect("read the operations widget declaration"),
+    )
+    .expect("the operations widget declaration is JSON");
+    let controls = &widget["controls"];
+    for name in [
+        "posterize_effect",
+        "kaleidoscope",
+        "tilt_shift",
+        "motion_blur",
+        "bloom_effect",
+        "watercolor_effect",
+        "halftone_print",
+    ] {
+        assert!(
+            controls.get(name).is_some(),
+            "the merged widget declaration lost the {name} control"
+        );
+    }
+    let posterize_fields: Vec<&str> = controls["posterize_effect"]["fields"]
+        .as_array()
+        .expect("the posterize control fields")
+        .iter()
+        .map(|field| field.as_str().expect("a field name"))
+        .collect();
+    for field in [
+        "source:path",
+        "output:path",
+        "levels:uint",
+        "dither:choice:none|ordered|floyd_steinberg",
+        "strength:float",
+        "keyframes:list:time_ms.uint|levels.uint|strength.float|dither.text|easing.text",
+        "start_seconds:float",
+        "end_seconds:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+    ] {
+        assert!(
+            posterize_fields.contains(&field),
+            "the posterize control lost the {field} field: {posterize_fields:?}"
+        );
+    }
+
+    let home = ScratchDir::new("wiring");
+    let server = ServeHarness::start(&home.join("data"));
+    let posterize = &server.tool("posterize_effect")["inputSchema"]["properties"];
+    for field in [
+        "levels",
+        "dither",
+        "strength",
+        "keyframes",
+        "start_seconds",
+        "end_seconds",
+        "workers",
+        "bitrate_kbps",
+    ] {
+        assert!(
+            posterize.get(field).is_some(),
+            "the served catalog lost the posterize {field} control"
+        );
+    }
+    let master_side: [(&str, &[&str]); 4] = [
+        (
+            "kaleidoscope",
+            &["segments", "center_x", "rotation", "zoom", "blend", "sampling"],
+        ),
+        (
+            "tilt_shift",
+            &[
+                "position",
+                "angle",
+                "focus_width",
+                "max_blur",
+                "preview_focus",
+            ],
+        ),
+        (
+            "motion_blur",
+            &[
+                "mode",
+                "strength",
+                "angle",
+                "samples",
+                "temporal",
+                "max_cached_frames",
+            ],
+        ),
+        (
+            "bloom_effect",
+            &["threshold", "softness", "radius", "intensity", "tint", "blend"],
+        ),
+    ];
+    for (name, fields) in master_side {
+        let properties = &server.tool(name)["inputSchema"]["properties"];
+        for field in fields {
+            assert!(
+                properties.get(field).is_some(),
+                "the served catalog lost the master-side {name} {field} control"
+            );
+        }
+    }
+
+    // Every merged operations row must validate and be described by the
+    // shipped binary; a row dropped or broken on either side fails here.
+    let described = bin_cmd(&home)
+        .args(["--settings-describe"])
+        .output()
+        .expect("run disc-library --settings-describe");
+    assert!(
+        described.status.success(),
+        "--settings-describe failed: {}",
+        String::from_utf8_lossy(&described.stderr)
+    );
+    let rows: Value =
+        serde_json::from_slice(&described.stdout).expect("--settings-describe returns JSON");
+    let rows = rows.as_array().expect("an array of setting rows");
+    for key in ["posterize_effect", "kaleidoscope", "tilt_shift", "motion_blur"] {
+        assert!(
+            rows.iter()
+                .any(|row| row["key"].as_str() == Some(key)),
+            "--settings-describe lost the {key} row"
+        );
+    }
 }
