@@ -223,6 +223,7 @@ pub(crate) struct IntraFormat {
     pub dimensions: (u32, u32, u16),
     pub codec: [u8; 4],
     pub config: Option<([u8; 4], Vec<u8>)>,
+    pub extensions: Vec<([u8; 4], Vec<u8>)>,
 }
 
 fn video_stbl(
@@ -249,9 +250,27 @@ fn video_stbl(
     if let Some((tag, body)) = &format.config {
         entry.extend(atom(tag, body)?);
     }
+    for (tag, bytes) in &format.extensions {
+        entry.extend(atom(tag, bytes)?);
+    }
+    if !format.extensions.is_empty() {
+        // Bloom supplies its own colour boxes and keeps display geometry,
+        // mastering metadata, and spherical boxes from the source picture.
+        let descriptions = full(full(find(old, b"stsd")?)?)?;
+        if let Some(&(_, start, end)) = children(descriptions)?.first() {
+            let original = &descriptions[start..end];
+            if let Some(extra) = original.get(78..) {
+                for (tag, a, b) in children(extra).unwrap_or_default() {
+                    if matches!(&tag, b"pasp" | b"clap" | b"fiel" | b"mdcv" | b"clli" | b"st3d" | b"sv3d") {
+                        entry.extend(atom(&tag, &extra[a..b])?);
+                    }
+                }
+            }
+        }
+    }
     // An ungraded review movie keeps the source display and colour
     // metadata. A grade supplies its own PNG colour information.
-    if format.codec != *b"png " {
+    if format.extensions.is_empty() && format.codec != *b"png " {
         let descriptions = find(old, b"stsd")?
             .get(8..)
             .ok_or("Truncated sample table")?;
@@ -532,6 +551,7 @@ pub(super) fn render(
                 dimensions: dimensions.ok_or("Movie has no display pictures")?,
                 codec: *b"png ",
                 config: None,
+                extensions: Vec::new(),
             },
             sizes,
         ))
@@ -540,6 +560,25 @@ pub(super) fn render(
 
 /// Feed newly encoded pictures in display order. Keep edit lists, track
 /// clocks, chapters and the original audio samples, even with VFR or B frames.
+/// Replace only the picture samples. Compressed audio, edit lists and
+/// variable presentation durations are copied without resampling.
+pub(super) fn render_iso(
+    source: &Path,
+    out: &mut File,
+    mp4: bool,
+    cancelled: &dyn Fn() -> bool,
+    pictures: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<IntraFormat>,
+) -> R<usize> {
+    rewrite_iso(source, out, !mp4, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
+        let format = pictures(input, count, &mut |sample| {
+            sizes.push(u32::try_from(sample.len()).map_err(|_| "Video sample exceeds 4 GiB")?);
+            out.write_all(sample).map_err(|e| e.to_string())
+        })?;
+        Ok((format, sizes))
+    })
+}
+
 pub(crate) fn rewrite_iso(
     source: &Path,
     out: &mut File,

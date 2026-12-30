@@ -517,6 +517,7 @@ impl Encoder {
                 dimensions: (w as u32, height as u32, depth),
                 codec,
                 config,
+                extensions: Vec::new(),
             },
             chroma,
         ))
