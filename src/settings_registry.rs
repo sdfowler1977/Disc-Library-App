@@ -6692,6 +6692,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"detail_strength":0.5,"antialiasing":true,"workers":0}"#,
     ),
     (
+        "tilt_shift",
+        "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
