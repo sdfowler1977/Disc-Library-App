@@ -10744,11 +10744,11 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 );
                 props.insert(
                     "depth_ms".into(),
-                    json!({"type": "number", "minimum": 0, "maximum": 20}),
+                    json!({"type": "number", "minimum": 0}),
                 );
                 props.insert(
                     "base_delay_ms".into(),
-                    json!({"type": "number", "minimum": 0, "maximum": 50}),
+                    json!({"type": "number", "minimum": 0}),
                 );
                 props.insert(
                     "feedback".into(),

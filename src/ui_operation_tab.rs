@@ -15859,7 +15859,7 @@ impl App {
                 for (key, default_on) in [
                     ("downmix", false),
                     ("overwrite", false),
-                    ("strip_metadata", true),
+                    ("strip_metadata", false),
                     ("link_channels", false),
                     ("hardware", true),
                 ] {
@@ -31315,6 +31315,17 @@ mod operation_tests {
         let mut canvas = Canvas::new(1600, 960);
         app.action("operations_page").unwrap();
         app.action("op:kind:flanger_effect").unwrap();
+        assert!(
+            !app.operation.effective_bool("strip_metadata"),
+            "strip_metadata toggle must default to false to match backend default"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(
+            app.operation.effective_bool("strip_metadata"),
+            "a single toggle click must enable strip_metadata"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
         app.draw(&mut canvas);
         for action in ["op:choice:action:monitor", "op:action:monitor"] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
@@ -31352,10 +31363,49 @@ mod operation_tests {
         let report = &response["files"][0]["report"];
         assert_eq!(report["hardware_active"], false);
         assert_eq!(report["frames_in"], 4_800);
-        assert_eq!(report["workers"], crate::memory_budget::host_cpu_cores().min(2));
+        assert_eq!(report["workers"], 2);
         assert_eq!(response["workers"], report["workers"]);
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "flanger-monitor");
+    }
+
+    #[test]
+    fn flanger_panel_strip_metadata_toggle_matches_backend_delivery() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel-meta");
+        let source = data.path.join("input.mkv");
+        let kept_output = data.path.join("kept.mkv");
+        let stripped_output = data.path.join("stripped.mkv");
+        let mut track = crate::audio_mastering::Soundtrack::new(48_000, 1, vec![0.25; 4_800]);
+        track.name = "Dialogue".into();
+        track.language = *b"eng";
+        let media = crate::audio_io::MediaProgram::audio_only(vec![track]);
+        crate::audio_io::write_media(&source, &media, Some("mkv"), 192).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(kept_output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let kept = crate::audio_io::read_media(&kept_output).unwrap();
+        assert_eq!(kept.audio[0].name, "Dialogue");
+        assert_eq!(kept.audio[0].language, *b"eng");
+
+        // A single click on strip_metadata enables stripping in the backend delivery.
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(app.operation.effective_bool("strip_metadata"));
+        app.operation.output = stripped_output.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let stripped = crate::audio_io::read_media(&stripped_output).unwrap();
+        assert!(stripped.audio[0].name.is_empty(), "got {:?}", stripped.audio[0].name);
+        assert_eq!(stripped.audio[0].language, *b"und");
     }
 
     #[test]

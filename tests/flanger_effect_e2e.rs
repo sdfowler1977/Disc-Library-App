@@ -636,8 +636,8 @@ fn served_stereo_monitor_uses_only_available_channel_workers() {
     };
     let serial = monitor(1);
     assert_eq!(serial["workers"], 1);
-    let expected = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
-    for workers in [0, 300] {
+    let expected_auto = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+    for (workers, expected) in [(0, expected_auto), (300, 2)] {
         let result = monitor(workers);
         let report = &result["files"][0]["report"];
         assert_eq!(result["workers"], expected);
@@ -1224,6 +1224,16 @@ fn the_served_mcp_surface_publishes_the_flanger() {
         "the schema does not cap the worker count: {}",
         properties["workers"]
     );
+    assert!(
+        properties["base_delay_ms"].get("maximum").is_none(),
+        "the schema does not cap base_delay_ms: {}",
+        properties["base_delay_ms"]
+    );
+    assert!(
+        properties["depth_ms"].get("maximum").is_none(),
+        "the schema does not cap depth_ms: {}",
+        properties["depth_ms"]
+    );
 
     let answer = server.call(
         "flanger_effect",
@@ -1472,5 +1482,149 @@ fn the_video_is_carried_through_with_its_timing() {
     assert!(
         (after_seconds - before_seconds).abs() <= 0.35,
         "the picture's timing moved from {before_seconds}s to {after_seconds}s"
+    );
+}
+
+#[test]
+fn multi_source_monitor_runs_without_output_directory() {
+    let scratch = Scratch::new("multi-monitor");
+    let root = scratch.path();
+    let first = programme_wav(root);
+    let second = second_programme_wav(root);
+
+    // CLI multi-source monitor with no output or output_directory.
+    let cli_result = flanger(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "hardware": false,
+            "sources": [first, second],
+        }),
+    );
+    assert_eq!(cli_result["action"], json!("monitor"));
+    assert_eq!(cli_result["processed"], json!(2));
+    assert_eq!(cli_result["files"].as_array().unwrap().len(), 2);
+
+    // Served MCP multi-source monitor with no output or output_directory.
+    let server = Server::start(&scratch.data());
+    let answer = server.call(
+        "flanger_effect",
+        json!({
+            "action": "monitor",
+            "hardware": false,
+            "sources": [first, second],
+        }),
+    );
+    assert_eq!(answer["isError"], json!(false), "{answer}");
+    let served = &answer["structuredContent"];
+    assert_eq!(served["action"], json!("monitor"));
+    assert_eq!(served["processed"], json!(2));
+    assert_eq!(served["files"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn large_delay_without_ceiling_delivers_exact_measured_delay() {
+    let scratch = Scratch::new("large-delay");
+    let root = scratch.path();
+    let source = burst_programme_wav(root);
+    let output = root.join("delayed-120ms.wav");
+
+    // 120 ms base delay exceeds the removed 50 ms ceiling (5,760 frames at 48 kHz).
+    let result = flanger(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "base_delay_ms": 120.0,
+            "depth_ms": 0.0,
+            "feedback": 0.0,
+            "mix": 1.0,
+        }),
+    );
+    let report = &result["files"][0]["report"];
+    assert_eq!(report["min_delay_ms"].as_f64().unwrap(), 120.0);
+    assert_eq!(report["max_delay_ms"].as_f64().unwrap(), 120.0);
+
+    let delivered = read_wav(&output);
+    let origin = read_wav(&source);
+    let frames = measure_delay_frames(&origin, &delivered, 8_000);
+    let measured_ms = frames as f64 * 1_000.0 / f64::from(RATE);
+    assert!(
+        (measured_ms - 120.0).abs() <= 0.1,
+        "measured {measured_ms} ms against 120 ms"
+    );
+
+    // Served MCP accepts both base_delay_ms > 50 and depth_ms > 20.
+    let server = Server::start(&scratch.data());
+    let swept_out = root.join("swept-large.wav");
+    let answer = server.call(
+        "flanger_effect",
+        json!({
+            "source": source,
+            "output": swept_out,
+            "base_delay_ms": 60.0,
+            "depth_ms": 40.0,
+            "rate_hz": 4.0,
+            "feedback": 0.0,
+            "mix": 1.0,
+        }),
+    );
+    assert_eq!(answer["isError"], json!(false), "{answer}");
+    let swept_report = &answer["structuredContent"]["files"][0]["report"];
+    assert!(swept_report["min_delay_ms"].as_f64().unwrap() >= 59.5);
+    assert!(swept_report["max_delay_ms"].as_f64().unwrap() >= 99.5);
+}
+
+#[test]
+fn offline_render_wet_peak_matches_monitor_and_comb_wet_signal() {
+    let scratch = Scratch::new("wet-peak-parity");
+    let source = scratch.path().join("impulses.wav");
+    let mut samples = vec![0i16; 4_800];
+    samples[2_400 - 240] = 8_192;
+    samples[4_799] = 16_384;
+    write_wav(&source, &samples, 1, RATE);
+
+    let output = scratch.path().join("dry-render.wav");
+    let rendered = flanger(
+        &scratch.data(),
+        &json!({
+            "action": "render",
+            "source": source,
+            "output": output,
+            "waveform": "triangle",
+            "rate_hz": 10.0,
+            "base_delay_ms": 1.0,
+            "depth_ms": 4.0,
+            "feedback": 0.0,
+            "mix": 0.0,
+            "peak_ceiling_db": 0.0,
+        }),
+    );
+    let monitored = flanger(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "hardware": false,
+            "source": source,
+            "waveform": "triangle",
+            "rate_hz": 10.0,
+            "base_delay_ms": 1.0,
+            "depth_ms": 4.0,
+            "feedback": 0.0,
+            "mix": 0.0,
+        }),
+    );
+    let render_report = &rendered["files"][0]["report"];
+    let monitor_report = &monitored["files"][0]["report"];
+    let expected_wet = 20.0 * 0.25f64.log10();
+    let expected_dry = 20.0 * 0.5f64.log10();
+    assert!((render_report["input_peak_dbfs"].as_f64().unwrap() - expected_dry).abs() < 0.001);
+    assert!((render_report["output_peak_dbfs"].as_f64().unwrap() - expected_dry).abs() < 0.001);
+    assert!((render_report["wet_peak_dbfs"].as_f64().unwrap() - expected_wet).abs() < 0.001);
+    assert!(
+        (render_report["wet_peak_dbfs"].as_f64().unwrap()
+            - monitor_report["wet_peak_dbfs"].as_f64().unwrap())
+        .abs()
+            < 1e-6
     );
 }

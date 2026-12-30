@@ -52,12 +52,6 @@ const MIN_RATE_HZ: f64 = 0.01;
 /// The fastest modulation the engine reads, in hertz.
 const MAX_RATE_HZ: f64 = 20.0;
 
-/// The longest base delay the engine reads, in milliseconds.
-const MAX_BASE_DELAY_MS: f64 = 50.0;
-
-/// The deepest sweep the engine reads, in milliseconds.
-const MAX_DEPTH_MS: f64 = 20.0;
-
 /// The strongest comb feedback the engine reads.
 const MAX_FEEDBACK: f64 = 0.95;
 
@@ -226,6 +220,18 @@ impl Comb {
         })
     }
 
+    /// Grow the line into a larger zeroed buffer while preserving all
+    /// chronological delay history without a discontinuity.
+    fn install_grown_line(&mut self, mut new_line: Vec<f64>) {
+        let old_len = self.line.len();
+        debug_assert!(new_line.len() > old_len);
+        let tail = old_len - self.write;
+        new_line[..tail].copy_from_slice(&self.line[self.write..old_len]);
+        new_line[tail..old_len].copy_from_slice(&self.line[..self.write]);
+        self.line = new_line;
+        self.write = old_len;
+    }
+
     /// The signal the line holds `delay_frames` frames behind the input.
     ///
     /// The read is interpolated between the two neighbouring frames, so the
@@ -233,11 +239,10 @@ impl Comb {
     fn read(&self, delay_frames: f64) -> f64 {
         let length = self.line.len();
         let delay = delay_frames.clamp(1.0, (length - 2) as f64);
-        let whole = delay.floor();
-        let fraction = delay - whole;
-        let index = ((self.write + length) as isize - whole as isize).rem_euclid(length as isize)
-            as usize;
-        let older = (index + length - 1) % length;
+        let whole = delay.floor() as usize;
+        let fraction = delay - whole as f64;
+        let index = (self.write + length - (whole % length)) % length;
+        let older = if index == 0 { length - 1 } else { index - 1 };
         self.line[index] * (1.0 - fraction) + self.line[older] * fraction
     }
 
@@ -280,6 +285,7 @@ struct FrameParams {
 impl FrameParams {
     /// Move the working figures toward the request's figures.
     fn smooth_toward(&mut self, target: &FrameParams, coefficient: f64) {
+        self.waveform = target.waveform;
         self.base_delay_ms += (target.base_delay_ms - self.base_delay_ms) * coefficient;
         self.depth_ms += (target.depth_ms - self.depth_ms) * coefficient;
         self.feedback += (target.feedback - self.feedback) * coefficient;
@@ -315,9 +321,26 @@ fn smoothing_coefficient(rate: u32, smoothing_ms: f64) -> f64 {
 }
 
 /// The longest delay the sweep can reach, in frames.
-fn max_delay_frames(rate: u32, config: &FlangerConfig) -> usize {
+fn max_delay_frames(rate: u32, config: &FlangerConfig) -> R<usize> {
+    if !config.base_delay_ms.is_finite() || config.base_delay_ms < 0.0 {
+        return Err(format!(
+            "base_delay_ms carries {}, which must be finite and at least 0",
+            config.base_delay_ms
+        ));
+    }
+    if !config.depth_ms.is_finite() || config.depth_ms < 0.0 {
+        return Err(format!(
+            "depth_ms carries {}, which must be finite and at least 0",
+            config.depth_ms
+        ));
+    }
     let longest_ms = config.base_delay_ms + config.depth_ms;
-    ((longest_ms * f64::from(rate) / 1_000.0).ceil() as usize).max(1)
+    let frames = (longest_ms * f64::from(rate) / 1_000.0).ceil();
+    let max_addressable = (isize::MAX as usize / size_of::<f64>()) as f64;
+    if !longest_ms.is_finite() || !frames.is_finite() || frames > max_addressable {
+        return Err("Flanger delay line length overflow".to_string());
+    }
+    Ok((frames as usize).max(1))
 }
 
 /// How far ahead of the first channel the channel's oscillator stands, in
@@ -350,11 +373,12 @@ struct ChannelState {
 
 impl ChannelState {
     fn bank(rate: u32, config: &FlangerConfig, channels: usize) -> R<Vec<Self>> {
+        let max_frames = max_delay_frames(rate, config)?;
         let mut states = try_vec_capacity(channels, "flanger channel states")?;
         for channel in 0..channels {
             let phase = config.phase + phase_offset(config, channel);
             states.push(Self {
-                comb: Comb::new(max_delay_frames(rate, config))?,
+                comb: Comb::new(max_frames)?,
                 phase: phase - phase.floor(),
                 min_delay_ms: f64::INFINITY,
                 max_delay_ms: f64::NEG_INFINITY,
@@ -364,12 +388,17 @@ impl ChannelState {
         Ok(states)
     }
 
-    fn bank_bytes(rate: u32, config: &FlangerConfig, channels: usize) -> R<usize> {
-        let line = Comb::length(max_delay_frames(rate, config))?;
-        line.checked_mul(size_of::<f64>())
+    fn bank_bytes_for_len(line_len: usize, channels: usize) -> R<usize> {
+        line_len
+            .checked_mul(size_of::<f64>())
             .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
             .and_then(|bytes| bytes.checked_mul(channels))
             .ok_or_else(|| "Flanger delay line memory accounting overflow".to_string())
+    }
+
+    fn bank_bytes(rate: u32, config: &FlangerConfig, channels: usize) -> R<usize> {
+        let line = Comb::length(max_delay_frames(rate, config)?)?;
+        Self::bank_bytes_for_len(line, channels)
     }
 }
 
@@ -525,11 +554,45 @@ impl FlangerEngine {
         &self.config
     }
 
-    /// Take on new figures, which the engine moves toward over the smoothing
-    /// time.
-    pub fn apply(&mut self, config: &FlangerConfig) {
+    /// Current length of each channel's delay line, in frames.
+    fn delay_line_len(&self) -> usize {
+        self.states
+            .iter()
+            .map(|state| state.comb.line.len())
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Take on new figures, growing every channel's delay line if the new
+    /// delay exceeds current capacity, so the engine moves smoothly toward the
+    /// new figures without clamping or discontinuity.
+    pub fn apply(&mut self, config: &FlangerConfig) -> R<()> {
+        let needed_frames = max_delay_frames(self.rate, config)?;
+        let needed_len = Comb::length(needed_frames)?;
+        let grow_count = self
+            .states
+            .iter()
+            .filter(|state| state.comb.line.len() < needed_len)
+            .count();
+        if grow_count > 0 {
+            // Allocate every grown buffer before installing any of them so a
+            // failed allocation leaves the live engine untouched.
+            let mut grown = try_vec_capacity(grow_count, "flanger delay line set")?;
+            for _ in 0..grow_count {
+                grown.push(try_vec_zeroed(needed_len, "flanger delay line")?);
+            }
+            let mut iter = grown.into_iter();
+            for state in &mut self.states {
+                if state.comb.line.len() < needed_len {
+                    if let Some(new_line) = iter.next() {
+                        state.comb.install_grown_line(new_line);
+                    }
+                }
+            }
+        }
         self.config = config.clone();
         self.coefficient = smoothing_coefficient(self.rate, config.smoothing_ms);
+        Ok(())
     }
 
     /// Run one block of the programme through the flanger.
@@ -782,12 +845,16 @@ pub fn apply_with_policy(
     )?;
 
     let peak_in = peak(&track.samples[..sample_count]);
-    let peak_wet = mixed
+    let peak_mixed = mixed
         .iter()
         .fold(0.0f64, |peak, sample| peak.max(sample.abs()));
+    let peak_wet = states
+        .iter()
+        .map(|state| state.peak_wet)
+        .fold(0.0f64, f64::max);
     let ceiling = 10f64.powf(config.peak_ceiling_db / 20.0);
-    let trim = if peak_wet > ceiling {
-        ceiling / peak_wet
+    let trim = if peak_mixed > ceiling {
+        ceiling / peak_mixed
     } else {
         1.0
     };
@@ -855,7 +922,13 @@ pub struct FlangerMonitor {
     /// The chunk of PCM waiting to be written.
     pcm: Vec<i16>,
     /// The lease against the memory budget.
-    _lease: Option<DispatchLease>,
+    lease: Option<DispatchLease>,
+    /// The resource policy governing dynamic delay-line growth.
+    policy: BudgetPolicy,
+    /// Fixed chunk/PCM bytes held by the live preview.
+    fixed_bytes: usize,
+    /// Delay-line bytes currently reserved in `lease`.
+    state_bytes: usize,
     /// The resource mode the preview runs under.
     resource_mode: String,
     /// The loudest sample the preview carried.
@@ -887,10 +960,12 @@ impl FlangerMonitor {
         let state_bytes = ChannelState::bank_bytes(rate, config, channels)?;
         // Interleaved input, worker output planes and the sink's PCM chunk
         // overlap. All three are bounded independently of programme length.
-        let total_bytes = pcm_cap
+        let fixed_bytes = pcm_cap
             .checked_mul(2 * size_of::<f64>() + size_of::<i16>())
             .and_then(|bytes| bytes.checked_add(MONITOR_CHUNK_FRAMES * size_of::<FrameParams>()))
-            .and_then(|bytes| bytes.checked_add(state_bytes))
+            .ok_or_else(|| "Live flanger memory accounting overflow".to_string())?;
+        let total_bytes = fixed_bytes
+            .checked_add(state_bytes)
             .ok_or_else(|| "Live flanger memory accounting overflow".to_string())?;
         let lease = reserve_for_policy(policy, total_bytes as u64, "live flanger preview")?;
         let mut engine = FlangerEngine::new(rate, channels, config)?;
@@ -906,7 +981,10 @@ impl FlangerMonitor {
             rate,
             channels,
             pcm,
-            _lease: lease,
+            lease,
+            policy: policy.clone(),
+            fixed_bytes,
+            state_bytes,
             resource_mode: policy.mode.key().to_string(),
             peak: 0.0,
             owned,
@@ -918,10 +996,36 @@ impl FlangerMonitor {
         self.engine.config()
     }
 
-    /// Take on new figures, which the engine moves toward over the smoothing
-    /// time.
-    pub fn apply(&mut self, config: &FlangerConfig) {
-        self.engine.apply(config);
+    /// Take on new figures, resizing the memory budget lease and growing the
+    /// delay lines if needed so the engine moves toward the new figures
+    /// smoothly without clamping.
+    pub fn apply(&mut self, config: &FlangerConfig) -> R<()> {
+        let needed_frames = max_delay_frames(self.rate, config)?;
+        let needed_len = Comb::length(needed_frames)?;
+        if needed_len > self.engine.delay_line_len() {
+            let new_state_bytes = ChannelState::bank_bytes_for_len(needed_len, self.channels)?;
+            let new_total_bytes = self
+                .fixed_bytes
+                .checked_add(new_state_bytes)
+                .ok_or_else(|| "Live flanger memory accounting overflow".to_string())?;
+            let previous_total_bytes = self.fixed_bytes + self.state_bytes;
+            resize_for_policy(
+                &self.policy,
+                &mut self.lease,
+                new_total_bytes as u64,
+                "live flanger preview",
+            )?;
+            if let Err(error) = self.engine.apply(config) {
+                if let Some(active) = self.lease.as_mut() {
+                    let _ = active.resize(&self.policy, previous_total_bytes as u64);
+                }
+                return Err(error);
+            }
+            self.state_bytes = new_state_bytes;
+            Ok(())
+        } else {
+            self.engine.apply(config)
+        }
     }
 
     /// Run one block of the programme through the flanger and write it out.
@@ -1167,6 +1271,19 @@ fn refuse_traversal(path: &Path, subject: &str) -> R<()> {
     crate::audio_io::refuse_parent_dir_segments(path, subject)
 }
 
+/// Refuse a number below the floor the engine accepts.
+fn number_at_least(value: f64, key: &str, low: f64) -> R<f64> {
+    if !value.is_finite() {
+        return Err(format!("{key} carries a number that is not finite"));
+    }
+    if value < low {
+        return Err(format!(
+            "{key} carries {value}, which is below the minimum {low}"
+        ));
+    }
+    Ok(value)
+}
+
 /// Refuse a number outside the range the engine accepts.
 fn number_in_range(value: f64, key: &str, low: f64, high: f64) -> R<f64> {
     if !value.is_finite() {
@@ -1204,10 +1321,10 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         config.rate_hz = number_in_range(value, "rate_hz", MIN_RATE_HZ, MAX_RATE_HZ)?;
     }
     if let Some(value) = number_of(input, "depth_ms")? {
-        config.depth_ms = number_in_range(value, "depth_ms", 0.0, MAX_DEPTH_MS)?;
+        config.depth_ms = number_at_least(value, "depth_ms", 0.0)?;
     }
     if let Some(value) = number_of(input, "base_delay_ms")? {
-        config.base_delay_ms = number_in_range(value, "base_delay_ms", 0.0, MAX_BASE_DELAY_MS)?;
+        config.base_delay_ms = number_at_least(value, "base_delay_ms", 0.0)?;
     }
     if let Some(value) = number_of(input, "feedback")? {
         config.feedback = number_in_range(value, "feedback", 0.0, MAX_FEEDBACK)?;
@@ -1370,7 +1487,11 @@ fn request_of(input: &Value) -> R<Request> {
     if output.is_some() && output_directory.is_some() {
         return Err("the request carries both output and output_directory".to_string());
     }
-    if output.is_none() && output_directory.is_none() && sources.len() > 1 {
+    if action == Action::Render
+        && output.is_none()
+        && output_directory.is_none()
+        && sources.len() > 1
+    {
         return Err(
             "a batch of several sources needs output_directory, or one output for one source"
                 .to_string(),
@@ -1557,15 +1678,15 @@ fn try_vec_zeroed(len: usize, what: &str) -> R<Vec<f64>> {
     Ok(buffer)
 }
 
-/// A request is an upper bound on parallel work, including across files.
+/// Resolve the effective worker count for `policy`, honoring an explicit
+/// non-zero `requested` count without artificial ceilings and defaulting to
+/// the policy's multicore baseline when `requested == 0`.
 fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
-    let limits = policy.runtime_limits();
-    let budget = if requested == 0 {
-        limits.parallel_encodes
-    } else {
+    if requested > 0 {
         requested
-    };
-    budget.clamp(1, limits.cpu_cores)
+    } else {
+        policy.runtime_limits().parallel_encodes.max(1)
+    }
 }
 
 /// Resolve an optional per-request `resource_mode` into a `BudgetPolicy`
@@ -1620,6 +1741,43 @@ fn reserve_for_policy(
                 policy.mode.key()
             )
         })
+}
+
+/// Resize an active live-preview reservation against `policy` in
+/// Standard/Performance modes while lifting software budget caps in YOLO mode.
+fn resize_for_policy(
+    policy: &BudgetPolicy,
+    lease: &mut Option<DispatchLease>,
+    host_bytes: u64,
+    context: &str,
+) -> R<()> {
+    if policy.mode.is_yolo() || host_bytes == 0 {
+        return Ok(());
+    }
+    let ceiling = policy.system_ceiling();
+    if host_bytes > ceiling {
+        return Err(format!(
+            "flanger_effect: {context} requires {host_bytes} bytes which exceeds the {} memory ceiling ({ceiling} bytes)",
+            policy.mode.key()
+        ));
+    }
+    if policy.capacity.system_available != 0 && host_bytes > policy.capacity.system_available {
+        return Err(format!(
+            "flanger_effect: {context} requires {host_bytes} bytes which exceeds currently available memory ({} bytes)",
+            policy.capacity.system_available
+        ));
+    }
+    if let Some(active) = lease.as_mut() {
+        active.resize(policy, host_bytes).map_err(|error| {
+            format!(
+                "flanger_effect: {context} exceeds {} memory budget: {error}",
+                policy.mode.key()
+            )
+        })
+    } else {
+        *lease = reserve_for_policy(policy, host_bytes, context)?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1731,19 +1889,28 @@ fn process_source(
         None
     };
     let destination = staging.as_deref().unwrap_or(output);
-    let receipt = audio_io::write_media(
+    let receipt = match audio_io::write_media(
         destination,
         &delivery,
         request.format.as_deref(),
         request.bitrate_kbps,
-    )?;
+    ) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Some(staging) = &staging {
+                let _ = std::fs::remove_file(staging);
+            }
+            return Err(error);
+        }
+    };
     if let Some(staging) = &staging {
-        std::fs::rename(staging, output).map_err(|error| {
-            format!(
+        if let Err(error) = std::fs::rename(staging, output) {
+            let _ = std::fs::remove_file(staging);
+            return Err(format!(
                 "Cannot move the finished delivery into {}: {error}",
                 output.display()
-            )
-        })?;
+            ));
+        }
     }
 
     let bytes = delivery_bytes(output)?;
@@ -1913,7 +2080,7 @@ fn monitor_source(source: &Path, request: &Request, policy: &BudgetPolicy) -> R<
             panel_checked_at = played;
             if let Some(config) = panel_config(monitor.config(), &monitor.owned) {
                 if config != *monitor.config() {
-                    let _ = monitor.apply(&config);
+                    monitor.apply(&config)?;
                 }
             }
         }
@@ -2203,14 +2370,11 @@ mod tests {
             assert_eq!(input, other);
             config.rate_hz += 1.0;
             config.mix *= 0.5;
-            serial.apply(&config);
-            parallel.apply(&config);
+            serial.apply(&config).unwrap();
+            parallel.apply(&config).unwrap();
         }
         let mut report = parallel.finish().unwrap();
-        assert_eq!(
-            report.workers,
-            crate::memory_budget::host_cpu_cores().min(3)
-        );
+        assert_eq!(report.workers, 3);
         report.workers = 1;
         assert_eq!(report.to_json(), serial.finish().unwrap().to_json());
     }
@@ -2317,7 +2481,7 @@ mod tests {
             rate_hz: 8.0,
             ..config.clone()
         };
-        engine.apply(&moved);
+        engine.apply(&moved).unwrap();
         let mut after = vec![0.25f64; 4_800];
         engine.process_block(&mut after).unwrap();
         // The figure moves toward the request rather than jumping to it.
@@ -2412,5 +2576,273 @@ mod tests {
         let mut unknown = Map::new();
         unknown.insert("room".into(), json!("hall"));
         assert!(validate_defaults(&unknown).is_err());
+    }
+
+    #[test]
+    fn comb_growth_preserves_history_across_all_write_positions() {
+        for initial_writes in [8usize, 11, 16, 21] {
+            let mut comb = Comb::new(5).unwrap();
+            let old_len = comb.line.len();
+            assert_eq!(old_len, 8);
+            for step in 1..=initial_writes {
+                comb.process(step as f64, 2.0, 0.0);
+            }
+            // Capture every readable delay before growth.
+            let before: Vec<f64> = (1..=(old_len - 2))
+                .map(|delay| comb.read(delay as f64))
+                .collect();
+
+            let new_len = 24usize;
+            comb.install_grown_line(try_vec_zeroed(new_len, "test grown line").unwrap());
+            assert_eq!(comb.line.len(), new_len);
+            // Every existing delay must return the exact same historical sample.
+            for (offset, expected) in before.iter().enumerate() {
+                let delay = (offset + 1) as f64;
+                assert!(
+                    (comb.read(delay) - expected).abs() < 1e-12,
+                    "initial_writes={initial_writes} delay={delay}"
+                );
+            }
+            // Older delays beyond the previous buffer length read silence.
+            for delay in (old_len + 1)..=(new_len - 2) {
+                assert_eq!(comb.read(delay as f64), 0.0);
+            }
+            // Pushing a new sample advances the history seamlessly.
+            comb.process(999.0, 2.0, 0.0);
+            assert!((comb.read(1.0) - 999.0).abs() < 1e-12);
+            assert!((comb.read(2.0) - before[0]).abs() < 1e-12);
+            assert!((comb.read((old_len - 1) as f64) - before[old_len - 3]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn live_apply_switches_waveform_and_grows_delay_line_without_ceiling() {
+        let initial = FlangerConfig {
+            waveform: Waveform::Sine,
+            base_delay_ms: 1.0,
+            depth_ms: 3.0,
+            rate_hz: 2.0,
+            feedback: 0.0,
+            mix: 1.0,
+            smoothing_ms: 0.0,
+            ..FlangerConfig::default()
+        };
+        let mut switched = FlangerEngine::new(48_000, 1, &initial).unwrap();
+        let mut control = FlangerEngine::new(48_000, 1, &initial).unwrap();
+        let initial_len = switched.delay_line_len();
+        assert_eq!(initial_len, Comb::length(max_delay_frames(48_000, &initial).unwrap()).unwrap());
+
+        // Advance past frame 0 so both engines have live state.
+        let mut warmup = vec![0.25f64; 1_000];
+        let mut warmup_control = warmup.clone();
+        switched.process_block(&mut warmup).unwrap();
+        control.process_block(&mut warmup_control).unwrap();
+        assert_eq!(warmup, warmup_control);
+
+        // Switch waveform from Sine to Triangle only and confirm output diverges.
+        let triangle_only = FlangerConfig {
+            waveform: Waveform::Triangle,
+            ..initial.clone()
+        };
+        switched.apply(&triangle_only).unwrap();
+        let mut block_switched: Vec<f64> = (0..4_800).map(|i| (i as f64 * 0.07).sin()).collect();
+        let mut block_control = block_switched.clone();
+        switched.process_block(&mut block_switched).unwrap();
+        control.process_block(&mut block_control).unwrap();
+        assert_eq!(switched.current.waveform, Waveform::Triangle);
+        let max_diff = block_switched
+            .iter()
+            .zip(&block_control)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff > 1e-3,
+            "switching waveform via apply must change oscillator output (diff={max_diff})"
+        );
+
+        // Grow delay far past the old 50 ms / 20 ms ceilings: 120 ms base + 0 ms depth = 5,760 frames.
+        let large_delay = FlangerConfig {
+            waveform: Waveform::Triangle,
+            base_delay_ms: 120.0,
+            depth_ms: 0.0,
+            feedback: 0.0,
+            mix: 1.0,
+            smoothing_ms: 0.0,
+            ..initial
+        };
+        switched.apply(&large_delay).unwrap();
+        assert!(switched.delay_line_len() >= 5_760 + 3);
+
+        // Flush existing history with silence, then inject a unit impulse and verify it arrives at 5,760 frames.
+        let mut flush = vec![0.0f64; 6_000];
+        switched.process_block(&mut flush).unwrap();
+        let mut impulse = vec![0.0f64; 6_000];
+        impulse[0] = 1.0;
+        switched.process_block(&mut impulse).unwrap();
+        let peak_index = impulse
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .map(|(idx, _)| idx)
+            .unwrap();
+        assert_eq!(peak_index, 5_760, "impulse must emerge at 120 ms (5760 frames)");
+        assert!((impulse[5_760] - 1.0).abs() < 1e-12);
+        let (_, max_ms) = switched.delay_span_ms();
+        assert!((max_ms - 120.0).abs() < 1e-9, "reported max_delay_ms={max_ms}");
+    }
+
+    #[test]
+    fn live_monitor_apply_resizes_budget_lease_and_honors_yolo() {
+        let small = FlangerConfig {
+            base_delay_ms: 1.0,
+            depth_ms: 3.0,
+            ..FlangerConfig::default()
+        };
+        let medium = FlangerConfig {
+            base_delay_ms: 250.0,
+            depth_ms: 100.0,
+            ..FlangerConfig::default()
+        };
+        // 100 s @ 48 kHz * 2 ch * 8 bytes ~ 76.8 MB, well above the 16 MB tight ceiling.
+        let huge = FlangerConfig {
+            base_delay_ms: 100_000.0,
+            depth_ms: 0.0,
+            ..FlangerConfig::default()
+        };
+
+        // Bounded Standard policy: small fits even alongside parallel tests, huge exceeds 16 MB.
+        let mut tight = resolve_resource_policy(Some(ResourceMode::Standard));
+        tight.ceiling = crate::memory_budget::Ceiling::Bytes(16 * 1024 * 1024);
+        let mut monitor =
+            FlangerMonitor::new_with_policy(48_000, 2, &small, false, &tight, 2).unwrap();
+        let before_bytes = monitor.lease.as_ref().unwrap().host_bytes();
+        let error = monitor.apply(&huge).unwrap_err();
+        assert!(
+            error.contains("live flanger preview") && error.contains("standard"),
+            "{error}"
+        );
+        assert_eq!(monitor.config(), &small);
+        assert_eq!(monitor.lease.as_ref().unwrap().host_bytes(), before_bytes);
+
+        // With room in Standard mode, apply grows the delay line beyond old ceilings and updates the lease.
+        let mut roomy = resolve_resource_policy(Some(ResourceMode::Standard));
+        roomy.ceiling = crate::memory_budget::Ceiling::Bytes(64 * 1024 * 1024);
+        let mut monitor =
+            FlangerMonitor::new_with_policy(48_000, 2, &small, false, &roomy, 2).unwrap();
+        let before_bytes = monitor.lease.as_ref().unwrap().host_bytes();
+        monitor.apply(&medium).unwrap();
+        let after_bytes = monitor.lease.as_ref().unwrap().host_bytes();
+        assert!(after_bytes > before_bytes, "{before_bytes} -> {after_bytes}");
+        assert_eq!(monitor.config(), &medium);
+
+        // YOLO lifts the software budget ceiling so large delay growth succeeds even with a tight ceiling.
+        let mut yolo = resolve_resource_policy(Some(ResourceMode::Yolo));
+        yolo.ceiling = crate::memory_budget::Ceiling::Bytes(500_000);
+        let mut monitor =
+            FlangerMonitor::new_with_policy(48_000, 2, &small, false, &yolo, 2).unwrap();
+        monitor.apply(&medium).unwrap();
+        assert_eq!(monitor.config(), &medium);
+    }
+
+    #[test]
+    fn offline_wet_peak_reports_true_comb_wet_signal_matching_monitor() {
+        let mut samples = vec![0.0f32; 4_800];
+        // The sweep reaches 5 ms (240 frames) at frame 2,400.
+        // Only the 0.25 impulse exits the comb before the track ends; the 0.5 impulse stays dry-only.
+        samples[2_400 - 240] = 0.25;
+        samples[4_799] = 0.5;
+        let track = Soundtrack::new(48_000, 1, samples.clone());
+        let policy = resolve_resource_policy(None);
+
+        for mix in [0.0, 0.25] {
+            let config = FlangerConfig {
+                waveform: Waveform::Triangle,
+                rate_hz: 10.0,
+                base_delay_ms: 1.0,
+                depth_ms: 4.0,
+                feedback: 0.0,
+                mix,
+                output_gain_db: 0.0,
+                peak_ceiling_db: 0.0,
+                ..FlangerConfig::default()
+            };
+            let (_, offline) = apply_with_policy(&track, &config, &policy, 1).unwrap();
+            let mut monitor =
+                FlangerMonitor::new_with_policy(48_000, 1, &config, false, &policy, 1).unwrap();
+            let mut block: Vec<f64> = samples.iter().map(|&s| f64::from(s)).collect();
+            monitor.push(&mut block).unwrap();
+            let live = monitor.finish().unwrap();
+
+            let expected_wet_db = 20.0 * 0.25f64.log10();
+            assert!(
+                (offline.wet_peak_dbfs - expected_wet_db).abs() < 1e-6,
+                "mix={mix} offline wet_peak_dbfs={} expected={expected_wet_db}",
+                offline.wet_peak_dbfs
+            );
+            assert!(
+                (offline.wet_peak_dbfs - live.wet_peak_dbfs).abs() < 1e-6,
+                "mix={mix} offline={} vs monitor={}",
+                offline.wet_peak_dbfs,
+                live.wet_peak_dbfs
+            );
+            assert!(
+                (offline.input_peak_dbfs - 20.0 * 0.5f64.log10()).abs() < 1e-6,
+                "input_peak_dbfs={}",
+                offline.input_peak_dbfs
+            );
+        }
+    }
+
+    #[test]
+    fn multi_source_monitor_does_not_require_output_directory() {
+        let monitor = request_of(&json!({
+            "action": "monitor",
+            "hardware": false,
+            "sources": ["first.wav", "second.wav"],
+        }))
+        .unwrap();
+        assert_eq!(monitor.action, Action::Monitor);
+        assert_eq!(monitor.sources.len(), 2);
+        assert!(monitor.output.is_none());
+        assert!(monitor.output_directory.is_none());
+
+        let render_error = request_error(&json!({
+            "action": "render",
+            "sources": ["first.wav", "second.wav"],
+        }));
+        assert!(render_error.contains("output_directory"), "{render_error}");
+    }
+
+    #[test]
+    fn delay_parameters_accept_unbounded_values_and_refuse_negatives() {
+        let request = request_of(&json!({
+            "source": "probe.wav",
+            "base_delay_ms": 500.0,
+            "depth_ms": 250.0,
+        }))
+        .unwrap();
+        assert_eq!(request.config.base_delay_ms, 500.0);
+        assert_eq!(request.config.depth_ms, 250.0);
+
+        let mut defaults = Map::new();
+        defaults.insert("base_delay_ms".into(), json!(150.0));
+        defaults.insert("depth_ms".into(), json!(80.0));
+        assert!(validate_defaults(&defaults).is_ok());
+
+        let neg_base = request_error(&json!({"source": "probe.wav", "base_delay_ms": -0.5}));
+        assert!(neg_base.contains("base_delay_ms"), "{neg_base}");
+        let neg_depth = request_error(&json!({"source": "probe.wav", "depth_ms": -1.0}));
+        assert!(neg_depth.contains("depth_ms"), "{neg_depth}");
+    }
+
+    #[test]
+    fn explicit_worker_count_is_honored_without_cpu_core_clamping() {
+        let policy = resolve_resource_policy(Some(ResourceMode::Standard));
+        assert_eq!(effective_workers(64, &policy), 64);
+        assert_eq!(effective_workers(1, &policy), 1);
+        assert_eq!(
+            effective_workers(0, &policy),
+            policy.runtime_limits().parallel_encodes.max(1)
+        );
     }
 }
