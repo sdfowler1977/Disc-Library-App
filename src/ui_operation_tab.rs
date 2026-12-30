@@ -23323,14 +23323,21 @@ mod operation_tests {
         app.action("op:kind:speaker_diarization").unwrap();
         assert_eq!(app.operation.remap_defaults["workers"], 3);
         assert_eq!(app.operation.remap_defaults["sensitivity"], 0.65);
+        let speaker_fields = widget_list("speaker_diarization", "fields");
+        let page_count = speaker_fields.len().div_ceil(9);
         let mut visible = BTreeSet::new();
-        for page in 0..2 {
+        for page in 0..page_count {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
             visible.extend(app.hits.iter().map(|hit| hit.action.clone()));
-            audio_panel_snapshot(&mut canvas, if page == 0 { "speaker-files" } else { "speaker-settings" });
+            let snapshot = match page {
+                0 => "speaker-files",
+                1 => "speaker-settings",
+                _ => "speaker-ai-and-exports",
+            };
+            audio_panel_snapshot(&mut canvas, snapshot);
         }
-        for spec in widget_list("speaker_diarization", "fields") {
+        for spec in speaker_fields {
             let key = spec.split(':').next().unwrap();
             let action = match key {
                 "overwrite" | "ai_assist" | "ai_proposal_acceptance" => {
