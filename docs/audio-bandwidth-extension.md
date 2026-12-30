@@ -50,6 +50,8 @@ Each field below can be set on the operation or saved as a default. An explicit 
 
 ## Research references
 
-[Audials One Pro, music upscaling](https://audials.com/en/one/pro) describes 44.1, 48 and 96 kHz output, frequency expansion, lossless delivery and selectable 3, 5 or 10 second comparisons from a chosen section. These are available through the rate, reconstruction and excerpt controls. The feature implements deterministic signal processing and makes no claim of an identical trained model or perceptual match.
-
 [Audio bandwidth extension by frequency scaling of sinusoidal partials](https://www.multimedia.edu.pl/publications/Audio-bandwidth-extension-by-frequency-scaling-of-sinusoidal-partials.pdf) discusses reconstruction through scaled partial frequencies. Here both frequency and phase are estimated locally from each decoded channel without encoder side information.
+
+Band-limited resampling follows the published sampling theorem: the original samples are interpolated with a windowed sinc kernel on a rational clock, so a lowered output rate widens the kernel support to suppress aliasing. The raised-cosine analysis window, the Blackman resampling kernel and the three-point parabolic peak estimator are published algorithms applied here.
+
+The feature implements deterministic signal processing. Output rates of 44.1, 48 and 96 kHz, frequency expansion above the detected limit, lossless delivery and comparisons of 3, 5 or 10 seconds from a chosen section are available through the rate, reconstruction and excerpt controls. It makes no claim of an identical trained model or perceptual match.

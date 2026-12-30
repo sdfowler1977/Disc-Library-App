@@ -30,6 +30,15 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     }
     items
 }
+
+/// Operations whose field pages use the numbered `Back`/`Next` navigation and
+/// the `Fields N of M` indicator instead of the `Fields ‹`/`Fields ›` arrows.
+fn operation_uses_numbered_field_navigation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "target_quality_encoding" | "audio_fingerprint" | "audio_bandwidth_extension"
+    )
+}
 const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
     "title:text",
     "artist:text",
@@ -20401,10 +20410,7 @@ impl App {
             self.btn(c, x + width - 178, top - 42, 148, 32, action, label, 0);
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
-            let field_navigation = matches!(
-                self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "audio_bandwidth_extension"
-            );
+            let field_navigation = operation_uses_numbered_field_navigation(self.operation.kind);
             if field_navigation {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -40223,5 +40229,76 @@ mod operation_tests {
             serde_json::json!("frame_0000000000001.sgi")
         );
         assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
+    }
+
+    #[test]
+    fn numbered_field_navigation_covers_fingerprint_and_bandwidth_operations() {
+        for kind in [
+            "target_quality_encoding",
+            "audio_fingerprint",
+            "audio_bandwidth_extension",
+        ] {
+            assert!(
+                operation_uses_numbered_field_navigation(kind),
+                "{kind} must keep the numbered field navigation"
+            );
+        }
+        for kind in ["audio_reverb", "spectral_audio_editor", "photo_slideshow"] {
+            assert!(
+                !operation_uses_numbered_field_navigation(kind),
+                "{kind} must keep the arrow field navigation"
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprint_and_bandwidth_panels_page_their_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        for (kind, action) in [
+            ("audio_fingerprint", "fingerprint"),
+            ("audio_bandwidth_extension", "render"),
+        ] {
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action, "{kind}");
+            let fields = app.operation.visible_fields();
+            assert!(fields.len() > 9, "{kind} must need more than one field page");
+            let hit = |spec: &str| {
+                format!("op:field:{}", spec.split(':').next().unwrap_or_default())
+            };
+            let first = hit(fields[0]);
+            let later = hit(fields[9]);
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|hit| hit.action == "op:fields:1"),
+                "{kind} must offer the second field page"
+            );
+            assert!(
+                app.hits.iter().any(|hit| hit.action == first),
+                "{kind} must show {first} on the first page"
+            );
+            assert!(
+                !app.hits.iter().any(|hit| hit.action == later),
+                "{kind} must not show {later} on the first page"
+            );
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.operation.field_page, 1, "{kind}");
+            assert!(
+                app.hits.iter().any(|hit| hit.action == "op:fields:0"),
+                "{kind} must offer the first field page"
+            );
+            assert!(
+                app.hits.iter().any(|hit| hit.action == later),
+                "{kind} must show {later} on the second page"
+            );
+            assert!(
+                !app.hits.iter().any(|hit| hit.action == first),
+                "{kind} must not show {first} on the second page"
+            );
+        }
     }
 }

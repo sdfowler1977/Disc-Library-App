@@ -15,6 +15,9 @@
 //!    validation without artificial ceilings, while invalid choices are refused.
 //! 6. `no_branded_filenames_in_product_tree` — active product source and test
 //!    filenames carry neutral domain names without branded tokens (R15).
+//! 7. `documentation_cites_only_published_references` — documentation links
+//!    to published papers and specifications only, and the bandwidth extension
+//!    documentation names no third-party product (R15).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -750,5 +753,90 @@ fn capture_settings_carry_no_cap() {
                 "{file} carries the removed ceiling {ceiling:?} again"
             );
         }
+    }
+}
+
+/// Hosts that publish papers, standards and specifications. Documentation may
+/// link to these and to loopback examples, and to nothing else: a link to a
+/// commercial product page names a third-party product (R15).
+const DOC_RESEARCH_HOSTS: &[&str] = &[
+    "www.multimedia.edu.pl",
+    "arxiv.org",
+    "doi.org",
+    "ietf.org",
+    "www.rfc-editor.org",
+    "ieeexplore.ieee.org",
+];
+
+/// Third-party commercial product names that the audio bandwidth extension
+/// documentation must not carry in prose (R15).
+const DOC_THIRD_PARTY_PRODUCTS: &[&str] = &[
+    "audials",
+    "foobar2000",
+    "audacity",
+    "izotope",
+    "waves audio",
+];
+
+/// The link target of a markdown link, if the text carries one.
+fn markdown_links(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("](") {
+        rest = &rest[open + 2..];
+        let Some(close) = rest.find(')') else { break };
+        out.push(rest[..close].to_owned());
+        rest = &rest[close + 1..];
+    }
+    out
+}
+
+/// The host of a link target, or `None` for a relative or loopback target.
+fn link_host(target: &str) -> Option<String> {
+    let rest = target.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    if host.is_empty() || host.starts_with("127.") || host == "localhost" {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+#[test]
+fn documentation_cites_only_published_references() {
+    let docs = root().join("docs");
+    let mut decls = Vec::new();
+    let Ok(entries) = fs::read_dir(&docs) else {
+        panic!("docs missing");
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            decls.push(path);
+        }
+    }
+    decls.sort();
+    assert!(!decls.is_empty(), "no documentation found under docs");
+    for decl in &decls {
+        let text = read(decl);
+        for target in markdown_links(&text) {
+            let Some(host) = link_host(&target) else { continue };
+            assert!(
+                DOC_RESEARCH_HOSTS.contains(&host.as_str()),
+                "{} links to {host}, which is not a published paper or specification host",
+                rel(decl)
+            );
+        }
+    }
+
+    // The bandwidth extension documentation names its own feature and the
+    // published algorithms behind it, never a commercial product.
+    let doc = root().join("docs/audio-bandwidth-extension.md");
+    let low = read(&doc).to_lowercase();
+    for product in DOC_THIRD_PARTY_PRODUCTS {
+        assert!(
+            word_positions(&low, product).is_empty(),
+            "{} names the third-party product {product:?}",
+            rel(&doc)
+        );
     }
 }
