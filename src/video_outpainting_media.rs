@@ -711,7 +711,17 @@ fn movie(
     } else {
         None
     };
-    let h = footage::probe_precision_header(source)?;
+    // A probe can only estimate the clock of an elementary stream. Use the
+    // reader's actual decoded header and account for its live fallback clip.
+    let mut resident = memory_budget::reserve_dispatch(policy, 0, None)?;
+    let reader = PrecisionVideoReader::open_budgeted(source, 2, |decode| {
+        check(stop)?;
+        if decode.live_bytes > resident.host_bytes() {
+            resident.resize(policy, decode.live_bytes)?;
+        }
+        Ok(())
+    })?;
+    let h = reader.header().clone();
     if h.frame_count == 0 || h.fps.0 == 0 || h.fps.1 == 0 {
         return Err("Source has no timed pictures".into());
     }
@@ -738,7 +748,6 @@ fn movie(
         compressed.saturating_add(decoded)
     };
     let _working = reserve(c, h.frame_count, opt, policy, extra)?;
-    let reader = PrecisionVideoReader::open(source, 2)?;
     let _decode = memory_budget::reserve_dispatch(policy, reader.decode_group_bytes()?, None)?;
     let (encoder, visual, chroma) = Encoder::new(c, &h, opt, policy.mode)?;
     let codec = String::from_utf8_lossy(&visual.codec).into_owned();

@@ -6,12 +6,15 @@ use disc_library::media_pipeline::{
     aac::AacEncoder,
     aac_lc::decode_audio_with_rate,
     analysis::decode_video_software,
+    color::yuv420p_to_rgb24,
     compute::ComputeTopology,
     h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
-    hevc::decode_hvcc_precision,
-    mp4::{self, AudioTrackSpec, Mp4Writer},
+    hevc::{decode_hvcc_precision, HevcPrecisionIntraEncoder},
+    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
+    mpeg2::{decode_mpeg2, generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect},
     types::{MediaTags, MemoryPolicy},
 };
+use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -231,7 +234,9 @@ fn cli_lossless_pan_preserves_audio_edits_and_variable_picture_clock() {
     let old = fs::read(&dst).unwrap();
     work.failed(json!({"source":src,"output":dst,"width":88}));
     assert_eq!(fs::read(&dst).unwrap(), old);
-    let redone=work.run(json!({"source":src,"output":dst,"width":80,"workers":1,"search_radius":10,"overwrite":true}));
+    let redone = work.run(json!({
+        "source":src, "output":dst, "width":80, "workers":1, "search_radius":10, "overwrite":true
+    }));
     assert_eq!(redone["workers"], 1);
     assert_eq!(fs::read(&dst).unwrap(), old);
     assert!(!work.staging());
@@ -265,6 +270,159 @@ fn odd_canvas_preserves_luma_and_chroma_at_an_unaligned_origin() {
     }
 }
 
+#[test]
+fn hdr_movie_keeps_ten_bit_samples_and_colour_description() {
+    let work = Work::new("hdr");
+    let src = work.0.join("hdr.mp4");
+    let dst = work.0.join("wide.mp4");
+    let mut writer = Mp4Writer::create(&src, 32, 24, 25, &MediaTags::default(), &[]).unwrap();
+    let color = ColorMetadata::bt2020_pq();
+    let chroma = ChromaSubsampling::Yuv422;
+    let enc = HevcPrecisionIntraEncoder::new(32, 24, (25, 1), 10, chroma, color).unwrap();
+    writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+    writer.set_color_info(
+        color.primaries,
+        color.transfer_characteristics,
+        color.matrix_coefficients,
+        color.full_range,
+    );
+    let mut pictures = Vec::new();
+    for i in 0..3 {
+        let picture = YuvPicture::new(
+            32,
+            24,
+            10,
+            chroma,
+            color,
+            (0..32 * 24).map(|n| 65 + (n * 19 + i * 13) % 875).collect(),
+            vec![401 + i; 16 * 24],
+            vec![607 - i; 16 * 24],
+            None,
+        )
+        .unwrap();
+        writer
+            .write_video_sample(&enc.encode_idr_hvcc(&picture).unwrap(), true)
+            .unwrap();
+        pictures.push(picture);
+    }
+    writer.finish().unwrap();
+    let report = work.run(json!({"source":src,"output":dst,"width":44,"workers":2}));
+    assert_eq!(report["bit_depth"], 10);
+    let original = mp4::read_tracks(&src).unwrap();
+    let extended = mp4::read_tracks(&dst).unwrap();
+    let video = &extended[0];
+    assert!(video.color_description.is_some());
+    assert_eq!(video.color_description, original[0].color_description);
+    let mut file = File::open(dst).unwrap();
+    let packets = (0..3)
+        .map(|i| mp4::read_sample(&mut file, video, i).unwrap())
+        .collect::<Vec<_>>();
+    let (w, h, decoded) = decode_hvcc_precision(&video.avcc_record, &packets).unwrap();
+    assert_eq!((w, h, decoded.len()), (44, 24, 3));
+    for (picture, frame) in pictures.iter().zip(decoded) {
+        assert_eq!(
+            (frame.bit_depth, frame.chroma, frame.color),
+            (10, chroma, color)
+        );
+        for row in 0..24 {
+            let y = row * 44 + 6;
+            let uv = row * 22 + 3;
+            assert_eq!(&frame.y[y..y + 32], &picture.y()[row * 32..row * 32 + 32]);
+            assert_eq!(
+                &frame.cb[uv..uv + 16],
+                &picture.cb()[row * 16..row * 16 + 16]
+            );
+            assert_eq!(
+                &frame.cr[uv..uv + 16],
+                &picture.cr()[row * 16..row * 16 + 16]
+            );
+        }
+    }
+}
+
+#[test]
+fn elementary_stream_uses_the_complete_decoded_sequence() {
+    let work = Work::new("elementary");
+    let src = work.0.join("clip.m2v");
+    let dst = work.0.join("wide.mov");
+    let mut bytes = Vec::new();
+    for level in [45, 130, 208] {
+        bytes.extend(generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: level,
+        }));
+    }
+    let expected = decode_mpeg2(&bytes).unwrap();
+    assert_eq!(expected.len(), 9);
+    fs::write(&src, bytes).unwrap();
+    let report = work.run(json!({"source":src,"output":dst,"width":80,"workers":2}));
+    assert_eq!(report["frames"], 9);
+    let tracks = mp4::read_tracks(&dst).unwrap();
+    let video = &tracks[0];
+    assert_eq!((video.width, video.height, video.sizes.len()), (80, 48, 9));
+    assert_eq!(video.codec, "b64a");
+    assert_eq!(report["fps"], json!([video.timescale, video.sample_delta]));
+    let mut file = File::open(dst).unwrap();
+    for (i, original) in expected.iter().enumerate() {
+        let sample = mp4::read_sample(&mut file, video, i).unwrap();
+        let rgb = yuv420p_to_rgb24(&original.y, &original.cb, &original.cr, 64, 48).unwrap();
+        for (n, pixel) in rgb.chunks_exact(3).enumerate() {
+            let at = (n / 64 * 80 + n % 64 + 8) * 8;
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]];
+            assert_eq!(
+                &sample[at..at + 8],
+                &[255, 255, r, r, g, g, b, b],
+                "frame {i}, pixel {n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn transparent_movie_retains_each_sixteen_bit_channel_and_its_clock() {
+    let work = Work::new("alpha");
+    let src = work.0.join("alpha.mov");
+    let dst = work.0.join("taller.mov");
+    let mut writer = Mp4Writer::create(&src, 24, 16, 24, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(24000, 1001).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    writer.set_video_sample_depth(64);
+    let mut packets = Vec::new();
+    for i in 0..3u16 {
+        let mut sample = Vec::new();
+        for p in 0..24 * 16u16 {
+            for v in [p * 113 + i, p * 59, p * 67 + i, 65535 - p * 83] {
+                sample.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        writer.write_video_sample(&sample, true).unwrap();
+        packets.push(sample);
+    }
+    writer.finish().unwrap();
+    let report =
+        work.run(json!({"source":src,"output":dst,"height":23,"vertical":"top","workers":2}));
+    assert_eq!(report["alpha"], true);
+    let tracks = mp4::read_tracks(&dst).unwrap();
+    let video = &tracks[0];
+    assert_eq!(video.codec, "b64a");
+    assert_eq!(
+        (video.width, video.height, video.timescale),
+        (24, 23, 24000)
+    );
+    assert_eq!(video.sample_durations, [1001; 3]);
+    let mut output = File::open(dst).unwrap();
+    for (i, original) in packets.iter().enumerate() {
+        let extended = mp4::read_sample(&mut output, video, i).unwrap();
+        assert_eq!(&extended[7 * 24 * 8..], original);
+    }
+}
+
 fn still(path: &Path) -> Vec<u8> {
     let mut data = b"P6\n24 16\n65535\n".to_vec();
     for y in 0..16 {
@@ -285,7 +443,12 @@ fn image_round_trip_keeps_low_bits_and_resolves_saved_geometry_and_workers() {
     let input = still(&src);
     let png = work.0.join("extended.png");
     let out = work.0.join("canvas.ppm");
-    let save=work.command().args(["--settings-set",r#"video_outpainting={"aspect_ratio":"2:1","horizontal":"right","workers":3,"blend":0.25}"#]).output().unwrap();
+    let defaults = json!({"aspect_ratio":"2:1","horizontal":"right","workers":3,"blend":0.25});
+    let save = work
+        .command()
+        .args(["--settings-set", &format!("video_outpainting={defaults}")])
+        .output()
+        .unwrap();
     assert!(
         save.status.success(),
         "{}",
@@ -368,9 +531,15 @@ fn invalid_inputs_do_not_replace_existing_files_and_defaults_use_all_cores() {
     }
     assert_eq!(fs::read(&src).unwrap(), input);
     for flags in [vec![], vec!["--yolo"]] {
-        let output=work.command().args(&flags).args(["--video-outpainting",&json!({
+        let request = json!({
             "source":src,"output":dst,"aspect_ratio":"1:1","vertical":"bottom","overwrite":true
-        }).to_string()]).output().unwrap();
+        });
+        let output = work
+            .command()
+            .args(&flags)
+            .args(["--video-outpainting", &request.to_string()])
+            .output()
+            .unwrap();
         let report = success(output);
         assert_eq!(
             report["workers"],
@@ -388,7 +557,13 @@ fn cancel(port: u16, key: &str) {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 202"), "{response}");
@@ -403,6 +578,10 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
     fs::write(&dst, b"earlier movie").unwrap();
     movie_rpc::enable_mcp_settings(&work.0);
     let (_server, port, key) = movie_rpc::start_serve(&work.0);
+    let unrelated =
+        || movie_rpc::tool_call(port, &key, "settings_get", json!({"key":"render.workers"}));
+    let before = unrelated();
+    assert!(before["value"].is_number());
     let tools = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
     let schema = &tools["tools"]
         .as_array()
@@ -444,6 +623,7 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
     assert_eq!(missing["isError"], true, "{missing}");
     assert!(missing.to_string().contains("source"));
     assert_eq!(fs::read(&dst).unwrap(), b"earlier movie");
+    assert_eq!(unrelated(), before);
     std::thread::scope(|s| {
         let task = s.spawn(|| {
             call(
@@ -466,6 +646,7 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
     });
     assert!(!work.staging());
     assert_eq!(fs::read(&dst).unwrap(), b"earlier movie");
+    assert_eq!(unrelated(), before);
     let result = movie_rpc::tool_call(
         port,
         &key,

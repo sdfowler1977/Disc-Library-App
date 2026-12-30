@@ -202,6 +202,12 @@ fn push_wrapped(out: &mut Vec<String>, text: impl AsRef<str>) {
     out.extend(wrap_display_line(text.as_ref(), 108));
 }
 
+// Keep the file name and the end being edited visible in narrow path fields.
+fn outpainting_path_label(path: &str, width: i32, size: i32) -> String {
+    let reversed = path.chars().rev().collect::<String>();
+    disc_library::ui_font::fit_text(&reversed, width, size, true).chars().rev().collect()
+}
+
 fn format_byte_count(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -11034,8 +11040,10 @@ fn operation_result_lines(
                 lines.push(format!("{} pixels from neighbours   ·   {} propagated   ·   {audio} audio tracks",
                     resp["revealed_pixels"], resp["propagated_pixels"]));
             }
-            push_wrapped(&mut lines, format!("Saved {}", resp["output"].as_str()?));
-            return Some((lines, "Canvas"));
+            let output = std::path::Path::new(resp["output"].as_str()?);
+            let size = format_byte_count(resp["output_bytes"].as_u64()?);
+            push_wrapped(&mut lines, format!("Saved {}   ·   {size}", output.file_name()?.to_string_lossy()));
+            return Some((lines, "Page"));
         }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
@@ -13193,6 +13201,23 @@ impl OperationPanel {
             raw
         }
     }
+    fn outpainting_hint(&self, key: &str) -> String {
+        let defaults = &self.remap_defaults;
+        let explicit_size = !self.field("width").is_empty() || !self.field("height").is_empty();
+        let explicit_ratio = !self.field("aspect_ratio").is_empty();
+        match key {
+            "source" => "Image or movie".into(),
+            "output" => "PNG, PPM, MP4 or MOV".into(),
+            "workers" if defaults[key] == 0 => "All cores (0)".into(),
+            "aspect_ratio" if explicit_size => "Using dimensions".into(),
+            "aspect_ratio" => defaults[key].as_str().unwrap_or("e.g. 16:9").into(),
+            "width" | "height" if explicit_ratio || (!explicit_size && defaults["aspect_ratio"].is_string()) => {
+                "From ratio".into()
+            }
+            "width" | "height" if explicit_size || defaults[key].is_null() => "Source size".into(),
+            _ => format!("Default   {}", defaults[key]),
+        }
+    }
     fn field(&self, key: &str) -> &str {
         match key {
             "source" => &self.source,
@@ -15287,7 +15312,6 @@ impl App {
             if value == "video_outpainting" {
                 self.operation.output.clear();
                 self.operation.workers.clear();
-                self.operation.height.clear();
                 let defaults = crate::engine_cli::outpainting_defaults()?;
                 self.operation.bool_defaults.insert("protect_source".into(), defaults["protect_source"] == true);
                 self.operation.remap_defaults = defaults;
@@ -17130,15 +17154,7 @@ impl App {
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
         let hint = if self.operation.kind == "video_outpainting" {
-            let default = &self.operation.remap_defaults[key];
-            match key {
-                "source" => "Image or movie".into(),
-                "output" => "PNG, PPM, MP4 or MOV".into(),
-                "workers" if default == 0 => "All cores (0)".into(),
-                "aspect_ratio" => default.as_str().unwrap_or("e.g. 16:9").into(),
-                "width" | "height" if default.is_null() => "Source size".into(),
-                _ => format!("Default   {default}"),
-            }
+            self.operation.outpainting_hint(key)
         } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -17244,6 +17260,11 @@ impl App {
             w - 76
         } else {
             w
+        };
+        let value = if self.operation.kind == "video_outpainting" && path_field {
+            outpainting_path_label(&value, c.px(entry_width - 12), c.px(13))
+        } else {
+            value
         };
         self.btn(
             c,
@@ -18715,11 +18736,11 @@ impl App {
         let col = (width - 64) / 3;
         if self.operation.kind == "video_outpainting" {
             let hint = if self.operation.field_page == 0 {
-                "Enter a ratio or canvas dimensions. Choose which edges to extend."
+                "Enter a ratio or dimensions and choose the edges to extend."
             } else {
-                "Set the feather in pixels. A temporal radius of zero uses only the current frame."
+                "Zero frames on each side uses only the current picture."
             };
-            c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
+            c.txt(x + 24, 237, width - 344, hint, 14, false, SOFT);
         }
         if self.operation.kind == "photo_slideshow" {
             let hint = match (self.operation.field("controls"), self.operation.field_page) {
@@ -19533,8 +19554,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered_pages = matches!(self.operation.kind, "target_quality_encoding" | "video_outpainting");
+            if numbered_pages {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19553,7 +19574,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered_pages { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19567,7 +19588,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered_pages { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -24569,6 +24590,59 @@ mod operation_tests {
     }
 
     #[test]
+    fn video_outpainting_panel_preserves_transparent_picture_samples() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("outpainting-picture");
+        let source = data.path.join("transparent.png");
+        let output = data.path.join("wide.png");
+        let mut picture = crate::color_scopes::Frame::new(24, 16).unwrap();
+        picture.alpha = Some((0..384u16).map(|n| n * 151).collect());
+        for n in 0..384 {
+            picture.red[n] = n as u16 * 41;
+            picture.green[n] = 63241 - n as u16 * 137;
+            picture.blue[n] = n as u16 * 163;
+        }
+        fs::write(&source, crate::color_scopes::media::encode_png(&picture).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:video_outpainting").unwrap();
+        for (key, text) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("aspect_ratio", "2:1"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:horizontal:right").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["right"], 8);
+        assert_eq!(result["alpha"], true);
+        let (wide, _) = crate::color_scopes::decode_still_picture(&output, &fs::read(&output).unwrap(), true).unwrap();
+        assert_eq!((wide.width, wide.height, wide.depth), (32, 16, 16));
+        for (source_plane, output_plane) in [
+            (&picture.red, &wide.red),
+            (&picture.green, &wide.green),
+            (&picture.blue, &wide.blue),
+            (picture.alpha.as_ref().unwrap(), wide.alpha.as_ref().unwrap()),
+        ] {
+            for row in 0..16 {
+                assert_eq!(&source_plane[row*24..row*24+24], &output_plane[row*32..row*32+24]);
+            }
+        }
+        // Consent cannot follow the path to a format that would discard alpha.
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(".ppm");
+        assert!(!app.operation.effective_bool("overwrite"));
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("transparency"), "{}", app.operation.result);
+        assert!(!data.path.join("wide.png.ppm").exists());
+    }
+
+    #[test]
     fn video_outpainting_panel_edits_both_pages_cancels_and_recovers() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("outpainting-panel");
@@ -24608,6 +24682,7 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert_eq!(app.operation.remap_defaults["vertical"], "bottom");
         assert!(app.operation.effective_bool("protect_source"));
+        assert_eq!(app.operation.outpainting_hint("width"), "From ratio");
         for action in ["field:source", "field:output", "pick:source", "pick:output", "field:aspect_ratio",
                        "field:width", "field:height", "choice:horizontal:left", "choice:vertical:top",
                        "toggle:protect_source", "toggle:overwrite", "fields:1"] {
@@ -24620,6 +24695,11 @@ mod operation_tests {
         }
         app.action("op:choice:horizontal:left").unwrap();
         app.action("op:choice:vertical:top").unwrap();
+        assert_eq!(app.operation.outpainting_hint("aspect_ratio"), "Using dimensions");
+        let label = outpainting_path_label(&app.operation.output, 160, 13);
+        assert!(label.ends_with("canvas.mp4"), "{label}");
+        assert!(disc_library::ui_font::measure_width(&label, 13, true) <= 160);
+        assert_eq!(app.operation.output, output.to_str().unwrap());
         app.action("op:toggle:protect_source").unwrap();
         assert!(!app.operation.effective_bool("protect_source"));
         app.action("op:toggle:protect_source").unwrap();

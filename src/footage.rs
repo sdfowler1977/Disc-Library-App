@@ -2268,6 +2268,16 @@ pub struct PrecisionVideoReader {
 
 impl PrecisionVideoReader {
     pub fn open(path: &Path, max_cached_frames: usize) -> Result<Self, String> {
+        Self::open_budgeted(path, max_cached_frames, |_| Ok(()))
+    }
+
+    /// Indexed formats decode on demand. Report the growing live allocation
+    /// before each fallback decode that materializes a whole clip instead.
+    pub(crate) fn open_budgeted(
+        path: &Path,
+        max_cached_frames: usize,
+        admit: impl FnMut(DecodeBudgetProgress) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let cap = max_cached_frames.max(2);
         if (is_mp4_like_extension(path) && mp4::read_tracks(path).is_ok())
             || matches!(source::detect(path), Ok(SourceKind::Mp4))
@@ -2406,7 +2416,7 @@ impl PrecisionVideoReader {
             }
         }
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let clip = read_precision(path)?;
+        let clip = read_precision_budgeted(path, admit)?;
         if clip.frames.is_empty() {
             return Err("Time remap requires video".into());
         }
