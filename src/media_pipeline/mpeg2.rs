@@ -1087,7 +1087,11 @@ impl Picture {
         }
         let offsets = if progressive_sequence {
             if self.repeat {
-                if self.top { 3 } else { 2 }
+                if self.top {
+                    3
+                } else {
+                    2
+                }
             } else {
                 1
             }
@@ -1562,7 +1566,11 @@ impl Reconstruction<'_> {
                 slice_context(error, data, b.pos, addr % self.cols + 1, row + 1)
             })?;
             blocks.push(pixels);
-            motions.push(if flags & INTRA != 0 { None } else { mb_motion(&m) });
+            motions.push(if flags & INTRA != 0 {
+                None
+            } else {
+                mb_motion(&m)
+            });
             previous_coded = Some((addr, current_address_pos, type_pos));
             if addr + 1 == limit {
                 break;
@@ -1630,9 +1638,10 @@ impl Reconstruction<'_> {
 
     fn put_mb(&self, out: &mut DecodedFrame, addr: usize, mb: &Pixels) {
         let step = 1 + usize::from(self.pic.field());
-        for (plane, (side, offset)) in [&mut out.y, &mut out.cb, &mut out.cr]
-            .into_iter()
-            .zip([(16, 0), (8, 256), (8, 320)])
+        for (plane, (side, offset)) in
+            [&mut out.y, &mut out.cb, &mut out.cr]
+                .into_iter()
+                .zip([(16, 0), (8, 256), (8, 320)])
         {
             let width = self.cols * side;
             let base = (addr / self.cols * side * step + self.pic.parity()) * width
@@ -1673,7 +1682,10 @@ impl Reconstruction<'_> {
                     .chunks(slices.len().div_ceil(workers))
                     .map(|chunk| {
                         let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
-                            chunk.iter().map(|&(r, d)| self.slice(r, d)).collect::<Vec<_>>()
+                            chunk
+                                .iter()
+                                .map(|&(r, d)| self.slice(r, d))
+                                .collect::<Vec<_>>()
                         });
                         (chunk, worker)
                     })
@@ -1740,12 +1752,24 @@ impl Reconstruction<'_> {
 
     /// Predict a lost macroblock from the reference along the median motion of
     /// the nearest decoded neighbours in its column and row.
-    fn conceal_temporal(&self, addr: usize, decoded: &[bool], motion: &[MbMotion]) -> Option<Pixels> {
+    fn conceal_temporal(
+        &self,
+        addr: usize,
+        decoded: &[bool],
+        motion: &[MbMotion],
+    ) -> Option<Pixels> {
         let (col, row) = (addr % self.cols, addr / self.cols);
-        let up = (0..row).rev().map(|r| r * self.cols + col).find(|&a| decoded[a]);
-        let down = (row + 1..self.rows).map(|r| r * self.cols + col).find(|&a| decoded[a]);
+        let up = (0..row)
+            .rev()
+            .map(|r| r * self.cols + col)
+            .find(|&a| decoded[a]);
+        let down = (row + 1..self.rows)
+            .map(|r| r * self.cols + col)
+            .find(|&a| decoded[a]);
         let left = (col > 0).then(|| addr - 1).filter(|&a| decoded[a]);
-        let right = (col + 1 < self.cols).then(|| addr + 1).filter(|&a| decoded[a]);
+        let right = (col + 1 < self.cols)
+            .then(|| addr + 1)
+            .filter(|&a| decoded[a]);
         let found: Vec<(usize, Vector)> = [up, down, left, right]
             .into_iter()
             .flatten()
@@ -1855,14 +1879,16 @@ impl Reconstruction<'_> {
         };
         std::thread::scope(|scope| -> SliceResult<()> {
             let decode = |&(r, data): &(usize, &[u8])| {
-                self.slice(r, data).map(|(start, blocks, _)| (start, blocks)).map_err(|e| match e {
-                    SliceError::Syntax(msg) => {
-                        SliceError::Syntax(format!("slice {}: {msg}", r + 1))
-                    }
-                    SliceError::MissingReference(msg) => {
-                        SliceError::MissingReference(format!("slice {}: {msg}", r + 1))
-                    }
-                })
+                self.slice(r, data)
+                    .map(|(start, blocks, _)| (start, blocks))
+                    .map_err(|e| match e {
+                        SliceError::Syntax(msg) => {
+                            SliceError::Syntax(format!("slice {}: {msg}", r + 1))
+                        }
+                        SliceError::MissingReference(msg) => {
+                            SliceError::MissingReference(format!("slice {}: {msg}", r + 1))
+                        }
+                    })
             };
             let mut chunks = slices.chunks(slices.len().div_ceil(workers));
             let local = chunks.next().unwrap();
@@ -1912,7 +1938,9 @@ impl Reconstruction<'_> {
 
 fn picture_plane(len: usize, source: Option<&[u8]>) -> VideoResult<Vec<u8>> {
     let mut plane = Vec::new();
-    plane.try_reserve_exact(len).map_err(|_| "Cannot allocate MPEG picture plane")?;
+    plane
+        .try_reserve_exact(len)
+        .map_err(|_| "Cannot allocate MPEG picture plane")?;
     if let Some(bytes) = source {
         plane.extend_from_slice(bytes);
     } else {
@@ -1967,7 +1995,11 @@ pub struct Mpeg2Damage {
 }
 impl Mpeg2Damage {
     pub fn any(&self) -> bool {
-        self.concealed_macroblocks + self.inserted_pictures + self.skipped_packets + self.resynced_packets > 0
+        self.concealed_macroblocks
+            + self.inserted_pictures
+            + self.skipped_packets
+            + self.resynced_packets
+            > 0
     }
 }
 static PUBLISHED_DAMAGE: std::sync::Mutex<Mpeg2Damage> = std::sync::Mutex::new(Mpeg2Damage {
@@ -1987,7 +2019,10 @@ pub fn publish_damage(damage: Mpeg2Damage) {
 }
 /// Take (and clear) the report of the last finished delivery decode.
 pub fn take_published_damage() -> Mpeg2Damage {
-    PUBLISHED_DAMAGE.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default()
+    PUBLISHED_DAMAGE
+        .lock()
+        .map(|mut slot| std::mem::take(&mut *slot))
+        .unwrap_or_default()
 }
 impl std::fmt::Display for Mpeg2Damage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2038,12 +2073,13 @@ impl Decoder {
     fn emit(&mut self, out: &mut Vec<DecodedFrame>, frame: DecodedFrame, meta: (u64, u32)) {
         if self.resilient {
             if let Some((last, shown)) = &self.last_emitted {
-                if last.0 == meta.0
-                    && meta.1 > last.1 + 1
-                    && meta.1 - last.1 - 1 <= MAX_FILLED_GAP
+                if last.0 == meta.0 && meta.1 > last.1 + 1 && meta.1 - last.1 - 1 <= MAX_FILLED_GAP
                 {
                     let gap = meta.1 - last.1 - 1;
-                    eprintln!("Warning: refilled {gap} MPEG-2 picture(s) lost before picture {}", self.picture_index);
+                    eprintln!(
+                        "Warning: refilled {gap} MPEG-2 picture(s) lost before picture {}",
+                        self.picture_index
+                    );
                     for _ in 0..gap {
                         out.push(shown.clone());
                     }
@@ -2066,7 +2102,10 @@ impl Decoder {
             ));
         }
         if self.damage.skipped_packets <= 20 {
-            eprintln!("Warning: concealed an unreadable MPEG-2 picture packet near picture {} ({error})", self.picture_index);
+            eprintln!(
+                "Warning: concealed an unreadable MPEG-2 picture packet near picture {} ({error})",
+                self.picture_index
+            );
         }
         Ok(())
     }
@@ -2090,7 +2129,11 @@ impl Decoder {
                 self.picture_index
             );
         }
-        self.heavy_run = if concealed * 2 > total { self.heavy_run + 1 } else { 0 };
+        self.heavy_run = if concealed * 2 > total {
+            self.heavy_run + 1
+        } else {
+            0
+        };
         let seen = self.damage.decoded_macroblocks + self.damage.concealed_macroblocks;
         if self.heavy_run > MAX_HEAVY_RUN
             || (self.damage.damaged_pictures >= 60
@@ -2203,11 +2246,18 @@ impl Decoder {
                         0
                     };
                     if slices.len() == slices.capacity() {
-                        let next = slices.capacity().max(4).checked_mul(2)
+                        let next = slices
+                            .capacity()
+                            .max(4)
+                            .checked_mul(2)
                             .ok_or("MPEG slice table overflow")?;
-                        admit(next.checked_mul(std::mem::size_of::<(usize, &[u8])>())
-                            .ok_or("MPEG slice table overflow")?, None)?;
-                        slices.try_reserve_exact(next - slices.len())
+                        admit(
+                            next.checked_mul(std::mem::size_of::<(usize, &[u8])>())
+                                .ok_or("MPEG slice table overflow")?,
+                            None,
+                        )?;
+                        slices
+                            .try_reserve_exact(next - slices.len())
                             .map_err(|_| "Cannot allocate MPEG slice index")?;
                     }
                     slices.push(((extension << 7) + code as usize - 1, data));
@@ -2225,7 +2275,9 @@ impl Decoder {
         let index_bytes = slices.capacity() * std::mem::size_of::<(usize, &[u8])>();
         // Two anchors, fields, reconstruction and output copies, plus at
         // most eight independently reconstructed slice groups and RGB.
-        let workspace = coded.checked_mul(40).and_then(|n| n.checked_add(index_bytes))
+        let workspace = coded
+            .checked_mul(40)
+            .and_then(|n| n.checked_add(index_bytes))
             .ok_or("MPEG picture workspace overflow")?;
         admit(workspace, Some(seq.info))?;
         if p.structure == 0 || seq.progressive && p.field() {
@@ -2278,17 +2330,21 @@ impl Decoder {
                 .as_ref()
                 .is_none_or(|(first, _)| first.kind == 2);
         let first = self.pending.as_ref().map(|(_, f)| f);
-        let mut frame = if let Some(field) = first { picture_copy(field)? } else { DecodedFrame {
-            coding_type: p.kind,
-            width: w,
-            height: h,
-            y: picture_plane(coded, None)?,
-            cb: picture_plane(coded / 4, None)?,
-            cr: picture_plane(coded / 4, None)?,
-            top_field_first: if p.field() { p.parity() == 0 } else { p.top },
-            repeat_first_field: p.repeat,
-            progressive_frame: p.progressive_frame,
-        }};
+        let mut frame = if let Some(field) = first {
+            picture_copy(field)?
+        } else {
+            DecodedFrame {
+                coding_type: p.kind,
+                width: w,
+                height: h,
+                y: picture_plane(coded, None)?,
+                cb: picture_plane(coded / 4, None)?,
+                cr: picture_plane(coded / 4, None)?,
+                top_field_first: if p.field() { p.parity() == 0 } else { p.top },
+                repeat_first_field: p.repeat,
+                progressive_frame: p.progressive_frame,
+            }
+        };
         let refs = if p.kind == 3 {
             [self.previous.as_ref(), self.latest.as_ref()]
         } else {
@@ -2470,12 +2526,17 @@ fn video_payloads(
             Ok(Some(size)) => pos += size,
             Ok(None) => break,
             Err(error) => {
-                let Some(count) = resync.as_deref_mut().filter(|_| error != "scrambled video PES payload")
+                let Some(count) = resync
+                    .as_deref_mut()
+                    .filter(|_| error != "scrambled video PES payload")
                 else {
                     return Err(error.into());
                 };
                 *count += 1;
-                match packets[pos + 1..].windows(4).position(|w| w == [0, 0, 1, 0xba]) {
+                match packets[pos + 1..]
+                    .windows(4)
+                    .position(|w| w == [0, 0, 1, 0xba])
+                {
                     Some(i) => pos += 1 + i,
                     None => {
                         pos = packets.len().saturating_sub(3).max(pos);
@@ -2534,23 +2595,37 @@ impl Mpeg2Reader {
 
     /// Admit a new packet against both compressed buffers before either can
     /// grow. A packet can be split at any byte, even inside a start code.
-    pub fn try_push(&mut self, bytes: &[u8], admit: impl FnOnce(usize) -> VideoResult<()>) -> VideoResult<()> {
+    pub fn try_push(
+        &mut self,
+        bytes: &[u8],
+        admit: impl FnOnce(usize) -> VideoResult<()>,
+    ) -> VideoResult<()> {
         let (target, other) = match &mut self.input {
             StreamInput::Program { packets, .. } => (packets, self.buffer.capacity()),
             _ => (&mut self.buffer, 0),
         };
-        let next = target.len().checked_add(bytes.len()).ok_or("MPEG input size overflow")?;
-        admit(next.max(target.capacity()).checked_add(other).ok_or("MPEG input size overflow")?)?;
-        target.try_reserve_exact(bytes.len()).map_err(|_| "Cannot allocate MPEG input packet")?;
+        let next = target
+            .len()
+            .checked_add(bytes.len())
+            .ok_or("MPEG input size overflow")?;
+        admit(
+            next.max(target.capacity())
+                .checked_add(other)
+                .ok_or("MPEG input size overflow")?,
+        )?;
+        target
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| "Cannot allocate MPEG input packet")?;
         target.extend_from_slice(bytes);
         Ok(())
     }
 
     pub fn input_bytes(&self) -> usize {
-        self.buffer.capacity() + match &self.input {
-            StreamInput::Program { packets, .. } => packets.capacity(),
-            _ => 0,
-        }
+        self.buffer.capacity()
+            + match &self.input {
+                StreamInput::Program { packets, .. } => packets.capacity(),
+                _ => 0,
+            }
     }
     pub fn finish(&mut self) {
         self.eof = true
@@ -2606,7 +2681,9 @@ impl Mpeg2Reader {
             } else {
                 None
             };
-            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof, admit, resync) {
+            if let Err(error) =
+                video_payloads(packets, video_id, &mut self.buffer, self.eof, admit, resync)
+            {
                 if allow_eof_truncation && self.eof && self.decoded_any {
                     packets.clear();
                 } else {
@@ -2660,9 +2737,15 @@ impl Mpeg2Reader {
                 break;
             }
             self.scan = 0;
-            if let Err(e) = self.decoder.packet(&buf[..end], &mut out, &mut |size, info| {
-                admit(input.checked_add(size).ok_or("MPEG decode size overflow")?, info)
-            }) {
+            if let Err(e) = self
+                .decoder
+                .packet(&buf[..end], &mut out, &mut |size, info| {
+                    admit(
+                        input.checked_add(size).ok_or("MPEG decode size overflow")?,
+                        info,
+                    )
+                })
+            {
                 let is_eof_tail = allow_eof_truncation
                     && self.eof
                     && (self.decoded_any || !out.is_empty())
@@ -2815,10 +2898,16 @@ mod tests {
             + at;
         let mut damaged = clean_es.clone();
         damaged[slice + 4] = 0; // quantiser_scale_code 0 is a syntax error
-        assert!(decode_mpeg2(&damaged).is_err(), "strict decoding still reports damage");
+        assert!(
+            decode_mpeg2(&damaged).is_err(),
+            "strict decoding still reports damage"
+        );
         let (frames, damage) = decode_resilient(&damaged);
         assert_eq!(damage.damaged_pictures, 1);
-        assert_eq!(damage.concealed_macroblocks, 4, "exactly the damaged slice row");
+        assert_eq!(
+            damage.concealed_macroblocks, 4,
+            "exactly the damaged slice row"
+        );
         assert_eq!(damage.inserted_pictures, 0);
         // The clip's P pictures repeat their reference with zero motion, so
         // motion-guided temporal concealment reconstructs the row exactly.
@@ -2835,9 +2924,14 @@ mod tests {
         let cut = pictures[6].0 + (pictures[7].0 - pictures[6].0) / 2;
         let mut damaged = clean_es[..pictures[5].0].to_vec();
         damaged.extend_from_slice(&clean_es[cut..]);
-        assert!(decode_mpeg2(&damaged).is_err() || decode_mpeg2(&damaged).unwrap().len() != clean.len());
+        assert!(
+            decode_mpeg2(&damaged).is_err() || decode_mpeg2(&damaged).unwrap().len() != clean.len()
+        );
         let (frames, damage) = decode_resilient(&damaged);
-        assert_eq!(damage.inserted_pictures, 2, "both lost pictures are refilled");
+        assert_eq!(
+            damage.inserted_pictures, 2,
+            "both lost pictures are refilled"
+        );
         same_pictures(&frames, &clean);
     }
 
@@ -2891,14 +2985,20 @@ mod tests {
 
     #[test]
     fn concealment_budget_refuses_an_unreadable_source() {
-        let mut decoder = Decoder { resilient: true, ..Decoder::default() };
+        let mut decoder = Decoder {
+            resilient: true,
+            ..Decoder::default()
+        };
         let mut result = Ok(());
         for _ in 0..=MAX_HEAVY_RUN {
             result = decoder.record_concealment(1350, 1350, 2);
         }
         let error = result.unwrap_err();
         assert!(error.starts_with("Damaged DVD picture or sound"), "{error}");
-        let mut fine = Decoder { resilient: true, ..Decoder::default() };
+        let mut fine = Decoder {
+            resilient: true,
+            ..Decoder::default()
+        };
         for _ in 0..5000 {
             fine.record_concealment(0, 1350, 2).unwrap();
         }
@@ -3707,7 +3807,10 @@ mod tests {
                 }
             }
         }
-        assert!(saw_err, "strict next_pictures() must still report truncated EOF picture");
+        assert!(
+            saw_err,
+            "strict next_pictures() must still report truncated EOF picture"
+        );
 
         let mut tolerant = Mpeg2Reader::new();
         tolerant.push(cut);
@@ -3953,10 +4056,9 @@ mod tests {
             let mut invalid = BitWriter::new();
             invalid.write_bits(0, 16);
             invalid.write_bits(0, 1);
-            assert!(
-                p.display_extension(&mut BitReader::new(&invalid.finish()), progressive)
-                    .is_err()
-            );
+            assert!(p
+                .display_extension(&mut BitReader::new(&invalid.finish()), progressive)
+                .is_err());
         }
     }
     #[test]
@@ -3997,11 +4099,9 @@ mod tests {
                 assert_eq!(frames.len(), 1);
                 assert_eq!(frames[0].y[0], 40);
             } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .contains("missing picture display marker")
-                );
+                assert!(result
+                    .unwrap_err()
+                    .contains("missing picture display marker"));
             }
         }
     }
@@ -4056,11 +4156,9 @@ mod tests {
         w.write_bits(0b011, 3); // skip after intra
         w.write_bits(0b10, 2);
         w.write_start_code(0xb7);
-        assert!(
-            decode_mpeg2(&w.finish())
-                .unwrap_err()
-                .contains("invalid skipped macroblock")
-        );
+        assert!(decode_mpeg2(&w.finish())
+            .unwrap_err()
+            .contains("invalid skipped macroblock"));
         assert_eq!(decode_mpeg2(&clip()).unwrap().len(), 3);
     }
     #[test]

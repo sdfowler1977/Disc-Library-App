@@ -60,9 +60,7 @@ impl ApplicationSources {
             // exact stream format so multichannel or high-rate sources adapt cleanly.
             target["sample_rate"] = serde_json::json!(48_000);
             target["channels"] = serde_json::json!(2);
-            streams.push(
-                AppStream::open(&target).map_err(|e| format!("{}: {e}", input.label))?,
-            );
+            streams.push(AppStream::open(&target).map_err(|e| format!("{}: {e}", input.label))?);
         }
         Ok(Self {
             streams,
@@ -231,7 +229,15 @@ impl ApplicationDesk {
             Ok(())
         };
         if mic {
-            add(2, "Microphone", true, true, true, true, SourceBalanceSyncConfig::default())?;
+            add(
+                2,
+                "Microphone",
+                true,
+                true,
+                true,
+                true,
+                SourceBalanceSyncConfig::default(),
+            )?;
         }
         for (index, input) in inputs.iter().enumerate() {
             add(
@@ -314,12 +320,7 @@ impl ApplicationDesk {
         let configs: Vec<SourceBalanceSyncConfig> = self
             .channels
             .iter()
-            .map(|ch| {
-                balance
-                    .get(&ch.id)
-                    .copied()
-                    .unwrap_or(ch.default_balance)
-            })
+            .map(|ch| balance.get(&ch.id).copied().unwrap_or(ch.default_balance))
             .collect();
         let offsets: Vec<f64> = configs.iter().map(|c| c.sync_offset_ms).collect();
         let (base_sync_offset_ms, causal_delays) = compute_group_sync_delays(&offsets, 0.0);

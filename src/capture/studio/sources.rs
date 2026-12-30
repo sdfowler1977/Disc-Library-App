@@ -334,11 +334,17 @@ pub fn list_sources() -> Vec<SourceInfo> {
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
     /// Media sources can skip the time spent off air without emitting a backlog.
-    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+    fn take_audio_since(
+        &mut self,
+        _start_ms: u64,
+        end_ms: u64,
+    ) -> R<Option<super::super::analysis::AudioChunk>> {
         self.take_audio(end_ms)
     }
 
-    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
+    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        Ok(None)
+    }
 
     /// The picture this source shows at the given presentation time.
     ///
@@ -562,7 +568,11 @@ impl FrameSource for DelayedFrameSource {
         })
     }
 
-    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+    fn take_audio_since(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> R<Option<super::super::analysis::AudioChunk>> {
         self.inner.take_audio_since(start_ms, end_ms)
     }
 
@@ -600,6 +610,14 @@ impl ScrollingFrameSource {
 impl FrameSource for ScrollingFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         self.inner.read_frame()
+    }
+
+    fn set_render_delay(&mut self, spec: &RenderDelaySpec) -> bool {
+        self.inner.set_render_delay(spec)
+    }
+
+    fn render_delay_report(&self, source: &str) -> Option<RenderDelayReport> {
+        self.inner.render_delay_report(source)
     }
 
     fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
@@ -647,7 +665,11 @@ impl FrameSource for ScrollingFrameSource {
         self.engine.report(source)
     }
 
-    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+    fn take_audio_since(
+        &mut self,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> R<Option<super::super::analysis::AudioChunk>> {
         self.inner.take_audio_since(start_ms, end_ms)
     }
 
@@ -671,8 +693,15 @@ pub struct SrtFrameSource {
 impl SrtFrameSource {
     pub fn new(input: SrtStreamSource) -> Self {
         let generation = input.generation();
-        Self { input, decoder: None, picture: None, generation,
-            local_ms: 0, origin: None, audio: std::collections::VecDeque::new() }
+        Self {
+            input,
+            decoder: None,
+            picture: None,
+            generation,
+            local_ms: 0,
+            origin: None,
+            audio: std::collections::VecDeque::new(),
+        }
     }
 }
 
@@ -698,20 +727,42 @@ impl FrameSource for SrtFrameSource {
                     self.decoder = Some(BaselineH264Decoder::from_avcc(&packet.bytes)?);
                 }
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => {
-                    let decoder = self.decoder.as_mut().ok_or("live video has no decoder configuration")?;
+                    let decoder = self
+                        .decoder
+                        .as_mut()
+                        .ok_or("live video has no decoder configuration")?;
                     let decoded = decoder.decode_avcc_sample(&packet.bytes)?;
-                    let rgb = yuv420p_to_rgb24(&decoded.y, &decoded.u, &decoded.v,
-                        decoded.width, decoded.height)?;
-                    self.picture = Some(Frame::from_bgra(decoded.width as u32, decoded.height as u32,
-                        pts, upscale::rgb24_to_bgra(&rgb))?);
+                    let rgb = yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?;
+                    self.picture = Some(Frame::from_bgra(
+                        decoded.width as u32,
+                        decoded.height as u32,
+                        pts,
+                        upscale::rgb24_to_bgra(&rgb),
+                    )?);
                 }
                 PacketKind::Audio => {
-                    if packet.bytes.len() % 4 != 0 { return Err("SRT audio packet is not stereo PCM16".into()); }
-                    let samples = packet.bytes.chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
-                    self.audio.push_back((pts, super::super::analysis::AudioChunk {
-                        sample_rate: 48_000, channels: 2, samples,
-                    }));
+                    if packet.bytes.len() % 4 != 0 {
+                        return Err("SRT audio packet is not stereo PCM16".into());
+                    }
+                    let samples = packet
+                        .bytes
+                        .chunks_exact(2)
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    self.audio.push_back((
+                        pts,
+                        super::super::analysis::AudioChunk {
+                            sample_rate: 48_000,
+                            channels: 2,
+                            samples,
+                        },
+                    ));
                 }
             }
         }
@@ -723,8 +774,11 @@ impl FrameSource for SrtFrameSource {
         let mut mixed = None::<super::super::analysis::AudioChunk>;
         while self.audio.front().is_some_and(|(pts, _)| *pts <= pts_ms) {
             let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
-            if let Some(existing) = &mut mixed { existing.samples.extend(chunk.samples); }
-            else { mixed = Some(chunk); }
+            if let Some(existing) = &mut mixed {
+                existing.samples.extend(chunk.samples);
+            } else {
+                mixed = Some(chunk);
+            }
         }
         Ok(mixed)
     }
@@ -880,7 +934,12 @@ pub struct ColorSource {
 
 impl FrameSource for ColorSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        Ok(Some(Frame::solid(self.color, self.width, self.height, self.pts_ms)))
+        Ok(Some(Frame::solid(
+            self.color,
+            self.width,
+            self.height,
+            self.pts_ms,
+        )))
     }
 }
 
@@ -888,7 +947,9 @@ impl FrameSource for ColorSource {
 /// a page's sound must never stall the mix on a rate the studio does not hold.
 fn stereo_48k_pcm(audio: &PageAudio) -> Vec<i16> {
     let channels = audio.channels;
-    if channels == 0 || audio.sample_rate == 0 { return Vec::new(); }
+    if channels == 0 || audio.sample_rate == 0 {
+        return Vec::new();
+    }
     let frames = audio.samples.len() / channels;
     if channels == 0 || frames == 0 {
         return Vec::new();
@@ -1124,7 +1185,11 @@ impl NetworkStreamFrameSource {
                                 disc_library::stream_ingest::StreamProtocol::Rtsp => bytes,
                                 _ => {
                                     let extracted = disc_library::stream_ingest::extract_h264_annex_b_from_mpegts(&bytes);
-                                    if extracted.is_empty() { bytes } else { extracted }
+                                    if extracted.is_empty() {
+                                        bytes
+                                    } else {
+                                        extracted
+                                    }
                                 }
                             };
                             if !annex_b.is_empty() {
@@ -1159,11 +1224,12 @@ impl FrameSource for NetworkStreamFrameSource {
                     }
                 }
                 if let Some(dec) = self.decoder.as_mut() {
-                    let sei_triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(
-                        &packed.avcc_sample,
-                        4,
-                        false,
-                    );
+                    let sei_triplets =
+                        crate::captions_operation::extract_length_prefixed_sei_triplets(
+                            &packed.avcc_sample,
+                            4,
+                            false,
+                        );
                     if !sei_triplets.is_empty() {
                         crate::caption_burn_in::ingest_active_live_sei_triplets(
                             &sei_triplets,
@@ -1325,8 +1391,8 @@ impl ImageSlideshowSource {
 
     pub fn from_directory(dir: &Path, dwell_ms: u64, loop_playback: bool) -> R<Self> {
         let mut paths = Vec::new();
-        for entry in fs::read_dir(dir)
-            .map_err(|e| format!("slideshow folder '{}': {e}", dir.display()))?
+        for entry in
+            fs::read_dir(dir).map_err(|e| format!("slideshow folder '{}': {e}", dir.display()))?
         {
             let Ok(entry) = entry else { continue };
             let p = entry.path();
@@ -1385,14 +1451,13 @@ impl FrameSource for ImageSlideshowSource {
 /// Peek image file byte size and `(width, height)` from minimal header bytes on
 /// disk WITHOUT loading the whole image into RAM (enforces R16 budget first).
 fn peek_image_dimensions(path: &Path) -> R<(u64, u32, u32)> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("image metadata '{}': {e}", path.display()))?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("image metadata '{}': {e}", path.display()))?;
     let file_len = meta.len();
     if file_len < 7 {
         return Err(format!("image source '{}' is too small", path.display()));
     }
-    let mut f = File::open(path)
-        .map_err(|e| format!("open image '{}': {e}", path.display()))?;
+    let mut f = File::open(path).map_err(|e| format!("open image '{}': {e}", path.display()))?;
     let mut hdr = vec![0u8; (file_len as usize).min(4096)];
     let n = f.read(&mut hdr).map_err(|e| e.to_string())?;
     hdr.truncate(n);
@@ -1694,7 +1759,11 @@ fn decode_gif_to_bgra_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>>
     }
     let packed = bytes[10];
     let has_gct = (packed & 0x80) != 0;
-    let gct_len = if has_gct { 1usize << ((packed & 0x07) + 1) } else { 0 };
+    let gct_len = if has_gct {
+        1usize << ((packed & 0x07) + 1)
+    } else {
+        0
+    };
     let mut pos = 13usize;
     let mut gct: Vec<[u8; 3]> = Vec::with_capacity(gct_len);
     if has_gct {
@@ -1702,7 +1771,11 @@ fn decode_gif_to_bgra_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>>
             return Err("GIF global color table truncated".into());
         }
         for i in 0..gct_len {
-            gct.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+            gct.push([
+                bytes[pos + i * 3],
+                bytes[pos + i * 3 + 1],
+                bytes[pos + i * 3 + 2],
+            ]);
         }
         pos += gct_len * 3;
     }
@@ -1767,7 +1840,11 @@ fn decode_gif_to_bgra_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>>
                     }
                     let mut pal = Vec::with_capacity(count);
                     for i in 0..count {
-                        pal.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+                        pal.push([
+                            bytes[pos + i * 3],
+                            bytes[pos + i * 3 + 1],
+                            bytes[pos + i * 3 + 2],
+                        ]);
                     }
                     pos += count * 3;
                     pal
@@ -1790,7 +1867,11 @@ fn decode_gif_to_bgra_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>>
                     }
                     let mut acc = 0usize;
                     for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
-                        let count = if ih > start { (ih - 1 - start) / step + 1 } else { 0 };
+                        let count = if ih > start {
+                            (ih - 1 - start) / step + 1
+                        } else {
+                            0
+                        };
                         if r < acc + count {
                             return start + (r - acc) * step;
                         }
@@ -1922,9 +2003,8 @@ fn gif_lzw_decode(min_code_size: u8, data: &[u8], expected: usize) -> R<Vec<u8>>
 /// grayscale and 4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 YCbCr to BGRA.
 fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     const ZIGZAG: [usize; 64] = [
-         0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
-        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
-        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
         58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
     ];
     #[derive(Clone, Default)]
@@ -2093,7 +2173,9 @@ fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
                     });
                 }
             }
-            0xC2 => return Err("Progressive JPEG (SOF2) is not supported; use baseline JPEG".into()),
+            0xC2 => {
+                return Err("Progressive JPEG (SOF2) is not supported; use baseline JPEG".into())
+            }
             0xDA if seg.len() >= 1 => {
                 let ns = usize::from(seg[0]);
                 if seg.len() < 1 + ns * 2 {
@@ -2127,7 +2209,12 @@ fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     }
     impl<'a> JpegBits<'a> {
         fn new(data: &'a [u8]) -> Self {
-            Self { data, pos: 0, buf: 0, bits: 0 }
+            Self {
+                data,
+                pos: 0,
+                buf: 0,
+                bits: 0,
+            }
         }
         fn fill(&mut self) {
             while self.bits <= 24 && self.pos < self.data.len() {
@@ -2184,7 +2271,11 @@ fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
                 code = (code << 1) | self.read_bit() as i32;
                 if code <= h.max_code[len] {
                     let idx = (code + h.val_offset[len]) as usize;
-                    return h.syms.get(idx).copied().ok_or_else(|| "JPEG Huffman lookup out of bounds".into());
+                    return h
+                        .syms
+                        .get(idx)
+                        .copied()
+                        .ok_or_else(|| "JPEG Huffman lookup out of bounds".into());
                 }
             }
             Err("JPEG invalid Huffman code".into())
@@ -2216,9 +2307,8 @@ fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
     for u in 0..8 {
         let alpha = if u == 0 { 0.707_106_77_f32 } else { 1.0f32 };
         for x in 0..8 {
-            cos_tbl[u][x] = alpha
-                * 0.5
-                * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+            cos_tbl[u][x] =
+                alpha * 0.5 * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
         }
     }
     let idct_8x8 = |block: &[i32; 64]| -> [u8; 64] {
@@ -2572,10 +2662,18 @@ fn inflate_zlib(zlib: &[u8]) -> R<Vec<u8>> {
         } else if btype == 1 || btype == 2 {
             let (lit_h, dist_h) = if btype == 1 {
                 let mut ll = [0u8; 288];
-                for x in &mut ll[0..144] { *x = 8; }
-                for x in &mut ll[144..256] { *x = 9; }
-                for x in &mut ll[256..280] { *x = 7; }
-                for x in &mut ll[280..288] { *x = 8; }
+                for x in &mut ll[0..144] {
+                    *x = 8;
+                }
+                for x in &mut ll[144..256] {
+                    *x = 9;
+                }
+                for x in &mut ll[256..280] {
+                    *x = 7;
+                }
+                for x in &mut ll[280..288] {
+                    *x = 8;
+                }
                 (build_huff(&ll)?, build_huff(&[5u8; 32])?)
             } else {
                 let hlit = read_bits(&mut bit, 5)? as usize + 257;
@@ -2606,7 +2704,10 @@ fn inflate_zlib(zlib: &[u8]) -> R<Vec<u8>> {
                         lens.resize(lens.len() + rep, 0);
                     }
                 }
-                (build_huff(&lens[..hlit])?, build_huff(&lens[hlit..hlit + hdist])?)
+                (
+                    build_huff(&lens[..hlit])?,
+                    build_huff(&lens[hlit..hlit + hdist])?,
+                )
             };
             loop {
                 let sym = decode_sym(&mut bit, &lit_h)?;
@@ -3014,7 +3115,11 @@ impl TextFrameSource {
             Self::from_file(Path::new(path_str.trim()))?
         } else {
             let unescaped = trimmed.replace("\\n", "\n");
-            Self::new(if unescaped.is_empty() { "Text" } else { &unescaped })
+            Self::new(if unescaped.is_empty() {
+                "Text"
+            } else {
+                &unescaped
+            })
         };
         if canvas_w >= 2 && canvas_h >= 2 {
             src.fixed_size = Some((canvas_w, canvas_h));
@@ -3161,7 +3266,10 @@ pub(crate) fn resolve_browser_url(base_url: &str, href: &str) -> Option<String> 
             other => segments.push(other),
         }
     }
-    Some(format!("{scheme}://{authority}/{}{suffix}", segments.join("/")))
+    Some(format!(
+        "{scheme}://{authority}/{}{suffix}",
+        segments.join("/")
+    ))
 }
 
 fn decode_http_chunked(body: &[u8], max_bytes: usize) -> Vec<u8> {
@@ -3317,7 +3425,9 @@ pub(crate) fn fetch_browser_url_bytes(
         };
         return Ok(payload);
     }
-    Err(format!("browser source exceeded redirect limit for '{url}'"))
+    Err(format!(
+        "browser source exceeded redirect limit for '{url}'"
+    ))
 }
 
 fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
@@ -3468,7 +3578,12 @@ impl FrameSource for BrowserFrameSource {
         if doc.is_dirty() {
             doc.render_into(self.width, self.height, &mut self.framebuffer)?;
         }
-        let frame = Frame::from_bgra(self.width, self.height, self.pts_ms, self.framebuffer.clone())?;
+        let frame = Frame::from_bgra(
+            self.width,
+            self.height,
+            self.pts_ms,
+            self.framebuffer.clone(),
+        )?;
         self.pts_ms = self.pts_ms.saturating_add(33);
         Ok(Some(frame))
     }
@@ -3579,7 +3694,11 @@ where
             .or_else(|| trimmed.parse::<u64>().ok());
         windows
             .iter()
-            .find(|w| w.bounds.even().width >= 2 && w.bounds.even().height >= 2 && parsed_id.is_some_and(|id| w.id == id))
+            .find(|w| {
+                w.bounds.even().width >= 2
+                    && w.bounds.even().height >= 2
+                    && parsed_id.is_some_and(|id| w.id == id)
+            })
             .or_else(|| {
                 windows.iter().find(|w| {
                     w.bounds.even().width >= 2
@@ -3980,9 +4099,9 @@ impl SourceRegistry {
         // that is held back and scrolled scrolls the picture it holds, last.
         self.sources.insert(
             id.into(),
-            Box::new(ScrollingFrameSource::new(Box::new(DelayedFrameSource::new(
-                source,
-            )))),
+            Box::new(ScrollingFrameSource::new(Box::new(
+                DelayedFrameSource::new(source),
+            ))),
         );
     }
 
@@ -3994,12 +4113,7 @@ impl SourceRegistry {
         self.register(id, Box::new(RistFrameSource::new(source)));
     }
 
-    pub fn register_network_stream(
-        &mut self,
-        id: &str,
-        url: &str,
-        stop: Arc<AtomicBool>,
-    ) -> R<()> {
+    pub fn register_network_stream(&mut self, id: &str, url: &str, stop: Arc<AtomicBool>) -> R<()> {
         let source = NetworkStreamFrameSource::connect(url, stop)?;
         self.register(id, Box::new(source));
         Ok(())
@@ -4094,7 +4208,8 @@ impl SourceRegistry {
         height: u32,
         stop: Arc<AtomicBool>,
     ) -> R<()> {
-        let source = super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
+        let source =
+            super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
         self.register(id, Box::new(source));
         Ok(())
     }
@@ -4254,7 +4369,6 @@ impl SourceRegistry {
     }
 }
 
-
 /// Pure-Rust timed image slideshow source cycling through frames every `hold_ticks` frames.
 pub struct SlideshowFrameSource {
     frames: Vec<Frame>,
@@ -4309,7 +4423,9 @@ mod tests {
             "camera:0",
             Box::new(MockFrameSource::new("camera", timed_frames())),
         );
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
@@ -4333,16 +4449,22 @@ mod tests {
             "the source must take the delay"
         );
         // The first picture is not due before the clock has passed the delay.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert!(source.read_frame_at(40).unwrap().is_none());
         // It is due once the clock reaches it.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(100).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
         );
         // The next picture follows one delay behind.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(140).unwrap().unwrap().pixel(0, 0),
             [0, 255, 0, 255]
@@ -4369,13 +4491,17 @@ mod tests {
         );
         assert!(registry.set_render_delay("camera:0", &RenderDelaySpec::milliseconds(100)));
         // The other source is untouched.
-        let source = registry.get_mut("screen:0").expect("the source is registered");
+        let source = registry
+            .get_mut("screen:0")
+            .expect("the source is registered");
         assert_eq!(
             source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
             [255, 0, 0, 255]
         );
         // The delayed source holds its picture back.
-        let source = registry.get_mut("camera:0").expect("the source is registered");
+        let source = registry
+            .get_mut("camera:0")
+            .expect("the source is registered");
         assert!(source.read_frame_at(40).unwrap().is_none());
         assert_eq!(registry.render_delay_reports().len(), 1);
         assert!(!registry.set_render_delay("camera:9", &RenderDelaySpec::milliseconds(10)));
@@ -4394,7 +4520,9 @@ mod tests {
             }),
         );
         assert!(registry.set_render_delay("color:blue", &RenderDelaySpec::milliseconds(120)));
-        let source = registry.get_mut("color:blue").expect("color source registered");
+        let source = registry
+            .get_mut("color:blue")
+            .expect("color source registered");
         assert!(source.read_frame_at(0).unwrap().is_none());
         assert!(source.read_frame_at(40).unwrap().is_none());
         assert!(source.read_frame_at(80).unwrap().is_none());
@@ -4414,7 +4542,8 @@ mod tests {
     }
 
     #[test]
-    fn source_kind_names_round_trip() {        for kind in [
+    fn source_kind_names_round_trip() {
+        for kind in [
             SourceKind::Screen,
             SourceKind::Window,
             SourceKind::GameCapture,
@@ -4441,10 +4570,8 @@ mod tests {
     #[test]
     fn image_text_browser_and_game_capture_sources_produce_real_studio_frames() {
         // 1. ImageFrameSource: write a real PPM image on disk, load, verify pixels, update on disk, reload.
-        let dir = std::env::temp_dir().join(format!(
-            "disc-studio-sources-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("disc-studio-sources-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let ppm_path = dir.join("logo.ppm");
@@ -4499,7 +4626,10 @@ mod tests {
         let f_anim0 = browser_anim.read_frame().unwrap().unwrap();
         assert!(browser_anim.has_live_animation());
         let f_anim1 = browser_anim.read_frame().unwrap().unwrap();
-        assert_ne!(f_anim0.bgra, f_anim1.bgra, "JS setInterval must animate BrowserFrameSource");
+        assert_ne!(
+            f_anim0.bgra, f_anim1.bgra,
+            "JS setInterval must animate BrowserFrameSource"
+        );
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4515,12 +4645,9 @@ mod tests {
                 let _ = s.write_all(resp.as_bytes());
             }
         });
-        let mut browser_http = BrowserFrameSource::from_spec_id(
-            &format!("http://127.0.0.1:{port}/overlay"),
-            200,
-            80,
-        )
-        .unwrap();
+        let mut browser_http =
+            BrowserFrameSource::from_spec_id(&format!("http://127.0.0.1:{port}/overlay"), 200, 80)
+                .unwrap();
         let http_frame = browser_http.read_frame().unwrap().unwrap();
         assert_eq!(http_frame.pixel(199, 79), [0, 255, 0, 255]);
         srv.join().unwrap();
@@ -4610,10 +4737,8 @@ mod tests {
 
     #[test]
     fn image_source_supports_tga_animated_gif_slideshow_and_r16_memory_budget() {
-        let dir = std::env::temp_dir().join(format!(
-            "disc-studio-img-formats-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("disc-studio-img-formats-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -4645,12 +4770,16 @@ mod tests {
         gif.push(0); // aspect
         gif.extend_from_slice(&[255, 0, 0]); // color 0: red
         gif.extend_from_slice(&[0, 0, 255]); // color 1: blue
-        // Frame 0: GCE (delay 20ms) + Image Descriptor + LZW min=2: clear(4), 0,0,0,0(4b), eoi(5,4b)
+                                             // Frame 0: GCE (delay 20ms) + Image Descriptor + LZW min=2: clear(4), 0,0,0,0(4b), eoi(5,4b)
         gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
-        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x04, 0x00, 0x05, 0x00]);
+        gif.extend_from_slice(&[
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x04, 0x00, 0x05, 0x00,
+        ]);
         // Frame 1: GCE (delay 20ms) + Image Descriptor + LZW min=2: clear(4), 1,1,1,1(4b), eoi(5,4b)
         gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
-        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x4C, 0x12, 0x05, 0x00]);
+        gif.extend_from_slice(&[
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x4C, 0x12, 0x05, 0x00,
+        ]);
         gif.push(0x3B);
         fs::write(&gif_path, &gif).unwrap();
         let mut gif_src = ImageFrameSource::open(&gif_path).expect("open animated GIF");
@@ -4661,8 +4790,9 @@ mod tests {
         assert_eq!(gf1.pixel(0, 0), [255, 0, 0, 255]); // blue in BGRA
 
         // 3. ImageSlideshowSource advances across slides.
-        let mut show = ImageSlideshowSource::from_paths(vec![tga_path.clone(), gif_path.clone()], 100, true)
-            .expect("create slideshow");
+        let mut show =
+            ImageSlideshowSource::from_paths(vec![tga_path.clone(), gif_path.clone()], 100, true)
+                .expect("create slideshow");
         assert_eq!(show.current_slide_index(), 0);
         for _ in 0..5 {
             let _ = show.read_frame().unwrap().unwrap();
@@ -4718,16 +4848,17 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         tx.send(annex_b).unwrap();
-        let mut src = NetworkStreamFrameSource::from_annex_b_receiver(
-            rx,
-            Arc::new(AtomicBool::new(false)),
-        );
+        let mut src =
+            NetworkStreamFrameSource::from_annex_b_receiver(rx, Arc::new(AtomicBool::new(false)));
         let frame = src
             .read_frame()
             .expect("NetworkStreamFrameSource decode must succeed")
             .expect("must yield decoded Studio BGRA frame");
         assert_eq!((frame.width, frame.height), (64, 64));
-        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        assert!(
+            frame.pixel(32, 32)[0] > 140,
+            "decoded bright gray BGRA pixel"
+        );
     }
 
     #[test]
@@ -4805,9 +4936,9 @@ mod tests {
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         for px in bmp[54..].chunks_exact_mut(3) {
-            px[0] = 0;   // B
+            px[0] = 0; // B
             px[1] = 240; // G
-            px[2] = 0;   // R
+            px[2] = 0; // R
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -4891,7 +5022,10 @@ mod tests {
                 }
             }
         }
-        assert!(saw_green_img, "remote <img> asset did not render into framebuffer");
+        assert!(
+            saw_green_img,
+            "remote <img> asset did not render into framebuffer"
+        );
     }
 
     #[test]
@@ -4968,7 +5102,10 @@ mod tests {
         }
         let frame = decoded_frame.expect("RistFrameSource must yield decoded BGRA frame");
         assert_eq!((frame.width, frame.height), (64, 64));
-        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        assert!(
+            frame.pixel(32, 32)[0] > 140,
+            "decoded bright gray BGRA pixel"
+        );
         let audio = frame_source
             .take_audio(100)
             .expect("take RIST audio")
@@ -5049,21 +5186,35 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn web_page_refresh_survives_failure_and_recovers() {
-    let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
-    let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
+    let path = std::env::temp_dir().join(format!("page-refresh-{}.html", std::process::id()));
+    let write = |color: &str| {
+        std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
+    };
     write("red");
     let clock = Arc::new(AtomicU64::new(0));
-    let mut source = WebPageFrameSource::open(WebPageRequest {
-        url:path.display().to_string(), width:8, height:8, refresh_ms:1, ..Default::default()
-    },clock.clone()).unwrap();
+    let mut source = WebPageFrameSource::open(
+        WebPageRequest {
+            url: path.display().to_string(),
+            width: 8,
+            height: 8,
+            refresh_ms: 1,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
     let first = source.picture.clone();
-    for (color,changed) in [("",false),("blue",true)] {
-        if changed { write(color); } else { std::fs::write(&path,b"broken").unwrap(); }
+    for (color, changed) in [("", false), ("blue", true)] {
+        if changed {
+            write(color);
+        } else {
+            std::fs::write(&path, b"broken").unwrap();
+        }
         source.rendered_at = Instant::now() - Duration::from_secs(1);
-        clock.store(42,Ordering::Relaxed);
+        clock.store(42, Ordering::Relaxed);
         let frame = source.read_frame().unwrap().unwrap();
-        assert_eq!(frame.pts_ms,42);
-        assert_eq!(frame.bgra,first.bgra);
+        assert_eq!(frame.pts_ms, 42);
+        assert_eq!(frame.bgra, first.bgra);
         assert!(source.pending.is_some());
         let start = Instant::now();
         while source.pending.is_some() {
@@ -5071,7 +5222,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
             thread::sleep(Duration::from_millis(1));
             source.read_frame().unwrap();
         }
-        assert_eq!(source.picture.bgra != first.bgra,changed);
+        assert_eq!(source.picture.bgra != first.bgra, changed);
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -5079,10 +5230,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
 #[cfg(test)]
 #[test]
 fn web_page_fps_controls_studio_refresh_cadence() {
-    let path = std::env::temp_dir().join(format!(
-        "page-fps-cadence-{}.html",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("page-fps-cadence-{}.html", std::process::id()));
     let write = |color: &str| {
         std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
     };
@@ -5336,7 +5484,11 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
     std::fs::write(dir.join("icon1.bmp"), make_bmp(255, 0, 0)).unwrap();
     std::fs::write(dir.join("icon2.bmp"), make_bmp(0, 255, 0)).unwrap();
     std::fs::write(dir.join("bg.bmp"), make_bmp(0, 0, 255)).unwrap();
-    std::fs::write(dir.join("child.css"), "html, body { margin: 0; background: #ffff00; }").unwrap();
+    std::fs::write(
+        dir.join("child.css"),
+        "html, body { margin: 0; background: #ffff00; }",
+    )
+    .unwrap();
     std::fs::write(
         dir.join("frame.html"),
         "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"child.css\"></head>\
@@ -5389,7 +5541,9 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
         };
         std::fs::write(
             dir.join("theme.css"),
-            format!("@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"),
+            format!(
+                "@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"
+            ),
         )
         .unwrap();
         std::fs::write(dir.join("icon1.bmp"), make_bmp(r, g, b)).unwrap();
