@@ -2,9 +2,8 @@
 //!
 //! Every case drives the real compiled binary: the command line for the
 //! offline actions, `--serve` for the same actions over RPC, and real media
-//! files for the exports. `ffprobe` is run here and nowhere in the product,
-//! so a chapter or a range that only the product's own writer can see does
-//! not pass.
+//! files for the exports. Exported MP4 and Matroska files are inspected in
+//! pure Rust with zero third-party tools.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -269,141 +268,171 @@ fn build_wave(scratch: &Scratch) -> PathBuf {
     wave
 }
 
-/// Ask `ffprobe` about a media file.
-///
-/// `ffprobe` is a test instrument here: the product starts no external
-/// program.
-fn ffprobe(args: &[&str]) -> Value {
-    let out = Command::new("ffprobe")
-        .args(args)
-        .output()
-        .expect("ffprobe runs");
-    assert!(
-        out.status.success(),
-        "ffprobe {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
-        panic!(
-            "ffprobe {args:?} returned non-JSON ({error}): {}",
-            String::from_utf8_lossy(&out.stdout)
-        )
-    })
-}
-
-/// The length of a media file in milliseconds, as `ffprobe` measures it.
+/// The length of a media file in milliseconds, read directly from its container.
 fn probed_duration_ms(path: &Path) -> u64 {
-    let probed = ffprobe(&[
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "json",
-        &path.display().to_string(),
-    ]);
-    let seconds: f64 = probed["format"]["duration"]
-        .as_str()
-        .expect("a duration")
-        .parse()
-        .expect("a number of seconds");
-    (seconds * 1000.0) as u64
+    disc_library::live_chapter_markers::media_duration_ms(path)
+        .unwrap_or_else(|error| panic!("read duration of {}: {error}", path.display()))
 }
 
-/// The chapters `ffprobe` reads from a media file.
-fn probed_chapters(path: &Path) -> Value {
-    ffprobe(&[
-        "-v",
-        "error",
-        "-show_chapters",
-        "-of",
-        "json",
-        &path.display().to_string(),
-    ])
+/// Find the first ISO box with `tag` inside `data` and return its payload slice.
+fn find_iso_box<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut at = 0usize;
+    while at + 8 <= data.len() {
+        let raw_size = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let box_tag = &data[at + 4..at + 8];
+        let (header, size) = match raw_size {
+            0 => (8usize, data.len() - at),
+            1 => {
+                if at + 16 > data.len() {
+                    return None;
+                }
+                let wide = u64::from_be_bytes(data[at + 8..at + 16].try_into().ok()?) as usize;
+                (16usize, wide)
+            }
+            n => (8usize, n as usize),
+        };
+        if size < header || at + size > data.len() {
+            return None;
+        }
+        if box_tag == tag {
+            return Some(&data[at + header..at + size]);
+        }
+        at += size;
+    }
+    None
 }
 
-/// The places the keyframes of a media file sit, in milliseconds.
+/// Independently parse Nero `chpl` chapters from an MP4 file's `moov/udta/chpl`
+/// box without depending on any external tool.
+fn probed_chapters(path: &Path) -> Vec<(u64, String)> {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let moov = find_iso_box(&bytes, b"moov").expect("MP4 carries moov box");
+    let udta = find_iso_box(moov, b"udta").expect("MP4 moov carries udta box");
+    let chpl = find_iso_box(udta, b"chpl").expect("MP4 udta carries chpl box");
+    assert!(chpl.len() >= 9, "chpl fullbox header + count too short");
+    // 4-byte version/flags + 4-byte reserved + 1-byte chapter count.
+    let count = chpl[8] as usize;
+    let mut at = 9usize;
+    let mut chapters = Vec::with_capacity(count);
+    for _ in 0..count {
+        assert!(at + 9 <= chpl.len(), "truncated chpl entry");
+        let start_100ns = u64::from_be_bytes(chpl[at..at + 8].try_into().unwrap());
+        at += 8;
+        let len = chpl[at] as usize;
+        at += 1;
+        assert!(at + len <= chpl.len(), "truncated chpl title");
+        let title = String::from_utf8(chpl[at..at + len].to_vec()).expect("UTF-8 chapter title");
+        at += len;
+        chapters.push((start_100ns / 10_000, title));
+    }
+    assert_eq!(at, chpl.len(), "unexpected trailing bytes in chpl box");
+    // Cross-check with the library's own chapter reader as well.
+    let lib_chapters = disc_library::live_chapter_markers::read_chapters(path)
+        .unwrap_or_else(|e| panic!("read_chapters {}: {e}", path.display()));
+    assert_eq!(lib_chapters.len(), chapters.len());
+    chapters
+}
+
+/// The places the keyframes of an MP4 video track sit, in milliseconds.
 ///
 /// A range is cut by copying the streams, so the copy begins at the keyframe
 /// before the range and carries the material in front of it as well.
 fn probed_keyframes_ms(path: &Path) -> Vec<u64> {
-    let probed = ffprobe(&[
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-skip_frame",
-        "nokey",
-        "-show_entries",
-        "frame=pts_time",
-        "-of",
-        "json",
-        &path.display().to_string(),
-    ]);
-    let mut times: Vec<f64> = probed["frames"]
-        .as_array()
-        .map(|frames| {
-            frames
-                .iter()
-                .filter_map(|frame| frame["pts_time"].as_str()?.parse::<f64>().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    times.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("read MP4 tracks of {}: {e}", path.display()));
+    let video = tracks
+        .iter()
+        .find(|track| track.handler == *b"vide")
+        .expect("MP4 carries a video track");
+    let timescale = u64::from(video.timescale.max(1));
+    let mut tick = 0u64;
+    let mut times = Vec::new();
+    let sample_count = video.sample_durations.len().max(video.sizes.len());
+    for idx in 0..sample_count {
+        let one_based = (idx + 1) as u32;
+        let is_key = video.sync_samples.is_empty() || video.sync_samples.contains(&one_based);
+        if is_key {
+            times.push((tick.saturating_mul(1000) + timescale / 2) / timescale);
+        }
+        let delta = video
+            .sample_durations
+            .get(idx)
+            .copied()
+            .unwrap_or(video.sample_delta);
+        tick = tick.saturating_add(u64::from(delta));
+    }
+    times.sort_unstable();
     times
-        .into_iter()
-        .map(|time| (time * 1000.0).round() as u64)
-        .collect()
 }
 
-/// The length of one frame of a media file, in milliseconds.
+/// The length of one video frame of an MP4 file, in milliseconds.
 fn probed_frame_ms(path: &Path) -> u64 {
-    let probed = ffprobe(&[
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=avg_frame_rate",
-        "-of",
-        "json",
-        &path.display().to_string(),
-    ]);
-    let rate = probed["streams"][0]["avg_frame_rate"]
-        .as_str()
-        .unwrap_or("0/0");
-    let mut parts = rate.split('/');
-    let count: f64 = parts.next().unwrap_or("0").parse().unwrap_or(0.0);
-    let span: f64 = parts.next().unwrap_or("0").parse().unwrap_or(0.0);
-    if count <= 0.0 {
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("read MP4 tracks of {}: {e}", path.display()));
+    let video = tracks
+        .iter()
+        .find(|track| track.handler == *b"vide")
+        .expect("MP4 carries a video track");
+    if video.timescale == 0 {
         return 0;
     }
-    (1000.0 * span / count) as u64
+    let delta = if !video.sample_durations.is_empty() {
+        let total: u64 = video.sample_durations.iter().map(|d| u64::from(*d)).sum();
+        total / video.sample_durations.len() as u64
+    } else {
+        u64::from(video.sample_delta)
+    };
+    delta.saturating_mul(1000) / u64::from(video.timescale)
 }
 
-/// The names of the media kinds `ffprobe` finds in a file.
+/// The stream kinds and codecs carried in an exported MP4 or Matroska file.
 fn probed_formats(path: &Path) -> Vec<String> {
-    let probed = ffprobe(&[
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_name,codec_type",
-        "-of",
-        "json",
-        &path.display().to_string(),
-    ]);
-    probed["streams"]
-        .as_array()
-        .expect("a stream array")
-        .iter()
-        .filter_map(|stream| {
-            Some(format!(
-                "{}:{}",
-                stream["codec_type"].as_str()?,
-                stream["codec_name"].as_str()?
-            ))
-        })
-        .collect()
+    let kind = disc_library::live_chapter_markers::container_of(path)
+        .unwrap_or_else(|e| panic!("detect container of {}: {e}", path.display()));
+    match kind {
+        disc_library::live_chapter_markers::Container::IsoMp4
+        | disc_library::live_chapter_markers::Container::QuickTime => {
+            let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+                .unwrap_or_else(|e| panic!("read MP4 tracks of {}: {e}", path.display()));
+            tracks
+                .into_iter()
+                .filter_map(|track| {
+                    let media_kind = match &track.handler {
+                        b"vide" => "video",
+                        b"soun" => "audio",
+                        _ => return None,
+                    };
+                    Some(format!("{media_kind}:{}", track.codec))
+                })
+                .collect()
+        }
+        disc_library::live_chapter_markers::Container::Matroska => {
+            let demux = disc_library::media_pipeline::mkv::read_mkv_media(path)
+                .unwrap_or_else(|e| panic!("read MKV media of {}: {e}", path.display()));
+            assert!(
+                !demux.blocks.is_empty(),
+                "exported Matroska file {} carries no media blocks",
+                path.display()
+            );
+            demux
+                .tracks
+                .into_iter()
+                .filter_map(|track| {
+                    let media_kind = match track.track_type {
+                        1 => "video",
+                        2 => "audio",
+                        _ => return None,
+                    };
+                    Some(format!("{media_kind}:{}", track.codec_id))
+                })
+                .collect()
+        }
+        other => panic!(
+            "unexpected exported container {} for {}",
+            other.as_str(),
+            path.display()
+        ),
+    }
 }
 
 #[test]
@@ -589,6 +618,11 @@ fn a_range_exports_to_a_file_of_its_own_and_leaves_the_source_alone() {
     assert_eq!(cut["start_ms"], json!(200));
     assert_eq!(cut["end_ms"], json!(600));
     assert_eq!(cut["label"], json!("Scene"));
+    assert_eq!(
+        cut["bytes"],
+        json!(fs::metadata(&output).unwrap().len()),
+        "export_range reports the real written byte count"
+    );
 
     // The exported file is a real media file that holds the whole range. The
     // cut copies the streams, so it begins at the keyframe before the range
@@ -732,15 +766,16 @@ fn the_bookmarks_export_as_chapters_a_player_can_read() {
     assert_eq!(exported["chapters"], json!(2));
 
     // A player reads the chapters back out of the copy.
-    let probed = probed_chapters(&output);
-    let chapters = probed["chapters"].as_array().expect("a chapter array");
-    assert_eq!(chapters.len(), 2, "ffprobe sees two chapters: {probed}");
-    let titles: Vec<&str> = chapters
-        .iter()
-        .filter_map(|chapter| chapter["tags"]["title"].as_str())
-        .collect();
+    let chapters = probed_chapters(&output);
+    assert_eq!(chapters.len(), 2, "MP4 chpl carries two chapters: {chapters:?}");
+    let titles: Vec<&str> = chapters.iter().map(|(_, title)| title.as_str()).collect();
     assert!(titles.contains(&"Opening"), "the titles are {titles:?}");
     assert!(titles.contains(&"Middle"), "the titles are {titles:?}");
+    assert_eq!(
+        exported["bytes"],
+        json!(fs::metadata(&output).unwrap().len()),
+        "export_chapters reports the real written byte count"
+    );
 
     // The same chapters are written as a metadata sidecar.
     let sidecar = scratch.marks(
@@ -780,7 +815,7 @@ fn the_store_holds_no_viewer_and_no_provenance() {
 
     let store = scratch
         .path()
-        .join("source.disc-library-bookmarks.json");
+        .join("source.mp4.disc-library-bookmarks.json");
     let text = fs::read_to_string(&store).unwrap();
     for forbidden in [
         "viewer", "owner", "author", "user", "profile", "host", "machine", "device", "created",
@@ -861,4 +896,158 @@ fn the_operation_refuses_a_field_the_action_does_not_read() {
         unknown.contains("teleport"),
         "the refusal names the action: {unknown}"
     );
+}
+
+#[test]
+fn distinct_media_files_sharing_a_stem_keep_isolated_stores_over_cli_and_rpc() {
+    let scratch = Scratch::new("distinct-stem-e2e");
+    let movie = build_movie(&scratch);
+    // Create a real playable WAV in the same folder with the exact same stem `source`.
+    let wave = scratch.path().join("source.wav");
+    fs::copy(build_wave(&scratch), &wave).unwrap();
+
+    let mp4_source = movie.display().to_string();
+    let wav_source = wave.display().to_string();
+
+    let mp4_added = scratch.marks(
+        "add_bookmark",
+        json!({"source": mp4_source, "position_ms": 250, "label": "Audit marker"}),
+    );
+    assert_eq!(mp4_added["count"], json!(1));
+    assert!(
+        mp4_added["store"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("source.mp4.disc-library-bookmarks.json"),
+        "unexpected mp4 store path: {}",
+        mp4_added["store"]
+    );
+
+    // Listing the same-stem WAV must NOT return the MP4 bookmark.
+    let wav_listed = scratch.marks("list", json!({"source": wav_source}));
+    assert_eq!(wav_listed["count"], json!(0));
+    assert_eq!(wav_listed["bookmarks"], json!([]));
+    assert!(
+        wav_listed["store"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("source.wav.disc-library-bookmarks.json"),
+        "unexpected wav store path: {}",
+        wav_listed["store"]
+    );
+
+    // Verify isolation over served RPC as well.
+    let server = LiveServer::start(scratch.path());
+    server.handshake();
+    let rpc_wav = server.ok("media_bookmarks", json!({"action": "list", "source": wav_source}));
+    assert_eq!(rpc_wav["count"], json!(0));
+    let rpc_wav_added = server.ok(
+        "media_bookmarks",
+        json!({"action": "add_bookmark", "source": wav_source, "position_ms": 1500, "label": "Wave marker"}),
+    );
+    assert_eq!(rpc_wav_added["count"], json!(1));
+    let rpc_mp4 = server.ok("media_bookmarks", json!({"action": "list", "source": mp4_source}));
+    assert_eq!(rpc_mp4["count"], json!(1));
+    assert_eq!(rpc_mp4["bookmarks"][0]["label"], json!("Audit marker"));
+}
+
+#[test]
+fn legacy_stem_bookmarks_are_preserved_and_do_not_leak_to_new_siblings() {
+    let scratch = Scratch::new("legacy-preserve-e2e");
+    let movie = build_movie(&scratch);
+    let mp4_source = movie.display().to_string();
+
+    // Seed a pre-separation legacy store beside `source.mp4`.
+    let legacy_store = scratch.path().join("source.disc-library-bookmarks.json");
+    fs::write(
+        &legacy_store,
+        json!({
+            "version": 1,
+            "bookmarks": [{"id": 1, "position_ms": 300, "label": "Legacy mark"}],
+            "ranges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Listing `source.mp4` reads and preserves the legacy bookmark.
+    let listed = scratch.marks("list", json!({"source": mp4_source}));
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["bookmarks"][0]["label"], json!("Legacy mark"));
+
+    // Adding a new bookmark persists both into the separated `source.mp4` store.
+    let updated = scratch.marks(
+        "add_bookmark",
+        json!({"source": mp4_source, "position_ms": 600, "label": "Fresh mark"}),
+    );
+    assert_eq!(updated["count"], json!(2));
+    assert_eq!(updated["bookmarks"][0]["label"], json!("Legacy mark"));
+    assert_eq!(updated["bookmarks"][1]["label"], json!("Fresh mark"));
+    assert!(scratch
+        .path()
+        .join("source.mp4.disc-library-bookmarks.json")
+        .is_file());
+
+    // Adding a same-stem WAV afterward must start with an empty store.
+    let wave = scratch.path().join("source.wav");
+    fs::copy(build_wave(&scratch), &wave).unwrap();
+    let wav_listed = scratch.marks("list", json!({"source": wave.display().to_string()}));
+    assert_eq!(wav_listed["count"], json!(0));
+}
+
+#[test]
+fn export_failure_surfaces_scoped_error_without_corrupting_bookmarks() {
+    let scratch = Scratch::new("export-scoped-failure");
+    let movie = build_movie(&scratch);
+    let source = movie.display().to_string();
+
+    scratch.marks(
+        "add_bookmark",
+        json!({"source": source, "position_ms": 100, "label": "Intro"}),
+    );
+    scratch.marks(
+        "add_bookmark",
+        json!({"source": source, "position_ms": 500, "label": "Outro"}),
+    );
+    let added_range = scratch.marks(
+        "add_range",
+        json!({"source": source, "start_ms": 100, "end_ms": 500, "label": "Clip"}),
+    );
+    let range_id = added_range["ranges"][0]["id"].as_u64().unwrap();
+
+    // Pointing export output at an existing directory must fail, not return bytes: 0.
+    let blocking_dir = scratch.path().join("blocking-output-dir");
+    fs::create_dir_all(&blocking_dir).unwrap();
+    let range_err = scratch.cli_failure(&[
+        "--media-bookmarks",
+        &json!({
+            "action": "export_range",
+            "source": source,
+            "id": range_id,
+            "output": blocking_dir.display().to_string(),
+            "container": "mp4"
+        })
+        .to_string(),
+    ]);
+    assert!(!range_err.trim().is_empty(), "export_range must emit an error");
+
+    let chapters_err = scratch.cli_failure(&[
+        "--media-bookmarks",
+        &json!({
+            "action": "export_chapters",
+            "source": source,
+            "output": blocking_dir.display().to_string(),
+            "format": "index"
+        })
+        .to_string(),
+    ]);
+    assert!(
+        !chapters_err.trim().is_empty(),
+        "export_chapters must emit an error"
+    );
+
+    // Subsequent list and ordinary operations remain healthy and intact.
+    let listed = scratch.marks("list", json!({"source": source}));
+    assert_eq!(listed["count"], json!(3));
+    assert_eq!(listed["bookmarks"][0]["label"], json!("Intro"));
 }

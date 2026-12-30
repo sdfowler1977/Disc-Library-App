@@ -326,21 +326,160 @@ fn range_json(mark: &TimeRange) -> Value {
 /// Where a media file's store lives.
 ///
 /// With no folder named by the operator the store sits beside the media it
-/// belongs to, named after it. With a folder named, the store lives there
-/// under a name derived from the media's path, so two media files with the
-/// same name never share a store.
+/// belongs to, named after its full file name so distinct files that share a
+/// stem (such as `source.mp4` and `source.wav`) never share a store. With a
+/// folder named, the store lives there under a name derived from the media's
+/// path, so two media files with the same name never share a store.
 pub fn store_path(media: &Path, settings: &Settings) -> PathBuf {
     match &settings.store_dir {
         None => {
-            let stem = media
-                .file_stem()
+            let name = media
+                .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "media".to_owned());
             let parent = media.parent().unwrap_or_else(|| Path::new("."));
-            parent.join(format!("{stem}.{STORE_SUFFIX}"))
+            parent.join(format!("{name}.{STORE_SUFFIX}"))
         }
         Some(dir) => dir.join(format!("{}.bookmarks.json", media_key(media))),
     }
+}
+
+/// The earlier stem-only beside-media store path (`{stem}.disc-library-bookmarks.json`),
+/// when it differs from the per-file `store_path`.
+fn legacy_store_path(media: &Path, settings: &Settings) -> Option<PathBuf> {
+    if settings.store_dir.is_some() {
+        return None;
+    }
+    let primary = store_path(media, settings);
+    let stem = media
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "media".to_owned());
+    let parent = media.parent().unwrap_or_else(|| Path::new("."));
+    let legacy = parent.join(format!("{stem}.{STORE_SUFFIX}"));
+    (legacy != primary).then_some(legacy)
+}
+
+fn names_equal(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.eq_ignore_ascii_case(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn is_non_media_sidecar_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "srt"
+            | "vtt"
+            | "ass"
+            | "ssa"
+            | "sub"
+            | "idx"
+            | "sup"
+            | "ffmetadata"
+            | "json"
+            | "nfo"
+            | "txt"
+            | "xml"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "lrc"
+            | "cue"
+            | "log"
+            | "md5"
+            | "sha256"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "cfg"
+            | "bak"
+            | "tmp"
+    )
+}
+
+/// True when `legacy` (`{stem}.disc-library-bookmarks.json`) belongs solely to
+/// `media`: no other sibling non-sidecar file in the directory shares the same
+/// stem and no sibling already has a migrated per-file store for that stem.
+fn legacy_store_belongs_exclusively_to(media: &Path, primary: &Path, legacy: &Path) -> bool {
+    if !legacy.is_file() {
+        return false;
+    }
+    let Some(media_name) = media
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return false;
+    };
+    let Some(media_stem) = media
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return false;
+    };
+    let primary_name = primary
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let legacy_name = legacy
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = media
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let suffix = format!(".{STORE_SUFFIX}");
+    let lower_suffix = suffix.to_ascii_lowercase();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if names_equal(&name, &media_name)
+            || names_equal(&name, &primary_name)
+            || names_equal(&name, &legacy_name)
+        {
+            continue;
+        }
+        if name.to_ascii_lowercase().ends_with(&lower_suffix) {
+            let prefix_len = name.len() - suffix.len();
+            let prefix = &name[..prefix_len];
+            if let Some(prefix_stem) = Path::new(prefix).file_stem() {
+                if names_equal(&prefix_stem.to_string_lossy(), &media_stem) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if let Some(entry_stem) = path.file_stem() {
+            if names_equal(&entry_stem.to_string_lossy(), &media_stem) {
+                let is_sidecar = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(is_non_media_sidecar_extension);
+                if !is_sidecar {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The name a media file's store takes when it lives in a folder of its
@@ -354,12 +493,12 @@ fn media_key(media: &Path) -> String {
     digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Read the store of a media file. A media file with no store yet has an
-/// empty one.
-pub fn read_store(path: &Path) -> R<Store> {
+/// Read an existing store file, returning `Ok(None)` only when the file does
+/// not exist yet.
+fn read_existing_store(path: &Path) -> R<Option<Store>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let store: Store = serde_json::from_str(&text)
@@ -371,7 +510,13 @@ pub fn read_store(path: &Path) -> R<Store> {
             store.version
         ));
     }
-    Ok(store)
+    Ok(Some(store))
+}
+
+/// Read the store of a media file. A media file with no store yet has an
+/// empty one.
+pub fn read_store(path: &Path) -> R<Store> {
+    Ok(read_existing_store(path)?.unwrap_or_default())
 }
 
 /// Write the store of a media file.
@@ -650,11 +795,25 @@ fn media_of(request: &Request) -> R<&Path> {
 }
 
 /// The store of a request's media file.
+///
+/// The returned path is always the file's separated per-file store path so any
+/// write lands in its own store. If that file does not yet exist on disk and an
+/// unambiguous legacy stem-only store exists beside the media, its marks are
+/// loaded so existing bookmarks are preserved.
 fn store_of(request: &Request, settings: &Settings) -> R<(PathBuf, Store)> {
     let media = media_of(request)?;
     let path = store_path(media, settings);
-    let store = read_store(&path)?;
-    Ok((path, store))
+    if let Some(store) = read_existing_store(&path)? {
+        return Ok((path, store));
+    }
+    if let Some(legacy) = legacy_store_path(media, settings) {
+        if legacy_store_belongs_exclusively_to(media, &path, &legacy) {
+            if let Some(store) = read_existing_store(&legacy)? {
+                return Ok((path, store));
+            }
+        }
+    }
+    Ok((path, Store::default()))
 }
 
 /// Save a store and report what it holds.
@@ -928,6 +1087,71 @@ fn clear(request: &Request, settings: &Settings) -> R<Value> {
     }))
 }
 
+/// Confirm an exported file exists on disk with a readable non-empty byte size.
+fn written_file_bytes(path: &Path) -> R<u64> {
+    let meta = fs::metadata(path).map_err(|error| {
+        format!(
+            "media_bookmarks: could not read exported file metadata for {}: {error}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "media_bookmarks: exported output is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let bytes = meta.len();
+    if bytes == 0 {
+        return Err(format!(
+            "media_bookmarks: exported file is empty: {}",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn range_export_response(
+    store: &Path,
+    written: &Path,
+    container: &str,
+    start_ms: u64,
+    end_ms: u64,
+    label: &str,
+) -> R<Value> {
+    let bytes = written_file_bytes(written)?;
+    Ok(json!({
+        "store": store.display().to_string(),
+        "output": written.display().to_string(),
+        "container": container,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "label": label,
+        "bytes": bytes,
+    }))
+}
+
+fn chapters_export_response(
+    store: &Path,
+    written: &Path,
+    container: &str,
+    chapters: usize,
+) -> R<Value> {
+    let bytes = written_file_bytes(written)?;
+    Ok(json!({
+        "store": store.display().to_string(),
+        "output": written.display().to_string(),
+        "format": if written.extension().and_then(|ext| ext.to_str()) == Some("ffmetadata") {
+            "metadata".to_owned()
+        } else {
+            "index".to_owned()
+        },
+        "container": container,
+        "chapters": chapters,
+        "bytes": bytes,
+    }))
+}
+
 /// Write a selected range to a file of its own.
 fn export_range(request: &Request, settings: &Settings) -> R<Value> {
     let media = media_of(request)?.to_path_buf();
@@ -978,15 +1202,7 @@ fn export_range(request: &Request, settings: &Settings) -> R<Value> {
             .join(format!("{stem}.{start_ms}-{end_ms}.{container}"))
     });
     let written = write_range(&media, &output, start_ms, end_ms, &container)?;
-    Ok(json!({
-        "store": path.display().to_string(),
-        "output": written.display().to_string(),
-        "container": container,
-        "start_ms": start_ms,
-        "end_ms": end_ms,
-        "label": label,
-        "bytes": std::fs::metadata(&written).map(|meta| meta.len()).unwrap_or(0),
-    }))
+    range_export_response(&path, &written, &container, start_ms, end_ms, &label)
 }
 
 /// Write the bookmarks of a media file out as chapters.
@@ -1052,18 +1268,7 @@ fn export_chapters(request: &Request, settings: &Settings) -> R<Value> {
         _ if carries_index => write_chapter_index(&media, &output, &chapters)?,
         _ => write_chapter_metadata(&output, &spans)?,
     };
-    Ok(json!({
-        "store": path.display().to_string(),
-        "output": written.display().to_string(),
-        "format": if written.extension().and_then(|ext| ext.to_str()) == Some("ffmetadata") {
-            "metadata".to_owned()
-        } else {
-            "index".to_owned()
-        },
-        "container": container,
-        "chapters": chapters.len(),
-        "bytes": std::fs::metadata(&written).map(|meta| meta.len()).unwrap_or(0),
-    }))
+    chapters_export_response(&path, &written, container, chapters.len())
 }
 
 /// The length of a media file in milliseconds, where the container can be
@@ -1290,11 +1495,229 @@ mod tests {
     #[test]
     fn a_store_beside_its_media_is_named_after_it() {
         let settings = Settings::default();
-        let path = store_path(Path::new("/films/movie.mp4"), &settings);
+        let mp4 = store_path(Path::new("/films/movie.mp4"), &settings);
+        let wav = store_path(Path::new("/films/movie.wav"), &settings);
         assert_eq!(
-            path,
-            PathBuf::from("/films/movie.disc-library-bookmarks.json")
+            mp4,
+            PathBuf::from("/films/movie.mp4.disc-library-bookmarks.json")
         );
+        assert_eq!(
+            wav,
+            PathBuf::from("/films/movie.wav.disc-library-bookmarks.json")
+        );
+        assert_ne!(mp4, wav, "distinct files sharing a stem keep separate stores");
+    }
+
+    #[test]
+    fn distinct_files_sharing_a_stem_keep_separate_stores() {
+        let dir = temp_dir("distinct-stem");
+        let mp4 = media_in(&dir, "source.mp4");
+        let wav = media_in(&dir, "source.wav");
+        let settings = Settings::default();
+
+        let added_mp4 = run(
+            &Request::from_input(&{
+                let mut value = request("add_bookmark", &mp4);
+                value["position_ms"] = json!(500);
+                value["label"] = json!("Video marker");
+                value
+            })
+            .expect("request"),
+            &settings,
+        )
+        .expect("mp4 bookmark created");
+        assert_eq!(added_mp4["count"], json!(1));
+
+        let listed_wav = run(
+            &Request::from_input(&request("list", &wav)).expect("request"),
+            &settings,
+        )
+        .expect("wav listed");
+        assert_eq!(listed_wav["count"], json!(0));
+        assert_eq!(listed_wav["bookmarks"], json!([]));
+        assert_ne!(added_mp4["store"], listed_wav["store"]);
+
+        let added_wav = run(
+            &Request::from_input(&{
+                let mut value = request("add_bookmark", &wav);
+                value["position_ms"] = json!(900);
+                value["label"] = json!("Audio marker");
+                value
+            })
+            .expect("request"),
+            &settings,
+        )
+        .expect("wav bookmark created");
+        assert_eq!(added_wav["count"], json!(1));
+        assert_eq!(added_wav["bookmarks"][0]["label"], json!("Audio marker"));
+
+        let listed_mp4 = run(
+            &Request::from_input(&request("list", &mp4)).expect("request"),
+            &settings,
+        )
+        .expect("mp4 listed");
+        assert_eq!(listed_mp4["count"], json!(1));
+        assert_eq!(listed_mp4["bookmarks"][0]["label"], json!("Video marker"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_stem_store_is_preserved_and_isolated_from_new_siblings() {
+        let dir = temp_dir("legacy-preserve");
+        let mp4 = media_in(&dir, "movie.mp4");
+        let _subtitle = media_in(&dir, "movie.srt");
+        let settings = Settings::default();
+
+        let legacy = dir.join(format!("movie.{STORE_SUFFIX}"));
+        let mut existing = Store::default();
+        existing.bookmarks.push(Bookmark {
+            id: 1,
+            position_ms: 1200,
+            label: "Existing opening".to_owned(),
+        });
+        existing.ranges.push(TimeRange {
+            id: 1,
+            start_ms: 100,
+            end_ms: 800,
+            label: "Existing clip".to_owned(),
+        });
+        write_store(&legacy, &existing).expect("legacy store written");
+
+        // Reading preserves the existing marks even alongside non-media sidecars.
+        let listed = run(
+            &Request::from_input(&request("list", &mp4)).expect("request"),
+            &settings,
+        )
+        .expect("listed");
+        assert_eq!(listed["count"], json!(2));
+        assert_eq!(listed["bookmarks"][0]["label"], json!("Existing opening"));
+        assert_eq!(listed["ranges"][0]["label"], json!("Existing clip"));
+
+        // Mutating preserves existing marks and persists to the per-file store.
+        let updated = run(
+            &Request::from_input(&{
+                let mut value = request("add_bookmark", &mp4);
+                value["position_ms"] = json!(2400);
+                value["label"] = json!("Second mark");
+                value
+            })
+            .expect("request"),
+            &settings,
+        )
+        .expect("updated");
+        assert_eq!(updated["count"], json!(3));
+        assert_eq!(updated["bookmarks"][0]["label"], json!("Existing opening"));
+        assert_eq!(updated["bookmarks"][1]["label"], json!("Second mark"));
+        assert!(store_path(&mp4, &settings).is_file());
+
+        // A sibling media file introduced later does not inherit the legacy store.
+        let wav = media_in(&dir, "movie.wav");
+        let listed_wav = run(
+            &Request::from_input(&request("list", &wav)).expect("request"),
+            &settings,
+        )
+        .expect("wav listed");
+        assert_eq!(listed_wav["count"], json!(0));
+        assert_eq!(listed_wav["bookmarks"], json!([]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_legacy_store_is_not_cross_associated_across_sibling_media() {
+        let dir = temp_dir("legacy-ambiguous");
+        let mp4 = media_in(&dir, "source.mp4");
+        let wav = media_in(&dir, "source.wav");
+        let settings = Settings::default();
+
+        let legacy = dir.join(format!("source.{STORE_SUFFIX}"));
+        let mut existing = Store::default();
+        existing.bookmarks.push(Bookmark {
+            id: 1,
+            position_ms: 400,
+            label: "Ambiguous mark".to_owned(),
+        });
+        write_store(&legacy, &existing).expect("legacy store written");
+
+        let listed_mp4 = run(
+            &Request::from_input(&request("list", &mp4)).expect("request"),
+            &settings,
+        )
+        .expect("mp4 listed");
+        let listed_wav = run(
+            &Request::from_input(&request("list", &wav)).expect("request"),
+            &settings,
+        )
+        .expect("wav listed");
+        assert_eq!(listed_mp4["count"], json!(0));
+        assert_eq!(listed_wav["count"], json!(0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensionless_media_store_does_not_contaminate_extensioned_sibling() {
+        let dir = temp_dir("extensionless-sibling");
+        let plain = media_in(&dir, "clip");
+        let mp4 = media_in(&dir, "clip.mp4");
+        let settings = Settings::default();
+
+        run(
+            &Request::from_input(&{
+                let mut value = request("add_bookmark", &plain);
+                value["position_ms"] = json!(250);
+                value["label"] = json!("Plain mark");
+                value
+            })
+            .expect("request"),
+            &settings,
+        )
+        .expect("plain bookmark added");
+
+        let listed_mp4 = run(
+            &Request::from_input(&request("list", &mp4)).expect("request"),
+            &settings,
+        )
+        .expect("mp4 listed");
+        assert_eq!(listed_mp4["count"], json!(0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_metadata_lookup_failure_returns_an_error() {
+        let dir = temp_dir("export-meta");
+        let store = dir.join(format!("source.mp4.{STORE_SUFFIX}"));
+        let missing = dir.join("does-not-exist.mp4");
+        let empty = dir.join("empty.mp4");
+        fs::write(&empty, b"").expect("empty file");
+        let valid = dir.join("valid.mp4");
+        fs::write(&valid, b"non-empty-payload").expect("valid file");
+
+        let missing_range = range_export_response(&store, &missing, "mp4", 100, 400, "Clip");
+        assert!(
+            missing_range.is_err(),
+            "missing exported range file must return an error rather than bytes: 0"
+        );
+        let missing_chapters = chapters_export_response(&store, &missing, "mp4", 2);
+        assert!(
+            missing_chapters.is_err(),
+            "missing exported chapter file must return an error rather than bytes: 0"
+        );
+        let empty_err = written_file_bytes(&empty);
+        assert!(empty_err.is_err(), "zero-byte export must fail");
+        let dir_err = written_file_bytes(&dir);
+        assert!(dir_err.is_err(), "directory path export must fail");
+
+        let ok_range = range_export_response(&store, &valid, "mp4", 100, 400, "Clip")
+            .expect("valid range response");
+        assert_eq!(ok_range["bytes"], json!(17));
+        let ok_chapters = chapters_export_response(&store, &valid, "mp4", 2)
+            .expect("valid chapters response");
+        assert_eq!(ok_chapters["bytes"], json!(17));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
