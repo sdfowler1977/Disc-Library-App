@@ -26,7 +26,7 @@ The served tool is `combing_detection`. Supply the same JSON object with `"actio
 | `region_x`, `region_y` | 0 | Left and top offsets in source pixels |
 | `region_width`, `region_height` | 0 | Analysis extent in pixels. Zero extends to the corresponding picture edge. |
 | `min_pixels` | 8 | Minimum connected samples in each region, at least one |
-| `tracking_radius` | 4 | Maximum gap in pixels along either axis when following like regions across adjacent frames |
+| `tracking_radius` | 4 | Maximum distance between nearest pixel coordinates on each axis when matching like regions across adjacent frames. Zero requires overlapping boxes. |
 | `min_duration_ms` | 0 | Minimum continuous duration in whole milliseconds, including the final frame interval |
 | `outline_width` | 2 | Width of the inward preview outlines in pixels, at least one |
 | `workers` | 0 | Zero uses all available logical CPUs. A positive count sets the worker pool size. |
@@ -43,7 +43,7 @@ The preview uses independent pictures at source dimensions. Lossless intra encod
 
 ## Research references
 
-- [Detecting and Mapping Video Impairments](https://www.toddgoodall.com/files/VIDMAP.pdf) describes spatial maps of interlacing artifacts and the limits of whole-picture decisions. This operation retains source-resolution connected regions and reports evidence per frame.
+- [Detecting and Mapping Video Impairments](https://live.ece.utexas.edu/research/VIDMAP/VIDMAP.html) describes spatial maps of interlacing artifacts without a reference movie. This operation retains source-resolution connected regions and reports evidence per frame.
 - [Field matching and local comb metrics](https://github.com/pinterf/TIVTC/blob/master/Doc_TIVTC/TFM%20-%20READ%20ME.txt) separates pixel contrast from the amount of localized evidence required for a decision. The detector exposes sensitivity and a connected pixel minimum independently.
 - [Semi-automatic Registration of Videos](https://madoc.bib.uni-mannheim.de/31079/1/Schaber_2010a.pdf) discusses estimating blending ratios and testing on constructed blends. The detector uses unequal as well as equal temporal mixtures without requiring a reference movie.
 - [A Metric for Video Blending Quality Assessment](https://pubmed.ncbi.nlm.nih.gov/31796407/) considers ghosting and temporal coherence. Spatial edge checks distinguish ghost contours from simple brightness changes.
