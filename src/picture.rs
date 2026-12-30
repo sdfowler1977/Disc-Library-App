@@ -1662,14 +1662,18 @@ fn is_privacy_still_source(path: &Path) -> bool {
 /// precision (16-bit PNG/PPM, linear float Radiance HDR, and 10/12/16-bit or
 /// HDR video). All frame and effect scratch memory is reserved in the active
 /// resource budget before decoding and allocation.
+fn parse_privacy_json(text: String) -> Value {
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
 fn privacy_pixelation_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let fields = x
         .as_object()
         .ok_or("The privacy request must be a JSON object")?;
-    crate::privacy_pixelation::validate_request_object(fields)?;
+    crate::privacy_pixelation::validate_request_keys(fields.keys().map(String::as_str))?;
     let policy = crate::memory_budget::shared_system_policy();
     let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
-    let settings = crate::privacy_pixelation::Settings::from_json(x)?;
+    let settings = crate::privacy_pixelation::Settings::from_json_str(&x.to_string())?;
     refuse_key_destination(output)?;
     if is_privacy_still_source(source) {
         privacy_pixelation_still(source, output, &settings, &policy)
@@ -1924,8 +1928,8 @@ fn privacy_pixelation_still(
                 "bit_depth": 32,
                 "hdr": true,
                 "alpha": false,
-                "regions": settings.summary(),
-                "privacy": report.to_json(),
+                "regions": parse_privacy_json(settings.summary_json_string()),
+                "privacy": parse_privacy_json(report.to_json_string()),
             }));
         }
         let count = width
@@ -1969,8 +1973,8 @@ fn privacy_pixelation_still(
             "bit_depth": out_depth,
             "hdr": false,
             "alpha": out_alpha,
-            "regions": settings.summary(),
-            "privacy": report.to_json(),
+            "regions": parse_privacy_json(settings.summary_json_string()),
+            "privacy": parse_privacy_json(report.to_json_string()),
         }));
     }
 
@@ -2086,8 +2090,8 @@ fn privacy_pixelation_still(
                 "bit_depth": out_depth,
                 "hdr": false,
                 "alpha": out_alpha,
-                "regions": settings.summary(),
-                "privacy": report.to_json(),
+                "regions": parse_privacy_json(settings.summary_json_string()),
+                "privacy": parse_privacy_json(report.to_json_string()),
             }));
         }
 
@@ -2155,8 +2159,8 @@ fn privacy_pixelation_still(
             "bit_depth": out_depth,
             "hdr": false,
             "alpha": out_alpha,
-            "regions": settings.summary(),
-            "privacy": report.to_json(),
+            "regions": parse_privacy_json(settings.summary_json_string()),
+            "privacy": parse_privacy_json(report.to_json_string()),
         }));
     }
 
@@ -2256,8 +2260,8 @@ fn privacy_pixelation_still(
         "bit_depth": out_depth,
         "hdr": is_hdr,
         "alpha": out_alpha,
-        "regions": settings.summary(),
-        "privacy": report.to_json(),
+        "regions": parse_privacy_json(settings.summary_json_string()),
+        "privacy": parse_privacy_json(report.to_json_string()),
     }))
 }
 
@@ -2352,8 +2356,8 @@ fn privacy_high_depth_video(
         .count();
     result["fps"] = json!(fps);
     result["hdr"] = json!(is_hdr);
-    result["regions"] = settings.summary();
-    result["privacy"] = painter.report.to_json();
+    result["regions"] = parse_privacy_json(settings.summary_json_string());
+    result["privacy"] = parse_privacy_json(painter.report.to_json_string());
     Ok(result)
 }
 
@@ -2516,8 +2520,8 @@ fn privacy_pixelation_video(
         "fps": fps,
         "audio_preserved": audio_preserved,
         "bitrate_kbps": bitrate_kbps,
-        "regions": settings.summary(),
-        "privacy": report.to_json(),
+        "regions": parse_privacy_json(settings.summary_json_string()),
+        "privacy": parse_privacy_json(report.to_json_string()),
     }))
 }
 

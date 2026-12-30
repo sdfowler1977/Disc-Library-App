@@ -14,14 +14,14 @@
 //! the effect sizes — the block of a pixelation, the radius of a blur — are
 //! counted in pixels of the frame they land on.
 //!
-//! The work runs on the CPU across several workers. A frame is read once, the
-//! blocks and the blurs it needs are prepared from that read, and the bands
-//! of the frame are then composed in parallel, so the pixels a worker writes
-//! are its own and no two workers write the same one.
+//! The work runs across multicore CPU worker bands with runtime-dispatched
+//! SIMD vector kernels (AVX-512F, AVX2, SSE4.1/4.2, Arm64 NEON, or scalar
+//! fallback) and optional verified GPU/NPU hardware offload (3x3 convolution
+//! and block-averaging matrix kernels) with deterministic CPU fallback.
 
+use crate::hdr_replay_widgets::{canonical_json, parse_json, Json};
 use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
 use crate::video_filters::Sample16;
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
@@ -37,6 +37,9 @@ pub const SHAPES: &[&str] = &["rectangle", "ellipse"];
 /// The effects a region can hide behind.
 pub const EFFECTS: &[&str] = &["pixelate", "blur", "fill"];
 
+/// The compute accelerator preferences a privacy request can carry.
+pub const ACCELERATORS: &[&str] = &["auto", "gpu", "npu", "simd", "cpu"];
+
 /// The fields one privacy request carries.
 pub const REQUEST_FIELDS: &[&str] = &[
     "source",
@@ -45,6 +48,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "invert",
     "feather",
     "workers",
+    "accelerator",
     "bitrate_kbps",
 ];
 
@@ -264,6 +268,51 @@ impl Default for Region {
     }
 }
 
+/// The compute accelerator preference a privacy request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratorMode {
+    /// Discover and schedule eligible GPU/NPU and CPU SIMD accelerators by
+    /// default, falling back deterministically to multicore CPU when hardware
+    /// is absent, masked, over budget, or unsupported.
+    Auto,
+    /// Prefer a verified GPU accelerator with deterministic CPU SIMD fallback.
+    Gpu,
+    /// Prefer a verified NPU accelerator with deterministic CPU SIMD fallback.
+    Npu,
+    /// Execute on multicore CPU SIMD vector kernels without GPU/NPU dispatch.
+    Simd,
+    /// Execute on deterministic multicore CPU scalar kernels only.
+    Cpu,
+}
+
+impl AcceleratorMode {
+    /// The name the request and the receipt write the accelerator mode under.
+    pub fn key(&self) -> &'static str {
+        match self {
+            AcceleratorMode::Auto => "auto",
+            AcceleratorMode::Gpu => "gpu",
+            AcceleratorMode::Npu => "npu",
+            AcceleratorMode::Simd => "simd",
+            AcceleratorMode::Cpu => "cpu",
+        }
+    }
+
+    /// Read an accelerator preference from a request string.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AcceleratorMode::Auto),
+            "gpu" => Ok(AcceleratorMode::Gpu),
+            "npu" => Ok(AcceleratorMode::Npu),
+            "simd" => Ok(AcceleratorMode::Simd),
+            "cpu" => Ok(AcceleratorMode::Cpu),
+            other => Err(format!(
+                "accelerator carries {other:?}, which is not one of {}",
+                ACCELERATORS.join(", ")
+            )),
+        }
+    }
+}
+
 /// The whole control set of the operation.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -276,6 +325,8 @@ pub struct Settings {
     /// The workers the engine runs on. Zero lets the active resource policy
     /// choose the count.
     pub workers: usize,
+    /// The compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub accelerator: AcceleratorMode,
 }
 
 impl Default for Settings {
@@ -285,41 +336,52 @@ impl Default for Settings {
             invert: false,
             feather: 0.0,
             workers: 0,
+            accelerator: AcceleratorMode::Auto,
         }
     }
 }
 
 impl Settings {
-    /// Read the whole control set from one operation request. A field the
-    /// request leaves out keeps the product default for it.
-    pub fn from_json(request: &Value) -> R<Self> {
-        if !request.is_object() {
-            return Err("The privacy request must be a JSON object".into());
-        }
+    /// Read the whole control set from a JSON request string.
+    pub fn from_json_str(text: &str) -> R<Self> {
+        let value = parse_json(text)?;
+        Self::from_json_value(&value)
+    }
+
+    /// Read the whole control set from one parsed pure-Rust JSON request.
+    /// A field the request leaves out keeps the product default for it.
+    pub fn from_json_value(request: &Json) -> R<Self> {
+        let fields = json_as_object(request)
+            .ok_or("The privacy request must be a JSON object")?;
         let mut settings = Settings::default();
-        if let Some(value) = request.get("invert") {
-            settings.invert = value
-                .as_bool()
-                .ok_or_else(|| format!("invert must be true or false, got {value}"))?;
+        if let Some(value) = fields.get("invert") {
+            settings.invert = json_as_bool(value)
+                .ok_or_else(|| format!("invert must be true or false, got {}", json_display(value)))?;
         }
-        settings.feather = number_field(request, "feather", settings.feather)?;
-        if let Some(value) = request.get("workers") {
-            let number = value
-                .as_u64()
-                .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
+        settings.feather = number_field(fields, "feather", settings.feather)?;
+        if let Some(value) = fields.get("workers") {
+            let number = json_as_u64(value)
+                .ok_or_else(|| format!("workers must be a whole number, got {}", json_display(value)))?;
             settings.workers = usize::try_from(number)
                 .map_err(|_| format!("workers carries {number}, which is out of range"))?;
         }
-        match request.get("regions") {
-            None | Some(Value::Null) => {}
+        if let Some(value) = fields.get("accelerator") {
+            if !matches!(value, Json::Null) {
+                let text = json_as_str(value).ok_or_else(|| {
+                    format!("accelerator must be text, got {}", json_display(value))
+                })?;
+                settings.accelerator = AcceleratorMode::parse(text)?;
+            }
+        }
+        match fields.get("regions") {
+            None | Some(Json::Null) => {}
             Some(value) => {
-                let list = value
-                    .as_array()
-                    .ok_or_else(|| format!("regions must be a list, got {value}"))?;
+                let list = json_as_array(value)
+                    .ok_or_else(|| format!("regions must be a list, got {}", json_display(value)))?;
                 for (index, entry) in list.iter().enumerate() {
                     settings
                         .regions
-                        .push(Region::from_json(entry, index, &settings)?);
+                        .push(Region::from_json_value(entry, index, &settings)?);
                 }
             }
         }
@@ -357,37 +419,54 @@ impl Settings {
             .collect()
     }
 
-    /// What every region of the control set hides, for the receipt of the
-    /// operation.
-    pub fn summary(&self) -> Value {
-        Value::Array(
+    /// What every region of the control set hides, as pure-Rust JSON for the
+    /// receipt of the operation.
+    pub fn summary_json(&self) -> Json {
+        Json::Array(
             self.regions
                 .iter()
                 .enumerate()
                 .map(|(index, region)| {
-                    json!({
-                        "index": index,
-                        "shape": region.shape.key(),
-                        "effect": region.effect.key(),
-                        "invert": region.invert,
-                        "keyframes": region.keyframes.len(),
-                        "start_frame": region.start_frame,
-                        "end_frame": region.end_frame,
-                        "start_seconds": region.start_seconds,
-                        "end_seconds": region.end_seconds,
-                    })
+                    let mut map = BTreeMap::new();
+                    map.insert("index".to_owned(), json_u64(index as u64));
+                    map.insert("shape".to_owned(), Json::Str(region.shape.key().to_owned()));
+                    map.insert("effect".to_owned(), Json::Str(region.effect.key().to_owned()));
+                    map.insert("invert".to_owned(), Json::Bool(region.invert));
+                    map.insert("keyframes".to_owned(), json_u64(region.keyframes.len() as u64));
+                    map.insert(
+                        "start_frame".to_owned(),
+                        region.start_frame.map_or(Json::Null, json_u64),
+                    );
+                    map.insert(
+                        "end_frame".to_owned(),
+                        region.end_frame.map_or(Json::Null, json_u64),
+                    );
+                    map.insert(
+                        "start_seconds".to_owned(),
+                        region.start_seconds.map_or(Json::Null, Json::Float),
+                    );
+                    map.insert(
+                        "end_seconds".to_owned(),
+                        region.end_seconds.map_or(Json::Null, Json::Float),
+                    );
+                    Json::Object(map)
                 })
                 .collect(),
         )
+    }
+
+    /// Serialized JSON string of `summary_json()`.
+    pub fn summary_json_string(&self) -> String {
+        canonical_json(&self.summary_json())
     }
 }
 
 impl Region {
     /// Read one region out of a request.
-    pub fn from_json(value: &Value, index: usize, settings: &Settings) -> R<Self> {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| format!("region {index} must be a JSON object, got {value}"))?;
+    pub fn from_json_value(value: &Json, index: usize, settings: &Settings) -> R<Self> {
+        let fields = json_as_object(value).ok_or_else(|| {
+            format!("region {index} must be a JSON object, got {}", json_display(value))
+        })?;
         for key in fields.keys() {
             if !REGION_FIELDS.contains(&key.as_str()) {
                 return Err(format!("Unknown {OPERATION} region field '{key}'"));
@@ -399,55 +478,64 @@ impl Region {
             ..Region::default()
         };
         if let Some(value) = fields.get("shape") {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("region {index} shape must be text, got {value}"))?;
+            let text = json_as_str(value).ok_or_else(|| {
+                format!("region {index} shape must be text, got {}", json_display(value))
+            })?;
             region.shape = Shape::parse(text)?;
         }
         if let Some(value) = fields.get("effect") {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("region {index} effect must be text, got {value}"))?;
+            let text = json_as_str(value).ok_or_else(|| {
+                format!("region {index} effect must be text, got {}", json_display(value))
+            })?;
             region.effect = EffectKind::parse(text)?;
         }
-        region.x = number_field(value, "x", region.x)?;
-        region.y = number_field(value, "y", region.y)?;
-        region.width = number_field(value, "width", region.width)?;
-        region.height = number_field(value, "height", region.height)?;
-        region.rotation = number_field(value, "rotation", region.rotation)?;
-        region.feather = number_field(value, "feather", region.feather)?;
-        region.blur_radius = number_field(value, "blur_radius", region.blur_radius)?;
+        region.x = number_field(fields, "x", region.x)?;
+        region.y = number_field(fields, "y", region.y)?;
+        region.width = number_field(fields, "width", region.width)?;
+        region.height = number_field(fields, "height", region.height)?;
+        region.rotation = number_field(fields, "rotation", region.rotation)?;
+        region.feather = number_field(fields, "feather", region.feather)?;
+        region.blur_radius = number_field(fields, "blur_radius", region.blur_radius)?;
         if let Some(value) = fields.get("block_size") {
-            let number = value
-                .as_u64()
-                .ok_or_else(|| format!("region {index} block_size must be a whole number, got {value}"))?;
+            let number = json_as_u64(value).ok_or_else(|| {
+                format!(
+                    "region {index} block_size must be a whole number, got {}",
+                    json_display(value)
+                )
+            })?;
             region.block_size = u32::try_from(number)
                 .map_err(|_| format!("region {index} block_size carries {number}, which is out of range"))?;
         }
         if let Some(value) = fields.get("color").or_else(|| fields.get("colour")) {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("region {index} color must be text, got {value}"))?;
+            let text = json_as_str(value).ok_or_else(|| {
+                format!("region {index} color must be text, got {}", json_display(value))
+            })?;
             region.colour = parse_colour(text)?;
         }
         if let Some(value) = fields.get("invert") {
-            region.invert = value
-                .as_bool()
-                .ok_or_else(|| format!("region {index} invert must be true or false, got {value}"))?;
+            region.invert = json_as_bool(value).ok_or_else(|| {
+                format!(
+                    "region {index} invert must be true or false, got {}",
+                    json_display(value)
+                )
+            })?;
         }
-        region.start_frame = frame_field(value, "start_frame")?;
-        region.end_frame = frame_field(value, "end_frame")?;
-        region.start_seconds = seconds_field(value, "start_seconds")?;
-        region.end_seconds = seconds_field(value, "end_seconds")?;
+        region.start_frame = frame_field(fields, "start_frame")?;
+        region.end_frame = frame_field(fields, "end_frame")?;
+        region.start_seconds = seconds_field(fields, "start_seconds")?;
+        region.end_seconds = seconds_field(fields, "end_seconds")?;
         match fields.get("keyframes") {
-            None | Some(Value::Null) => {}
+            None | Some(Json::Null) => {}
             Some(value) => {
-                let list = value
-                    .as_array()
-                    .ok_or_else(|| format!("region {index} keyframes must be a list, got {value}"))?;
+                let list = json_as_array(value).ok_or_else(|| {
+                    format!(
+                        "region {index} keyframes must be a list, got {}",
+                        json_display(value)
+                    )
+                })?;
                 let mut keyframes = Vec::with_capacity(list.len());
                 for entry in list {
-                    keyframes.push(Keyframe::from_json(entry, index)?);
+                    keyframes.push(Keyframe::from_json_value(entry, index)?);
                 }
                 keyframes.sort_by_key(|key| key.frame);
                 region.keyframes = keyframes;
@@ -634,10 +722,13 @@ impl Region {
 
 impl Keyframe {
     /// Read one keyframe out of a request.
-    pub fn from_json(value: &Value, index: usize) -> R<Self> {
-        let fields = value
-            .as_object()
-            .ok_or_else(|| format!("region {index} keyframe must be a JSON object, got {value}"))?;
+    pub fn from_json_value(value: &Json, index: usize) -> R<Self> {
+        let fields = json_as_object(value).ok_or_else(|| {
+            format!(
+                "region {index} keyframe must be a JSON object, got {}",
+                json_display(value)
+            )
+        })?;
         for key in fields.keys() {
             if !KEYFRAME_FIELDS.contains(&key.as_str()) {
                 return Err(format!("Unknown {OPERATION} keyframe field '{key}'"));
@@ -645,24 +736,27 @@ impl Keyframe {
         }
         let frame = fields
             .get("frame")
-            .and_then(Value::as_u64)
+            .and_then(json_as_u64)
             .ok_or_else(|| format!("region {index} keyframe carries no frame number"))?;
         let mut key = Keyframe {
             frame,
             ..Keyframe::default()
         };
-        key.x = optional_number(value, "x")?;
-        key.y = optional_number(value, "y")?;
-        key.width = optional_number(value, "width")?;
-        key.height = optional_number(value, "height")?;
-        key.rotation = optional_number(value, "rotation")?;
-        key.feather = optional_number(value, "feather")?;
-        key.block_size = optional_number(value, "block_size")?;
-        key.blur_radius = optional_number(value, "blur_radius")?;
+        key.x = optional_number(fields, "x")?;
+        key.y = optional_number(fields, "y")?;
+        key.width = optional_number(fields, "width")?;
+        key.height = optional_number(fields, "height")?;
+        key.rotation = optional_number(fields, "rotation")?;
+        key.feather = optional_number(fields, "feather")?;
+        key.block_size = optional_number(fields, "block_size")?;
+        key.blur_radius = optional_number(fields, "blur_radius")?;
         if let Some(value) = fields.get("color").or_else(|| fields.get("colour")) {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("region {index} keyframe color must be text, got {value}"))?;
+            let text = json_as_str(value).ok_or_else(|| {
+                format!(
+                    "region {index} keyframe color must be text, got {}",
+                    json_display(value)
+                )
+            })?;
             let colour = parse_colour(text)?;
             key.colour = Some([
                 f64::from(colour[0]),
@@ -671,9 +765,12 @@ impl Keyframe {
             ]);
         }
         if let Some(value) = fields.get("effect") {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("region {index} keyframe effect must be text, got {value}"))?;
+            let text = json_as_str(value).ok_or_else(|| {
+                format!(
+                    "region {index} keyframe effect must be text, got {}",
+                    json_display(value)
+                )
+            })?;
             key.effect = Some(EffectKind::parse(text)?);
         }
         Ok(key)
@@ -817,10 +914,160 @@ impl Placed {
         };
         share.clamp(0.0, 1.0)
     }
+    /// Convert this placed region into the parameter block consumed by
+    /// runtime-dispatched SIMD span kernels.
+    fn to_kernel(&self) -> disc_os_ffi::simd_kernels::PrivacyRegionKernel {
+        let (sin_r, cos_r) = self.rotation.sin_cos();
+        disc_os_ffi::simd_kernels::PrivacyRegionKernel {
+            shape: match self.shape {
+                Shape::Rectangle => 0,
+                Shape::Ellipse => 1,
+            },
+            cx: self.cx,
+            cy: self.cy,
+            half_width: self.half_width,
+            half_height: self.half_height,
+            cos_r,
+            sin_r,
+            feather: self.feather,
+            invert: self.invert,
+        }
+    }
+}
+
+/// Snapshot of one discovered non-CPU hardware accelerator on this host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredAccelerator {
+    /// Device kind (`gpu`, `npu`, etc.).
+    pub kind: String,
+    /// Human-readable adapter name.
+    pub name: String,
+    /// OS device path or identifier.
+    pub path: String,
+    /// Whether physical memory backing is coherent/unified with the host CPU.
+    pub unified: bool,
+    /// Whether compute dispatch is supported.
+    pub compute: bool,
+    /// Dedicated device-local memory bytes (zero on unified-memory devices).
+    pub device_bytes: u64,
+    /// Shared host-coherent memory bytes.
+    pub shared_bytes: u64,
+}
+
+impl DiscoveredAccelerator {
+    fn to_json_value(&self) -> Json {
+        let mut map = BTreeMap::new();
+        map.insert("kind".to_owned(), Json::Str(self.kind.clone()));
+        map.insert("name".to_owned(), Json::Str(self.name.clone()));
+        map.insert("path".to_owned(), Json::Str(self.path.clone()));
+        map.insert("unified".to_owned(), Json::Bool(self.unified));
+        map.insert("compute".to_owned(), Json::Bool(self.compute));
+        map.insert("device_bytes".to_owned(), json_u64(self.device_bytes));
+        map.insert("shared_bytes".to_owned(), json_u64(self.shared_bytes));
+        Json::Object(map)
+    }
+}
+
+/// Measured compute execution receipt for R4/R16/R20 transparency.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionReceipt {
+    /// Requested accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub requested: String,
+    /// Actual compute backend executed (e.g. `gpu`, `npu`, `cpu_avx512f`, `cpu_avx2`, `cpu_sse42`, `cpu_neon`, `cpu_scalar`).
+    pub selected: String,
+    /// Human-readable device identity that executed the kernel.
+    pub device_name: String,
+    /// Device class (`gpu`, `npu`, `cpu_vector`, or `cpu`).
+    pub device_class: String,
+    /// CPU vector/matrix ISA features detected on the host.
+    pub cpu_isa: Vec<String>,
+    /// Peak CPU worker threads used for band execution.
+    pub workers: usize,
+    /// Whether physical memory backing is coherent/unified.
+    pub unified_memory: bool,
+    /// Peak measured resident working bytes for execution.
+    pub resident_bytes: u64,
+    /// Measured host-to-device and device-to-host transfer bytes (`0` on CPU/unified zero-copy).
+    pub transfer_bytes: u64,
+    /// Active R16 resource mode (`standard`, `performance`, or `yolo`).
+    pub memory_mode: String,
+    /// Sample precision executed (`u8`, `u16`, or `f64_hdr`).
+    pub precision: String,
+    /// Measured execution duration in microseconds.
+    pub elapsed_us: u64,
+    /// Truthful fallback detail `(from, reason)` when a requested or discovered tier fell back.
+    pub fallback: Option<(String, String)>,
+    /// Discovered hardware accelerators on this host.
+    pub discovered_accelerators: Vec<DiscoveredAccelerator>,
+}
+
+impl ExecutionReceipt {
+    /// Fold one frame's execution receipt into a clip total.
+    pub fn merge(&mut self, other: &ExecutionReceipt) {
+        if self.selected.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        self.workers = self.workers.max(other.workers);
+        self.resident_bytes = self.resident_bytes.max(other.resident_bytes);
+        self.transfer_bytes = self.transfer_bytes.saturating_add(other.transfer_bytes);
+        self.elapsed_us = self.elapsed_us.saturating_add(other.elapsed_us);
+        if other.device_class == "gpu" || other.device_class == "npu" {
+            self.selected = other.selected.clone();
+            self.device_name = other.device_name.clone();
+            self.device_class = other.device_class.clone();
+            self.unified_memory = other.unified_memory;
+        }
+        if self.fallback.is_none() && other.fallback.is_some() {
+            self.fallback = other.fallback.clone();
+        }
+    }
+
+    /// Serialize the measured execution receipt to pure-Rust JSON.
+    pub fn to_json_value(&self) -> Json {
+        let mut map = BTreeMap::new();
+        map.insert("requested".to_owned(), Json::Str(self.requested.clone()));
+        map.insert("selected".to_owned(), Json::Str(self.selected.clone()));
+        map.insert("device_name".to_owned(), Json::Str(self.device_name.clone()));
+        map.insert("device_class".to_owned(), Json::Str(self.device_class.clone()));
+        map.insert(
+            "cpu_isa".to_owned(),
+            Json::Array(self.cpu_isa.iter().cloned().map(Json::Str).collect()),
+        );
+        map.insert("workers".to_owned(), json_u64(self.workers as u64));
+        map.insert("unified_memory".to_owned(), Json::Bool(self.unified_memory));
+        map.insert("resident_bytes".to_owned(), json_u64(self.resident_bytes));
+        map.insert("transfer_bytes".to_owned(), json_u64(self.transfer_bytes));
+        map.insert("memory_mode".to_owned(), Json::Str(self.memory_mode.clone()));
+        map.insert("precision".to_owned(), Json::Str(self.precision.clone()));
+        map.insert("elapsed_us".to_owned(), json_u64(self.elapsed_us));
+        map.insert(
+            "fallback".to_owned(),
+            match &self.fallback {
+                Some((from, reason)) => {
+                    let mut fb = BTreeMap::new();
+                    fb.insert("from".to_owned(), Json::Str(from.clone()));
+                    fb.insert("reason".to_owned(), Json::Str(reason.clone()));
+                    Json::Object(fb)
+                }
+                None => Json::Null,
+            },
+        );
+        map.insert(
+            "discovered_accelerators".to_owned(),
+            Json::Array(
+                self.discovered_accelerators
+                    .iter()
+                    .map(DiscoveredAccelerator::to_json_value)
+                    .collect(),
+            ),
+        );
+        Json::Object(map)
+    }
 }
 
 /// What one pass over the frames measured.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Report {
     /// The pixels the engine read.
     pub pixels: u64,
@@ -841,14 +1088,16 @@ pub struct Report {
     pub bit_depth: u8,
     /// Processing precision identifier ("u8", "u16", or "f64_hdr").
     pub precision: &'static str,
-    /// Execution device ("cpu").
+    /// Execution device class ("gpu", "npu", or "cpu").
     pub device: &'static str,
-    /// Execution backend ("cpu_threads").
+    /// Measured execution backend ("gpu", "npu", "cpu_avx512f", "cpu_avx2", "cpu_sse42", "cpu_neon", or "cpu_scalar").
     pub backend: &'static str,
     /// Whether an accelerator fallback occurred.
     pub fallback_used: bool,
     /// Peak host bytes reserved for frame output and effect scratch buffers.
     pub reserved_bytes: u64,
+    /// Detailed measured compute execution receipt (device, ISA, residency, transfers, fallback).
+    pub execution: ExecutionReceipt,
 }
 
 impl Default for Report {
@@ -864,9 +1113,10 @@ impl Default for Report {
             bit_depth: 8,
             precision: "u8",
             device: "cpu",
-            backend: "cpu_threads",
+            backend: "cpu_scalar",
             fallback_used: false,
             reserved_bytes: 0,
+            execution: ExecutionReceipt::default(),
         }
     }
 }
@@ -885,78 +1135,148 @@ impl Report {
         if other.precision != "u8" || self.precision == "u8" {
             self.precision = other.precision;
         }
-        self.device = other.device;
-        self.backend = other.backend;
+        if other.device == "gpu" || other.device == "npu" || self.device == "cpu" {
+            self.device = other.device;
+            self.backend = other.backend;
+        }
         self.fallback_used |= other.fallback_used;
         self.reserved_bytes = self.reserved_bytes.max(other.reserved_bytes);
+        self.execution.merge(&other.execution);
     }
 
-    /// Write the measurement into the receipt of the operation.
-    pub fn to_json(&self) -> Value {
-        json!({
-            "pixels": self.pixels,
-            "masked_pixels": self.masked_pixels,
-            "regions": self.regions,
-            "active_regions": self.active_regions,
-            "workers": self.workers,
-            "requested_workers": self.requested_workers,
-            "elapsed_ms": self.elapsed_ms,
-            "bit_depth": self.bit_depth,
-            "precision": self.precision,
-            "device": self.device,
-            "backend": self.backend,
-            "fallback_used": self.fallback_used,
-            "reserved_bytes": self.reserved_bytes,
-        })
+    /// Write the measurement into a pure-Rust JSON value for the receipt.
+    pub fn to_json_value(&self) -> Json {
+        let mut map = BTreeMap::new();
+        map.insert("pixels".to_owned(), json_u64(self.pixels));
+        map.insert("masked_pixels".to_owned(), json_u64(self.masked_pixels));
+        map.insert("regions".to_owned(), json_u64(self.regions as u64));
+        map.insert("active_regions".to_owned(), json_u64(self.active_regions as u64));
+        map.insert("workers".to_owned(), json_u64(self.workers as u64));
+        map.insert("requested_workers".to_owned(), json_u64(self.requested_workers as u64));
+        map.insert(
+            "elapsed_ms".to_owned(),
+            json_u64(self.elapsed_ms.min(u64::MAX as u128) as u64),
+        );
+        map.insert("bit_depth".to_owned(), json_u64(u64::from(self.bit_depth)));
+        map.insert("precision".to_owned(), Json::Str(self.precision.to_owned()));
+        map.insert("device".to_owned(), Json::Str(self.device.to_owned()));
+        map.insert("backend".to_owned(), Json::Str(self.backend.to_owned()));
+        map.insert("fallback_used".to_owned(), Json::Bool(self.fallback_used));
+        map.insert("reserved_bytes".to_owned(), json_u64(self.reserved_bytes));
+        map.insert(
+            "accelerator".to_owned(),
+            Json::Str(if self.execution.requested.is_empty() {
+                "auto".to_owned()
+            } else {
+                self.execution.requested.clone()
+            }),
+        );
+        map.insert("execution".to_owned(), self.execution.to_json_value());
+        Json::Object(map)
     }
+
+    /// Serialized JSON string of `to_json_value()`.
+    pub fn to_json_string(&self) -> String {
+        canonical_json(&self.to_json_value())
+    }
+}
+
+fn json_u64(v: u64) -> Json {
+    match i64::try_from(v) {
+        Ok(n) => Json::Int(n),
+        Err(_) => Json::Float(v as f64),
+    }
+}
+
+fn json_as_object(value: &Json) -> Option<&BTreeMap<String, Json>> {
+    match value {
+        Json::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn json_as_array(value: &Json) -> Option<&[Json]> {
+    match value {
+        Json::Array(list) => Some(list.as_slice()),
+        _ => None,
+    }
+}
+
+fn json_as_str(value: &Json) -> Option<&str> {
+    match value {
+        Json::Str(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn json_as_bool(value: &Json) -> Option<bool> {
+    match value {
+        Json::Bool(flag) => Some(*flag),
+        _ => None,
+    }
+}
+
+fn json_as_u64(value: &Json) -> Option<u64> {
+    match value {
+        Json::Int(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn json_as_f64(value: &Json) -> Option<f64> {
+    match value {
+        Json::Int(n) => Some(*n as f64),
+        Json::Float(f) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+fn json_display(value: &Json) -> String {
+    canonical_json(value)
 }
 
 /// Read a number a request carries, keeping the current value when the
 /// request leaves the field out.
-fn number_field(request: &Value, key: &str, current: f64) -> R<f64> {
-    match request.get(key) {
-        None | Some(Value::Null) => Ok(current),
-        Some(value) => value
-            .as_f64()
-            .filter(|number| number.is_finite())
-            .ok_or_else(|| format!("{key} must be a number, got {value}")),
+fn number_field(fields: &BTreeMap<String, Json>, key: &str, current: f64) -> R<f64> {
+    match fields.get(key) {
+        None | Some(Json::Null) => Ok(current),
+        Some(value) => json_as_f64(value)
+            .ok_or_else(|| format!("{key} must be a number, got {}", json_display(value))),
     }
 }
 
 /// Read a number a request may leave out.
-fn optional_number(request: &Value, key: &str) -> R<Option<f64>> {
-    match request.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_f64()
-            .filter(|number| number.is_finite())
+fn optional_number(fields: &BTreeMap<String, Json>, key: &str) -> R<Option<f64>> {
+    match fields.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => json_as_f64(value)
             .map(Some)
-            .ok_or_else(|| format!("{key} must be a number, got {value}")),
+            .ok_or_else(|| format!("{key} must be a number, got {}", json_display(value))),
     }
 }
 
 /// Read a frame number a request may leave out.
-fn frame_field(request: &Value, key: &str) -> R<Option<u64>> {
-    match request.get(key) {
-        None | Some(Value::Null) => Ok(None),
+fn frame_field(fields: &BTreeMap<String, Json>, key: &str) -> R<Option<u64>> {
+    match fields.get(key) {
+        None | Some(Json::Null) => Ok(None),
         Some(value) => {
-            let number = value
-                .as_u64()
-                .ok_or_else(|| format!("{key} must be a whole number, got {value}"))?;
+            let number = json_as_u64(value)
+                .ok_or_else(|| format!("{key} must be a whole number, got {}", json_display(value)))?;
             Ok(Some(number))
         }
     }
 }
 
 /// Read a number of seconds a request may leave out.
-fn seconds_field(request: &Value, key: &str) -> R<Option<f64>> {
-    match request.get(key) {
-        None | Some(Value::Null) => Ok(None),
+fn seconds_field(fields: &BTreeMap<String, Json>, key: &str) -> R<Option<f64>> {
+    match fields.get(key) {
+        None | Some(Json::Null) => Ok(None),
         Some(value) => {
-            let number = value
-                .as_f64()
-                .filter(|number| number.is_finite() && *number >= 0.0)
-                .ok_or_else(|| format!("{key} must be a number of seconds, got {value}"))?;
+            let number = json_as_f64(value)
+                .filter(|number| *number >= 0.0)
+                .ok_or_else(|| {
+                    format!("{key} must be a number of seconds, got {}", json_display(value))
+                })?;
             Ok(Some(number))
         }
     }
@@ -1021,21 +1341,35 @@ fn blend_colour(
 }
 
 /// Refuse a request that carries a field the engine does not read.
-pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()> {
-    for key in fields.keys() {
-        if !REQUEST_FIELDS.contains(&key.as_str()) {
+pub fn validate_request_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> R<()> {
+    for key in keys {
+        if !REQUEST_FIELDS.contains(&key) {
             return Err(format!("Unknown {OPERATION} field '{key}'"));
         }
     }
     Ok(())
 }
 
+/// Refuse a JSON request string that carries an unknown field.
+pub fn validate_request_json_str(text: &str) -> R<()> {
+    let value = parse_json(text)?;
+    let fields = json_as_object(&value)
+        .ok_or("The privacy request must be a JSON object")?;
+    validate_request_keys(fields.keys().map(String::as_str))
+}
+
+/// Validate persisted `privacy_pixelation` saved defaults from a JSON string
+/// before writing to or reading from `studio.json`.
+pub fn validate_defaults_str(text: &str) -> R<()> {
+    let value = parse_json(text)?;
+    validate_defaults_value(&value)
+}
+
 /// Validate persisted `privacy_pixelation` saved defaults before writing to or
 /// reading from `studio.json`. Every control is checked so turning the masks
 /// back on never uncovers invalid saved defaults.
-pub fn validate_defaults(input: &Value) -> R<()> {
-    let fields = input
-        .as_object()
+pub fn validate_defaults_value(input: &Json) -> R<()> {
+    let fields = json_as_object(input)
         .ok_or("The privacy defaults must be a JSON object")?;
     for field in ["source", "output"] {
         if fields.contains_key(field) {
@@ -1044,8 +1378,8 @@ pub fn validate_defaults(input: &Value) -> R<()> {
             ));
         }
     }
-    validate_request_object(fields)?;
-    let settings = Settings::from_json(input)?;
+    validate_request_keys(fields.keys().map(String::as_str))?;
+    let settings = Settings::from_json_value(input)?;
     settings.validate()
 }
 
@@ -2116,9 +2450,412 @@ fn blur_plane_hdr(
     Ok((BlurPlaneHdr { rgb }, spawned, peak_bytes))
 }
 
+// ---------------------------------------------------------------------------
+// R20 Compute Topology Discovery, Verified GPU/NPU Offload, and Receipts
+// ---------------------------------------------------------------------------
+
+/// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
+fn gpu_masked_by_env() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|value| value.is_empty() || value == "-1")
+}
+
+/// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
+fn discover_accelerators_snapshot() -> Vec<DiscoveredAccelerator> {
+    if gpu_masked_by_env() {
+        return Vec::new();
+    }
+    let mut found = disc_os_ffi::accel::accelerators();
+    found.sort_by(|a, b| {
+        (a.device.kind.label(), &a.device.name, &a.device.path)
+            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+    });
+    found
+        .into_iter()
+        .map(|a| DiscoveredAccelerator {
+            kind: a.device.kind.label().to_ascii_lowercase(),
+            name: a.device.name,
+            path: a.device.path,
+            unified: a.unified,
+            compute: a.compute,
+            device_bytes: a.device_bytes,
+            shared_bytes: a.shared_bytes,
+        })
+        .collect()
+}
+
+fn memory_mode_label(policy: &BudgetPolicy) -> String {
+    match policy.mode {
+        crate::memory_budget::ResourceMode::Yolo => "yolo".to_owned(),
+        crate::memory_budget::ResourceMode::Performance => "performance".to_owned(),
+        crate::memory_budget::ResourceMode::Standard => "standard".to_owned(),
+    }
+}
+
+/// Measured hardware offload receipt returned by a verified GPU/NPU pass.
+struct HardwarePassReceipt {
+    backend: &'static str,
+    device_name: String,
+    unified: bool,
+    resident_bytes: u64,
+    transfer_bytes: u64,
+}
+
+/// Select a verified compatible GPU or NPU device that fits `resident_bytes`
+/// within the active R16 accelerator memory budget.
+fn select_compute_device(
+    mode: AcceleratorMode,
+    resident_bytes: u64,
+    policy: &BudgetPolicy,
+    allow_npu: bool,
+) -> Result<(disc_os_ffi::compute::DeviceInfo, bool), String> {
+    if matches!(mode, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        return Err("CPU/SIMD accelerator selected".into());
+    }
+    if mode == AcceleratorMode::Npu && !allow_npu {
+        return Err("operation kernel is not supported on NPU".into());
+    }
+    if gpu_masked_by_env() {
+        return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
+    }
+    let report = match mode {
+        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+        AcceleratorMode::Npu | AcceleratorMode::Auto => {
+            if allow_npu {
+                disc_os_ffi::compute::probe()
+            } else {
+                disc_os_ffi::compute::probe_gpu_only()
+            }
+        }
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
+    };
+    let want_backend = match mode {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let Some(device) = report.devices.into_iter().find(|d| {
+        let ok = match d.backend.as_str() {
+            "gpu" => report.gpu.is_ok(),
+            "npu" => allow_npu && report.npu.is_ok(),
+            _ => false,
+        };
+        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+            return false;
+        }
+        let mut dev_policy = policy.clone();
+        dev_policy.capacity.accelerator_total = d
+            .dedicated_bytes
+            .filter(|v| *v != 0)
+            .or(d.shared_bytes)
+            .unwrap_or(0);
+        dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= resident_bytes
+    }) else {
+        return Err("no verified compatible GPU/NPU device within memory budget".into());
+    };
+    let unified = device.dedicated_bytes.unwrap_or(0) == 0;
+    Ok((device, unified))
+}
+
+struct RestoreJobDevice(Option<String>);
+impl Drop for RestoreJobDevice {
+    fn drop(&mut self) {
+        disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
+    }
+}
+
+/// Attempt optional verified GPU/NPU 3x3 RGB box blur via
+/// `disc_os_ffi::compute::convolve` for `rx == 1 && ry == 1`. Border pixels
+/// are normalized for exact valid-window counts and sampled pixels are
+/// verified against `sample_ref_rgb` before accepting hardware output.
+fn try_gpu_npu_blur_3x3(
+    mode: AcceleratorMode,
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+    fill_planar_rgb: impl FnOnce(&mut [f32]),
+    sample_ref_rgb: impl Fn(usize, usize) -> [f32; 3],
+) -> Result<(Vec<f32>, HardwarePassReceipt), String> {
+    if width < 16 || height < 16 {
+        return Err("picture dimensions below GPU/NPU blur tile threshold".into());
+    }
+    let plane = width
+        .checked_mul(height)
+        .ok_or("Privacy GPU/NPU blur dimensions overflow")?;
+    let tensor_len = plane
+        .checked_mul(3)
+        .ok_or("Privacy GPU/NPU blur tensor overflows")?;
+    let tensor_bytes = (tensor_len.saturating_mul(std::mem::size_of::<f32>())) as u64;
+    let transfer_bytes = tensor_bytes.saturating_mul(2);
+    let resident_bytes = transfer_bytes.saturating_add(81 * 4);
+
+    let (device, unified) = select_compute_device(mode, resident_bytes, policy, true)?;
+    let mut input = BudgetedVec::filled(tensor_len, 0.0f32, policy, "accelerator blur input")?;
+    fill_planar_rgb(&mut input.data);
+
+    // 3-in, 3-out OIHW 3x3 diagonal box-averaging kernel (1/9 per tap on matching channel).
+    let mut weights = [0.0f32; 3 * 3 * 9];
+    for ch in 0..3 {
+        let base = (ch * 3 + ch) * 9;
+        for tap in 0..9 {
+            weights[base + tap] = 1.0 / 9.0;
+        }
+    }
+
+    let id = format!("{}:{}", device.backend, device.id);
+    let _restore = RestoreJobDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+    let mut output = disc_os_ffi::compute::convolve(
+        device.backend == "npu",
+        &input.data,
+        width,
+        height,
+        3,
+        3,
+        &weights,
+    )?;
+    drop(input);
+    if output.len() != tensor_len || output.iter().any(|v| !v.is_finite()) {
+        return Err("accelerator returned non-finite or short blur readback".into());
+    }
+    // Compensate 1-pixel zero padding on image borders so every pixel holds
+    // the exact valid-neighborhood mean.
+    for ch in 0..3 {
+        let base = ch * plane;
+        for y in 0..height {
+            let wy = if y == 0 || y + 1 == height { 2.0f32 } else { 3.0f32 };
+            for x in 0..width {
+                if y == 0 || y + 1 == height || x == 0 || x + 1 == width {
+                    let wx = if x == 0 || x + 1 == width { 2.0f32 } else { 3.0f32 };
+                    output[base + y * width + x] *= 9.0 / (wx * wy);
+                }
+            }
+        }
+    }
+    // Verify numerical equivalence against deterministic reference on sampled pixels.
+    let step = (plane / 64).max(1);
+    for idx in (0..plane).step_by(step) {
+        let x = idx % width;
+        let y = idx / width;
+        let expected = sample_ref_rgb(x, y);
+        for ch in 0..3 {
+            let got = output[ch * plane + idx];
+            let tol = expected[ch].abs().max(1.0) * 1e-3;
+            if (got - expected[ch]).abs() > tol {
+                return Err("accelerator blur readback diverged from deterministic reference".into());
+            }
+        }
+    }
+    let backend: &'static str = if device.backend == "npu" { "npu" } else { "gpu" };
+    Ok((
+        output,
+        HardwarePassReceipt {
+            backend,
+            device_name: format!("{} ({})", device.name, id),
+            unified,
+            resident_bytes,
+            transfer_bytes: if unified { 0 } else { transfer_bytes },
+        },
+    ))
+}
+
+/// Attempt optional verified GPU block-averaging via
+/// `disc_os_ffi::compute::matmul_gpu` (`P_v * X_c * P_h`) for pixelation.
+/// Verifies sampled block means against deterministic reference before accepting.
+fn try_gpu_block_map(
+    mode: AcceleratorMode,
+    width: usize,
+    height: usize,
+    block: u32,
+    policy: &BudgetPolicy,
+    fill_channel: impl Fn(usize, &mut [f32]),
+    sample_ref_block: impl Fn(usize, usize) -> [f32; 3],
+) -> Result<(Vec<[f32; 3]>, usize, HardwarePassReceipt), String> {
+    if width < 16 || height < 16 {
+        return Err("picture dimensions below GPU block-map threshold".into());
+    }
+    let block_usize = block.max(1) as usize;
+    let cols = width.div_ceil(block_usize);
+    let rows = height.div_ceil(block_usize);
+    if cols < 2 || rows < 2 {
+        return Err("block grid too small for GPU matrix dispatch".into());
+    }
+    let plane = width
+        .checked_mul(height)
+        .ok_or("Privacy GPU block-map dimensions overflow")?;
+    let pv_len = rows
+        .checked_mul(height)
+        .ok_or("Privacy GPU block-map matrix overflows")?;
+    let ph_len = width
+        .checked_mul(cols)
+        .ok_or("Privacy GPU block-map matrix overflows")?;
+    let tmp_len = rows
+        .checked_mul(width)
+        .ok_or("Privacy GPU block-map scratch overflows")?;
+    let out_len = rows
+        .checked_mul(cols)
+        .ok_or("Privacy GPU block-map output overflows")?;
+    let resident_elems = plane
+        .saturating_add(pv_len)
+        .saturating_add(ph_len)
+        .saturating_add(tmp_len)
+        .saturating_add(out_len);
+    let resident_bytes = (resident_elems.saturating_mul(std::mem::size_of::<f32>())) as u64;
+    let transfer_bytes = ((plane.saturating_mul(3)
+        .saturating_add(pv_len)
+        .saturating_add(ph_len)
+        .saturating_add(out_len.saturating_mul(3)))
+        .saturating_mul(std::mem::size_of::<f32>())) as u64;
+
+    let (device, unified) = select_compute_device(mode, resident_bytes, policy, false)?;
+    let mut pv = BudgetedVec::filled(pv_len, 0.0f32, policy, "GPU vertical block matrix")?;
+    for r in 0..rows {
+        let y0 = r.saturating_mul(block_usize);
+        let y1 = r.saturating_add(1).saturating_mul(block_usize).min(height);
+        let inv = 1.0f32 / (y1 - y0).max(1) as f32;
+        for y in y0..y1 {
+            pv.data[r * height + y] = inv;
+        }
+    }
+    let mut ph = BudgetedVec::filled(ph_len, 0.0f32, policy, "GPU horizontal block matrix")?;
+    for c in 0..cols {
+        let x0 = c.saturating_mul(block_usize);
+        let x1 = c.saturating_add(1).saturating_mul(block_usize).min(width);
+        let inv = 1.0f32 / (x1 - x0).max(1) as f32;
+        for x in x0..x1 {
+            ph.data[x * cols + c] = inv;
+        }
+    }
+    let mut plane_buf = BudgetedVec::filled(plane, 0.0f32, policy, "GPU channel plane")?;
+
+    let id = format!("{}:{}", device.backend, device.id);
+    let _restore = RestoreJobDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+
+    let mut channels = [Vec::new(), Vec::new(), Vec::new()];
+    for (ch, slot) in channels.iter_mut().enumerate() {
+        fill_channel(ch, &mut plane_buf.data);
+        let tmp = disc_os_ffi::compute::matmul_gpu(&pv.data, &plane_buf.data, rows, height, width)?;
+        let out = disc_os_ffi::compute::matmul_gpu(&tmp, &ph.data, rows, width, cols)?;
+        if out.len() != out_len || out.iter().any(|v| !v.is_finite()) {
+            return Err("GPU block-map readback returned non-finite or short output".into());
+        }
+        *slot = out;
+    }
+    drop(plane_buf);
+    drop(ph);
+    drop(pv);
+
+    // Verify sampled blocks against deterministic reference before accepting.
+    let step = (out_len / 32).max(1);
+    for idx in (0..out_len).step_by(step) {
+        let br = idx / cols;
+        let bc = idx % cols;
+        let expected = sample_ref_block(br, bc);
+        for ch in 0..3 {
+            let got = channels[ch][idx];
+            let tol = expected[ch].abs().max(1.0) * 1e-3;
+            if (got - expected[ch]).abs() > tol {
+                return Err("GPU block-map readback diverged from deterministic reference".into());
+            }
+        }
+    }
+
+    let mut combined = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        combined.push([channels[0][i], channels[1][i], channels[2][i]]);
+    }
+    Ok((
+        combined,
+        cols,
+        HardwarePassReceipt {
+            backend: "gpu",
+            device_name: format!("{} ({})", device.name, id),
+            unified,
+            resident_bytes,
+            transfer_bytes: if unified { 0 } else { transfer_bytes },
+        },
+    ))
+}
+
+/// Build the truthful `ExecutionReceipt` and `(device, backend)` tags for a frame.
+#[allow(clippy::too_many_arguments)]
+fn finalize_execution_receipt(
+    settings: &Settings,
+    workers: usize,
+    host_resident_bytes: u64,
+    precision: &str,
+    elapsed_us: u64,
+    simd_backend: &'static str,
+    hw: Option<HardwarePassReceipt>,
+    fallback: Option<(String, String)>,
+    policy: &BudgetPolicy,
+) -> (&'static str, &'static str, ExecutionReceipt) {
+    let discovered = discover_accelerators_snapshot();
+    let cpu_isa: Vec<String> = disc_os_ffi::simd_kernels::detected_cpu_isa()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(dev) = hw {
+        let receipt = ExecutionReceipt {
+            requested: settings.accelerator.key().to_owned(),
+            selected: dev.backend.to_owned(),
+            device_name: dev.device_name,
+            device_class: dev.backend.to_owned(),
+            cpu_isa,
+            workers,
+            unified_memory: dev.unified,
+            resident_bytes: host_resident_bytes.saturating_add(dev.resident_bytes),
+            transfer_bytes: dev.transfer_bytes,
+            memory_mode: memory_mode_label(policy),
+            precision: precision.to_owned(),
+            elapsed_us,
+            fallback: None,
+            discovered_accelerators: discovered,
+        };
+        return (dev.backend, dev.backend, receipt);
+    }
+    let device_class = if simd_backend == "cpu_scalar" {
+        "cpu"
+    } else {
+        "cpu_vector"
+    };
+    let unified = policy.capacity.unified
+        || cfg!(target_arch = "aarch64")
+        || discovered.iter().any(|a| a.unified);
+    let receipt = ExecutionReceipt {
+        requested: settings.accelerator.key().to_owned(),
+        selected: simd_backend.to_owned(),
+        device_name: format!("Host CPU ({workers} threads, {simd_backend})"),
+        device_class: device_class.to_owned(),
+        cpu_isa,
+        workers,
+        unified_memory: unified,
+        resident_bytes: host_resident_bytes,
+        transfer_bytes: 0,
+        memory_mode: memory_mode_label(policy),
+        precision: precision.to_owned(),
+        elapsed_us,
+        fallback,
+        discovered_accelerators: discovered,
+    };
+    ("cpu", simd_backend, receipt)
+}
+
+/// Record a fallback reason when an explicitly requested hardware tier (`gpu`
+/// or `npu`) could not execute a pass.
+fn record_hw_fallback(
+    mode: AcceleratorMode,
+    slot: &mut Option<(String, String)>,
+    reason: String,
+) {
+    if matches!(mode, AcceleratorMode::Gpu | AcceleratorMode::Npu) && slot.is_none() {
+        *slot = Some((mode.key().to_owned(), reason));
+    }
+}
+
 /// Hide the regions of one 8-bit RGBA frame under the given memory budget
 /// policy, reserving every output and effect scratch allocation before
-/// allocating and reporting actual spawned workers truthfully.
+/// allocating, dispatching eligible GPU/NPU and CPU SIMD kernels, and
+/// reporting actual spawned workers and execution details truthfully.
 pub fn apply_frame_with_policy(
     source: &[u8],
     width: usize,
@@ -2140,6 +2877,8 @@ pub fn apply_frame_with_policy(
         return Err("Privacy pixelation needs a whole picture".into());
     }
     let requested_workers = effective_workers(settings.workers.max(workers), policy);
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let simd_backend = disc_os_ffi::simd_kernels::privacy_vector_backend(allow_simd);
     let placed = settings.placed(frame, fps, width, height);
     let mut dest = BudgetedVec::from_slice(&source[..bytes], policy, "output RGBA frame")?;
     let mut live_bytes = dest.reserved_bytes();
@@ -2153,62 +2892,234 @@ pub fn apply_frame_with_policy(
         bit_depth: 8,
         precision: "u8",
         device: "cpu",
-        backend: "cpu_threads",
+        backend: simd_backend,
         fallback_used: false,
         reserved_bytes: peak_bytes,
+        execution: ExecutionReceipt::default(),
         ..Report::default()
     };
     if placed.is_empty() {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        let (dev, backend, execution) = finalize_execution_receipt(
+            settings,
+            0,
+            peak_bytes,
+            "u8",
+            elapsed_us,
+            simd_backend,
+            None,
+            None,
+            policy,
+        );
+        report.device = dev;
+        report.backend = backend;
+        report.execution = execution;
         return Ok((dest, report));
     }
 
     let mut max_spawned = 0usize;
+    let mut hw_receipt: Option<HardwarePassReceipt> = None;
+    let mut fallback: Option<(String, String)> = None;
+    let try_hw = matches!(
+        settings.accelerator,
+        AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+    );
     let mut blocks: BTreeMap<u32, BlockMap> = BTreeMap::new();
     let mut blurs: BTreeMap<u64, BlurPlane> = BTreeMap::new();
     for region in &placed {
         match region.effect.kind {
             EffectKind::Pixelate => {
                 if !blocks.contains_key(&region.effect.block_size) {
-                    let (map, spawned) = block_map(
-                        source,
-                        width,
-                        height,
-                        region.effect.block_size,
-                        requested_workers,
-                        policy,
-                    )?;
-                    max_spawned = max_spawned.max(spawned);
-                    live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
-                    peak_bytes = peak_bytes.max(live_bytes);
-                    blocks.insert(region.effect.block_size, map);
+                    let mut built_on_hw = false;
+                    if try_hw {
+                        let bs = region.effect.block_size.max(1) as usize;
+                        match try_gpu_block_map(
+                            settings.accelerator,
+                            width,
+                            height,
+                            region.effect.block_size,
+                            policy,
+                            |ch, buf| {
+                                for i in 0..count {
+                                    buf[i] = f32::from(source[i * 4 + ch]);
+                                }
+                            },
+                            |br, bc| {
+                                let y0 = br * bs;
+                                let y1 = ((br + 1) * bs).min(height);
+                                let x0 = bc * bs;
+                                let x1 = ((bc + 1) * bs).min(width);
+                                let mut sum = [0.0f64; 3];
+                                let mut n = 0u64;
+                                for y in y0..y1 {
+                                    for x in x0..x1 {
+                                        let idx = (y * width + x) * 4;
+                                        sum[0] += f64::from(source[idx]);
+                                        sum[1] += f64::from(source[idx + 1]);
+                                        sum[2] += f64::from(source[idx + 2]);
+                                        n += 1;
+                                    }
+                                }
+                                let inv = 1.0 / n.max(1) as f64;
+                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                            },
+                        ) {
+                            Ok((means, cols, receipt)) => {
+                                let mut colours = BudgetedVec::with_capacity(
+                                    means.len(),
+                                    policy,
+                                    "GPU block map",
+                                )?;
+                                for px in means {
+                                    colours.data.push([
+                                        px[0].round().clamp(0.0, 255.0) as u8,
+                                        px[1].round().clamp(0.0, 255.0) as u8,
+                                        px[2].round().clamp(0.0, 255.0) as u8,
+                                    ]);
+                                }
+                                live_bytes = live_bytes.saturating_add(colours.reserved_bytes());
+                                peak_bytes = peak_bytes.max(live_bytes);
+                                blocks.insert(
+                                    region.effect.block_size,
+                                    BlockMap {
+                                        block: region.effect.block_size.max(1),
+                                        cols,
+                                        colours,
+                                    },
+                                );
+                                hw_receipt = Some(receipt);
+                                built_on_hw = true;
+                            }
+                            Err(reason) => {
+                                record_hw_fallback(settings.accelerator, &mut fallback, reason);
+                            }
+                        }
+                    }
+                    if !built_on_hw {
+                        let (map, spawned) = block_map(
+                            source,
+                            width,
+                            height,
+                            region.effect.block_size,
+                            requested_workers,
+                            policy,
+                        )?;
+                        max_spawned = max_spawned.max(spawned);
+                        live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
+                        peak_bytes = peak_bytes.max(live_bytes);
+                        blocks.insert(region.effect.block_size, map);
+                    }
                 }
             }
             EffectKind::Blur => {
                 let radius = region.effect.blur_radius.round().max(0.0) as u64;
                 if !blurs.contains_key(&radius) {
-                    let (plane, spawned, blur_peak) = blur_plane(
-                        source,
-                        width,
-                        height,
-                        region.effect.blur_radius,
-                        requested_workers,
-                        policy,
-                    )?;
-                    max_spawned = max_spawned.max(spawned);
-                    peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
-                    live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
-                    peak_bytes = peak_bytes.max(live_bytes);
-                    blurs.insert(radius, plane);
+                    let rx = clamped_blur_radius(region.effect.blur_radius, width);
+                    let ry = clamped_blur_radius(region.effect.blur_radius, height);
+                    let mut built_on_hw = false;
+                    if try_hw && rx == 1 && ry == 1 {
+                        match try_gpu_npu_blur_3x3(
+                            settings.accelerator,
+                            width,
+                            height,
+                            policy,
+                            |buf| {
+                                for ch in 0..3 {
+                                    let base = ch * count;
+                                    for i in 0..count {
+                                        buf[base + i] = f32::from(source[i * 4 + ch]);
+                                    }
+                                }
+                            },
+                            |x, y| {
+                                let y0 = y.saturating_sub(1);
+                                let y1 = (y + 1).min(height - 1);
+                                let x0 = x.saturating_sub(1);
+                                let x1 = (x + 1).min(width - 1);
+                                let mut sum = [0.0f64; 3];
+                                let mut n = 0u64;
+                                for sy in y0..=y1 {
+                                    for sx in x0..=x1 {
+                                        let idx = (sy * width + sx) * 4;
+                                        sum[0] += f64::from(source[idx]);
+                                        sum[1] += f64::from(source[idx + 1]);
+                                        sum[2] += f64::from(source[idx + 2]);
+                                        n += 1;
+                                    }
+                                }
+                                let inv = 1.0 / n.max(1) as f64;
+                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                            },
+                        ) {
+                            Ok((blurred, receipt)) => {
+                                let mut rgb = BudgetedVec::with_capacity(
+                                    count.saturating_mul(3),
+                                    policy,
+                                    "accelerator blur plane",
+                                )?;
+                                for i in 0..count {
+                                    rgb.data.push(blurred[i].round().clamp(0.0, 255.0) as u8);
+                                    rgb.data.push(blurred[count + i].round().clamp(0.0, 255.0) as u8);
+                                    rgb.data
+                                        .push(blurred[count * 2 + i].round().clamp(0.0, 255.0) as u8);
+                                }
+                                live_bytes = live_bytes.saturating_add(rgb.reserved_bytes());
+                                peak_bytes = peak_bytes.max(live_bytes);
+                                blurs.insert(radius, BlurPlane { rgb });
+                                hw_receipt = Some(receipt);
+                                built_on_hw = true;
+                            }
+                            Err(reason) => {
+                                record_hw_fallback(settings.accelerator, &mut fallback, reason);
+                            }
+                        }
+                    } else if try_hw {
+                        record_hw_fallback(
+                            settings.accelerator,
+                            &mut fallback,
+                            format!(
+                                "separable blur radius {} executes on deterministic multicore CPU SIMD",
+                                region.effect.blur_radius
+                            ),
+                        );
+                    }
+                    if !built_on_hw {
+                        let (plane, spawned, blur_peak) = blur_plane(
+                            source,
+                            width,
+                            height,
+                            region.effect.blur_radius,
+                            requested_workers,
+                            policy,
+                        )?;
+                        max_spawned = max_spawned.max(spawned);
+                        peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
+                        live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
+                        peak_bytes = peak_bytes.max(live_bytes);
+                        blurs.insert(radius, plane);
+                    }
                 }
             }
-            EffectKind::Fill => {}
+            EffectKind::Fill => {
+                if try_hw {
+                    record_hw_fallback(
+                        settings.accelerator,
+                        &mut fallback,
+                        "solid fill mask compositing executes on deterministic multicore CPU SIMD"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
 
+    let kernels: Vec<disc_os_ffi::simd_kernels::PrivacyRegionKernel> =
+        placed.iter().map(Placed::to_kernel).collect();
     let masked = std::sync::atomic::AtomicU64::new(0);
     let stride = width * 4;
     let placed_ref = &placed;
+    let kernels_ref = &kernels;
     let blocks_ref = &blocks;
     let blurs_ref = &blurs;
     let masked_ref = &masked;
@@ -2220,63 +3131,116 @@ pub fn apply_frame_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * stride);
             rest = tail;
             scope.spawn(move || {
+                const TILE: usize = 64;
+                let mut r_buf = [0.0f64; TILE];
+                let mut g_buf = [0.0f64; TILE];
+                let mut b_buf = [0.0f64; TILE];
+                let mut eff_r = [0.0f64; TILE];
+                let mut eff_g = [0.0f64; TILE];
+                let mut eff_b = [0.0f64; TILE];
+                let mut cov_buf = [0u8; TILE];
+                let mut local_masked = 0u64;
+
                 for y in top..bottom {
-                    for x in 0..width {
-                        let index = (y * width + x) * 4;
-                        let mut colour = [
-                            f64::from(source[index]),
-                            f64::from(source[index + 1]),
-                            f64::from(source[index + 2]),
-                        ];
-                        let mut covered = false;
-                        for region in placed_ref.iter() {
-                            let share = region.coverage(x, y);
-                            if share <= 0.0 {
-                                continue;
-                            }
-                            covered = true;
-                            let effect = match region.effect.kind {
+                    let src_row = y * width;
+                    let dst_row = (y - top) * stride;
+                    let mut x = 0usize;
+                    while x < width {
+                        let len = (width - x).min(TILE);
+                        for i in 0..len {
+                            let idx = (src_row + x + i) * 4;
+                            r_buf[i] = f64::from(source[idx]);
+                            g_buf[i] = f64::from(source[idx + 1]);
+                            b_buf[i] = f64::from(source[idx + 2]);
+                            cov_buf[i] = 0;
+                        }
+                        for (region, kernel) in placed_ref.iter().zip(kernels_ref.iter()) {
+                            match region.effect.kind {
                                 EffectKind::Pixelate => {
                                     let map = &blocks_ref[&region.effect.block_size];
-                                    let column = (x / map.block as usize).min(map.cols - 1);
-                                    let row = (y / map.block as usize)
+                                    let block_usize = map.block as usize;
+                                    let row = (y / block_usize)
                                         .min(map.colours.data.len() / map.cols - 1);
-                                    map.colours.data[row * map.cols + column]
+                                    let row_off = row * map.cols;
+                                    for i in 0..len {
+                                        let col = ((x + i) / block_usize).min(map.cols - 1);
+                                        let c = map.colours.data[row_off + col];
+                                        eff_r[i] = f64::from(c[0]);
+                                        eff_g[i] = f64::from(c[1]);
+                                        eff_b[i] = f64::from(c[2]);
+                                    }
                                 }
                                 EffectKind::Blur => {
                                     let radius = region.effect.blur_radius.round().max(0.0) as u64;
                                     let plane = &blurs_ref[&radius];
-                                    let at = (y * width + x) * 3;
-                                    [
-                                        plane.rgb.data[at],
-                                        plane.rgb.data[at + 1],
-                                        plane.rgb.data[at + 2],
-                                    ]
+                                    for i in 0..len {
+                                        let at = (src_row + x + i) * 3;
+                                        eff_r[i] = f64::from(plane.rgb.data[at]);
+                                        eff_g[i] = f64::from(plane.rgb.data[at + 1]);
+                                        eff_b[i] = f64::from(plane.rgb.data[at + 2]);
+                                    }
                                 }
-                                EffectKind::Fill => region.effect.colour,
-                            };
-                            for channel in 0..3 {
-                                colour[channel] +=
-                                    (f64::from(effect[channel]) - colour[channel]) * share;
+                                EffectKind::Fill => {
+                                    let fr = f64::from(region.effect.colour[0]);
+                                    let fg = f64::from(region.effect.colour[1]);
+                                    let fb = f64::from(region.effect.colour[2]);
+                                    eff_r[..len].fill(fr);
+                                    eff_g[..len].fill(fg);
+                                    eff_b[..len].fill(fb);
+                                }
                             }
+                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                                &mut r_buf[..len],
+                                &mut g_buf[..len],
+                                &mut b_buf[..len],
+                                &eff_r[..len],
+                                &eff_g[..len],
+                                &eff_b[..len],
+                                &mut cov_buf[..len],
+                                x,
+                                y,
+                                kernel,
+                                allow_simd,
+                            );
                         }
-                        if covered {
-                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for i in 0..len {
+                            local_masked += u64::from(cov_buf[i]);
+                            let at = dst_row + (x + i) * 4;
+                            let src_alpha = source[(src_row + x + i) * 4 + 3];
+                            band[at] = r_buf[i].round().clamp(0.0, 255.0) as u8;
+                            band[at + 1] = g_buf[i].round().clamp(0.0, 255.0) as u8;
+                            band[at + 2] = b_buf[i].round().clamp(0.0, 255.0) as u8;
+                            band[at + 3] = src_alpha;
                         }
-                        let at = index - top * stride;
-                        band[at] = colour[0].round().clamp(0.0, 255.0) as u8;
-                        band[at + 1] = colour[1].round().clamp(0.0, 255.0) as u8;
-                        band[at + 2] = colour[2].round().clamp(0.0, 255.0) as u8;
-                        band[at + 3] = source[index + 3];
+                        x += len;
                     }
+                }
+                if local_masked > 0 {
+                    masked_ref.fetch_add(local_masked, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
     });
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let (dev, backend, execution) = finalize_execution_receipt(
+        settings,
+        max_spawned,
+        peak_bytes,
+        "u8",
+        elapsed_us,
+        simd_backend,
+        hw_receipt,
+        fallback,
+        policy,
+    );
     report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
     report.workers = max_spawned;
-    report.reserved_bytes = peak_bytes;
+    report.reserved_bytes = execution.resident_bytes;
     report.elapsed_ms = started.elapsed().as_millis();
+    report.device = dev;
+    report.backend = backend;
+    report.fallback_used = execution.fallback.is_some();
+    report.execution = execution;
     Ok((dest, report))
 }
 
@@ -2300,7 +3264,7 @@ pub fn apply_frame(
 
 /// Hide the regions of one 16-bit RGBA frame (`Sample16`) at full 16-bit
 /// precision without 8-bit truncation, reserving all output and effect scratch
-/// buffers before allocating.
+/// buffers before allocating and dispatching eligible GPU/NPU and CPU SIMD kernels.
 pub fn apply_frame_samples_with_policy(
     source: &[Sample16],
     width: usize,
@@ -2320,6 +3284,8 @@ pub fn apply_frame_samples_with_policy(
         return Err("Privacy pixelation needs a whole 16-bit picture".into());
     }
     let requested_workers = effective_workers(settings.workers.max(workers), policy);
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let simd_backend = disc_os_ffi::simd_kernels::privacy_vector_backend(allow_simd);
     let placed = settings.placed(frame, fps, width, height);
     let mut dest =
         BudgetedVec::from_slice(&source[..count], policy, "output 16-bit RGBA frame")?;
@@ -2334,61 +3300,240 @@ pub fn apply_frame_samples_with_policy(
         bit_depth: bit_depth.max(8),
         precision: "u16",
         device: "cpu",
-        backend: "cpu_threads",
+        backend: simd_backend,
         fallback_used: false,
         reserved_bytes: peak_bytes,
+        execution: ExecutionReceipt::default(),
         ..Report::default()
     };
     if placed.is_empty() {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        let (dev, backend, execution) = finalize_execution_receipt(
+            settings,
+            0,
+            peak_bytes,
+            "u16",
+            elapsed_us,
+            simd_backend,
+            None,
+            None,
+            policy,
+        );
+        report.device = dev;
+        report.backend = backend;
+        report.execution = execution;
         return Ok((dest, report));
     }
 
     let mut max_spawned = 0usize;
+    let mut hw_receipt: Option<HardwarePassReceipt> = None;
+    let mut fallback: Option<(String, String)> = None;
+    let try_hw = matches!(
+        settings.accelerator,
+        AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+    );
     let mut blocks: BTreeMap<u32, BlockMap16> = BTreeMap::new();
     let mut blurs: BTreeMap<u64, BlurPlane16> = BTreeMap::new();
     for region in &placed {
         match region.effect.kind {
             EffectKind::Pixelate => {
                 if !blocks.contains_key(&region.effect.block_size) {
-                    let (map, spawned) = block_map_samples16(
-                        source,
-                        width,
-                        height,
-                        region.effect.block_size,
-                        requested_workers,
-                        policy,
-                    )?;
-                    max_spawned = max_spawned.max(spawned);
-                    live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
-                    peak_bytes = peak_bytes.max(live_bytes);
-                    blocks.insert(region.effect.block_size, map);
+                    let mut built_on_hw = false;
+                    if try_hw {
+                        let bs = region.effect.block_size.max(1) as usize;
+                        match try_gpu_block_map(
+                            settings.accelerator,
+                            width,
+                            height,
+                            region.effect.block_size,
+                            policy,
+                            |ch, buf| {
+                                for i in 0..count {
+                                    let s = source[i];
+                                    buf[i] = match ch {
+                                        0 => f32::from(s.r),
+                                        1 => f32::from(s.g),
+                                        _ => f32::from(s.b),
+                                    };
+                                }
+                            },
+                            |br, bc| {
+                                let y0 = br * bs;
+                                let y1 = ((br + 1) * bs).min(height);
+                                let x0 = bc * bs;
+                                let x1 = ((bc + 1) * bs).min(width);
+                                let mut sum = [0.0f64; 3];
+                                let mut n = 0u64;
+                                for y in y0..y1 {
+                                    for x in x0..x1 {
+                                        let s = source[y * width + x];
+                                        sum[0] += f64::from(s.r);
+                                        sum[1] += f64::from(s.g);
+                                        sum[2] += f64::from(s.b);
+                                        n += 1;
+                                    }
+                                }
+                                let inv = 1.0 / n.max(1) as f64;
+                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                            },
+                        ) {
+                            Ok((means, cols, receipt)) => {
+                                let mut colours = BudgetedVec::with_capacity(
+                                    means.len(),
+                                    policy,
+                                    "GPU 16-bit block map",
+                                )?;
+                                for px in means {
+                                    colours.data.push([
+                                        px[0].round().clamp(0.0, 65535.0) as u16,
+                                        px[1].round().clamp(0.0, 65535.0) as u16,
+                                        px[2].round().clamp(0.0, 65535.0) as u16,
+                                    ]);
+                                }
+                                live_bytes = live_bytes.saturating_add(colours.reserved_bytes());
+                                peak_bytes = peak_bytes.max(live_bytes);
+                                blocks.insert(
+                                    region.effect.block_size,
+                                    BlockMap16 {
+                                        block: region.effect.block_size.max(1),
+                                        cols,
+                                        colours,
+                                    },
+                                );
+                                hw_receipt = Some(receipt);
+                                built_on_hw = true;
+                            }
+                            Err(reason) => {
+                                record_hw_fallback(settings.accelerator, &mut fallback, reason);
+                            }
+                        }
+                    }
+                    if !built_on_hw {
+                        let (map, spawned) = block_map_samples16(
+                            source,
+                            width,
+                            height,
+                            region.effect.block_size,
+                            requested_workers,
+                            policy,
+                        )?;
+                        max_spawned = max_spawned.max(spawned);
+                        live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
+                        peak_bytes = peak_bytes.max(live_bytes);
+                        blocks.insert(region.effect.block_size, map);
+                    }
                 }
             }
             EffectKind::Blur => {
                 let radius = region.effect.blur_radius.round().max(0.0) as u64;
                 if !blurs.contains_key(&radius) {
-                    let (plane, spawned, blur_peak) = blur_plane_samples16(
-                        source,
-                        width,
-                        height,
-                        region.effect.blur_radius,
-                        requested_workers,
-                        policy,
-                    )?;
-                    max_spawned = max_spawned.max(spawned);
-                    peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
-                    live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
-                    peak_bytes = peak_bytes.max(live_bytes);
-                    blurs.insert(radius, plane);
+                    let rx = clamped_blur_radius(region.effect.blur_radius, width);
+                    let ry = clamped_blur_radius(region.effect.blur_radius, height);
+                    let mut built_on_hw = false;
+                    if try_hw && rx == 1 && ry == 1 {
+                        match try_gpu_npu_blur_3x3(
+                            settings.accelerator,
+                            width,
+                            height,
+                            policy,
+                            |buf| {
+                                for i in 0..count {
+                                    let s = source[i];
+                                    buf[i] = f32::from(s.r);
+                                    buf[count + i] = f32::from(s.g);
+                                    buf[count * 2 + i] = f32::from(s.b);
+                                }
+                            },
+                            |x, y| {
+                                let y0 = y.saturating_sub(1);
+                                let y1 = (y + 1).min(height - 1);
+                                let x0 = x.saturating_sub(1);
+                                let x1 = (x + 1).min(width - 1);
+                                let mut sum = [0.0f64; 3];
+                                let mut n = 0u64;
+                                for sy in y0..=y1 {
+                                    for sx in x0..=x1 {
+                                        let s = source[sy * width + sx];
+                                        sum[0] += f64::from(s.r);
+                                        sum[1] += f64::from(s.g);
+                                        sum[2] += f64::from(s.b);
+                                        n += 1;
+                                    }
+                                }
+                                let inv = 1.0 / n.max(1) as f64;
+                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                            },
+                        ) {
+                            Ok((blurred, receipt)) => {
+                                let mut rgb = BudgetedVec::with_capacity(
+                                    count.saturating_mul(3),
+                                    policy,
+                                    "accelerator 16-bit blur plane",
+                                )?;
+                                for i in 0..count {
+                                    rgb.data.push(blurred[i].round().clamp(0.0, 65535.0) as u16);
+                                    rgb.data
+                                        .push(blurred[count + i].round().clamp(0.0, 65535.0) as u16);
+                                    rgb.data.push(
+                                        blurred[count * 2 + i].round().clamp(0.0, 65535.0) as u16,
+                                    );
+                                }
+                                live_bytes = live_bytes.saturating_add(rgb.reserved_bytes());
+                                peak_bytes = peak_bytes.max(live_bytes);
+                                blurs.insert(radius, BlurPlane16 { rgb });
+                                hw_receipt = Some(receipt);
+                                built_on_hw = true;
+                            }
+                            Err(reason) => {
+                                record_hw_fallback(settings.accelerator, &mut fallback, reason);
+                            }
+                        }
+                    } else if try_hw {
+                        record_hw_fallback(
+                            settings.accelerator,
+                            &mut fallback,
+                            format!(
+                                "separable 16-bit blur radius {} executes on deterministic multicore CPU SIMD",
+                                region.effect.blur_radius
+                            ),
+                        );
+                    }
+                    if !built_on_hw {
+                        let (plane, spawned, blur_peak) = blur_plane_samples16(
+                            source,
+                            width,
+                            height,
+                            region.effect.blur_radius,
+                            requested_workers,
+                            policy,
+                        )?;
+                        max_spawned = max_spawned.max(spawned);
+                        peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
+                        live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
+                        peak_bytes = peak_bytes.max(live_bytes);
+                        blurs.insert(radius, plane);
+                    }
                 }
             }
-            EffectKind::Fill => {}
+            EffectKind::Fill => {
+                if try_hw {
+                    record_hw_fallback(
+                        settings.accelerator,
+                        &mut fallback,
+                        "16-bit solid fill mask compositing executes on deterministic multicore CPU SIMD"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
 
+    let kernels: Vec<disc_os_ffi::simd_kernels::PrivacyRegionKernel> =
+        placed.iter().map(Placed::to_kernel).collect();
     let masked = std::sync::atomic::AtomicU64::new(0);
     let placed_ref = &placed;
+    let kernels_ref = &kernels;
     let blocks_ref = &blocks;
     let blurs_ref = &blurs;
     let masked_ref = &masked;
@@ -2400,71 +3545,124 @@ pub fn apply_frame_samples_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * width);
             rest = tail;
             scope.spawn(move || {
+                const TILE: usize = 64;
+                let mut r_buf = [0.0f64; TILE];
+                let mut g_buf = [0.0f64; TILE];
+                let mut b_buf = [0.0f64; TILE];
+                let mut eff_r = [0.0f64; TILE];
+                let mut eff_g = [0.0f64; TILE];
+                let mut eff_b = [0.0f64; TILE];
+                let mut cov_buf = [0u8; TILE];
+                let mut local_masked = 0u64;
+
                 for y in top..bottom {
-                    for x in 0..width {
-                        let index = y * width + x;
-                        let s = source[index];
-                        let mut colour = [f64::from(s.r), f64::from(s.g), f64::from(s.b)];
-                        let mut covered = false;
-                        for region in placed_ref.iter() {
-                            let share = region.coverage(x, y);
-                            if share <= 0.0 {
-                                continue;
-                            }
-                            covered = true;
-                            let effect = match region.effect.kind {
+                    let src_row = y * width;
+                    let dst_row = (y - top) * width;
+                    let mut x = 0usize;
+                    while x < width {
+                        let len = (width - x).min(TILE);
+                        for i in 0..len {
+                            let s = source[src_row + x + i];
+                            r_buf[i] = f64::from(s.r);
+                            g_buf[i] = f64::from(s.g);
+                            b_buf[i] = f64::from(s.b);
+                            cov_buf[i] = 0;
+                        }
+                        for (region, kernel) in placed_ref.iter().zip(kernels_ref.iter()) {
+                            match region.effect.kind {
                                 EffectKind::Pixelate => {
                                     let map = &blocks_ref[&region.effect.block_size];
-                                    let column = (x / map.block as usize).min(map.cols - 1);
-                                    let row = (y / map.block as usize)
+                                    let block_usize = map.block as usize;
+                                    let row = (y / block_usize)
                                         .min(map.colours.data.len() / map.cols - 1);
-                                    map.colours.data[row * map.cols + column]
+                                    let row_off = row * map.cols;
+                                    for i in 0..len {
+                                        let col = ((x + i) / block_usize).min(map.cols - 1);
+                                        let c = map.colours.data[row_off + col];
+                                        eff_r[i] = f64::from(c[0]);
+                                        eff_g[i] = f64::from(c[1]);
+                                        eff_b[i] = f64::from(c[2]);
+                                    }
                                 }
                                 EffectKind::Blur => {
                                     let radius = region.effect.blur_radius.round().max(0.0) as u64;
                                     let plane = &blurs_ref[&radius];
-                                    let at = index * 3;
-                                    [
-                                        plane.rgb.data[at],
-                                        plane.rgb.data[at + 1],
-                                        plane.rgb.data[at + 2],
-                                    ]
+                                    for i in 0..len {
+                                        let at = (src_row + x + i) * 3;
+                                        eff_r[i] = f64::from(plane.rgb.data[at]);
+                                        eff_g[i] = f64::from(plane.rgb.data[at + 1]);
+                                        eff_b[i] = f64::from(plane.rgb.data[at + 2]);
+                                    }
                                 }
-                                EffectKind::Fill => [
-                                    u16::from(region.effect.colour[0]) * 257,
-                                    u16::from(region.effect.colour[1]) * 257,
-                                    u16::from(region.effect.colour[2]) * 257,
-                                ],
-                            };
-                            for channel in 0..3 {
-                                colour[channel] +=
-                                    (f64::from(effect[channel]) - colour[channel]) * share;
+                                EffectKind::Fill => {
+                                    let fr = f64::from(u16::from(region.effect.colour[0]) * 257);
+                                    let fg = f64::from(u16::from(region.effect.colour[1]) * 257);
+                                    let fb = f64::from(u16::from(region.effect.colour[2]) * 257);
+                                    eff_r[..len].fill(fr);
+                                    eff_g[..len].fill(fg);
+                                    eff_b[..len].fill(fb);
+                                }
                             }
+                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                                &mut r_buf[..len],
+                                &mut g_buf[..len],
+                                &mut b_buf[..len],
+                                &eff_r[..len],
+                                &eff_g[..len],
+                                &eff_b[..len],
+                                &mut cov_buf[..len],
+                                x,
+                                y,
+                                kernel,
+                                allow_simd,
+                            );
                         }
-                        if covered {
-                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for i in 0..len {
+                            local_masked += u64::from(cov_buf[i]);
+                            let s = source[src_row + x + i];
+                            band[dst_row + x + i] = Sample16 {
+                                r: r_buf[i].round().clamp(0.0, 65535.0) as u16,
+                                g: g_buf[i].round().clamp(0.0, 65535.0) as u16,
+                                b: b_buf[i].round().clamp(0.0, 65535.0) as u16,
+                                a: s.a,
+                            };
                         }
-                        band[index - top * width] = Sample16 {
-                            r: colour[0].round().clamp(0.0, 65535.0) as u16,
-                            g: colour[1].round().clamp(0.0, 65535.0) as u16,
-                            b: colour[2].round().clamp(0.0, 65535.0) as u16,
-                            a: s.a,
-                        };
+                        x += len;
                     }
+                }
+                if local_masked > 0 {
+                    masked_ref.fetch_add(local_masked, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
     });
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let (dev, backend, execution) = finalize_execution_receipt(
+        settings,
+        max_spawned,
+        peak_bytes,
+        "u16",
+        elapsed_us,
+        simd_backend,
+        hw_receipt,
+        fallback,
+        policy,
+    );
     report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
     report.workers = max_spawned;
-    report.reserved_bytes = peak_bytes;
+    report.reserved_bytes = execution.resident_bytes;
     report.elapsed_ms = started.elapsed().as_millis();
+    report.device = dev;
+    report.backend = backend;
+    report.fallback_used = execution.fallback.is_some();
+    report.execution = execution;
     Ok((dest, report))
 }
 
 /// Hide the regions of a linear floating-point HDR frame (`[f64; 3]`),
-/// preserving scene-referred light values above 1.0 without clipping and
-/// reserving all output and effect scratch allocations before allocating.
+/// preserving scene-referred light values above 1.0 without clipping,
+/// reserving all output and effect scratch allocations before allocating, and
+/// dispatching runtime CPU SIMD kernels with truthful hardware fallback.
 pub fn apply_frame_hdr_with_policy(
     source: &[[f64; 3]],
     width: usize,
@@ -2483,6 +3681,8 @@ pub fn apply_frame_hdr_with_policy(
         return Err("Privacy pixelation needs a whole HDR picture".into());
     }
     let requested_workers = effective_workers(settings.workers.max(workers), policy);
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let simd_backend = disc_os_ffi::simd_kernels::privacy_vector_backend(allow_simd);
     let placed = settings.placed(frame, fps, width, height);
     let mut dest =
         BudgetedVec::from_slice(&source[..count], policy, "output linear HDR frame")?;
@@ -2497,17 +3697,45 @@ pub fn apply_frame_hdr_with_policy(
         bit_depth: 32,
         precision: "f64_hdr",
         device: "cpu",
-        backend: "cpu_threads",
+        backend: simd_backend,
         fallback_used: false,
         reserved_bytes: peak_bytes,
+        execution: ExecutionReceipt::default(),
         ..Report::default()
     };
     if placed.is_empty() {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
+        let (dev, backend, execution) = finalize_execution_receipt(
+            settings,
+            0,
+            peak_bytes,
+            "f64_hdr",
+            elapsed_us,
+            simd_backend,
+            None,
+            None,
+            policy,
+        );
+        report.device = dev;
+        report.backend = backend;
+        report.execution = execution;
         return Ok((dest, report));
     }
 
     let mut max_spawned = 0usize;
+    let mut fallback: Option<(String, String)> = None;
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Gpu | AcceleratorMode::Npu
+    ) {
+        record_hw_fallback(
+            settings.accelerator,
+            &mut fallback,
+            "linear f64 HDR precision executes on deterministic multicore CPU SIMD to preserve full f64 dynamic range"
+                .to_owned(),
+        );
+    }
     let mut blocks: BTreeMap<u32, BlockMapHdr> = BTreeMap::new();
     let mut blurs: BTreeMap<u64, BlurPlaneHdr> = BTreeMap::new();
     for region in &placed {
@@ -2550,8 +3778,11 @@ pub fn apply_frame_hdr_with_policy(
         }
     }
 
+    let kernels: Vec<disc_os_ffi::simd_kernels::PrivacyRegionKernel> =
+        placed.iter().map(Placed::to_kernel).collect();
     let masked = std::sync::atomic::AtomicU64::new(0);
     let placed_ref = &placed;
+    let kernels_ref = &kernels;
     let blocks_ref = &blocks;
     let blurs_ref = &blurs;
     let masked_ref = &masked;
@@ -2563,53 +3794,111 @@ pub fn apply_frame_hdr_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * width);
             rest = tail;
             scope.spawn(move || {
+                const TILE: usize = 64;
+                let mut r_buf = [0.0f64; TILE];
+                let mut g_buf = [0.0f64; TILE];
+                let mut b_buf = [0.0f64; TILE];
+                let mut eff_r = [0.0f64; TILE];
+                let mut eff_g = [0.0f64; TILE];
+                let mut eff_b = [0.0f64; TILE];
+                let mut cov_buf = [0u8; TILE];
+                let mut local_masked = 0u64;
+
                 for y in top..bottom {
-                    for x in 0..width {
-                        let index = y * width + x;
-                        let mut colour = source[index];
-                        let mut covered = false;
-                        for region in placed_ref.iter() {
-                            let share = region.coverage(x, y);
-                            if share <= 0.0 {
-                                continue;
-                            }
-                            covered = true;
-                            let effect = match region.effect.kind {
+                    let src_row = y * width;
+                    let dst_row = (y - top) * width;
+                    let mut x = 0usize;
+                    while x < width {
+                        let len = (width - x).min(TILE);
+                        for i in 0..len {
+                            let px = source[src_row + x + i];
+                            r_buf[i] = px[0];
+                            g_buf[i] = px[1];
+                            b_buf[i] = px[2];
+                            cov_buf[i] = 0;
+                        }
+                        for (region, kernel) in placed_ref.iter().zip(kernels_ref.iter()) {
+                            match region.effect.kind {
                                 EffectKind::Pixelate => {
                                     let map = &blocks_ref[&region.effect.block_size];
-                                    let column = (x / map.block as usize).min(map.cols - 1);
-                                    let row = (y / map.block as usize)
+                                    let block_usize = map.block as usize;
+                                    let row = (y / block_usize)
                                         .min(map.colours.data.len() / map.cols - 1);
-                                    map.colours.data[row * map.cols + column]
+                                    let row_off = row * map.cols;
+                                    for i in 0..len {
+                                        let col = ((x + i) / block_usize).min(map.cols - 1);
+                                        let c = map.colours.data[row_off + col];
+                                        eff_r[i] = c[0];
+                                        eff_g[i] = c[1];
+                                        eff_b[i] = c[2];
+                                    }
                                 }
                                 EffectKind::Blur => {
                                     let radius = region.effect.blur_radius.round().max(0.0) as u64;
                                     let plane = &blurs_ref[&radius];
-                                    plane.rgb.data[index]
+                                    for i in 0..len {
+                                        let c = plane.rgb.data[src_row + x + i];
+                                        eff_r[i] = c[0];
+                                        eff_g[i] = c[1];
+                                        eff_b[i] = c[2];
+                                    }
                                 }
-                                EffectKind::Fill => [
-                                    f64::from(region.effect.colour[0]) / 255.0,
-                                    f64::from(region.effect.colour[1]) / 255.0,
-                                    f64::from(region.effect.colour[2]) / 255.0,
-                                ],
-                            };
-                            for channel in 0..3 {
-                                colour[channel] += (effect[channel] - colour[channel]) * share;
+                                EffectKind::Fill => {
+                                    let fr = f64::from(region.effect.colour[0]) / 255.0;
+                                    let fg = f64::from(region.effect.colour[1]) / 255.0;
+                                    let fb = f64::from(region.effect.colour[2]) / 255.0;
+                                    eff_r[..len].fill(fr);
+                                    eff_g[..len].fill(fg);
+                                    eff_b[..len].fill(fb);
+                                }
                             }
+                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                                &mut r_buf[..len],
+                                &mut g_buf[..len],
+                                &mut b_buf[..len],
+                                &eff_r[..len],
+                                &eff_g[..len],
+                                &eff_b[..len],
+                                &mut cov_buf[..len],
+                                x,
+                                y,
+                                kernel,
+                                allow_simd,
+                            );
                         }
-                        if covered {
-                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for i in 0..len {
+                            local_masked += u64::from(cov_buf[i]);
+                            band[dst_row + x + i] = [r_buf[i], g_buf[i], b_buf[i]];
                         }
-                        band[index - top * width] = colour;
+                        x += len;
                     }
+                }
+                if local_masked > 0 {
+                    masked_ref.fetch_add(local_masked, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
     });
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let (dev, backend, execution) = finalize_execution_receipt(
+        settings,
+        max_spawned,
+        peak_bytes,
+        "f64_hdr",
+        elapsed_us,
+        simd_backend,
+        None,
+        fallback,
+        policy,
+    );
     report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
     report.workers = max_spawned;
-    report.reserved_bytes = peak_bytes;
+    report.reserved_bytes = execution.resident_bytes;
     report.elapsed_ms = started.elapsed().as_millis();
+    report.device = dev;
+    report.backend = backend;
+    report.fallback_used = execution.fallback.is_some();
+    report.execution = execution;
     Ok((dest, report))
 }
 
@@ -2626,16 +3915,24 @@ pub struct Preview {
     pub(crate) _lease: DispatchLease,
 }
 
+/// Hide the regions of the first frame of a source from a JSON request string,
+/// for the live preview of the operation panel.
+pub fn preview_str(request_json: &str) -> R<Preview> {
+    let value = parse_json(request_json)?;
+    preview_value(&value)
+}
+
 /// Hide the regions of the first frame of a source and return the picture the
 /// masks carry, for the live preview of the operation panel.
 ///
 /// Dimensions are probed and output/working buffers are reserved in the active
 /// memory budget BEFORE decoding pixels.
-pub fn preview(request: &Value) -> R<Preview> {
-    let settings = Settings::from_json(request)?;
-    let source = request
+pub fn preview_value(request: &Json) -> R<Preview> {
+    let settings = Settings::from_json_value(request)?;
+    let fields = json_as_object(request).ok_or("The privacy preview request must be a JSON object")?;
+    let source = fields
         .get("source")
-        .and_then(|value| value.as_str())
+        .and_then(json_as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("The privacy preview needs a source picture")?;
@@ -2793,7 +4090,6 @@ pub fn preview(request: &Value) -> R<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// A picture of one flat colour, as red, green, blue and alpha bytes.
     fn flat_picture(width: usize, height: usize, level: u8) -> Vec<u8> {
@@ -2809,19 +4105,16 @@ mod tests {
         picture[(y * width + x) * 4]
     }
 
-    /// The settings of one request, or the message the engine refused it with.
-    fn settings_of(request: &Value) -> R<Settings> {
-        Settings::from_json(request)
+    /// The settings of one JSON request string, or the message the engine refused it with.
+    fn settings_of(request: &str) -> R<Settings> {
+        Settings::from_json_str(request)
     }
 
     #[test]
     fn a_rectangle_covers_the_pixels_it_stands_on() {
-        let settings = settings_of(&json!({
-            "regions": [{
-                "shape": "rectangle", "x": 0.5, "y": 0.5,
-                "width": 0.4, "height": 0.4, "effect": "fill", "color": "#ff0000"
-            }]
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}]}"##,
+        )
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
@@ -2846,13 +4139,13 @@ mod tests {
 
     #[test]
     fn an_ellipse_covers_less_than_the_rectangle_of_the_same_size() {
-        let rectangle = settings_of(&json!({
-            "regions": [{"shape": "rectangle", "x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill"}]
-        }))
+        let rectangle = settings_of(
+            r#"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill"}]}"#,
+        )
         .expect("settings");
-        let ellipse = settings_of(&json!({
-            "regions": [{"shape": "ellipse", "x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill"}]
-        }))
+        let ellipse = settings_of(
+            r#"{"regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill"}]}"#,
+        )
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
@@ -2872,13 +4165,13 @@ mod tests {
 
     #[test]
     fn a_feathered_edge_reaches_past_the_shape_and_softens_it() {
-        let hard = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill", "color": "#ff0000"}]
-        }))
+        let hard = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}]}"##,
+        )
         .expect("settings");
-        let soft = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "feather": 4.0, "effect": "fill", "color": "#ff0000"}]
-        }))
+        let soft = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"feather":4.0,"effect":"fill","color":"#ff0000"}]}"##,
+        )
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
@@ -2899,10 +4192,9 @@ mod tests {
 
     #[test]
     fn an_inverted_region_covers_the_rest_of_the_frame() {
-        let settings = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill", "color": "#ff0000"}],
-            "invert": true
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}],"invert":true}"##,
+        )
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
@@ -2914,12 +4206,9 @@ mod tests {
 
     #[test]
     fn a_keyframe_moves_the_region_between_its_points() {
-        let settings = settings_of(&json!({
-            "regions": [{
-                "x": 0.25, "y": 0.5, "width": 0.2, "height": 0.2,
-                "keyframes": [{"frame": 0, "x": 0.25}, {"frame": 10, "x": 0.75}]
-            }]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.25,"y":0.5,"width":0.2,"height":0.2,"keyframes":[{"frame":0,"x":0.25},{"frame":10,"x":0.75}]}]}"#,
+        )
         .expect("settings");
         let region = &settings.regions[0];
         let start = region.placed(0, 100, 100);
@@ -2933,12 +4222,9 @@ mod tests {
 
     #[test]
     fn a_keyframe_steps_the_effect_it_names() {
-        let settings = settings_of(&json!({
-            "regions": [{
-                "x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "pixelate",
-                "keyframes": [{"frame": 5, "effect": "fill", "color": "#00ff00"}]
-            }]
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"pixelate","keyframes":[{"frame":5,"effect":"fill","color":"#00ff00"}]}]}"##,
+        )
         .expect("settings");
         let region = &settings.regions[0];
         assert_eq!(region.placed(4, 64, 48).effect.kind, EffectKind::Pixelate);
@@ -2948,9 +4234,9 @@ mod tests {
 
     #[test]
     fn a_region_stands_only_inside_its_time_range() {
-        let frames = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2, "start_frame": 2, "end_frame": 6}]
-        }))
+        let frames = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.2,"height":0.2,"start_frame":2,"end_frame":6}]}"#,
+        )
         .expect("settings");
         let region = &frames.regions[0];
         assert!(!region.active_at(1, 30.0));
@@ -2958,9 +4244,9 @@ mod tests {
         assert!(region.active_at(5, 30.0));
         assert!(!region.active_at(6, 30.0));
 
-        let seconds = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2, "start_seconds": 1.0, "end_seconds": 2.0}]
-        }))
+        let seconds = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.2,"height":0.2,"start_seconds":1.0,"end_seconds":2.0}]}"#,
+        )
         .expect("settings");
         let region = &seconds.regions[0];
         assert!(!region.active_at(29, 30.0));
@@ -2971,9 +4257,9 @@ mod tests {
 
     #[test]
     fn a_region_that_stands_on_no_frame_leaves_the_picture_alone() {
-        let settings = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill", "color": "#ff0000", "start_frame": 4, "end_frame": 8}]
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000","start_frame":4,"end_frame":8}]}"##,
+        )
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 7);
@@ -2985,12 +4271,9 @@ mod tests {
 
     #[test]
     fn the_workers_do_not_change_the_pixels() {
-        let settings = settings_of(&json!({
-            "regions": [{
-                "x": 0.5, "y": 0.5, "width": 0.6, "height": 0.6,
-                "effect": "pixelate", "block_size": 8
-            }]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.6,"height":0.6,"effect":"pixelate","block_size":8}]}"#,
+        )
         .expect("settings");
         let (width, height) = (120usize, 90usize);
         let mut picture = Vec::with_capacity(width * height * 4);
@@ -3010,9 +4293,9 @@ mod tests {
 
     #[test]
     fn the_alpha_of_the_picture_is_carried_through_untouched() {
-        let settings = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.6, "height": 0.6, "effect": "fill", "color": "#ff0000"}]
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.6,"height":0.6,"effect":"fill","color":"#ff0000"}]}"##,
+        )
         .expect("settings");
         let (width, height) = (32usize, 32usize);
         let mut picture = flat_picture(width, height, 10);
@@ -3027,9 +4310,9 @@ mod tests {
 
     #[test]
     fn a_pixelation_lays_down_the_colour_of_the_block_it_lands_on() {
-        let settings = settings_of(&json!({
-            "regions": [{"x": 0.25, "y": 0.5, "width": 0.5, "height": 1.0, "effect": "pixelate", "block_size": 16}]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.25,"y":0.5,"width":0.5,"height":1.0,"effect":"pixelate","block_size":16}]}"#,
+        )
         .expect("settings");
         let (width, height) = (32usize, 32usize);
         let mut picture = Vec::with_capacity(width * height * 4);
@@ -3052,9 +4335,9 @@ mod tests {
 
     #[test]
     fn a_blur_softens_the_edge_it_reaches() {
-        let settings = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 1.0, "height": 1.0, "effect": "blur", "blur_radius": 2.0}]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":1.0,"height":1.0,"effect":"blur","blur_radius":2.0}]}"#,
+        )
         .expect("settings");
         let (width, height) = (32usize, 32usize);
         let mut picture = flat_picture(width, height, 0);
@@ -3068,13 +4351,13 @@ mod tests {
 
     #[test]
     fn a_turned_region_covers_a_different_set_of_pixels() {
-        let straight = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "effect": "fill"}]
-        }))
+        let straight = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill"}]}"#,
+        )
         .expect("settings");
-        let turned = settings_of(&json!({
-            "regions": [{"x": 0.5, "y": 0.5, "width": 0.4, "height": 0.4, "rotation": 45.0, "effect": "fill"}]
-        }))
+        let turned = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"rotation":45.0,"effect":"fill"}]}"#,
+        )
         .expect("settings");
         let (width, height) = (64usize, 64usize);
         let picture = flat_picture(width, height, 0);
@@ -3089,59 +4372,59 @@ mod tests {
 
     #[test]
     fn a_request_with_an_unknown_field_is_refused() {
-        let error = validate_request_object(&json!({"source": "a", "shade": 1}).as_object().unwrap().clone())
+        let error = validate_request_json_str(r#"{"source":"a","shade":1}"#)
             .expect_err("the request carries a field the engine does not read");
         assert!(error.contains("Unknown privacy_pixelation field 'shade'"), "{error}");
     }
 
     #[test]
     fn a_region_with_an_unknown_field_is_refused() {
-        let error = settings_of(&json!({"regions": [{"x": 0.5, "shade": 1}]}))
+        let error = settings_of(r#"{"regions":[{"x":0.5,"shade":1}]}"#)
             .expect_err("the region carries a field the engine does not read");
         assert!(error.contains("Unknown privacy_pixelation region field 'shade'"), "{error}");
     }
 
     #[test]
     fn a_keyframe_with_an_unknown_field_is_refused() {
-        let error = settings_of(&json!({"regions": [{"keyframes": [{"frame": 1, "shade": 2}]}]}))
+        let error = settings_of(r#"{"regions":[{"keyframes":[{"frame":1,"shade":2}]}]}"#)
             .expect_err("the keyframe carries a field the engine does not read");
         assert!(error.contains("Unknown privacy_pixelation keyframe field 'shade'"), "{error}");
     }
 
     #[test]
     fn a_region_outside_the_frame_is_refused() {
-        let error = settings_of(&json!({"regions": [{"width": 1.5}]}))
+        let error = settings_of(r#"{"regions":[{"width":1.5}]}"#)
             .expect_err("the region is wider than the frame");
         assert!(
             error.contains("region 0 width carries 1.5, which is outside the share of 0 to 1"),
             "{error}"
         );
-        let error = settings_of(&json!({"regions": [{"x": 0.5, "start_frame": 4, "end_frame": 4}]}))
+        let error = settings_of(r#"{"regions":[{"x":0.5,"start_frame":4,"end_frame":4}]}"#)
             .expect_err("the region ends where it starts");
         assert!(
             error.contains("region 0 ends on frame 4, which is not after its start of 4"),
             "{error}"
         );
-        let error = settings_of(&json!({"regions": [{"effect": "smudge"}]}))
+        let error = settings_of(r#"{"regions":[{"effect":"smudge"}]}"#)
             .expect_err("the region names an effect the engine does not know");
         assert!(error.contains("effect carries \"smudge\""), "{error}");
-        let error = settings_of(&json!({"regions": [{"shape": "triangle"}]}))
+        let error = settings_of(r#"{"regions":[{"shape":"triangle"}]}"#)
             .expect_err("the region names a shape the engine does not know");
         assert!(error.contains("shape carries \"triangle\""), "{error}");
-        let error = settings_of(&json!({"regions": [{"color": "reddish"}]}))
+        let error = settings_of(r#"{"regions":[{"color":"reddish"}]}"#)
             .expect_err("the region names a colour the engine cannot read");
         assert!(error.contains("is not a colour written as six hexadecimal digits"), "{error}");
     }
 
     #[test]
     fn the_saved_defaults_may_not_carry_the_source_or_the_output() {
-        let error = validate_defaults(&json!({"source": "/tmp/a.ppm"}))
+        let error = validate_defaults_str(r#"{"source":"/tmp/a.ppm"}"#)
             .expect_err("the saved defaults carry a source");
         assert!(error.contains("Provide source with the operation"), "{error}");
-        let error = validate_defaults(&json!({"output": "/tmp/b.ppm"}))
+        let error = validate_defaults_str(r#"{"output":"/tmp/b.ppm"}"#)
             .expect_err("the saved defaults carry an output");
         assert!(error.contains("Provide output with the operation"), "{error}");
-        validate_defaults(&json!({"regions": [{"x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2}]}))
+        validate_defaults_str(r#"{"regions":[{"x":0.5,"y":0.5,"width":0.2,"height":0.2}]}"#)
             .expect("the saved defaults carry a region the engine can work with");
     }
 
@@ -3155,25 +4438,24 @@ mod tests {
 
     #[test]
     fn the_receipt_names_the_regions_and_their_effects() {
-        let settings = settings_of(&json!({
-            "regions": [
-                {"shape": "ellipse", "effect": "blur", "x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2},
-                {"shape": "rectangle", "effect": "fill", "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2}
-            ]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"shape":"ellipse","effect":"blur","x":0.5,"y":0.5,"width":0.2,"height":0.2},{"shape":"rectangle","effect":"fill","x":0.1,"y":0.1,"width":0.2,"height":0.2}]}"#,
+        )
         .expect("settings");
-        let summary = settings.summary();
-        let list = summary.as_array().expect("the receipt carries a list");
+        let summary = settings.summary_json();
+        let list = json_as_array(&summary).expect("the receipt carries a list");
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0]["shape"], "ellipse");
-        assert_eq!(list[0]["effect"], "blur");
-        assert_eq!(list[1]["shape"], "rectangle");
-        assert_eq!(list[1]["effect"], "fill");
+        let first = json_as_object(&list[0]).unwrap();
+        let second = json_as_object(&list[1]).unwrap();
+        assert_eq!(json_as_str(&first["shape"]), Some("ellipse"));
+        assert_eq!(json_as_str(&first["effect"]), Some("blur"));
+        assert_eq!(json_as_str(&second["shape"]), Some("rectangle"));
+        assert_eq!(json_as_str(&second["effect"]), Some("fill"));
     }
 
     #[test]
     fn no_artificial_caps_on_feather_blur_radius_and_block_size() {
-        let request = json!({
+        let request = r#"{
             "feather": 600.0,
             "regions": [
                 {
@@ -3199,9 +4481,9 @@ mod tests {
                     "blur_radius": 600.0
                 }
             ]
-        });
-        validate_defaults(&request).expect("large operational parameters must be accepted");
-        let settings = Settings::from_json(&request).expect("settings parse");
+        }"#;
+        validate_defaults_str(request).expect("large operational parameters must be accepted");
+        let settings = Settings::from_json_str(request).expect("settings parse");
         let (width, height) = (16usize, 12usize);
         let mut picture = Vec::with_capacity(width * height * 4);
         for y in 0..height {
@@ -3222,36 +4504,181 @@ mod tests {
 
     #[test]
     fn actual_workers_reported_truthfully_for_small_images_and_inactive_frames() {
-        let settings = settings_of(&json!({
-            "regions": [{
-                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5, "effect": "fill", "color": "#ff0000"
-            }]
-        }))
+        let settings = settings_of(
+            r##"{"regions":[{"x":0.5,"y":0.5,"width":0.5,"height":0.5,"effect":"fill","color":"#ff0000"}]}"##,
+        )
         .expect("settings");
+        let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
         // Image height is 4, requested workers is 16: only 4 bands can spawn.
         let picture = flat_picture(16, 4, 20);
         let (_, report) = apply_frame(&picture, 16, 4, &settings, 0, 30.0, 16).expect("mask");
         assert_eq!(report.requested_workers, 16);
         assert_eq!(report.workers, 4);
         assert_eq!(report.device, "cpu");
-        assert_eq!(report.backend, "cpu_threads");
+        assert_eq!(report.backend, expected_simd);
         assert!(!report.fallback_used);
+        assert_eq!(report.execution.requested, "auto");
+        assert_eq!(report.execution.selected, expected_simd);
+        assert!(!report.execution.cpu_isa.is_empty());
         assert_eq!(report.bit_depth, 8);
         assert_eq!(report.precision, "u8");
         assert!(report.reserved_bytes >= (16 * 4 * 4) as u64);
 
         // Inactive frame spawns 0 worker threads.
-        let ranged = settings_of(&json!({
-            "regions": [{
-                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5,
-                "start_frame": 5, "end_frame": 10, "effect": "fill"
-            }]
-        }))
+        let ranged = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.5,"height":0.5,"start_frame":5,"end_frame":10,"effect":"fill"}]}"#,
+        )
         .expect("ranged");
         let (_, inactive_report) =
             apply_frame(&picture, 16, 4, &ranged, 0, 30.0, 8).expect("inactive");
         assert_eq!(inactive_report.workers, 0);
         assert_eq!(inactive_report.active_regions, 0);
+    }
+
+    #[test]
+    fn accelerator_modes_dispatch_simd_scalar_and_truthful_fallback() {
+        let auto_s = settings_of(
+            r##"{"accelerator":"auto","regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.5,"height":0.5,"rotation":25.0,"feather":3.0,"effect":"pixelate","block_size":4}]}"##,
+        )
+        .expect("auto settings");
+        let simd_s = settings_of(
+            r##"{"accelerator":"simd","regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.5,"height":0.5,"rotation":25.0,"feather":3.0,"effect":"pixelate","block_size":4}]}"##,
+        )
+        .expect("simd settings");
+        let cpu_s = settings_of(
+            r##"{"accelerator":"cpu","regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.5,"height":0.5,"rotation":25.0,"feather":3.0,"effect":"pixelate","block_size":4}]}"##,
+        )
+        .expect("cpu settings");
+        let gpu_s = settings_of(
+            r##"{"accelerator":"gpu","regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.5,"height":0.5,"rotation":25.0,"feather":3.0,"effect":"pixelate","block_size":4}]}"##,
+        )
+        .expect("gpu settings");
+        let npu_s = settings_of(
+            r##"{"accelerator":"npu","regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.6,"height":0.6,"effect":"blur","blur_radius":1.0}]}"##,
+        )
+        .expect("npu settings");
+
+        let bad = settings_of(r#"{"accelerator":"quantum"}"#).expect_err("unknown accelerator");
+        assert!(bad.contains("accelerator carries \"quantum\""), "{bad}");
+        validate_defaults_str(r#"{"accelerator":"simd"}"#).expect("valid accelerator default");
+
+        let (width, height) = (32usize, 24usize);
+        let mut picture = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                picture.extend_from_slice(&[
+                    ((x * 7 + y * 3) % 256) as u8,
+                    ((y * 11 + x * 5) % 256) as u8,
+                    ((x * 13 + 40) % 256) as u8,
+                    255,
+                ]);
+            }
+        }
+
+        let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
+        let (out_auto, rep_auto) = apply_frame(&picture, width, height, &auto_s, 0, 30.0, 2).unwrap();
+        let (out_simd, rep_simd) = apply_frame(&picture, width, height, &simd_s, 0, 30.0, 2).unwrap();
+        let (out_cpu, rep_cpu) = apply_frame(&picture, width, height, &cpu_s, 0, 30.0, 2).unwrap();
+        let (out_gpu, rep_gpu) = apply_frame(&picture, width, height, &gpu_s, 0, 30.0, 2).unwrap();
+        let (out_npu, rep_npu) = apply_frame(&picture, width, height, &npu_s, 0, 30.0, 2).unwrap();
+
+        assert_eq!(out_simd, out_cpu, "SIMD and scalar outputs must match identically");
+        assert_eq!(out_auto, out_cpu);
+        assert_eq!(out_gpu, out_cpu);
+        assert_eq!(rep_simd.backend, expected_simd);
+        assert_eq!(rep_simd.execution.selected, expected_simd);
+        assert_eq!(rep_cpu.backend, "cpu_scalar");
+        assert_eq!(rep_cpu.execution.selected, "cpu_scalar");
+        assert_eq!(rep_cpu.execution.device_class, "cpu");
+        assert!(!rep_cpu.fallback_used);
+        assert!(!rep_simd.execution.cpu_isa.is_empty());
+
+        // Under CPU-only / masked GPU environments, requesting GPU or NPU falls
+        // back truthfully to deterministic multicore CPU SIMD with a recorded reason.
+        if gpu_masked_by_env() {
+            assert!(rep_gpu.fallback_used, "masked GPU request must record fallback");
+            assert_eq!(rep_gpu.execution.requested, "gpu");
+            assert_eq!(rep_gpu.execution.selected, expected_simd);
+            let (from, reason) = rep_gpu
+                .execution
+                .fallback
+                .as_ref()
+                .expect("GPU fallback reason");
+            assert_eq!(from, "gpu");
+            assert!(!reason.is_empty());
+
+            assert!(rep_npu.fallback_used, "masked NPU request must record fallback");
+            let (from_npu, reason_npu) = rep_npu
+                .execution
+                .fallback
+                .as_ref()
+                .expect("NPU fallback reason");
+            assert_eq!(from_npu, "npu");
+            assert!(!reason_npu.is_empty());
+        }
+        assert_eq!(out_npu.len(), picture.len());
+
+        // Verify 16-bit and HDR SIMD vs scalar equivalence as well.
+        let policy = crate::memory_budget::shared_system_policy();
+        let src16: Vec<Sample16> = (0..width * height)
+            .map(|i| Sample16 {
+                r: ((i * 257) % 65536) as u16,
+                g: ((i * 521 + 17) % 65536) as u16,
+                b: ((i * 733 + 91) % 65536) as u16,
+                a: 0x9012,
+            })
+            .collect();
+        let (o16_simd, r16_simd) =
+            apply_frame_samples_with_policy(&src16, width, height, &simd_s, 0, 30.0, 2, 16, &policy)
+                .unwrap();
+        let (o16_cpu, r16_cpu) =
+            apply_frame_samples_with_policy(&src16, width, height, &cpu_s, 0, 30.0, 2, 16, &policy)
+                .unwrap();
+        assert_eq!(o16_simd.data, o16_cpu.data);
+        assert_eq!(r16_simd.backend, expected_simd);
+        assert_eq!(r16_cpu.backend, "cpu_scalar");
+
+        let src_hdr: Vec<[f64; 3]> = (0..width * height)
+            .map(|i| [1.5 + (i % 17) as f64 * 0.25, 0.4 + (i % 11) as f64 * 0.1, 3.2])
+            .collect();
+        let (oh_simd, rh_simd) =
+            apply_frame_hdr_with_policy(&src_hdr, width, height, &simd_s, 0, 30.0, 2, &policy)
+                .unwrap();
+        let (oh_cpu, rh_cpu) =
+            apply_frame_hdr_with_policy(&src_hdr, width, height, &cpu_s, 0, 30.0, 2, &policy)
+                .unwrap();
+        for (a, b) in oh_simd.data.iter().zip(oh_cpu.data.iter()) {
+            assert!((a[0] - b[0]).abs() <= 1e-12);
+            assert!((a[1] - b[1]).abs() <= 1e-12);
+            assert!((a[2] - b[2]).abs() <= 1e-12);
+        }
+        assert_eq!(rh_simd.backend, expected_simd);
+        assert_eq!(rh_cpu.backend, "cpu_scalar");
+        assert_eq!(rep_auto.execution.requested, "auto");
+    }
+
+    #[test]
+    fn pure_rust_json_serialization_roundtrips_without_third_party_crates() {
+        let settings = settings_of(
+            r##"{"accelerator":"simd","regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#123456"}]}"##,
+        )
+        .expect("settings");
+        let picture = flat_picture(16, 16, 40);
+        let (_, report) = apply_frame(&picture, 16, 16, &settings, 0, 30.0, 2).expect("mask");
+
+        let summary_text = settings.summary_json_string();
+        let parsed_summary = parse_json(&summary_text).expect("summary JSON parses");
+        let summary_list = json_as_array(&parsed_summary).expect("summary array");
+        assert_eq!(summary_list.len(), 1);
+
+        let report_text = report.to_json_string();
+        let parsed_report = parse_json(&report_text).expect("report JSON parses");
+        let obj = json_as_object(&parsed_report).expect("report object");
+        assert_eq!(json_as_str(&obj["accelerator"]), Some("simd"));
+        assert_eq!(json_as_str(&obj["backend"]), Some(report.backend));
+        let exec = json_as_object(&obj["execution"]).expect("execution sub-object");
+        assert_eq!(json_as_str(&exec["requested"]), Some("simd"));
+        assert_eq!(json_as_str(&exec["selected"]), Some(report.backend));
     }
 
     #[test]
@@ -3288,17 +4715,9 @@ mod tests {
                 });
             }
         }
-        let settings = settings_of(&json!({
-            "regions": [{
-                "shape": "rectangle",
-                "x": 0.5,
-                "y": 0.5,
-                "width": 0.5,
-                "height": 0.5,
-                "effect": "pixelate",
-                "block_size": 4
-            }]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.5,"height":0.5,"effect":"pixelate","block_size":4}]}"#,
+        )
         .expect("settings");
         let (out, report) = apply_frame_samples_with_policy(
             &source, width, height, &settings, 0, 30.0, 2, 16, &policy,
@@ -3323,17 +4742,9 @@ mod tests {
         for x in 0..width {
             source[4 * width + x] = [20.0, 8.0, 2.0];
         }
-        let settings = settings_of(&json!({
-            "regions": [{
-                "shape": "rectangle",
-                "x": 0.5,
-                "y": 0.5,
-                "width": 0.5,
-                "height": 0.5,
-                "effect": "blur",
-                "blur_radius": 2.0
-            }]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.5,"height":0.5,"effect":"blur","blur_radius":2.0}]}"#,
+        )
         .expect("settings");
         let (out, report) = apply_frame_hdr_with_policy(
             &source, width, height, &settings, 0, 30.0, 2, &policy,
@@ -3364,12 +4775,9 @@ mod tests {
         let tight_cap = crate::memory_budget::MemoryCapacity::new(total, total, 0, 0, false);
         let tight_policy =
             BudgetPolicy::new(crate::memory_budget::ResourceMode::Standard, tight_cap);
-        let settings = settings_of(&json!({
-            "regions": [{
-                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5,
-                "effect": "blur", "blur_radius": 4.0
-            }]
-        }))
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.5,"height":0.5,"effect":"blur","blur_radius":4.0}]}"#,
+        )
         .expect("settings");
 
         // 1024x1024 RGBA8 output alone is 4 MiB > 2 MiB headroom.

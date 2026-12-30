@@ -7,19 +7,277 @@
 
 #![allow(dead_code)]
 
-use disc_library::capture_studio_widgets::canonical_digest;
+use disc_library::hdr_replay_widgets::{canonical_json, parse_json, sha256_hex, Json};
 use disc_library::media_pipeline::{aac, compute, h264, mp4, types};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
+    fmt,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    ops::Index,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+// ---------------------------------------------------------------------------
+// Pure-stdlib JSON wrapper backed by `disc_library::hdr_replay_widgets::Json`.
+// Zero third-party dependencies.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<Value>),
+    Object(BTreeMap<String, Value>),
+}
+
+static NULL_VALUE: Value = Value::Null;
+
+impl From<Json> for Value {
+    fn from(j: Json) -> Self {
+        match j {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Bool(b),
+            Json::Int(n) => Value::Int(n),
+            Json::Float(f) => Value::Float(f),
+            Json::Str(s) => Value::Str(s),
+            Json::Array(a) => Value::Array(a.into_iter().map(Value::from).collect()),
+            Json::Object(m) => {
+                Value::Object(m.into_iter().map(|(k, v)| (k, Value::from(v))).collect())
+            }
+        }
+    }
+}
+
+impl Value {
+    fn to_json(&self) -> Json {
+        match self {
+            Value::Null => Json::Null,
+            Value::Bool(b) => Json::Bool(*b),
+            Value::Int(n) => Json::Int(*n),
+            Value::Float(f) => Json::Float(*f),
+            Value::Str(s) => Json::Str(s.clone()),
+            Value::Array(a) => Json::Array(a.iter().map(Value::to_json).collect()),
+            Value::Object(m) => {
+                Json::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect())
+            }
+        }
+    }
+
+    fn from_slice(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 JSON: {e}"))?;
+        parse_json(text).map(Value::from)
+    }
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        parse_json(text).map(Value::from)
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    fn is_object(&self) -> bool {
+        matches!(self, Value::Object(_))
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Int(n) => u64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(list) => Some(list.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&canonical_json(&self.to_json()))
+    }
+}
+
+impl Index<&str> for Value {
+    type Output = Value;
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).unwrap_or(&NULL_VALUE)
+    }
+}
+
+impl Index<usize> for Value {
+    type Output = Value;
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Value::Array(list) => list.get(index).unwrap_or(&NULL_VALUE),
+            _ => &NULL_VALUE,
+        }
+    }
+}
+
+trait IntoJson {
+    fn into_json(&self) -> Value;
+}
+
+impl<T: IntoJson + ?Sized> IntoJson for &T {
+    fn into_json(&self) -> Value {
+        (*self).into_json()
+    }
+}
+
+impl IntoJson for Value {
+    fn into_json(&self) -> Value {
+        self.clone()
+    }
+}
+impl IntoJson for bool {
+    fn into_json(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+impl IntoJson for i32 {
+    fn into_json(&self) -> Value {
+        Value::Int(i64::from(*self))
+    }
+}
+impl IntoJson for i64 {
+    fn into_json(&self) -> Value {
+        Value::Int(*self)
+    }
+}
+impl IntoJson for u32 {
+    fn into_json(&self) -> Value {
+        Value::Int(i64::from(*self))
+    }
+}
+impl IntoJson for u64 {
+    fn into_json(&self) -> Value {
+        match i64::try_from(*self) {
+            Ok(n) => Value::Int(n),
+            Err(_) => Value::Float(*self as f64),
+        }
+    }
+}
+impl IntoJson for usize {
+    fn into_json(&self) -> Value {
+        (*self as u64).into_json()
+    }
+}
+impl IntoJson for f64 {
+    fn into_json(&self) -> Value {
+        Value::Float(*self)
+    }
+}
+impl IntoJson for str {
+    fn into_json(&self) -> Value {
+        Value::Str(self.to_owned())
+    }
+}
+impl IntoJson for String {
+    fn into_json(&self) -> Value {
+        Value::Str(self.clone())
+    }
+}
+impl IntoJson for Path {
+    fn into_json(&self) -> Value {
+        Value::Str(self.to_string_lossy().into_owned())
+    }
+}
+impl IntoJson for PathBuf {
+    fn into_json(&self) -> Value {
+        self.as_path().into_json()
+    }
+}
+
+macro_rules! json_internal {
+    (@array [$($elems:expr,)*]) => {
+        Value::Array(vec![$($elems),*])
+    };
+    (@array [$($elems:expr,)*] null $(, $($rest:tt)*)?) => {
+        json_internal!(@array [$($elems,)* Value::Null,] $($($rest)*)?)
+    };
+    (@array [$($elems:expr,)*] [ $($inner:tt)* ] $(, $($rest:tt)*)?) => {
+        json_internal!(@array [$($elems,)* json_internal!(@array [] $($inner)*),] $($($rest)*)?)
+    };
+    (@array [$($elems:expr,)*] { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+        json_internal!(@array [$($elems,)* json_internal!(@object {} $($inner)*),] $($($rest)*)?)
+    };
+    (@array [$($elems:expr,)*] $other:expr $(, $($rest:tt)*)?) => {
+        json_internal!(@array [$($elems,)* IntoJson::into_json(&($other)),] $($($rest)*)?)
+    };
+
+    (@object { $($k:expr => $v:expr,)* }) => {{
+        let mut map = BTreeMap::new();
+        $( map.insert(($k).to_owned(), $v); )*
+        Value::Object(map)
+    }};
+    (@object { $($k:expr => $v:expr,)* } $key:literal : null $(, $($rest:tt)*)?) => {
+        json_internal!(@object { $($k => $v,)* $key => Value::Null, } $($($rest)*)?)
+    };
+    (@object { $($k:expr => $v:expr,)* } $key:literal : [ $($inner:tt)* ] $(, $($rest:tt)*)?) => {
+        json_internal!(@object { $($k => $v,)* $key => json_internal!(@array [] $($inner)*), } $($($rest)*)?)
+    };
+    (@object { $($k:expr => $v:expr,)* } $key:literal : { $($inner:tt)* } $(, $($rest:tt)*)?) => {
+        json_internal!(@object { $($k => $v,)* $key => json_internal!(@object {} $($inner)*), } $($($rest)*)?)
+    };
+    (@object { $($k:expr => $v:expr,)* } $key:literal : $val:expr $(, $($rest:tt)*)?) => {
+        json_internal!(@object { $($k => $v,)* $key => IntoJson::into_json(&($val)), } $($($rest)*)?)
+    };
+}
+
+macro_rules! json {
+    (null) => {
+        Value::Null
+    };
+    ([ $($tt:tt)* ]) => {
+        json_internal!(@array [] $($tt)*)
+    };
+    ({ $($tt:tt)* }) => {
+        json_internal!(@object {} $($tt)*)
+    };
+    ($other:expr) => {
+        IntoJson::into_json(&($other))
+    };
+}
+
+/// Pure-stdlib canonical widget digest: removes `content_digest`, serializes
+/// sorted-key compact JSON, and hashes with pure-Rust SHA-256.
+fn canonical_widget_digest(text: &str) -> String {
+    let mut doc = parse_json(text).expect("widget JSON parses");
+    if let Json::Object(ref mut map) = doc {
+        map.remove("content_digest");
+    }
+    let canonical = canonical_json(&doc);
+    format!("sha256:{}", sha256_hex(canonical.as_bytes()))
+}
 
 /// The geometry of the stills every test works with.
 const STILL_WIDTH: usize = 64;
@@ -85,7 +343,7 @@ fn cli_ok(data_dir: &Path, request: &Value) -> Value {
         "CLI privacy_pixelation failed for {request}: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout)
+    Value::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("CLI stdout is not valid JSON for {request}: {e}"))
 }
 
@@ -158,7 +416,7 @@ impl ServeHarness {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .expect("HTTP header separator");
-        serde_json::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
+        Value::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
     }
 
     fn call_tool(&self, name: &str, arguments: Value) -> Value {
@@ -506,12 +764,6 @@ fn ellipse_pixels(width: usize, height: usize, share: f64) -> Vec<(usize, usize)
         }
     }
     covered
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
 
 /// The colour a pixelation lays down over a block: the average of the pixels
@@ -1207,7 +1459,7 @@ fn settings_get(dir: &Path, key: &str) -> Value {
         "the registry reads the setting: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    Value::from_slice(&output.stdout).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,10 +1576,10 @@ fn a_request_the_engine_cannot_run_is_refused() {
 #[test]
 fn the_operations_widget_carries_the_operation() {
     const WIDGET: &str = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
-    let document: Value = serde_json::from_str(WIDGET).expect("the widget parses");
+    let document = Value::from_str(WIDGET).expect("the widget parses");
     assert_eq!(
         document["content_digest"].as_str(),
-        Some(canonical_digest(WIDGET).as_str()),
+        Some(canonical_widget_digest(WIDGET).as_str()),
         "the widget digest covers the document"
     );
     let entry = &document["controls"]["privacy_pixelation"];
@@ -1351,6 +1603,7 @@ fn the_operations_widget_carries_the_operation() {
         "invert",
         "feather",
         "workers",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(fields.contains(&field), "the widget carries {field}: {entry}");
@@ -1794,4 +2047,175 @@ fn large_block_size_blur_radius_and_feather_and_truthful_workers_work_over_cli_a
     assert_eq!(rpc_receipt["container"], json!("bmp"));
     assert_eq!(rpc_receipt["privacy"]["workers"], json!(4));
     assert!(rpc_out.is_file());
+}
+
+#[test]
+fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
+    let home = ScratchDir::new("accel-dispatch");
+    let source = home.join("picture.ppm");
+    write_ppm(&source, STILL_WIDTH, STILL_HEIGHT);
+    let server = ServeHarness::start(&home);
+
+    let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
+    let masked_gpu = std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|v| v.is_empty() || v == "-1");
+
+    // 1. CLI auto, simd, cpu, and gpu modes produce pixel-identical output and
+    // truthful measured execution receipts.
+    let out_auto = home.join("auto.ppm");
+    let out_simd = home.join("simd.ppm");
+    let out_cpu = home.join("cpu.ppm");
+    let out_gpu = home.join("gpu.ppm");
+    let region_spec = json!([{
+        "shape": "ellipse",
+        "x": 0.5,
+        "y": 0.5,
+        "width": 0.5,
+        "height": 0.5,
+        "rotation": 20.0,
+        "feather": 3.0,
+        "effect": "pixelate",
+        "block_size": 8
+    }]);
+
+    let rec_auto = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_auto,
+            "accelerator": "auto",
+            "regions": region_spec.clone(),
+        }),
+    );
+    let rec_simd = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_simd,
+            "accelerator": "simd",
+            "regions": region_spec.clone(),
+        }),
+    );
+    let rec_cpu = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_cpu,
+            "accelerator": "cpu",
+            "regions": region_spec.clone(),
+        }),
+    );
+    let rec_gpu = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_gpu,
+            "accelerator": "gpu",
+            "regions": region_spec.clone(),
+        }),
+    );
+
+    let (_, _, px_auto) = read_ppm(&out_auto);
+    let (_, _, px_simd) = read_ppm(&out_simd);
+    let (_, _, px_cpu) = read_ppm(&out_cpu);
+    let (_, _, px_gpu) = read_ppm(&out_gpu);
+    assert_eq!(px_simd, px_cpu, "SIMD and scalar outputs must match identically");
+    assert_eq!(px_auto, px_cpu);
+    assert_eq!(px_gpu, px_cpu);
+
+    assert_eq!(rec_simd["privacy"]["backend"], json!(expected_simd));
+    assert_eq!(rec_simd["privacy"]["execution"]["selected"], json!(expected_simd));
+    assert_eq!(rec_cpu["privacy"]["backend"], json!("cpu_scalar"));
+    assert_eq!(rec_cpu["privacy"]["execution"]["selected"], json!("cpu_scalar"));
+    assert_eq!(rec_cpu["privacy"]["execution"]["device_class"], json!("cpu"));
+    assert_eq!(rec_cpu["privacy"]["fallback_used"], json!(false));
+    assert!(
+        !rec_simd["privacy"]["execution"]["cpu_isa"]
+            .as_array()
+            .expect("cpu_isa array")
+            .is_empty()
+    );
+    if masked_gpu {
+        assert_eq!(rec_gpu["privacy"]["fallback_used"], json!(true));
+        assert_eq!(rec_gpu["privacy"]["execution"]["requested"], json!("gpu"));
+        assert_eq!(rec_gpu["privacy"]["execution"]["selected"], json!(expected_simd));
+        assert_eq!(rec_gpu["privacy"]["execution"]["fallback"]["from"], json!("gpu"));
+        assert!(
+            !rec_gpu["privacy"]["execution"]["fallback"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+    }
+
+    // 2. Served RPC: ordinary success, invalid accelerator scoped refusal,
+    // missing-source scoped refusal, unrelated halftone_print success, and
+    // follow-up privacy_pixelation success in the same live server process.
+    let rpc_ok1 = home.join("rpc_simd.ppm");
+    let r1 = server.call_ok(json!({
+        "source": source,
+        "output": rpc_ok1,
+        "accelerator": "simd",
+        "regions": region_spec.clone(),
+    }));
+    assert_eq!(r1["privacy"]["backend"], json!(expected_simd));
+    assert!(rpc_ok1.is_file());
+
+    let bad_accel_out = home.join("rpc_bad_accel.ppm");
+    let bad_accel = server.call_err(json!({
+        "source": source,
+        "output": bad_accel_out,
+        "accelerator": "quantum",
+        "regions": region_spec.clone(),
+    }));
+    assert!(
+        bad_accel.contains("accelerator"),
+        "expected accelerator refusal, got: {bad_accel}"
+    );
+    assert!(!bad_accel_out.exists());
+
+    let missing_out = home.join("rpc_missing.ppm");
+    let _missing_err = server.call_err(json!({
+        "source": home.join("does_not_exist.ppm"),
+        "output": missing_out,
+        "regions": region_spec.clone(),
+    }));
+    assert!(!missing_out.exists());
+
+    let halftone_out = home.join("rpc_halftone.ppm");
+    let halftone_res = server.call_tool(
+        "halftone_print",
+        json!({
+            "source": source,
+            "output": halftone_out,
+            "cell_size": 8,
+        }),
+    );
+    assert_eq!(
+        halftone_res["isError"],
+        json!(false),
+        "unrelated halftone_print must remain healthy after privacy refusals: {halftone_res}"
+    );
+    assert!(halftone_out.is_file());
+
+    let rpc_ok2 = home.join("rpc_followup.ppm");
+    let r2 = server.call_ok(json!({
+        "source": source,
+        "output": rpc_ok2,
+        "accelerator": "npu",
+        "regions": [{
+            "shape": "rectangle",
+            "x": 0.5,
+            "y": 0.5,
+            "width": 0.4,
+            "height": 0.4,
+            "effect": "blur",
+            "blur_radius": 1.0
+        }],
+    }));
+    assert!(rpc_ok2.is_file());
+    if masked_gpu {
+        assert_eq!(r2["privacy"]["fallback_used"], json!(true));
+        assert_eq!(r2["privacy"]["execution"]["fallback"]["from"], json!("npu"));
+    }
 }
