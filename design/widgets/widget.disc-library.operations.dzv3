@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:04e72ee9da658b0ba77ddb2ca746704a22da1ccd1d5c1f1914d8678130992017",
+  "content_digest": "sha256:496eb5f544d73cc0328cd283ca3c3a8e7360d33136169c97afdd1b2889674171",
   "controls": {
     "multi_copy_video_fusion": {
       "label": "Multi-copy video fusion",
@@ -1740,6 +1740,26 @@
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "buffer_frames:uint",
+        "overwrite:bool"
+      ]
+    },
+    "audio_phaser": {
+      "label": "Audio phaser",
+      "description": "Sweep the sound of an audio or video file. Leave Track blank for all soundtracks.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "stages:uint",
+        "rate_hz:float",
+        "depth:float",
+        "center_hz:float",
+        "feedback:float",
+        "stereo_phase_deg:float",
+        "mix:float",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
       ]
     },

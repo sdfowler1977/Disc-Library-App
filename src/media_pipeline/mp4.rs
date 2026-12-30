@@ -2502,6 +2502,23 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     full_box(b"hdlr", 0, 0, &body)
 }
 
+fn audio_description(
+    fourcc: &[u8; 4], channels: u16, bits: u16, rate: u32, config: &[u8],
+) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(28 + config.len());
+    entry.extend_from_slice(&[0u8; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 8]);
+    entry.extend_from_slice(&channels.to_be_bytes());
+    entry.extend_from_slice(&bits.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 4]);
+    entry.extend_from_slice(&(rate.min(0xFFFF) << 16).to_be_bytes());
+    entry.extend_from_slice(config);
+    let mut body = 1u32.to_be_bytes().to_vec();
+    body.extend(box_wrap(fourcc, &entry));
+    full_box(b"stsd", 0, 0, &body)
+}
+
 fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
     if force_co64 || offset > u64::from(u32::MAX) {
         let mut body = Vec::with_capacity(12);
