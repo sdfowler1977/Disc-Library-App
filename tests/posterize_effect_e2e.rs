@@ -1470,7 +1470,11 @@ fn the_served_catalog_publishes_the_ladder() {
     }
     assert_eq!(properties["levels"]["type"], json!("integer"));
     assert_eq!(properties["levels"]["minimum"].as_f64(), Some(2.0));
-    assert_eq!(properties["levels"]["maximum"].as_f64(), Some(256.0));
+    assert!(
+        properties["levels"].get("maximum").is_none(),
+        "levels must not publish an artificial ceiling: {}",
+        properties["levels"]
+    );
     assert_eq!(
         properties["dither"]["enum"],
         json!(["none", "ordered", "floyd_steinberg"])
@@ -1490,6 +1494,11 @@ fn the_served_catalog_publishes_the_ladder() {
         );
     }
     assert_eq!(items["properties"]["levels"]["minimum"].as_f64(), Some(2.0));
+    assert!(
+        items["properties"]["levels"].get("maximum").is_none(),
+        "keyframe levels must not publish an artificial ceiling: {}",
+        items["properties"]["levels"]
+    );
     assert_eq!(
         items["properties"]["easing"]["enum"],
         json!(["ease_in_out", "linear", "ease_in", "ease_out", "hold"])
@@ -1510,11 +1519,11 @@ fn the_effect_refuses_a_request_it_cannot_run() {
 
     let cases: Vec<(Value, &str)> = vec![
         (
-            json!({"source": source, "output": home.join("a.ppm"), "levels": 1}),
+            json!({"source": source, "output": home.join("a.ppm"), "levels": 0}),
             "levels",
         ),
         (
-            json!({"source": source, "output": home.join("b.ppm"), "levels": 257}),
+            json!({"source": source, "output": home.join("b.ppm"), "levels": 1}),
             "levels",
         ),
         (
@@ -1578,4 +1587,75 @@ fn the_served_surface_refuses_a_request_it_cannot_run() {
     }));
     assert_eq!(accepted["posterize"]["levels"], json!(4));
     assert!(output.is_file());
+}
+
+/// User levels above 256 are accepted across CLI, served RPC, and keyframes
+/// rather than refused by an artificial 8-bit ceiling.
+#[test]
+fn levels_above_256_run_across_cli_and_served_rpc() {
+    let home = ScratchDir::new("above-256");
+    let source = home.join("picture.ppm");
+    let rows = vec![
+        vec![[0u8, 17, 33]; 8],
+        vec![[64, 128, 192]; 8],
+        vec![[210, 240, 255]; 8],
+    ];
+    let (width, _) = write_ppm_rows(&source, &rows);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+
+    let server = ServeHarness::start(&home.join("data"));
+    for levels in [257u32, 1024] {
+        let cli_out = home.join(format!("cli-{levels}.ppm"));
+        let cli_res = cli_ok(
+            &home,
+            &json!({
+                "source": source,
+                "output": cli_out,
+                "levels": levels,
+                "dither": "none",
+            }),
+        );
+        assert_eq!(cli_res["posterize"]["levels"], json!(levels));
+
+        let rpc_out = home.join(format!("rpc-{levels}.ppm"));
+        let rpc_res = server.call_ok(json!({
+            "source": source,
+            "output": rpc_out,
+            "levels": levels,
+            "dither": "none",
+        }));
+        assert_eq!(rpc_res["posterize"]["levels"], json!(levels));
+
+        let (_, _, written) = read_ppm(&cli_out);
+        let expected = reference_picture(&flat, width as usize, levels, "none", 1.0);
+        assert_eq!(written, expected, "levels={levels} did not match reference");
+        assert_eq!(
+            fs::read(&cli_out).unwrap(),
+            fs::read(&rpc_out).unwrap(),
+            "CLI and served RPC disagreed for levels={levels}"
+        );
+    }
+
+    // Keyframed levels above 256 also run cleanly over a real encoded clip.
+    let clip = home.join("clip.mp4");
+    let colours = [[200u8, 40, 90], [40, 200, 90], [90, 40, 200]];
+    fs::write(&clip, build_encoded_clip(32, 16, &colours)).unwrap();
+    let clip_out = home.join("keyframed-above-256.mov");
+    let clip_res = server.call_ok(json!({
+        "source": clip,
+        "output": clip_out,
+        "levels": 512,
+        "dither": "none",
+        "keyframes": [
+            {"time_ms": 0, "levels": 512, "easing": "linear"},
+            {"time_ms": 80, "levels": 1024, "easing": "linear"}
+        ],
+    }));
+    assert_eq!(clip_res["posterize"]["levels"], json!(512));
+    assert_eq!(clip_res["posterize"]["keyframes"][0]["levels"], json!(512));
+    assert_eq!(clip_res["posterize"]["keyframes"][1]["levels"], json!(1024));
+    assert!(clip_out.is_file());
 }

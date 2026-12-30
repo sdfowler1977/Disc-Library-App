@@ -900,6 +900,10 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "watch" {
+            self.page = Page::Operations;
+            return self.operation_action("op:kind:watch_state");
+        }
         if let Some(action) = k.strip_prefix("radio-") {
             return self.radio_action(action);
         }
@@ -3751,12 +3755,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 302,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
             self.btn(
@@ -3999,12 +4004,22 @@ impl App {
                         } else {
                             String::new()
                         };
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{} file(s) over {} season(s){repeated}",
+                            "{} file(s) over {} season(s){repeated}{marked}",
                             row.files, row.seasons
                         )
                     } else {
-                        format!("{} file(s)", row.files)
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
+                        format!("{} file(s){marked}", row.files)
                     };
                     rows_text.push((row.title.clone(), detail, row.repeated > 0));
                 }
@@ -5220,6 +5235,7 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
     for expected in [
+        "lib:watch",
         "lib:library-back",
         "lib:library-refresh",
         "lib:library-save",
@@ -5231,6 +5247,13 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
             "missing Library catalog view control {expected}"
         );
     }
+    a.action("lib:watch").unwrap();
+    assert!(a.page == Page::Operations);
+    assert_eq!(a.operation.kind, "watch_state");
+    assert_eq!(a.operation.action, "continue");
+    a.action("op:action:library").unwrap();
+    let items = &a.operation.last_response.as_ref().unwrap()["items"];
+    assert_eq!(items[0]["source"], serde_json::json!(movies.join("Arrival.2016.mp4")));
 
     // Even when NO movie folder is configured anywhere, clicking "Library catalog"
     // must still open the live Library Catalog view without blocking on TV-shows gate

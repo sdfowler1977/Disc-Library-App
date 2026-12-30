@@ -32,10 +32,13 @@ pub const EASING_MODES: &[&str] = &[
 ];
 
 /// The fewest levels a channel may be reduced to.
+///
+/// Mathematical floor (two-level binary quantization): a uniform quantization
+/// ladder spanning `[0, maximum]` has step size `maximum / (levels - 1)`,
+/// which requires at least two levels (`levels >= 2`) so the step denominator
+/// `levels - 1` is positive. No upper ceiling is enforced, so high-depth
+/// sources and arbitrary user-specified level counts above 256 are accepted.
 pub const MIN_LEVELS: u32 = 2;
-
-/// The most levels a channel may be reduced to.
-pub const MAX_LEVELS: u32 = 256;
 
 /// The fields one posterize request carries.
 pub const REQUEST_FIELDS: &[&str] = &[
@@ -191,9 +194,9 @@ impl Keyframe {
                     .ok_or_else(|| format!("levels must be a whole number, got {value}"))?;
                 let levels = u32::try_from(levels)
                     .map_err(|_| format!("levels carries {levels}, which is out of range"))?;
-                if !(MIN_LEVELS..=MAX_LEVELS).contains(&levels) {
+                if levels < MIN_LEVELS {
                     return Err(format!(
-                        "levels stays between {MIN_LEVELS} and {MAX_LEVELS}, got {levels}"
+                        "levels must be at least {MIN_LEVELS}, got {levels}"
                     ));
                 }
                 Some(levels)
@@ -318,9 +321,9 @@ impl Settings {
                 .ok_or_else(|| format!("levels must be a whole number, got {value}"))?;
             let levels = u32::try_from(levels)
                 .map_err(|_| format!("levels carries {levels}, which is out of range"))?;
-            if !(MIN_LEVELS..=MAX_LEVELS).contains(&levels) {
+            if levels < MIN_LEVELS {
                 return Err(format!(
-                    "levels stays between {MIN_LEVELS} and {MAX_LEVELS}, got {levels}"
+                    "levels must be at least {MIN_LEVELS}, got {levels}"
                 ));
             }
             settings.levels = levels;
@@ -394,17 +397,33 @@ impl Settings {
 
     /// Refuse settings the posterizer cannot run with.
     pub fn validate(&self) -> R<()> {
-        if !(MIN_LEVELS..=MAX_LEVELS).contains(&self.levels) {
+        if self.levels < MIN_LEVELS {
             return Err(format!(
-                "levels stays between {MIN_LEVELS} and {MAX_LEVELS}, got {}",
+                "levels must be at least {MIN_LEVELS}, got {}",
                 self.levels
             ));
         }
-        if !(0.0..=1.0).contains(&self.strength) {
+        if !self.strength.is_finite() || !(0.0..=1.0).contains(&self.strength) {
             return Err(format!(
                 "strength stays between 0 and 1, got {}",
                 self.strength
             ));
+        }
+        for key in &self.keyframes {
+            if let Some(levels) = key.levels {
+                if levels < MIN_LEVELS {
+                    return Err(format!(
+                        "levels must be at least {MIN_LEVELS}, got {levels}"
+                    ));
+                }
+            }
+            if let Some(strength) = key.strength {
+                if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+                    return Err(format!(
+                        "strength stays between 0 and 1, got {strength}"
+                    ));
+                }
+            }
         }
         if self.start_seconds < 0.0 {
             return Err("start_seconds stays at or after zero".into());
@@ -435,9 +454,12 @@ impl Settings {
             };
         }
         FrameSettings {
-            levels: self.interpolate(time_ms, f64::from(self.levels), |key| {
-                key.levels.map(f64::from)
-            }) as u32,
+            levels: self
+                .interpolate(time_ms, f64::from(self.levels), |key| {
+                    key.levels.map(f64::from)
+                })
+                .round()
+                .max(f64::from(MIN_LEVELS)) as u32,
             dither: self.step(time_ms, |key| key.dither),
             strength: self.interpolate(time_ms, self.strength, |key| key.strength),
         }
@@ -843,6 +865,12 @@ pub fn posterize_bytes(
     workers: usize,
     policy: &BudgetPolicy,
 ) -> R<Report> {
+    if frame.levels < MIN_LEVELS {
+        return Err(format!(
+            "levels must be at least {MIN_LEVELS}, got {}",
+            frame.levels
+        ));
+    }
     let started = Instant::now();
     let mut report = Report::default();
     if width == 0 || height == 0 {
@@ -941,6 +969,12 @@ pub fn posterize_samples(
     workers: usize,
     policy: &BudgetPolicy,
 ) -> R<Report> {
+    if frame.levels < MIN_LEVELS {
+        return Err(format!(
+            "levels must be at least {MIN_LEVELS}, got {}",
+            frame.levels
+        ));
+    }
     let started = Instant::now();
     let mut report = Report::default();
     if width == 0 || height == 0 {
@@ -1485,5 +1519,107 @@ mod tests {
             assert_eq!(preview.after[index + 3], 255, "alpha is never touched");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn levels_above_256_are_accepted_in_settings_keyframes_and_defaults() {
+        let parsed = Settings::from_json(&json!({"levels": 257})).unwrap();
+        assert_eq!(parsed.levels, 257);
+
+        let keyframed = Settings::from_json(&json!({
+            "levels": 1024,
+            "keyframes": [
+                {"time_ms": 0, "levels": 512, "easing": "linear"},
+                {"time_ms": 1000, "levels": 4096, "easing": "linear"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(keyframed.at(0).levels, 512);
+        assert_eq!(keyframed.at(500).levels, 2304);
+        assert_eq!(keyframed.at(1000).levels, 4096);
+
+        let max_u32 = Settings::from_json(&json!({"levels": u32::MAX})).unwrap();
+        assert_eq!(max_u32.levels, u32::MAX);
+
+        validate_defaults(&json!({"levels": 1024})).unwrap();
+        assert!(Settings::from_json(&json!({"levels": 0})).is_err());
+        assert!(Settings::from_json(&json!({"levels": 1})).is_err());
+        assert!(Settings::from_json(&json!({
+            "keyframes": [{"time_ms": 0, "levels": 1}]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn high_depth_samples_posterize_above_256_levels() {
+        let policy = crate::memory_budget::shared_system_policy();
+        let mut samples = vec![
+            crate::video_filters::Sample16 {
+                r: 0,
+                g: 64,
+                b: 32768,
+                a: 12345,
+            },
+            crate::video_filters::Sample16 {
+                r: 65535,
+                g: 1000,
+                b: 50000,
+                a: 54321,
+            },
+        ];
+        let frame = FrameSettings {
+            levels: 512,
+            dither: DitherMode::None,
+            strength: 1.0,
+        };
+        let report = posterize_samples(&mut samples, 2, 1, frame, 1, &policy).unwrap();
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.pixels, 2);
+        assert_eq!(samples[0].a, 12345, "alpha is never touched");
+        assert_eq!(samples[1].a, 54321, "alpha is never touched");
+        assert_eq!(samples[0].r, 0);
+        assert_eq!(samples[1].r, 65535);
+        let step: f64 = 65535.0 / 511.0;
+        let expected_g0 = ((64.0_f64 / step).round() * step).round() as u16;
+        let expected_b0 = ((32768.0_f64 / step).round() * step).round() as u16;
+        assert_eq!(samples[0].g, expected_g0);
+        assert_eq!(samples[0].b, expected_b0);
+
+        let mut identity = vec![crate::video_filters::Sample16 {
+            r: 123,
+            g: 4567,
+            b: 65000,
+            a: 40000,
+        }];
+        let full = FrameSettings {
+            levels: 65536,
+            dither: DitherMode::None,
+            strength: 1.0,
+        };
+        let full_report = posterize_samples(&mut identity, 1, 1, full, 1, &policy).unwrap();
+        assert_eq!(full_report.changed_pixels, 0);
+        assert_eq!(identity[0].r, 123);
+        assert_eq!(identity[0].g, 4567);
+        assert_eq!(identity[0].b, 65000);
+        assert_eq!(identity[0].a, 40000);
+    }
+
+    #[test]
+    fn eight_bit_bytes_accept_levels_above_256_across_dither_modes() {
+        let policy = crate::memory_budget::shared_system_policy();
+        for dither in [DitherMode::None, DitherMode::Ordered, DitherMode::FloydSteinberg] {
+            for levels in [257u32, 1024, 65536] {
+                let mut data = flat(4, 2, [73, 149, 211, 200]);
+                let frame = FrameSettings {
+                    levels,
+                    dither,
+                    strength: 1.0,
+                };
+                posterize_bytes(&mut data, 4, 2, frame, 2, &policy).unwrap();
+                for pixel in data.chunks_exact(4) {
+                    assert_eq!(pixel[3], 200, "alpha is never touched");
+                }
+            }
+        }
     }
 }
