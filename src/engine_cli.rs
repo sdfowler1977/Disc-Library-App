@@ -6463,6 +6463,13 @@ mod tests {
                     assert!(!fields.contains_key(key));
                     continue;
                 }
+                if operation == "radio_recorder" && key == "legacy_store" {
+                    // This selects the legacy numeric store for removals. The
+                    // panel shapes the `id` value from it and never sends it.
+                    assert_eq!(spec, "legacy_store:bool");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
                 let wire = match key {
                     "text_file" => "text",
                     "template_file" => "template",
