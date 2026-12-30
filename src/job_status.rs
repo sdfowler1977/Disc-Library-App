@@ -189,3 +189,26 @@ fn background_worker_handoff_and_crash_recovery() {
     assert!(stale.control(true, false).is_err());
     assert!(j.check().is_ok());
 }
+
+#[cfg(test)]
+#[test]
+fn job_notifications_ignore_nonterminal_queue_states_and_cancellation() {
+    let _lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("notification-queue");
+    let mut job = Job::new(data.path.join("input.mpg"), None);
+    for phase in [
+        "Review",
+        "Duplicate",
+        "Bonus disc",
+        "Stopped",
+        "Converting",
+        "Waiting",
+    ] {
+        job.phase = phase.into();
+        job.notify_outcome();
+    }
+    assert_eq!(
+        disc_library::job_notifications::history(&data.path, 0, 0).unwrap()["total"],
+        0
+    );
+}

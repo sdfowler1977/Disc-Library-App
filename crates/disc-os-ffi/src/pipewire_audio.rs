@@ -1413,6 +1413,7 @@ mod live {
 
     #[derive(Default)]
     struct NodeInfo {
+        route: BTreeMap<String,String>,
         id: u32,
         client_id: u32,
         name: String,
@@ -1532,7 +1533,11 @@ mod live {
         let name = dict_get(props, "node.name").unwrap_or_default();
         let desc = dict_get(props, "node.description").unwrap_or_default();
         let rate_hint = parse_node_rate_hint(props);
+        let route = ["node.name", "media.name", "media.class", "object.serial",
+            "stream.capture.sink", "target.object", "node.target"].into_iter()
+            .filter_map(|key|dict_get(props,key).map(|value|(key.to_owned(),value))).collect();
         state.node_infos.push(NodeInfo {
+            route,
             id: info.id,
             client_id,
             name,
@@ -1677,7 +1682,7 @@ mod live {
                 }
             }
             for (id, class) in nodes {
-                if class != "Stream/Output/Audio" && class != "Audio/Sink" {
+                if class != "Stream/Output/Audio" && class != "Audio/Sink" && class != "Stream/Input/Audio" {
                     continue;
                 }
                 let proxy = conn.bind_node(id);
@@ -2538,6 +2543,8 @@ mod live {
         }
     }
 
+    include!("audio_route.rs");
+
     impl Drop for PerAppCapture {
         fn drop(&mut self) {
             self.conn.lock();
@@ -2921,7 +2928,7 @@ mod live {
 }
 
 #[cfg(target_os = "linux")]
-pub use live::{enumerate_sessions, MuteGuard, PerAppCapture};
+pub use live::{enumerate_sessions, MuteGuard, PerAppCapture, Monitor, Playback, route_properties};
 
 // ---------------------------------------------------------------------------
 // Compatibility surface for callers on other operating systems.
