@@ -6633,7 +6633,8 @@ pub const CAMCORDER_DEFAULTS: &str = concat!(
     r#"{"timestamp_regions":"full","title_regions":"center","date_order":"auto","year_start":1970,"#,
     r#""polarity":"auto","threshold":0,"contrast":40,"min_height":5,"min_confidence":78,"#,
     r#""min_letters":3,"sample_step":1,"min_hits":2,"gap_samples":1,"#,
-    r#""chapter_source":"both","write_dates":true,"workers":0}"#
+    r#""chapter_source":"both","write_dates":true,"workers":0,"#,
+    r#""deinterlace":"auto","sharpen":"auto","binarization":"auto"}"#
 );
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
@@ -10455,6 +10456,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("camcorder_timestamp_recognition.date_order", "Date order", &["auto", "mdy", "dmy", "ymd"][..]),
         ("camcorder_timestamp_recognition.polarity", "Letter brightness", &["auto", "light", "dark"][..]),
         ("camcorder_timestamp_recognition.chapter_source", "Chapter points", &["both", "dates", "titles", "none"][..]),
+        ("camcorder_timestamp_recognition.deinterlace", "Interlace handling", &["auto", "off", "top_field", "bottom_field", "bob"][..]),
+        ("camcorder_timestamp_recognition.sharpen", "Blur sharpening", &["auto", "off", "light", "strong"][..]),
+        ("camcorder_timestamp_recognition.binarization", "Foreground separation", &["auto", "global", "adaptive"][..]),
     ] {
         entries.push(descriptor(key, label, ValueType::Text, Unit::Choice,
             SettingValue::Text(choices[0].into()), Rule::Choice(choices), BOTH_MODES, 1));

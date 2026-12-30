@@ -1,5 +1,7 @@
 //! Burned-in recording times and title cards. Decode once in presentation
 //! order. Only the optical measurements run out of order.
+mod glyphs;
+mod preprocess;
 mod publication;
 mod recognition;
 mod stamp;
@@ -50,6 +52,9 @@ struct Options {
     workers: usize,
     chapters: String,
     write_dates: bool,
+    deinterlace: String,
+    sharpen: String,
+    binarization: String,
 }
 
 impl Options {
@@ -80,6 +85,9 @@ impl Options {
             },
             chapters: text("chapter_source")?.into(),
             write_dates: x["write_dates"].as_bool().ok_or("Invalid write_dates")?,
+            deinterlace: text("deinterlace")?.into(),
+            sharpen: text("sharpen")?.into(),
+            binarization: text("binarization")?.into(),
         };
         if options.titles.is_empty() && options.stamps.is_empty() {
             return Err("Enable at least one timestamp or title region".into());
@@ -386,6 +394,9 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     }
     Ok(response)
 }
+
+#[cfg(test)]
+mod benchmark_tests;
 
 #[cfg(test)]
 mod tests {

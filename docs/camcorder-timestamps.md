@@ -47,12 +47,15 @@ Use the field pages on the Operations panel or the corresponding request keys. S
 | `chapter_source` | `both` | Include `dates`, `titles`, `both` or `none`. Simultaneous chapters share a label. |
 | `write_dates` | true | Include recording date metadata. Turning this off retains measured readings and independently selected chapters. |
 | `workers` | 0 | Use all available CPU cores. A positive value selects the worker count. Threads start as sampled frames become available. |
+| `deinterlace` | `auto` | Interlace handling: `auto` detects combing and reconstructs fields on demand, or select `off`, `top_field`, `bottom_field` or `bob`. |
+| `sharpen` | `auto` | Blur restoration via unsharp masking: `auto` engages on soft or scaled overlays, or select `off`, `light` or `strong`. |
+| `binarization` | `auto` | Foreground separation: `auto` combines global Otsu, local adaptive Sauvola and morphological top-hat passes, or select `global` or `adaptive`. |
 
 Regions accept `full`, `center` (middle 70% vertically), `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `x,y,width,height` in percentages from the top left. Separate several areas with semicolons. Set either group to `off` to skip that category.
 
 Automatic date order weighs unambiguous numeric readings across the recording. If the evidence ties, ambiguous dates use day first at 25 or 50 fps and month first otherwise. Check the `estimated_date_order` flag. Dates and clocks accumulate independently, so a changing second does not create a new chapter. A confirmed day or title starts at its first matching sample. A repeated day after a blank interval does not create a second chapter.
 
-The optical reader targets separated Latin block lettering and segmented digits. A tightly cropped region helps when a bright background competes with the stamp. Stylized, touching, cursive or badly blurred letters can be missed or misread. Persistent text in the title region can be mistaken for a card. Review the results before publishing.
+The optical reader combines multi-channel luma and chromaticity planes, edge-directed field reconstruction for interlaced frames, local adaptive and top-hat foreground separation for uneven backgrounds and outlined lettering, dot-matrix gap closing, valley-guided multi-character splitting, and a multi-feature glyph classifier (normalized cross-correlation, bidirectional Chamfer distance, oriented gradients, projections, and topology) across proportional sans/serif/bold/italic, dot-matrix, seven-segment, and bitmap character families, followed by grammar-guided lattice decoding. Stylized cursive or unreadable motion-blurred lettering can still be missed, and persistent text in the title region can be mistaken for a card. Review the results before publishing.
 
 ## Research references
 

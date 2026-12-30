@@ -1,6 +1,8 @@
 //! The only executables exercised are the shipped command and its server.
 #[path = "support/camcorder.rs"]
 mod camcorder;
+#[path = "support/camcorder_stress.rs"]
+mod camcorder_stress;
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
 
@@ -487,4 +489,111 @@ fn camcorder_colour_flash_avi_and_ambiguous_tape_order() {
         json!(["1993-04-05"])
     );
     assert_eq!(explicit["estimated_date_order"], false);
+}
+
+#[test]
+fn camcorder_e2e_varied_fonts_interlacing_blur_scaling_and_lossy_h264() {
+    let tape = Tape::directory();
+    let source = tape.0.join("archival_varied.mp4");
+    camcorder_stress::varied_degraded_movie(&source);
+    let output = tape.0.join("archival_indexed.mp4");
+    let untouched = fs::read(&source).unwrap();
+
+    let report = tape.scan(json!({
+        "source": source,
+        "action": "movie",
+        "output": output,
+        "title_regions": "off",
+        "deinterlace": "auto",
+        "sharpen": "auto",
+        "binarization": "auto",
+        "min_hits": 2,
+        "workers": 2
+    }));
+    assert_eq!(report["frames"], 12, "{report}");
+    assert_eq!(
+        report["metadata"]["recording_dates"],
+        json!(["1992-01-18", "1997-06-15", "2001-04-23", "1998-03-14"]),
+        "{report}"
+    );
+    assert_eq!(report["metadata"]["recording_date"], "1992-01-18", "{report}");
+    assert_eq!(report["metadata"]["recording_time"], "14:25:08", "{report}");
+    let clocks: Vec<&str> = report["times"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(clocks, ["14:25:08", "11:20:43", "18:42:09"], "{report}");
+    assert_eq!(fs::read(&source).unwrap(), untouched);
+
+    let chapters = mp4::read_chapters(&output).unwrap();
+    let labels: Vec<&str> = chapters.iter().map(|c| c.label.as_str()).collect();
+    assert!(
+        labels.contains(&"1997-06-15")
+            && labels.contains(&"2001-04-23")
+            && labels.contains(&"1998-03-14"),
+        "{labels:?}"
+    );
+    let tags = mp4::read_mp4_metadata(&output).unwrap();
+    assert_eq!(tags.year, Some(1992), "{tags:?}");
+    let tracks = mp4::read_tracks(&output).unwrap();
+    assert_eq!(tracks.len(), 2);
+}
+
+#[test]
+fn camcorder_e2e_unstamped_noise_zero_false_positives_and_runtime_controls() {
+    use movie_rpc::*;
+    let tape = Tape::directory();
+    let source = tape.0.join("unstamped_noise.mp4");
+    camcorder_stress::unstamped_noise_movie(&source);
+
+    let report = tape.scan(json!({
+        "source": source,
+        "action": "analyze",
+        "title_regions": "off",
+        "deinterlace": "bob",
+        "sharpen": "strong",
+        "binarization": "adaptive",
+        "min_hits": 2
+    }));
+    assert_eq!(report["frames"], 8, "{report}");
+    assert_eq!(report["dates"], json!([]), "{report}");
+    assert_eq!(report["times"], json!([]), "{report}");
+    assert_eq!(report["chapters"], json!([]), "{report}");
+
+    // Validate new runtime controls across CLI, settings, and served RPC schema.
+    for bad in [
+        json!({"source": source, "deinterlace": "invalid_mode"}),
+        json!({"source": source, "sharpen": "extreme"}),
+        json!({"source": source, "binarization": "magic"}),
+    ] {
+        tape.run(&[FLAG, &bad.to_string()], false);
+    }
+    tape.ok(&["--settings-set", &format!("{OP}.deinterlace=bob")]);
+    tape.ok(&["--settings-set", &format!("{OP}.sharpen=light")]);
+    tape.ok(&["--settings-set", &format!("{OP}.binarization=adaptive")]);
+    tape.run(&["--settings-set", &format!("{OP}.deinterlace=bad")], false);
+
+    enable_mcp_settings(&tape.0);
+    let (_server, port, key) = start_serve(&tape.0);
+    let tools = rpc_call(port, &key, "tools/list", json!({}));
+    let entry = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == OP)
+        .unwrap();
+    assert_eq!(
+        entry["inputSchema"]["properties"]["deinterlace"]["enum"],
+        json!(["auto", "off", "top_field", "bottom_field", "bob"])
+    );
+    assert_eq!(
+        entry["inputSchema"]["properties"]["sharpen"]["enum"],
+        json!(["auto", "off", "light", "strong"])
+    );
+    assert_eq!(
+        entry["inputSchema"]["properties"]["binarization"]["enum"],
+        json!(["auto", "global", "adaptive"])
+    );
 }

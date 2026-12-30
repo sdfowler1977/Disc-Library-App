@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:dced6e535acdd683bb8d25188cbfbd98ee2986530d24d3960ad762ffe11979ab",
+  "content_digest": "sha256:f98bbc3d440aae0a64005d1dae4c35945eb58041dbd08ba2acdf178152486727",
   "controls": {
     "camcorder_timestamp_recognition": {
       "label": "Camcorder timestamps",
@@ -28,7 +28,10 @@
         "min_height:uint",
         "min_confidence:uint",
         "min_letters:uint",
-        "workers:uint"
+        "workers:uint",
+        "deinterlace:choice:auto|off|top_field|bottom_field|bob",
+        "sharpen:choice:auto|off|light|strong",
+        "binarization:choice:auto|global|adaptive"
       ]
     },
     "rolling_shutter": {

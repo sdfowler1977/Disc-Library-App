@@ -20041,6 +20041,9 @@ impl App {
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
+                        (CAMCORDER, "deinterlace") => "Interlace handling".into(),
+                        (CAMCORDER, "sharpen") => "Blur sharpening".into(),
+                        (CAMCORDER, "binarization") => "Foreground separation".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -20153,7 +20156,9 @@ impl App {
                         match *choice {
                             "auto" => "Auto", "mdy" => "MDY", "dmy" => "DMY", "ymd" => "YMD",
                             "titles" => "Titles", "dates" => "Dates", "both" => "Both", "none" => "Off",
-                            "light" => "Light", "dark" => "Dark", other => other,
+                            "off" => "Off", "top_field" => "Top", "bottom_field" => "Bottom", "bob" => "Bob",
+                            "light" => "Light", "dark" => "Dark", "strong" => "Strong",
+                            "global" => "Global", "adaptive" => "Adaptive", other => other,
                         }
                     } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
@@ -20309,7 +20314,9 @@ impl App {
                         "min_hits" => "Agreeing samples", "gap_samples" => "Missed samples allowed",
                         "threshold" => "Letter threshold (0 for auto)", "contrast" => "Minimum contrast (1–255)",
                         "min_height" => "Letter height (pixels)", "min_confidence" => "Minimum match (%)",
-                        "min_letters" => "Letters per title line", "workers" => "Workers (0 for auto)", _ => key,
+                        "min_letters" => "Letters per title line", "workers" => "Workers (0 for auto)",
+                        "deinterlace" => "Interlace handling", "sharpen" => "Blur sharpening",
+                        "binarization" => "Foreground separation", _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "job_notifications" {
                     match key {
