@@ -606,6 +606,73 @@ fn compressed_movie_keeps_priming_trim_and_aac_packet_timing() {
 }
 
 #[test]
+fn signed_movie_preserves_low_bits_in_both_source_byte_orders() {
+    let words: Vec<_> = speech()
+        .into_iter()
+        .map(|x| ((f64::from(x) * 2147483648.0).round() as i32) | 1)
+        .collect();
+    for little_endian in [false, true] {
+        let studio = Studio::new();
+        let source = studio.0.join("signed.mov");
+        let output = studio.0.join("filtered.mov");
+        let mut writer =
+            mp4::Mp4Writer::create(&source, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(mp4::Mp4Brand::QuickTime);
+        let mic = writer.add_audio(mp4::AudioTrackSpec::pcm(
+            "Mic",
+            *b"eng",
+            RATE,
+            1,
+            mp4::PcmDepth::Bits32,
+        ));
+        for chunk in words.chunks(4096) {
+            let bytes: Vec<_> = chunk
+                .iter()
+                .flat_map(|word| {
+                    if little_endian {
+                        word.to_le_bytes()
+                    } else {
+                        word.to_be_bytes()
+                    }
+                })
+                .collect();
+            writer
+                .write_audio_sample_with_duration(mic, &bytes, chunk.len() as u32)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        if little_endian {
+            let mut bytes = fs::read(&source).unwrap();
+            let endian = bytes
+                .windows(10)
+                .position(|b| b == b"\0\0\0\x0aenda\0\0")
+                .unwrap();
+            bytes[endian + 9] = 1;
+            fs::write(&source, bytes).unwrap();
+        }
+        studio.call(json!({"source":source,"output":output,"workers":2}));
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let track = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(track.codec, "in32");
+        assert_eq!(track.duration_ticks, u64::from(RATE));
+        let bytes = packet_data(&output, track).concat();
+        let actual: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_be_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(actual.len(), words.len());
+        assert_eq!(&actual[..900], &words[..900]);
+        verify_sound(
+            &speech(),
+            &actual
+                .into_iter()
+                .map(|s| s as f32 / 2147483648.0)
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
 fn floating_point_movie_keeps_low_bits_and_duration_through_the_last_partial_packet() {
     let studio = Studio::new();
     let source = studio.0.join("speech.mov");

@@ -236,7 +236,7 @@ pub struct Soundtrack {
     pub source_pcm_bits: Option<u16>,
     /// Whether the decoded source carried IEEE floating-point PCM samples.
     pub source_pcm_float: bool,
-    /// Exact 64-bit IEEE floating-point samples when the source carried Float64 PCM.
+    /// Exact samples when the source PCM has more precision than f32.
     pub source_f64_samples: Option<Vec<f64>>,
     pub channels: usize,
     /// Optional explicit WAVEFORMATEXTENSIBLE speaker channel mask (`dwChannelMask`).

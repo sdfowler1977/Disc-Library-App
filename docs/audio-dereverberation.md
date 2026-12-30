@@ -19,9 +19,9 @@ The default action is `render`. Track numbers start at zero in container
 order. Choose a matching container to retain the original playback layout.
 WAVE keeps its sample packing and cue chunks. Finalized MP4 and MOV files
 retain their video packets, track selection, presentation edits and chapters.
-The edited track uses lossless compression by default or floating-point PCM
-for floating-point MOV audio. Matroska uses floating-point PCM for the edited
-track. A different output format requests conversion through the media writer.
+The edited track uses lossless compression by default. For MOV PCM, the
+default keeps the source sample depth. Matroska uses floating-point PCM for
+the edited track. A different format requests conversion through the media writer.
 A video input requires video output.
 
 For files, `format` defaults to `auto` from the output extension.

@@ -384,11 +384,13 @@ fn movie_packets(
             .map(|(i, frame)| (frame.data, (track.frames() - i * 1024).min(1024) as u32))
             .collect();
         Ok((spec, packets))
-    } else if format == AudioFormat::Mov && track.source_pcm_float {
-        let depth = if track.source_pcm_bits == Some(64) {
-            mp4::PcmDepth::Float64
-        } else {
-            mp4::PcmDepth::Float32
+    } else if format == AudioFormat::Mov && track.source_pcm_bits.is_some() {
+        let depth = match (track.source_pcm_float, track.source_pcm_bits) {
+            (true, Some(64)) => mp4::PcmDepth::Float64,
+            (true, _) => mp4::PcmDepth::Float32,
+            (false, Some(32)) => mp4::PcmDepth::Bits32,
+            (false, Some(24)) => mp4::PcmDepth::Bits24,
+            (false, _) => mp4::PcmDepth::Bits16,
         };
         let spec = mp4::AudioTrackSpec::pcm(&track.name, track.language, rate, channels, depth);
         let pcm = mp4::PcmFormat::output(depth);
