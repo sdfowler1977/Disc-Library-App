@@ -11800,11 +11800,17 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_cues: Vec<crate::captions_engine::Cue>,
+    subtitle_visible: bool,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.subtitle_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11910,9 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            subtitle_cancel: None,
+            subtitle_cues: Vec::new(),
+            subtitle_visible: false,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11921,12 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "subtitle_search" {
+            if self.action == "search" {
+                fields.retain(|field| !matches!(field.split(':').next(), Some("output" | "match_id" | "delivery" | "overwrite")));
+            }
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13120,6 +13135,9 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
+        if self.kind == "subtitle_search" {
+            self.subtitle_edit(&editing);
+        }
         if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -13149,6 +13167,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "subtitle_search"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -14473,6 +14492,11 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if self.operation.kind == "subtitle_search" {
+            if let Some(command) = key.strip_prefix("op:subtitle:") {
+                return self.subtitle_action(command);
+            }
+        }
         if let Some(command) = key.strip_prefix("op:watch:") {
             return self.watch_row(command);
         }
@@ -15022,9 +15046,12 @@ impl App {
                 self.operation.source.clear();
             }
             self.operation.kind = selected;
+            self.operation.subtitle_cues.clear();
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.action = if value == "subtitle_search" {
+                "search"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -16194,6 +16221,9 @@ impl App {
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
+            if value == "subtitle_search" {
+                self.operation.subtitle_defaults()?;
+            }
             if value == "watch_state" {
                 self.refresh_watch_list()?;
             }
@@ -16201,7 +16231,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "subtitle_search") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16226,6 +16256,9 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "subtitle_search" && self.operation.field(field) != choice {
+                self.operation.subtitle_edit(field);
+            }
             if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
                 if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
                     return Err("Unknown choice".into());
@@ -16273,6 +16306,9 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
+            if self.operation.kind == "subtitle_search" && field == "online" {
+                self.operation.subtitle_edit(field);
+            }
             if !widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .any(|s| s == format!("{field}:bool"))
@@ -16304,6 +16340,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "subtitle_search" {
+                if !widget_list("subtitle_search", "actions").contains(&value) {
+                    return Err("Unknown subtitle action".into());
+                }
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16683,6 +16725,9 @@ impl App {
                         *target = path.to_string_lossy().into_owned();
                     }
                 }
+                if self.operation.kind == "subtitle_search" {
+                    self.operation.subtitle_edit(field);
+                }
                 if self.operation.kind == "ab_compare" && matches!(field, "source" | "second") {
                     self.operation.ab_pair = None;
                     crate::comparison::clear_preview();
@@ -16728,7 +16773,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "subtitle_search") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16782,14 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "subtitle_search" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.subtitle_cancel = Some(cancel.clone());
+                self.operation.job_page = 0;
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -17438,6 +17490,7 @@ impl App {
             };
             if let Some(result) = result {
                 self.operation.running = false;
+                self.operation.subtitle_cancel = None;
                 self.operation.movie = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
@@ -17480,7 +17533,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "watch_state" {
+                        if self.operation.kind == "subtitle_search" {
+                            v["message"].as_str().unwrap_or_default().to_owned()
+                        } else if self.operation.kind == "watch_state" {
                             watch_summary(&v)
                         } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
@@ -18156,6 +18211,8 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("subtitle_search", "download") => "Save the selected release beside the video or add a selectable track to a separate MP4 or MOV.",
+            ("subtitle_search", _) => "Choose a video and a language, then search a local catalog or your online subtitle service.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18239,6 +18296,10 @@ impl App {
         );
         if self.operation.kind == "watch_state" {
             self.draw_watch(c, x + 24, width - 48, h - 50);
+            return;
+        }
+        if self.operation.kind == "subtitle_search" {
+            self.draw_subtitles(c, x + 24, width - 48, h - 50);
             return;
         }
         let actions = widget_list(self.operation.kind, "actions");

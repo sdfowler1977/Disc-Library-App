@@ -6991,6 +6991,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "subtitle_search",
+        "Subtitle search by title, year, language and file identity. Search a local catalog or enable online lookup for a service URL. Download a chosen match_id as a sidecar or embedded track.",
+        "{}",
+    ),
+    (
         "watch_state",
         "Local anonymous Continue Watching and resume state. Continue lists unfinished items. Resume decodes the saved position. Clear removes one item or all saved entries. For a disc, specify a one-based title.",
         "{}",
@@ -9271,6 +9276,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::ZeroOrAtLeast(6),
         BOTH_MODES,
         1,
+    ));
+    entries.push(descriptor(
+        "subtitle_search.language", "Subtitle language code", ValueType::Text, Unit::None,
+        SettingValue::Text(crate::subtitle_search::DEFAULT_LANGUAGE.into()), Rule::Text, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "subtitle_search.service", "Subtitle service URL or local catalog", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
         "watch_state.threshold_percent", "Watched threshold (%)", ValueType::Float, Unit::None,
@@ -12855,6 +12868,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "animation",
             ],
         ),
+        ("subtitle_search.identity", "Subtitle file identity", "prefer", &["prefer", "require", "off"]),
+        ("subtitle_search.delivery", "Subtitle destination", "sidecar", &["sidecar", "embed"]),
+        ("subtitle_search.resource_mode", "Subtitle resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
         (
             "captions.format",
             "Caption output format",
@@ -12994,6 +13010,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             true,
         ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
+        ("subtitle_search.online", "Allow online subtitle lookup", false),
         (
             "disc.auto_damage_recovery",
             "Automatically repair damaged DVDs (extra time; marks unrecoverable gaps)",
@@ -13089,6 +13106,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("subtitle_search.workers", "Subtitle workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
+        ("subtitle_search.timeout_ms", "Subtitle service timeout", crate::subtitle_search::DEFAULT_TIMEOUT_MS as i64, Unit::Milliseconds, Rule::Positive),
+        ("subtitle_search.max_bytes", "Subtitle response size (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
         ("render_delay.delay_ms", "Render delay in milliseconds", 0, Unit::Milliseconds, Rule::NonNegative),
         ("render_delay.delay_frames", "Render delay in frames", 0, Unit::Count, Rule::NonNegative),
         ("render_delay.frame_rate_num", "Render delay frame rate numerator", 30, Unit::FramesPerSecond, Rule::Positive),
@@ -13851,6 +13871,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
+        || key == "subtitle_search"
+        || key.starts_with("subtitle_search.")
         || key.starts_with("watch_state.")
         || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")

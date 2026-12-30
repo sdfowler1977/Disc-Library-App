@@ -67,6 +67,7 @@ pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
 pub mod captions_engine;
+pub mod subtitle_search;
 pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;

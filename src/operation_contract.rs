@@ -16,6 +16,13 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "subtitle_search" => {
+            for key in ["source", "service", "title", "language", "match_id", "output"] {
+                props[key]["minLength"] = json!(1);
+            }
+            props["timeout_ms"]["minimum"] = json!(1);
+            props["year"]["maximum"] = json!(u32::MAX);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -498,7 +505,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "subtitle_search" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {

@@ -900,6 +900,11 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "subtitles" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:subtitle_search")?;
+            return self.operation_action("op:subtitle:library");
+        }
         if k == "watch" {
             self.page = Page::Operations;
             return self.operation_action("op:kind:watch_state");
@@ -3755,12 +3760,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 302,
+                span - 438,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 422, t + 17, 126, 34, "lib:subtitles", "Subtitles", 0);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
