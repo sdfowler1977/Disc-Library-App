@@ -630,8 +630,7 @@ pub fn preview(request: &Value) -> R<Preview> {
 /// the frame number, so a video frame keeps the grain of the frames around
 /// it.
 fn grain(x: usize, y: usize, salt: u64, seed: u64) -> f64 {
-    let mut mixed = (x as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut mixed = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9)
         ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
@@ -746,18 +745,20 @@ fn sketch_band<P: SketchPlane>(
                     let px = x as f64;
                     let py = row as f64;
                     let across = -px * sine + py * cosine;
-                    let jitter =
-                        grain(x, row, k as u64 * 7919 + 11, settings.seed) * spacing * 0.30 * texture;
+                    let jitter = grain(x, row, k as u64 * 7919 + 11, settings.seed)
+                        * spacing
+                        * 0.30
+                        * texture;
                     let shifted = across + jitter;
                     let phase = shifted / spacing - (shifted / spacing).floor();
                     let distance = (phase - 0.5).abs() * spacing;
                     let width_grain = grain(x, row, 991 + k as u64, settings.seed);
-                    let half = settings.style.stroke_half_width() * (0.8 + 0.2 * (width_grain + 1.0));
+                    let half =
+                        settings.style.stroke_half_width() * (0.8 + 0.2 * (width_grain + 1.0));
                     if distance < half {
                         let value_grain = grain(x, row, 5779 + k as u64, settings.seed);
                         let softness = 1.0 - edge_falloff * (distance / half) * (distance / half);
-                        let value = ((0.82 + 0.22 * value_grain)
-                            .clamp(0.35, 1.0)
+                        let value = ((0.82 + 0.22 * value_grain).clamp(0.35, 1.0)
                             * settings.style.darkness_gain())
                             * softness;
                         remaining *= 1.0 - value;
@@ -771,8 +772,7 @@ fn sketch_band<P: SketchPlane>(
             let stroke = settings.style.stroke_colour(rgb);
             let mut out = [0.0f64; 3];
             for channel in 0..3 {
-                out[channel] =
-                    paper[channel] * paper_grain * (1.0 - ink) + stroke[channel] * ink;
+                out[channel] = paper[channel] * paper_grain * (1.0 - ink) + stroke[channel] * ink;
             }
             // The colour retention tints the finished sketch with the hue of
             // the source picture.
@@ -809,11 +809,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// enough is sketched on several cores at the same time. Any worker panic is
 /// propagated as a scoped error after joining all workers so a partially
 /// sketched picture is never returned as success.
-fn sketch_bands<P: SketchPlane>(
-    planes: Vec<P>,
-    settings: &Settings,
-    luma: &[f64],
-) -> R<Report> {
+fn sketch_bands<P: SketchPlane>(planes: Vec<P>, settings: &Settings, luma: &[f64]) -> R<Report> {
     let expected_pixels: u64 = planes.iter().try_fold(0u64, |acc, plane| {
         let band_pixels = u64::try_from(plane.pixel_range().len())
             .map_err(|_| "Picture pixel count overflows")?;
@@ -1005,8 +1001,7 @@ impl SketchPlane for SamplesBand<'_> {
 
 /// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
 fn gpu_masked_by_env() -> bool {
-    std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
+    std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|value| value.is_empty() || value == "-1")
 }
 
 /// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
@@ -1016,8 +1011,11 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
     }
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
-        (a.device.kind.label(), &a.device.name, &a.device.path)
-            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+        (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
+            b.device.kind.label(),
+            &b.device.name,
+            &b.device.path,
+        ))
     });
     let json_list = found
         .iter()
@@ -1096,16 +1094,15 @@ struct DeviceLumaMeta {
 /// Outcome when attempting optional GPU/NPU luminance dispatch.
 enum DeviceAttemptError {
     /// No eligible device was dispatched (explicit CPU/SIMD mode, masked env,
-    /// below tile threshold, or no verified device within budget).
+    /// or no verified device within budget).
     Unavailable(String),
     /// A verified device was dispatched or selected, but failed execution or
     /// numerical verification and fell back to deterministic CPU execution.
     Failed { backend: String, reason: String },
 }
 
-/// Verify that device-produced luminance readback has the expected length,
-/// carries only finite values, and matches the deterministic Rec. 709 reference
-/// across sampled pixels including the tail pixel.
+/// Verify that every device-produced luminance value is finite and matches the
+/// deterministic Rec. 709 reference at the same pixel.
 fn verify_device_luma_readback(
     output: &[f32],
     expected_len: usize,
@@ -1117,17 +1114,26 @@ fn verify_device_luma_readback(
     if expected_len == 0 {
         return Ok(());
     }
-    let step = (expected_len / 64).max(1);
-    for idx in (0..expected_len).step_by(step) {
-        if (f64::from(output[idx]) - sample_ref(idx)).abs() > 1e-4 {
+    for idx in 0..expected_len {
+        let expected = sample_ref(idx);
+        if !expected.is_finite() || (f64::from(output[idx]) - expected).abs() > 1e-4 {
             return Err("accelerator readback diverged from deterministic reference".into());
         }
     }
-    let last = expected_len - 1;
-    if (f64::from(output[last]) - sample_ref(last)).abs() > 1e-4 {
-        return Err("accelerator readback diverged from deterministic reference".into());
-    }
     Ok(())
+}
+
+/// Compute the luma plane size for any nonempty picture that fits addressable
+/// memory. Device eligibility has no fixed minimum image dimensions.
+fn checked_device_plane_len(width: usize, height: usize) -> Result<usize, DeviceAttemptError> {
+    if width == 0 || height == 0 {
+        return Err(DeviceAttemptError::Unavailable(
+            "picture dimensions must be nonzero".into(),
+        ));
+    }
+    width
+        .checked_mul(height)
+        .ok_or_else(|| DeviceAttemptError::Unavailable("picture dimensions overflow".into()))
 }
 
 /// Attempt optional GPU/NPU 1x1 Rec. 709 luminance convolution for eligible
@@ -1141,7 +1147,10 @@ fn try_gpu_npu_luma(
     read: &impl Fn(usize) -> [f64; 3],
     peak: f64,
 ) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError> {
-    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Cpu | AcceleratorMode::Simd
+    ) {
         return Err(DeviceAttemptError::Unavailable(
             "CPU/SIMD accelerator selected".into(),
         ));
@@ -1151,28 +1160,19 @@ fn try_gpu_npu_luma(
             "GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into(),
         ));
     }
-    if width < 16 || height < 16 {
-        return Err(DeviceAttemptError::Unavailable(
-            "picture dimensions below GPU/NPU tile threshold".into(),
-        ));
-    }
+    let plane = checked_device_plane_len(width, height)?;
     let report = match settings.accelerator {
         AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
         AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
         AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
     };
-    let plane = width
-        .checked_mul(height)
-        .ok_or_else(|| DeviceAttemptError::Unavailable("picture dimensions overflow".into()))?;
-    let input_len = plane
-        .checked_mul(3)
-        .ok_or_else(|| {
-            DeviceAttemptError::Unavailable("accelerator input tensor overflows".into())
-        })?;
+    let input_len = plane.checked_mul(3).ok_or_else(|| {
+        DeviceAttemptError::Unavailable("accelerator input tensor overflows".into())
+    })?;
     let output_len = plane;
     let input_bytes = (input_len.saturating_mul(std::mem::size_of::<f32>())) as u64;
-    let transfer_bytes = (input_len.saturating_add(output_len))
-        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let transfer_bytes =
+        (input_len.saturating_add(output_len)).saturating_mul(std::mem::size_of::<f32>()) as u64;
     let device_resident_bytes = transfer_bytes.saturating_add(27 * 4);
 
     let want_backend = match settings.accelerator {
@@ -1208,19 +1208,18 @@ fn try_gpu_npu_luma(
         .dedicated_bytes
         .filter(|&v| v != 0)
         .map(|total| (id.as_str(), device_resident_bytes, total));
-    let _dispatch_lease = reserve_dispatch(policy, input_bytes, local).map_err(|err| {
-        DeviceAttemptError::Failed {
+    let _dispatch_lease =
+        reserve_dispatch(policy, input_bytes, local).map_err(|err| DeviceAttemptError::Failed {
             backend: device.backend.clone(),
             reason: format!("accelerator dispatch reservation failed: {err}"),
-        }
-    })?;
+        })?;
     let mut input = Vec::new();
-    input.try_reserve_exact(input_len).map_err(|err| {
-        DeviceAttemptError::Failed {
+    input
+        .try_reserve_exact(input_len)
+        .map_err(|err| DeviceAttemptError::Failed {
             backend: device.backend.clone(),
             reason: format!("could not allocate accelerator luma input: {err}"),
-        }
-    })?;
+        })?;
     input.resize(input_len, 0.0f32);
     for px in 0..plane {
         let [r, g, b] = read(px);
@@ -1335,7 +1334,9 @@ fn luma_plane_with_attempt(
     height: usize,
     settings: &Settings,
     policy: &BudgetPolicy,
-    attempt_device: impl FnOnce(&dyn Fn(usize) -> [f64; 3]) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError>,
+    attempt_device: impl FnOnce(
+        &dyn Fn(usize) -> [f64; 3],
+    ) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError>,
 ) -> R<LumaDispatch> {
     let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
     plane.data.resize(count, 0.0);
@@ -1372,7 +1373,10 @@ fn luma_plane_with_attempt(
                 }
             }
             Err(DeviceAttemptError::Unavailable(reason)) => {
-                if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                if matches!(
+                    settings.accelerator,
+                    AcceleratorMode::Gpu | AcceleratorMode::Npu
+                ) {
                     fallback = Some((settings.accelerator.key().to_owned(), reason));
                 }
                 cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
@@ -1393,12 +1397,8 @@ fn luma_plane_with_attempt(
             }
         }
     } else {
-        cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
-            &mut plane.data,
-            &read,
-            peak,
-            allow_simd,
-        );
+        cpu_selected =
+            disc_os_ffi::simd_kernels::rec709_luma_f64(&mut plane.data, &read, peak, allow_simd);
         if settings.accelerator == AcceleratorMode::Simd && cpu_selected == "cpu_scalar" {
             let reason = if count < 2 {
                 "picture pixel count below CPU SIMD vector width"
@@ -1436,9 +1436,16 @@ fn luma_plane(
     settings: &Settings,
     policy: &BudgetPolicy,
 ) -> R<LumaDispatch> {
-    luma_plane_with_attempt(read, peak, count, width, height, settings, policy, |reader| {
-        try_gpu_npu_luma(settings, width, height, policy, &reader, peak)
-    })
+    luma_plane_with_attempt(
+        read,
+        peak,
+        count,
+        width,
+        height,
+        settings,
+        policy,
+        |reader| try_gpu_npu_luma(settings, width, height, policy, &reader, peak),
+    )
 }
 
 /// Draw a picture of eight bit pixels, held as red, green, blue and alpha
@@ -1483,7 +1490,11 @@ pub fn screen_bytes(
     let dispatch = luma_plane(
         |index| {
             let pixel = &rgba[index * 4..index * 4 + 4];
-            [f64::from(pixel[0]), f64::from(pixel[1]), f64::from(pixel[2])]
+            [
+                f64::from(pixel[0]),
+                f64::from(pixel[1]),
+                f64::from(pixel[2]),
+            ]
         },
         255.0,
         expected_pixels,
@@ -1599,9 +1610,9 @@ pub fn screen_samples(
     }
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
-    let sample_bytes = (expected_pixels.saturating_mul(std::mem::size_of::<
-        crate::video_filters::Sample16,
-    >())) as u64;
+    let sample_bytes = (expected_pixels
+        .saturating_mul(std::mem::size_of::<crate::video_filters::Sample16>()))
+        as u64;
     report.execution = build_execution_receipt(
         settings,
         dispatch,
@@ -1711,11 +1722,12 @@ mod tests {
         let mut picture = flat_picture(32, 32, [255, 255, 255]);
         let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
         assert_eq!(report.pixels, 32 * 32);
-        assert_eq!(report.ink_pixels, 0, "the sketch laid graphite on white paper");
+        assert_eq!(
+            report.ink_pixels, 0,
+            "the sketch laid graphite on white paper"
+        );
         assert!(
-            picture
-                .chunks_exact(4)
-                .all(|px| f64::from(px[0]) > 200.0),
+            picture.chunks_exact(4).all(|px| f64::from(px[0]) > 200.0),
             "the white paper darkened"
         );
     }
@@ -1751,7 +1763,8 @@ mod tests {
         // picture with an edge across every pixel.
         let mut soft_picture = checkerboard(32, 32, 40, 220);
         let mut strong_picture = checkerboard(32, 32, 40, 220);
-        let soft_report = screen_bytes(&mut soft_picture, 32, 32, &plain, &policy()).expect("plain");
+        let soft_report =
+            screen_bytes(&mut soft_picture, 32, 32, &plain, &policy()).expect("plain");
         let strong_report =
             screen_bytes(&mut strong_picture, 32, 32, &strong, &policy()).expect("strong");
         assert!(
@@ -1760,7 +1773,10 @@ mod tests {
             strong_report.ink_pixels,
             soft_report.ink_pixels
         );
-        assert_ne!(soft_picture, strong_picture, "the line strength changed nothing");
+        assert_ne!(
+            soft_picture, strong_picture,
+            "the line strength changed nothing"
+        );
     }
 
     #[test]
@@ -1813,7 +1829,10 @@ mod tests {
     fn workers_split_a_single_row_without_moving_strokes() {
         let mut single = checkerboard(257, 1, 40, 160);
         let mut parallel = single.clone();
-        let mut settings = Settings { workers: 1, ..Settings::default() };
+        let mut settings = Settings {
+            workers: 1,
+            ..Settings::default()
+        };
         screen_bytes(&mut single, 257, 1, &settings, &policy()).unwrap();
         settings.workers = 13;
         let report = screen_bytes(&mut parallel, 257, 1, &settings, &policy()).unwrap();
@@ -1860,10 +1879,16 @@ mod tests {
         let mut second = base.clone();
         let one_report = screen_bytes(&mut first, 37, 29, &one, &policy()).expect("single");
         let many_report = screen_bytes(&mut second, 37, 29, &many, &policy()).expect("parallel");
-        assert_eq!(first, second, "the bands did not read the picture the same way");
+        assert_eq!(
+            first, second,
+            "the bands did not read the picture the same way"
+        );
         assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
         assert_eq!(one_report.pixels, many_report.pixels);
-        assert!(many_report.workers > 1, "the picture was not read on several workers");
+        assert!(
+            many_report.workers > 1,
+            "the picture was not read on several workers"
+        );
     }
 
     #[test]
@@ -1888,7 +1913,11 @@ mod tests {
         use crate::memory_budget::ResourceMode;
         let mut active = policy();
         let cores = active.runtime_limits().cpu_cores;
-        for mode in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo] {
+        for mode in [
+            ResourceMode::Standard,
+            ResourceMode::Performance,
+            ResourceMode::Yolo,
+        ] {
             active.mode = mode;
             assert_eq!(effective_workers(cores + 10, cores + 1, &active), cores + 1);
         }
@@ -1941,27 +1970,29 @@ mod tests {
 
     #[test]
     fn a_control_outside_its_range_is_refused() {
-        let error =
-            Settings::from_json(&json!({"style": "watercolour"})).expect_err("the style was accepted");
+        let error = Settings::from_json(&json!({"style": "watercolour"}))
+            .expect_err("the style was accepted");
         assert!(error.contains("watercolour"), "{error}");
-        let error =
-            Settings::from_json(&json!({"line_strength": 9.0})).expect_err("the strength was accepted");
+        let error = Settings::from_json(&json!({"line_strength": 9.0}))
+            .expect_err("the strength was accepted");
         assert!(error.contains("line_strength"), "{error}");
-        let error =
-            Settings::from_json(&json!({"hatch_density": -1.0})).expect_err("the density was accepted");
+        let error = Settings::from_json(&json!({"hatch_density": -1.0}))
+            .expect_err("the density was accepted");
         assert!(error.contains("hatch_density"), "{error}");
-        let error =
-            Settings::from_json(&json!({"hatch_angle": 200.0})).expect_err("the angle was accepted");
+        let error = Settings::from_json(&json!({"hatch_angle": 200.0}))
+            .expect_err("the angle was accepted");
         assert!(error.contains("hatch_angle"), "{error}");
         let error =
             Settings::from_json(&json!({"detail": 9.0})).expect_err("the detail was accepted");
         assert!(error.contains("detail"), "{error}");
-        let error = Settings::from_json(&json!({"paper_texture": -0.5})).expect_err("the texture was accepted");
+        let error = Settings::from_json(&json!({"paper_texture": -0.5}))
+            .expect_err("the texture was accepted");
         assert!(error.contains("paper_texture"), "{error}");
-        let error =
-            Settings::from_json(&json!({"color_retention": 9.0})).expect_err("the retention was accepted");
+        let error = Settings::from_json(&json!({"color_retention": 9.0}))
+            .expect_err("the retention was accepted");
         assert!(error.contains("color_retention"), "{error}");
-        let error = Settings::from_json(&json!({"blend": 12.0})).expect_err("the blend was accepted");
+        let error =
+            Settings::from_json(&json!({"blend": 12.0})).expect_err("the blend was accepted");
         assert!(error.contains("blend"), "{error}");
     }
 
@@ -2061,15 +2092,20 @@ mod tests {
 
         let isa = detected_cpu_isa();
         for depth in [1, 255, 65535] {
-            let read = |i: usize| {
-                [139, 269, 523].map(|step| ((i * step + 17) % (depth + 1)) as f64)
-            };
+            let read =
+                |i: usize| [139, 269, 523].map(|step| ((i * step + 17) % (depth + 1)) as f64);
             for count in [0, 1, 2, 3, 4, 7, 8, 9, 63, 64, 65, 257] {
                 let mut scalar = vec![0.0; count];
                 let mut automatic = vec![f64::NAN; count];
-                assert_eq!(rec709_luma_f64(&mut scalar, read, depth as f64, false), "cpu_scalar");
+                assert_eq!(
+                    rec709_luma_f64(&mut scalar, read, depth as f64, false),
+                    "cpu_scalar"
+                );
                 let selected = rec709_luma_f64(&mut automatic, read, depth as f64, true);
-                assert_eq!(automatic, scalar, "{selected}, {count} samples, peak {depth}");
+                assert_eq!(
+                    automatic, scalar,
+                    "{selected}, {count} samples, peak {depth}"
+                );
                 if count < 2 {
                     assert_eq!(selected, "cpu_scalar");
                 } else if count < 4 && isa.contains(&"sse4.2") {
@@ -2087,12 +2123,15 @@ mod tests {
         let mut picture = flat_picture(32, 32, [120, 120, 120]);
         let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
         assert_eq!(report.execution.requested, "auto");
-        let selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
-            &mut [0.0; 8], |_| [0.5; 3], 1.0, true,
-        );
+        let selected =
+            disc_os_ffi::simd_kernels::rec709_luma_f64(&mut [0.0; 8], |_| [0.5; 3], 1.0, true);
         if report.execution.selected != "gpu" && report.execution.selected != "npu" {
             assert_eq!(report.execution.selected, selected);
-            let class = if selected == "cpu_scalar" { "cpu" } else { "cpu_vector" };
+            let class = if selected == "cpu_scalar" {
+                "cpu"
+            } else {
+                "cpu_vector"
+            };
             assert_eq!(report.execution.device_class, class);
         }
         assert_eq!(report.execution.precision, "rgba8_f64");
@@ -2128,12 +2167,8 @@ mod tests {
     #[test]
     fn simd_and_scalar_dispatch_match_bit_for_bit_and_report_truthful_receipts() {
         let active = policy();
-        let expected_simd_backend = disc_os_ffi::simd_kernels::rec709_luma_f64(
-            &mut [0.0; 16],
-            |_| [0.5; 3],
-            1.0,
-            true,
-        );
+        let expected_simd_backend =
+            disc_os_ffi::simd_kernels::rec709_luma_f64(&mut [0.0; 16], |_| [0.5; 3], 1.0, true);
         let width = 37usize;
         let height = 19usize;
         let base_rgba: Vec<u8> = (0..(width * height))
@@ -2202,7 +2237,10 @@ mod tests {
                 .expect("simd s16");
             let rs_cpu = screen_samples(&mut s16_cpu, width, height, &cpu_settings, &active)
                 .expect("cpu s16");
-            assert_eq!(s16_simd, s16_cpu, "16-bit simd diverged from scalar for {style}");
+            assert_eq!(
+                s16_simd, s16_cpu,
+                "16-bit simd diverged from scalar for {style}"
+            );
             assert_eq!(rs_simd.ink_pixels, rs_cpu.ink_pixels);
             assert_eq!(rs_simd.execution.selected, expected_simd_backend);
             assert_eq!(rs_simd.execution.precision, "rgba16_f64");
@@ -2238,7 +2276,10 @@ mod tests {
             assert_eq!(receipt["accelerator"], json!(accel));
             assert_eq!(receipt["execution"]["requested"], json!(accel));
             if report.execution.selected != accel {
-                assert_eq!(rgba, expected, "{accel} fallback must match deterministic CPU output");
+                assert_eq!(
+                    rgba, expected,
+                    "{accel} fallback must match deterministic CPU output"
+                );
                 let (from, reason) = report
                     .execution
                     .fallback
@@ -2269,6 +2310,33 @@ mod tests {
     }
 
     #[test]
+    fn device_luma_accepts_small_nonempty_planes_without_a_fixed_tile_floor() {
+        assert_eq!(checked_device_plane_len(1, 1).ok(), Some(1));
+        assert_eq!(checked_device_plane_len(15, 17).ok(), Some(255));
+        assert!(matches!(
+            checked_device_plane_len(0, 1),
+            Err(DeviceAttemptError::Unavailable(_))
+        ));
+        assert!(matches!(
+            checked_device_plane_len(usize::MAX, 2),
+            Err(DeviceAttemptError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn device_readback_verification_checks_every_pixel() {
+        let expected_len = 130;
+        let mut output = vec![0.25f32; expected_len];
+        assert!(verify_device_luma_readback(&output, expected_len, |_| 0.25).is_ok());
+
+        // Index 1 was skipped by the old sampled check for a 130-pixel plane.
+        output[1] = 0.75;
+        let error = verify_device_luma_readback(&output, expected_len, |_| 0.25)
+            .expect_err("a bad unsampled pixel must reject accelerator output");
+        assert!(error.contains("diverged"));
+    }
+
+    #[test]
     fn verified_device_luma_dispatch_accepts_accurate_readback_and_falls_back_on_divergence() {
         let active = policy();
         let (width, height) = (16usize, 16usize);
@@ -2289,7 +2357,8 @@ mod tests {
         let good_f32: Vec<f32> = ref_luma.iter().map(|&v| v as f32).collect();
 
         // 1. Accurate discrete GPU readback is accepted and reported truthfully.
-        let gpu_settings = Settings::from_json(&json!({"accelerator": "gpu", "detail": 2.0})).unwrap();
+        let gpu_settings =
+            Settings::from_json(&json!({"accelerator": "gpu", "detail": 2.0})).unwrap();
         let dispatch = luma_plane_with_attempt(
             |i| pixels[i],
             255.0,
@@ -2314,7 +2383,8 @@ mod tests {
         .expect("discrete gpu dispatch");
         assert!(dispatch.device.is_some());
         assert!(dispatch.fallback.is_none());
-        let receipt = build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 12, &active);
+        let receipt =
+            build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 12, &active);
         assert_eq!(receipt.requested, "gpu");
         assert_eq!(receipt.selected, "gpu");
         assert_eq!(receipt.device_class, "gpu");
@@ -2323,7 +2393,8 @@ mod tests {
         assert!(receipt.fallback.is_none());
 
         // 2. Accurate unified NPU readback under Auto keeps transfer_bytes at zero.
-        let auto_settings = Settings::from_json(&json!({"accelerator": "auto", "detail": 2.0})).unwrap();
+        let auto_settings =
+            Settings::from_json(&json!({"accelerator": "auto", "detail": 2.0})).unwrap();
         let dispatch = luma_plane_with_attempt(
             |i| pixels[i],
             255.0,
@@ -2346,7 +2417,8 @@ mod tests {
             },
         )
         .expect("unified npu dispatch");
-        let receipt = build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 15, &active);
+        let receipt =
+            build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 15, &active);
         assert_eq!(receipt.requested, "auto");
         assert_eq!(receipt.selected, "npu");
         assert_eq!(receipt.device_class, "npu");
@@ -2354,9 +2426,9 @@ mod tests {
         assert_eq!(receipt.transfer_bytes, 0);
         assert!(receipt.fallback.is_none());
 
-        // 3. Divergent GPU readback is rejected and falls back cleanly to CPU.
+        // 3. A divergent middle pixel is rejected and falls back cleanly to CPU.
         let mut bad_f32 = good_f32.clone();
-        bad_f32[count - 1] += 0.25;
+        bad_f32[1] += 0.25;
         let dispatch = luma_plane_with_attempt(
             |i| pixels[i],
             255.0,
@@ -2381,7 +2453,8 @@ mod tests {
         .expect("divergent gpu fallback");
         assert!(dispatch.device.is_none());
         assert_eq!(dispatch.plane.data, ref_luma);
-        let receipt = build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 18, &active);
+        let receipt =
+            build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 18, &active);
         assert_eq!(receipt.requested, "gpu");
         assert_ne!(receipt.selected, "gpu");
         assert!(receipt
@@ -2408,12 +2481,14 @@ mod tests {
         .expect("device error fallback");
         assert!(dispatch.device.is_none());
         assert_eq!(dispatch.plane.data, ref_luma);
-        let receipt = build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 20, &active);
+        let receipt =
+            build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 20, &active);
         assert_eq!(receipt.requested, "auto");
         assert!(receipt
             .fallback
             .as_ref()
-            .is_some_and(|(from, reason)| from == "gpu" && reason.contains("simulated device execution failure")));
+            .is_some_and(|(from, reason)| from == "gpu"
+                && reason.contains("simulated device execution failure")));
     }
 
     #[test]
@@ -2428,8 +2503,14 @@ mod tests {
         screen_bytes(&mut graphite_picture, 48, 48, &graphite, &policy()).expect("graphite");
         screen_bytes(&mut colored_picture, 48, 48, &colored, &policy()).expect("colored");
         screen_bytes(&mut charcoal_picture, 48, 48, &charcoal, &policy()).expect("charcoal");
-        assert_ne!(graphite_picture, colored_picture, "colored pencil drew like graphite");
-        assert_ne!(graphite_picture, charcoal_picture, "charcoal drew like graphite");
+        assert_ne!(
+            graphite_picture, colored_picture,
+            "colored pencil drew like graphite"
+        );
+        assert_ne!(
+            graphite_picture, charcoal_picture,
+            "charcoal drew like graphite"
+        );
         // The coloured pencil keeps the hue of the picture: its output stays
         // warmer than the graphite drawing of the same picture.
         let warmth = |rgba: &[u8]| -> f64 {
@@ -2458,7 +2539,8 @@ mod tests {
             let sum: f64 = rgba
                 .chunks_exact(4)
                 .map(|px| {
-                    f64::from(px[1]) as f64 - (f64::from(px[0]) as f64 + f64::from(px[2]) as f64) / 2.0
+                    f64::from(px[1]) as f64
+                        - (f64::from(px[0]) as f64 + f64::from(px[2]) as f64) / 2.0
                 })
                 .sum();
             sum / (rgba.len() / 4) as f64
@@ -2525,7 +2607,10 @@ mod tests {
             assert_eq!(&pixels[..3], &settings.style.paper());
             let centre = pixels[8 * 4];
             if let Some(last) = previous {
-                assert!(centre < last, "detail {detail} did not strengthen the fine line");
+                assert!(
+                    centre < last,
+                    "detail {detail} did not strengthen the fine line"
+                );
             } else {
                 assert_eq!(centre, settings.style.paper()[0]);
             }
@@ -2552,9 +2637,7 @@ mod tests {
         assert!(report.ink_pixels > 0, "the 16-bit sketch laid no graphite");
         assert_eq!(report.execution.precision, "rgba16_f64");
         assert!(
-            samples
-                .iter()
-                .all(|sample| sample.a == 65535),
+            samples.iter().all(|sample| sample.a == 65535),
             "the alpha was not preserved verbatim"
         );
     }

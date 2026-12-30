@@ -434,8 +434,7 @@ fn key_settings(
     crate::chroma_key::Settings,
     Option<crate::memory_budget::DispatchLease>,
 )> {
-    let (settings, lease) =
-        crate::chroma_key::Settings::from_json_with_policy_leased(x, policy)?;
+    let (settings, lease) = crate::chroma_key::Settings::from_json_with_policy_leased(x, policy)?;
     settings.validate()?;
     Ok((settings, lease))
 }
@@ -691,9 +690,8 @@ fn stream_ppm_to_ppm_key(
                 f64::from(src[2]) / 255.0,
             );
         }
-        let part = crate::chroma_key::try_key_with_policy(
-            pixel_slice, width, rows, settings, policy,
-        )?;
+        let part =
+            crate::chroma_key::try_key_with_policy(pixel_slice, width, rows, settings, policy)?;
         merged = Some(match merged {
             Some(mut into) => {
                 crate::chroma_key::merge_reports(&mut into, &part);
@@ -771,7 +769,8 @@ fn write_samples_as_ppm_streaming(
     let width = w as usize;
     let height = h as usize;
     let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
-    let _row_lease = reserve_picture_memory(operation, policy, row_bytes as u64, "PPM output row buffer")?;
+    let _row_lease =
+        reserve_picture_memory(operation, policy, row_bytes as u64, "PPM output row buffer")?;
     let mut row_rgb = Vec::new();
     row_rgb
         .try_reserve_exact(row_bytes)
@@ -818,8 +817,15 @@ fn write_samples16_as_ppm_streaming(
 ) -> R<()> {
     let width = w as usize;
     let height = h as usize;
-    let row_bytes = width.checked_mul(6).ok_or("16-bit PPM row width overflows")?;
-    let _row_lease = reserve_picture_memory("Halftone", policy, row_bytes as u64, "16-bit PPM output row buffer")?;
+    let row_bytes = width
+        .checked_mul(6)
+        .ok_or("16-bit PPM row width overflows")?;
+    let _row_lease = reserve_picture_memory(
+        "Halftone",
+        policy,
+        row_bytes as u64,
+        "16-bit PPM output row buffer",
+    )?;
     let mut row_rgb = Vec::new();
     row_rgb
         .try_reserve_exact(row_bytes)
@@ -907,8 +913,12 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                     .ok_or("Picture buffer byte count overflows")?,
             )
             .map_err(|_| "Picture buffer byte count overflows")?;
-            let _frame_lease =
-                reserve_picture_memory("Chroma key", &policy, total_bytes, "decoded RGBA picture buffer")?;
+            let _frame_lease = reserve_picture_memory(
+                "Chroma key",
+                &policy,
+                total_bytes,
+                "decoded RGBA picture buffer",
+            )?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Chroma key could not allocate RGBA picture: {e}"))?;
@@ -956,15 +966,16 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         // and decoded planes immediately, and key in place.
         let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
         let (w, h, mut samples, samples_lease) = {
-            let _file_lease = reserve_picture_memory("Chroma key", &policy, file_len, "source picture file")?;
+            let _file_lease =
+                reserve_picture_memory("Chroma key", &policy, file_len, "source picture file")?;
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let count = frame
                 .width
                 .checked_mul(frame.height)
@@ -975,8 +986,12 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                     .ok_or("16-bit picture byte count overflows")?,
             )
             .map_err(|_| "16-bit picture byte count overflows")?;
-            let samples_lease =
-                reserve_picture_memory("Chroma key", &policy, samples_bytes, "16-bit still picture buffer")?;
+            let samples_lease = reserve_picture_memory(
+                "Chroma key",
+                &policy,
+                samples_bytes,
+                "16-bit still picture buffer",
+            )?;
             let mut samples = Vec::new();
             samples
                 .try_reserve_exact(count)
@@ -1003,8 +1018,12 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let rgba_bytes = count
                 .checked_mul(4)
                 .ok_or("RGBA8 output byte count overflows")?;
-            let _rgba_lease =
-                reserve_picture_memory("Chroma key", &policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
+            let _rgba_lease = reserve_picture_memory(
+                "Chroma key",
+                &policy,
+                rgba_bytes as u64,
+                "RGBA8 PNG conversion buffer",
+            )?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Chroma key could not allocate RGBA8 buffer: {e}"))?;
@@ -1050,8 +1069,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -1064,7 +1082,8 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease = reserve_picture_memory("Chroma key", &policy, clip_bytes, "decoded RGBA video clip")?;
+    let _clip_lease =
+        reserve_picture_memory("Chroma key", &policy, clip_bytes, "decoded RGBA video clip")?;
 
     let mut key_report: Option<crate::chroma_key::KeyReport> = None;
     for rgba_frame in &mut rgba_clip.frames {
@@ -1166,10 +1185,8 @@ fn write_rgba_clip(
                         let q = [rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]];
                         let level = f64::from(q[3]) / 255.0;
                         rgba[dst] = (f64::from(q[0]) * level).round().clamp(0.0, 255.0) as u8;
-                        rgba[dst + 1] =
-                            (f64::from(q[1]) * level).round().clamp(0.0, 255.0) as u8;
-                        rgba[dst + 2] =
-                            (f64::from(q[2]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 1] = (f64::from(q[1]) * level).round().clamp(0.0, 255.0) as u8;
+                        rgba[dst + 2] = (f64::from(q[2]) * level).round().clamp(0.0, 255.0) as u8;
                     }
                     rgba.truncate(pixel_count * 3);
                     rgba
@@ -1253,7 +1270,9 @@ fn read_still_picture(
         let count = width
             .checked_mul(height)
             .ok_or("Picture dimensions overflow")?;
-        let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+        let rgba_bytes = count
+            .checked_mul(4)
+            .ok_or("RGBA picture byte count overflows")?;
         let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
         let total_bytes = u64::try_from(
             rgba_bytes
@@ -1296,16 +1315,13 @@ fn read_still_picture(
     // source bytes and the decoded planes as soon as they are read.
     let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
     let (w, h, depth, has_alpha, primaries, transfer, samples, lease) = {
-        let _file_lease =
-            reserve_picture_memory(label, policy, file_len, "source picture file")?;
+        let _file_lease = reserve_picture_memory(label, policy, file_len, "source picture file")?;
         let bytes = fs::read(source).map_err(|e| e.to_string())?;
         let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
         drop(bytes);
         drop(_file_lease);
-        let w = u32::try_from(frame.width)
-            .map_err(|_| "Picture width exceeds renderer range")?;
-        let h = u32::try_from(frame.height)
-            .map_err(|_| "Picture height exceeds renderer range")?;
+        let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+        let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
         let depth = frame.depth;
         let has_alpha = frame.alpha.is_some();
         let primaries = frame.primaries;
@@ -1320,12 +1336,8 @@ fn read_still_picture(
                 .ok_or("16-bit picture byte count overflows")?,
         )
         .map_err(|_| "16-bit picture byte count overflows")?;
-        let lease = reserve_picture_memory(
-            label,
-            policy,
-            samples_bytes,
-            "16-bit still picture buffer",
-        )?;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
         let mut samples = Vec::new();
         samples
             .try_reserve_exact(count)
@@ -1547,8 +1559,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -1561,7 +1572,8 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease = reserve_picture_memory("Halftone", &policy, clip_bytes, "decoded RGBA video clip")?;
+    let _clip_lease =
+        reserve_picture_memory("Halftone", &policy, clip_bytes, "decoded RGBA video clip")?;
 
     let mut halftone_report: Option<crate::halftone_print::Report> = None;
     for (frame, rgba_frame) in rgba_clip.frames.iter_mut().enumerate() {
@@ -1763,14 +1775,7 @@ fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Val
                 if source_depth > 8 {
                     write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
                 } else {
-                    write_samples_as_ppm_streaming(
-                        "Watercolour",
-                        output,
-                        w,
-                        h,
-                        &samples,
-                        &policy,
-                    )?;
+                    write_samples_as_ppm_streaming("Watercolour", output, w, h, &samples, &policy)?;
                 }
                 drop(samples);
                 drop(samples_lease);
@@ -1813,8 +1818,7 @@ fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Val
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -1852,7 +1856,11 @@ fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Val
     // The palette is taken from the whole clip, so the washes of the clip do
     // not change from one frame to the next.
     let palette = {
-        let sampled: Vec<&[u8]> = rgba_clip.frames.iter().map(|frame| frame.as_slice()).collect();
+        let sampled: Vec<&[u8]> = rgba_clip
+            .frames
+            .iter()
+            .map(|frame| frame.as_slice())
+            .collect();
         crate::watercolor_effect::palette_for_frames(
             &sampled,
             rgba_clip.width,
@@ -1981,7 +1989,9 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
             let count = width
                 .checked_mul(height)
                 .ok_or("Picture dimensions overflow")?;
-            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
             let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
             let total_bytes = u64::try_from(
                 rgba_bytes
@@ -2047,10 +2057,10 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let source_depth = frame.depth;
             let has_alpha = frame.alpha.is_some();
             let primaries = frame.primaries;
@@ -2094,8 +2104,13 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
                 samples_lease,
             )
         };
-        let report =
-            crate::pencil_sketch::screen_samples(&mut samples, w as usize, h as usize, &settings, &policy)?;
+        let report = crate::pencil_sketch::screen_samples(
+            &mut samples,
+            w as usize,
+            h as usize,
+            &settings,
+            &policy,
+        )?;
         if format == "png" {
             if source_depth > 8 {
                 let png_bytes = crate::color_scopes::encode_samples16_png(
@@ -2200,8 +2215,7 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -2214,8 +2228,12 @@ fn pencil_sketch_operation(source: &Path, output: &Path, x: &Value) -> R<Value> 
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease =
-        reserve_picture_memory("Pencil sketch", &policy, clip_bytes, "decoded RGBA video clip")?;
+    let _clip_lease = reserve_picture_memory(
+        "Pencil sketch",
+        &policy,
+        clip_bytes,
+        "decoded RGBA video clip",
+    )?;
 
     let mut sketch_report: Option<crate::pencil_sketch::Report> = None;
     for rgba_frame in rgba_clip.frames.iter_mut() {
@@ -2278,12 +2296,8 @@ fn watercolor_paint_bytes(
     let paper = crate::watercolor_effect::Paper::generate(width, height)?;
     let mut painter =
         crate::watercolor_effect::Painter::new(*settings, palette, paper, width, height, policy)?;
-    let measured = crate::watercolor_effect::paint_still_frame_bytes(
-        &mut painter,
-        pixels,
-        width,
-        height,
-    )?;
+    let measured =
+        crate::watercolor_effect::paint_still_frame_bytes(&mut painter, pixels, width, height)?;
     let mut report = crate::watercolor_effect::Report::default();
     report.pixels = measured.pixels;
     report.edge_pixels = measured.edge_pixels;
@@ -2418,12 +2432,22 @@ fn high_depth_video(
     };
 
     let (codec_kind, target_depth, target_chroma, out_alpha) = if header.has_alpha {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     } else if header.bit_depth >= 16 {
         if header.is_native_yuv {
             (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
         } else {
-            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+            (
+                HighDepthCodec::Rgba16,
+                16u8,
+                ChromaSubsampling::Yuv444,
+                true,
+            )
         }
     } else if header.bit_depth == 10
         && header.chroma == ChromaSubsampling::Yuv422
@@ -2439,7 +2463,12 @@ fn high_depth_video(
             false,
         )
     } else {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     };
 
     let codec_label = match codec_kind {
@@ -2466,8 +2495,8 @@ fn high_depth_video(
         "16-bit high-depth video working frame",
     )?;
 
-    let use_compressed_audio = container != "mkv"
-        && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
+    let use_compressed_audio =
+        container != "mkv" && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
     let decoded_audio = if !use_compressed_audio && header.audio_tracks > 0 {
         reader.read_audio_tracks()?
     } else {
@@ -2475,7 +2504,10 @@ fn high_depth_video(
     };
     let audio_preserved = use_compressed_audio || !decoded_audio.is_empty();
 
-    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = output
         .file_name()
         .and_then(|n| n.to_str())
@@ -2491,10 +2523,8 @@ fn high_depth_video(
     ));
     let _staged_guard = StagedOutput(staged_path.clone());
 
-    let fps_rounded = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1))
-        .max(1) as u32;
-    let frame_dur_ns =
-        (u128::from(fps.1) * 1_000_000_000 / u128::from(fps.0.max(1))) as u64;
+    let fps_rounded = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1)).max(1) as u32;
+    let frame_dur_ns = (u128::from(fps.1) * 1_000_000_000 / u128::from(fps.0.max(1))) as u64;
 
     enum HighDepthSink {
         Mp4 {
@@ -2548,7 +2578,8 @@ fn high_depth_video(
                 (*b"hvc1", hvcc)
             }
         };
-        let sink = PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
+        let sink =
+            PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
         HighDepthSink::Mkv { sink, hevc }
     } else {
         let mut writer = Mp4Writer::create_exclusive(
@@ -2735,12 +2766,14 @@ fn high_depth_video(
                     writer.write_video_sample(&packed, true)?;
                 }
                 HighDepthCodec::V210 => {
-                    let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
                     let packed = pack_v210(&yuv)?;
                     writer.write_video_sample(&packed, true)?;
                 }
                 HighDepthCodec::HevcIntra => {
-                    let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
                     let sample = hevc
                         .as_ref()
                         .expect("HEVC intra encoder")
@@ -2757,11 +2790,17 @@ fn high_depth_video(
                         packed
                     }
                     HighDepthCodec::V210 => {
-                        let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                        let yuv = YuvPicture::from_picture(
+                            &pic_out,
+                            10,
+                            ChromaSubsampling::Yuv422,
+                            color,
+                        );
                         pack_v210(&yuv)?
                     }
                     HighDepthCodec::HevcIntra => {
-                        let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                        let yuv =
+                            YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
                         hevc.as_ref()
                             .expect("HEVC intra encoder")
                             .encode_idr_hvcc(&yuv)?
@@ -2784,7 +2823,9 @@ fn high_depth_video(
             ..
         } => {
             if let Some(timing) = timing {
-                let delay = compressed_audio.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms);
+                let delay = compressed_audio
+                    .and_then(|t| t.first())
+                    .map_or(0, |t| t.video_delay_ms);
                 timing.apply(&mut writer, delay)?;
             }
             if use_compressed_audio {
@@ -2842,8 +2883,12 @@ fn high_depth_video(
         }
     }
 
-    crate::queue::publish(&staged_path, output)
-        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+    crate::queue::publish(&staged_path, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without overwriting: {e}",
+            output.display()
+        )
+    })?;
 
     let mut result = json!({
         "output": output,
@@ -2985,7 +3030,8 @@ impl ClipPainter for WatercolourPainter {
                 (200_000 / wanted.max(1)).max(1),
             ));
         }
-        let palette = crate::watercolor_effect::derive_palette(&samples, self.settings.palette_detail);
+        let palette =
+            crate::watercolor_effect::derive_palette(&samples, self.settings.palette_detail);
         let paper = crate::watercolor_effect::Paper::generate(width, height)?;
         self.painter = Some(crate::watercolor_effect::Painter::new(
             self.settings,
@@ -3182,7 +3228,9 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let count = width
                 .checked_mul(height)
                 .ok_or("Picture dimensions overflow")?;
-            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
             let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
             let total_bytes = u64::try_from(
                 rgba_bytes
@@ -3216,12 +3264,7 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 }
             }
             let report = crate::kaleidoscope::transform_bytes(
-                &mut rgba,
-                width,
-                height,
-                &settings,
-                params,
-                &policy,
+                &mut rgba, width, height, &settings, params, &policy,
             )?;
             if format == "png" {
                 let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
@@ -3254,10 +3297,10 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let source_depth = frame.depth;
             let has_alpha = frame.alpha.is_some();
             let primaries = frame.primaries;
@@ -3309,7 +3352,8 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             params,
             &policy,
         )?;
-        let out_alpha = has_alpha || settings.edge_mode == crate::kaleidoscope::EdgeMode::Transparent;
+        let out_alpha =
+            has_alpha || settings.edge_mode == crate::kaleidoscope::EdgeMode::Transparent;
         if format == "png" {
             if source_depth > 8 {
                 let png_bytes = crate::color_scopes::encode_samples16_png(
@@ -3355,13 +3399,8 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             }
             drop(samples);
             drop(samples_lease);
-            let png_bytes = crate::color_scopes::encode_rgba8_png_with_cicp(
-                w,
-                h,
-                &rgba,
-                primaries,
-                transfer,
-            )?;
+            let png_bytes =
+                crate::color_scopes::encode_rgba8_png_with_cicp(w, h, &rgba, primaries, transfer)?;
             write_new(output, &png_bytes)?;
             return Ok(json!({
                 "output": output,
@@ -3418,8 +3457,7 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -3470,6 +3508,7 @@ fn kaleidoscope_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -3556,15 +3595,25 @@ fn kaleidoscope_high_depth_video(
         width >= 2 && height >= 2 && width % sw == 0 && height % sh == 0
     };
 
-    let needs_alpha = header.has_alpha
-        || settings.edge_mode == crate::kaleidoscope::EdgeMode::Transparent;
+    let needs_alpha =
+        header.has_alpha || settings.edge_mode == crate::kaleidoscope::EdgeMode::Transparent;
     let (codec_kind, target_depth, target_chroma, out_alpha) = if needs_alpha {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     } else if header.bit_depth >= 16 {
         if header.is_native_yuv {
             (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
         } else {
-            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+            (
+                HighDepthCodec::Rgba16,
+                16u8,
+                ChromaSubsampling::Yuv444,
+                true,
+            )
         }
     } else if header.bit_depth == 10
         && header.chroma == ChromaSubsampling::Yuv422
@@ -3580,7 +3629,12 @@ fn kaleidoscope_high_depth_video(
             false,
         )
     } else {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     };
 
     let codec_label = match codec_kind {
@@ -3854,7 +3908,8 @@ fn kaleidoscope_high_depth_video(
                     writer.write_video_sample(&packed, true)?;
                 }
                 HighDepthCodec::HevcIntra => {
-                    let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
                     let sample = hevc
                         .as_ref()
                         .expect("HEVC intra encoder")
@@ -3958,8 +4013,12 @@ fn kaleidoscope_high_depth_video(
         }
     }
 
-    crate::queue::publish(&staged_path, output)
-        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+    crate::queue::publish(&staged_path, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without overwriting: {e}",
+            output.display()
+        )
+    })?;
 
     let mut result = json!({
         "output": output,
@@ -4068,7 +4127,15 @@ fn tilt_shift_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 &policy,
             )?;
             return write_tilt_shift_still_rgba8(
-                output, format, w, h, &rgba, false, &mut row_rgb, &report, &settings,
+                output,
+                format,
+                w,
+                h,
+                &rgba,
+                false,
+                &mut row_rgb,
+                &report,
+                &settings,
             );
         }
 
@@ -4080,10 +4147,10 @@ fn tilt_shift_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let source_depth = frame.depth;
             let has_alpha = frame.alpha.is_some();
             let primaries = frame.primaries;
@@ -4238,8 +4305,7 @@ fn tilt_shift_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -4253,12 +4319,8 @@ fn tilt_shift_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease = reserve_picture_memory(
-        "Tilt-shift",
-        &policy,
-        clip_bytes,
-        "decoded RGBA video clip",
-    )?;
+    let _clip_lease =
+        reserve_picture_memory("Tilt-shift", &policy, clip_bytes, "decoded RGBA video clip")?;
 
     let mut tilt_report: Option<crate::tilt_shift::Report> = None;
     for (frame_index, rgba_frame) in rgba_clip.frames.iter_mut().enumerate() {
@@ -4291,6 +4353,7 @@ fn tilt_shift_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -4477,12 +4540,22 @@ fn tilt_shift_high_depth_video(
     };
 
     let (codec_kind, target_depth, target_chroma, out_alpha) = if header.has_alpha {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     } else if header.bit_depth >= 16 {
         if header.is_native_yuv {
             (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
         } else {
-            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+            (
+                HighDepthCodec::Rgba16,
+                16u8,
+                ChromaSubsampling::Yuv444,
+                true,
+            )
         }
     } else if header.bit_depth == 10
         && header.chroma == ChromaSubsampling::Yuv422
@@ -4498,7 +4571,12 @@ fn tilt_shift_high_depth_video(
             false,
         )
     } else {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     };
 
     let codec_label = match codec_kind {
@@ -4528,8 +4606,8 @@ fn tilt_shift_high_depth_video(
         .try_reserve_exact(pixel_count)
         .map_err(|e| format!("Tilt-shift could not allocate 16-bit video frame: {e}"))?;
 
-    let use_compressed_audio = container != "mkv"
-        && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
+    let use_compressed_audio =
+        container != "mkv" && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
     let decoded_audio = if !use_compressed_audio && header.audio_tracks > 0 {
         reader.read_audio_tracks()?
     } else {
@@ -4610,7 +4688,8 @@ fn tilt_shift_high_depth_video(
                 (*b"hvc1", hvcc)
             }
         };
-        let sink = PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
+        let sink =
+            PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
         HighDepthSink::Mkv { sink, hevc }
     } else {
         let mut writer = Mp4Writer::create_exclusive(
@@ -4766,12 +4845,14 @@ fn tilt_shift_high_depth_video(
                     writer.write_video_sample(&packed, true)?;
                 }
                 HighDepthCodec::V210 => {
-                    let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
                     let packed = pack_v210(&yuv)?;
                     writer.write_video_sample(&packed, true)?;
                 }
                 HighDepthCodec::HevcIntra => {
-                    let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
                     let sample = hevc
                         .as_ref()
                         .expect("HEVC intra encoder")
@@ -4788,11 +4869,17 @@ fn tilt_shift_high_depth_video(
                         packed
                     }
                     HighDepthCodec::V210 => {
-                        let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                        let yuv = YuvPicture::from_picture(
+                            &pic_out,
+                            10,
+                            ChromaSubsampling::Yuv422,
+                            color,
+                        );
                         pack_v210(&yuv)?
                     }
                     HighDepthCodec::HevcIntra => {
-                        let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                        let yuv =
+                            YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
                         hevc.as_ref()
                             .expect("HEVC intra encoder")
                             .encode_idr_hvcc(&yuv)?
@@ -4869,8 +4956,12 @@ fn tilt_shift_high_depth_video(
         }
     }
 
-    crate::queue::publish(&staged_path, output)
-        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+    crate::queue::publish(&staged_path, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without overwriting: {e}",
+            output.display()
+        )
+    })?;
 
     let mut result = json!({
         "output": output,
@@ -4931,7 +5022,9 @@ fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let count = width
                 .checked_mul(height)
                 .ok_or("Picture dimensions overflow")?;
-            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
             let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
             let total_bytes = u64::try_from(
                 rgba_bytes
@@ -5010,10 +5103,10 @@ fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
             drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
+            let w =
+                u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+            let h =
+                u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
             let source_depth = frame.depth;
             let has_alpha = frame.alpha.is_some();
             let primaries = frame.primaries;
@@ -5178,11 +5271,8 @@ fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
         _ => None,
     };
-    let initial_cache = crate::motion_blur::resolve_max_cached_frames(
-        settings.max_cached_frames,
-        policy.mode,
-        0,
-    );
+    let initial_cache =
+        crate::motion_blur::resolve_max_cached_frames(settings.max_cached_frames, policy.mode, 0);
     if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, initial_cache) {
         let header = reader.header();
         if header.bit_depth > 8 || header.color.is_hdr() {
@@ -5212,8 +5302,7 @@ fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
-    let width =
-        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let width = u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
     let height =
         u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = rgba_clip.frames.len();
@@ -5323,6 +5412,7 @@ fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         rgba_clip,
         bitrate_kbps,
         compressed_audio.as_deref(),
+        None,
     )?;
     let mut result = json!({
         "output": output,
@@ -5408,12 +5498,22 @@ fn motion_blur_high_depth_video(
     };
 
     let (codec_kind, target_depth, target_chroma, out_alpha) = if header.has_alpha {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     } else if header.bit_depth >= 16 {
         if header.is_native_yuv {
             (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
         } else {
-            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+            (
+                HighDepthCodec::Rgba16,
+                16u8,
+                ChromaSubsampling::Yuv444,
+                true,
+            )
         }
     } else if header.bit_depth == 10
         && header.chroma == ChromaSubsampling::Yuv422
@@ -5429,7 +5529,12 @@ fn motion_blur_high_depth_video(
             false,
         )
     } else {
-        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        (
+            HighDepthCodec::Rgba16,
+            16u8,
+            ChromaSubsampling::Yuv444,
+            true,
+        )
     };
 
     let codec_label = match codec_kind {
@@ -5503,8 +5608,7 @@ fn motion_blur_high_depth_video(
     ));
     let _staged_guard = StagedOutput(staged_path.clone());
 
-    let fps_rounded =
-        ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1)).max(1) as u32;
+    let fps_rounded = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1)).max(1) as u32;
     let frame_dur_ns = (u128::from(fps.1) * 1_000_000_000 / u128::from(fps.0.max(1))) as u64;
 
     enum HighDepthSink {
@@ -5559,7 +5663,8 @@ fn motion_blur_high_depth_video(
                 (*b"hvc1", hvcc)
             }
         };
-        let sink = PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
+        let sink =
+            PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
         HighDepthSink::Mkv { sink, hevc }
     } else {
         let mut writer = Mp4Writer::create_exclusive(
@@ -5864,8 +5969,12 @@ fn motion_blur_high_depth_video(
         }
     }
 
-    crate::queue::publish(&staged_path, output)
-        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+    crate::queue::publish(&staged_path, output).map_err(|e| {
+        format!(
+            "Cannot publish {} without overwriting: {e}",
+            output.display()
+        )
+    })?;
 
     let mut result = json!({
         "output": output,
@@ -6210,7 +6319,9 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     };
     let mut clip = if compressed_audio.is_some() {
         crate::footage::read_picture_only(source)?
-    } else { crate::footage::read(source)? };
+    } else {
+        crate::footage::read(source)?
+    };
     if clip.width == 0 || clip.height == 0 || clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
@@ -6434,8 +6545,14 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         }
         _ => return Err(format!("Unknown picture operation: {name}")),
     }
-    crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
-        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref(), None)?;
+    crate::footage::write_with_audio(
+        output,
+        &clip,
+        integer(x, "bitrate_kbps", 8000)?,
+        &crate::media_pipeline::types::MediaTags::default(),
+        compressed_audio.as_deref(),
+        None,
+    )?;
     Ok(
         json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
     )
@@ -6565,7 +6682,9 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
         let get = |key: &str| -> Option<&Value> {
             if flat {
-                value.get(&format!("timecode_{key}")).or_else(|| value.get(key))
+                value
+                    .get(&format!("timecode_{key}"))
+                    .or_else(|| value.get(key))
             } else {
                 value.get(key)
             }
@@ -6590,7 +6709,9 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         let component = |key: &str| -> R<u8> {
             match get(key) {
                 None => Ok(0),
-                Some(value) => value.as_u64().and_then(|n| u8::try_from(n).ok())
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
                     .ok_or_else(|| format!("Invalid timecode {key}")),
             }
         };

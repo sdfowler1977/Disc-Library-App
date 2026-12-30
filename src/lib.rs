@@ -1,104 +1,104 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
 extern crate self as disc_library;
-pub mod capture_playbooks;
-pub mod replay_buffer;
-pub mod capture_tray_replay;
-pub mod recording_pause;
-pub mod transport_srt;
-pub mod transport_rist;
-pub mod stream;
-pub mod hotkey_macros;
-pub mod layout_scaling;
-pub mod memory_budget;
-pub mod parse_budget;
-pub mod settings_registry;
-pub mod job_notifications;
-pub mod spoken_language;
-pub mod sdi_config;
-pub mod sdi_widgets;
-pub mod projector_limits;
-pub mod denoise_grain;
-pub mod streaming_outputs;
-pub mod simulcast_failover;
-pub mod stream_health;
-pub mod jpeg;
-pub mod jpeg2000;
-pub mod capture_studio_widgets;
-pub mod hdr_replay_widgets;
-pub mod monitor_picker;
-pub mod scaling_widgets;
-pub mod studio_mixer_widgets;
-pub mod studio_shell;
-pub mod scene_transitions;
-pub mod timeline_edl;
-pub mod nested_sequences;
-pub mod multicam_sync;
-pub mod quality_guard;
-pub mod video_filters;
-pub mod combing_detection;
-pub mod planar_video;
-pub mod video_stabilizer;
-pub mod studio_audio_mixer;
-pub mod proxy_smartrender;
-pub mod time_remap;
-pub mod frame_interpolation;
-pub mod keyframe_motion;
-pub mod interchange_atoms;
-pub mod legacy_intake;
-pub mod radio_podcast;
-pub mod tape_media;
-pub mod vhs_restore;
-pub mod vhs_tbc;
-pub mod live_chapter_markers;
-pub mod midi_control;
-pub mod midi_file;
-pub mod media_organizer;
-pub mod library_export;
-pub mod media_hub;
-pub mod cover_art;
 pub mod audials_autotag;
-pub mod motion_graphics;
 pub mod audio_codecs;
-pub mod audio_restoration;
-pub mod live_voice_chain;
-pub mod audio_waveform_editor;
-pub mod spectral_editor_defaults;
-pub mod tape_audio;
-pub mod audio_track_splitter;
 pub mod audio_ducking;
+pub mod audio_restoration;
+pub mod audio_track_splitter;
 pub mod audio_tremolo;
-pub mod radio_recorder;
+pub mod audio_waveform_editor;
+pub mod bloom_effect;
 pub mod broadcast_capture;
-pub mod desktop_audio_loopback;
 pub mod captions_engine;
-pub mod chroma_key;
+pub mod capture_playbooks;
+pub mod capture_studio_widgets;
+pub mod capture_tray_replay;
 pub mod cd_rip;
-pub mod disc_mastering;
-pub mod disc_filesystem;
+pub mod chroma_key;
+pub mod color_scopes;
+pub mod combing_detection;
+pub mod content_fingerprint;
 #[path = "content_match.rs"]
 pub mod content_match;
-pub mod content_fingerprint;
-pub mod iso_archive;
-pub mod intro_credits_markers;
-pub mod hevc_av1;
-pub mod music_video_rip;
+pub mod cover_art;
+pub mod denoise_grain;
+pub mod desktop_audio_loopback;
+pub mod disc_filesystem;
+pub mod disc_mastering;
+pub mod frame_interpolation;
+pub mod halftone_print;
 pub mod hdr_color;
 pub mod hdr_metadata;
-pub mod color_scopes;
-pub mod halftone_print;
+pub mod hdr_replay_widgets;
+pub mod hevc_av1;
+pub mod hotkey_macros;
+pub mod interchange_atoms;
+pub mod intro_credits_markers;
+pub mod iso_archive;
+pub mod job_notifications;
+pub mod jpeg;
+pub mod jpeg2000;
 pub mod kaleidoscope;
-pub mod tilt_shift;
+pub mod keyframe_motion;
+pub mod layout_scaling;
+pub mod legacy_intake;
+pub mod library_export;
+pub mod live_chapter_markers;
+pub mod live_voice_chain;
+pub mod media_hub;
+pub mod media_organizer;
+pub mod memory_budget;
+pub mod midi_control;
+pub mod midi_file;
+pub mod monitor_picker;
 pub mod motion_blur;
-pub mod pencil_sketch;
-pub mod watercolor_effect;
-pub mod bloom_effect;
+pub mod motion_graphics;
+pub mod multicam_sync;
+pub mod music_video_rip;
+pub mod nested_sequences;
 pub mod overrides;
-pub mod render_delay_filter;
-pub mod source_scroll_filter;
+pub mod parse_budget;
+pub mod pencil_sketch;
 pub mod pgs_subtitles;
-pub mod ui_font;
+pub mod planar_video;
 pub mod premiere_ingest;
+pub mod projector_limits;
+pub mod proxy_smartrender;
+pub mod quality_guard;
 pub mod radiance_hdr;
+pub mod radio_podcast;
+pub mod radio_recorder;
+pub mod recording_pause;
+pub mod render_delay_filter;
+pub mod replay_buffer;
+pub mod scaling_widgets;
+pub mod scene_transitions;
+pub mod sdi_config;
+pub mod sdi_widgets;
+pub mod settings_registry;
+pub mod simulcast_failover;
+pub mod source_scroll_filter;
+pub mod spectral_editor_defaults;
+pub mod spoken_language;
+pub mod stream;
+pub mod stream_health;
+pub mod streaming_outputs;
+pub mod studio_audio_mixer;
+pub mod studio_mixer_widgets;
+pub mod studio_shell;
+pub mod tape_audio;
+pub mod tape_media;
+pub mod tilt_shift;
+pub mod time_remap;
+pub mod timeline_edl;
+pub mod transport_rist;
+pub mod transport_srt;
+pub mod ui_font;
+pub mod vhs_restore;
+pub mod vhs_tbc;
+pub mod video_filters;
+pub mod video_stabilizer;
+pub mod watercolor_effect;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
@@ -118,14 +118,14 @@ pub mod media_pipeline {
     pub mod av1;
     #[path = "av1_cdf.rs"]
     pub mod av1_cdf;
+    #[path = "av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
     #[path = "av1_cpu.rs"]
     pub mod av1_cpu;
     #[path = "av1_dsp.rs"]
     pub mod av1_dsp;
     #[path = "av1_tables.rs"]
     pub(crate) mod av1_tables;
-    #[path = "av1_comparison_codec.rs"]
-    pub mod av1_comparison_codec;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -197,14 +197,14 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "types.rs"]
     pub mod types;
+    #[path = "vc3.rs"]
+    pub mod vc3;
     #[path = "video_track.rs"]
     pub mod video_track;
     #[path = "vorbis.rs"]
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
-    #[path = "vc3.rs"]
-    pub mod vc3;
     #[path = "vp9.rs"]
     pub mod vp9;
 
@@ -230,37 +230,37 @@ pub mod media_pipeline {
         dir
     }
 }
-pub mod render_queue;
-pub mod watch_folder_convert;
-pub mod watch_state;
+pub mod bdmv_reader;
+pub mod design_widgets;
+pub mod disc_optical;
+pub mod dvd_remote;
+pub mod mezzanine_codecs;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;
 #[cfg(target_os = "linux")]
 #[path = "linux_platform.rs"]
 pub mod native;
-pub mod snapshot_png;
 pub mod paint;
-pub mod design_widgets;
-pub mod mezzanine_codecs;
+pub mod pcx;
 pub mod png_encoder;
 pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
 pub mod psd;
-pub mod tiff;
-pub mod pcx;
-pub mod bdmv_reader;
-pub mod disc_optical;
-pub mod dvd_remote;
-pub mod stream_ingest;
 pub(crate) mod radio_catalog;
+pub mod render_queue;
+pub mod scene_collections;
+pub mod snapshot_png;
+pub mod stream_ingest;
+pub mod text_input;
+pub mod tiff;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
-pub mod scene_collections;
+pub mod watch_folder_convert;
+pub mod watch_state;
 pub mod web_page;
-pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.
@@ -268,7 +268,9 @@ pub fn dispatch_shortcut(
     input: &serde_json::Value,
     mut act: impl FnMut(hotkey_macros::ExpandedAction) -> Result<serde_json::Value, String>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    use hotkey_macros::{Binding, Engine, KeyEvent, KeyStroke, Macro, MacroStep, Operation, Profile};
+    use hotkey_macros::{
+        Binding, Engine, KeyEvent, KeyStroke, Macro, MacroStep, Operation, Profile,
+    };
     let stroke = KeyStroke::parse(input["stroke"].as_str().ok_or("Provide a stroke")?)?;
     let engine = if let Some(path) = input["profile"].as_str() {
         Engine::load(std::path::Path::new(path))?
@@ -283,7 +285,10 @@ pub fn dispatch_shortcut(
         Engine::new(Profile::from_json(&document)?)?
     } else {
         let mut profile = Profile::default();
-        for (key, operation) in input["bindings"].as_object().ok_or("Provide bindings or a profile")? {
+        for (key, operation) in input["bindings"]
+            .as_object()
+            .ok_or("Provide bindings or a profile")?
+        {
             profile.bindings.push(Binding {
                 stroke: KeyStroke::parse(key)?,
                 operation: Operation::from_json(operation)?,
@@ -291,11 +296,16 @@ pub fn dispatch_shortcut(
         }
         if let Some(macros) = input.get("macros") {
             for item in macros.as_array().ok_or("Macros must be an array")? {
-                let name = item["name"].as_str().ok_or("Macro needs a name")?.to_string();
+                let name = item["name"]
+                    .as_str()
+                    .ok_or("Macro needs a name")?
+                    .to_string();
                 let mut steps = Vec::new();
                 for step in item["steps"].as_array().ok_or("Macro needs steps")? {
                     steps.push(MacroStep {
-                        delay_ms: step["delay_ms"].as_u64().ok_or("Macro step needs delay_ms")?,
+                        delay_ms: step["delay_ms"]
+                            .as_u64()
+                            .ok_or("Macro step needs delay_ms")?,
                         operation: Operation::from_json(&step["operation"])?,
                     });
                 }
@@ -308,7 +318,10 @@ pub fn dispatch_shortcut(
     let mut failure = None;
     let stopped = std::cell::Cell::new(false);
     engine.dispatch(
-        &KeyEvent { pressed: input["pressed"].as_bool().unwrap_or(true), stroke },
+        &KeyEvent {
+            pressed: input["pressed"].as_bool().unwrap_or(true),
+            stroke,
+        },
         &mut |operation| {
             if !stopped.get() {
                 match hotkey_macros::ExpandedAction::try_from(operation).and_then(&mut act) {
