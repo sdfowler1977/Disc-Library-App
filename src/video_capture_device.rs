@@ -1319,12 +1319,16 @@ fn configured_selection(input: &Value) -> R<Selection> {
     let rate = text(input, "frame_rate")?
         .map(str::to_owned)
         .or_else(|| saved_text("video_capture_device.frame_rate"));
-    let input_index = whole(input, "input")
-        .ok()
-        .flatten()
-        .filter(|value| *value > 0)
-        .or_else(|| saved_int("video_capture_device.input").filter(|value| *value > 0))
-        .map(|value| value as u32);
+    let input_index = match whole(input, "camera_input")? {
+        // A direct camera recording can explicitly choose port zero.
+        Some(index) => Some(u32::try_from(index).map_err(|_| "Invalid camera input")?),
+        None => whole(input, "input")
+            .ok()
+            .flatten()
+            .filter(|value| *value > 0)
+            .or_else(|| saved_int("video_capture_device.input").filter(|value| *value > 0))
+            .map(|value| value as u32),
+    };
     selection_for(
         &device,
         width,

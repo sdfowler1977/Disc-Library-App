@@ -68,6 +68,19 @@ fn moving_iris(sample: &[u8], cx: i32) -> f64 {
 }
 
 fn verify_movie(source: &Path, output: &Path) {
+    let layout = |path: &Path| {
+        let bytes = fs::read(path).unwrap();
+        let after = |kind: &[u8; 4], offset, len| {
+            let start = bytes.windows(4).position(|v| v == kind).unwrap() + 4 + offset;
+            bytes[start..start + len].to_vec()
+        };
+        (
+            after(b"tkhd", 40, 44),
+            after(b"pasp", 0, 8),
+            after(b"fiel", 0, 2),
+        )
+    };
+    assert_eq!(layout(source), layout(output));
     let (a, b) = (read_tracks(source).unwrap(), read_tracks(output).unwrap());
     assert_eq!(a.len(), 3);
     assert_eq!(a.len(), b.len());
@@ -126,6 +139,8 @@ fn verify_movie(source: &Path, output: &Path) {
                 units.push(p);
             }
             if after.codec == "mp4a" {
+                assert_eq!(before.aac_config().len(), 5);
+                assert_eq!(before.aac_config(), after.aac_config());
                 let pcm = decode_audio_with_rate(&units, 2, 48000).unwrap();
                 assert!(pcm.iter().any(|s| s.abs() > 0.02));
             } else {
@@ -146,7 +161,13 @@ fn eye_contact_cli_corrects_pixels_preserves_audio_clock_alpha_and_handles_scope
     let home = directory("movie");
     let (source, out) = (home.join("source.mov"), home.join("result.mov"));
     movie(&source);
-    let before = fs::read(&source).unwrap();
+    // Model a display-only half turn from a camera held upside down.
+    let mut before = fs::read(&source).unwrap();
+    let matrix = before.windows(4).position(|v| v == b"tkhd").unwrap() + 44;
+    for (offset, scalar) in [(0, -1), (16, -1), (24, W as i32), (28, H as i32)] {
+        before[matrix + offset..matrix + offset + 4].copy_from_slice(&(scalar << 16).to_be_bytes());
+    }
+    fs::write(&source, &before).unwrap();
     fs::write(&out, b"old movie").unwrap();
     let op = "--eye-contact-correction";
     let result = cli(&home, &[op, "correct", REQUEST], true);
@@ -340,6 +361,12 @@ impl Drop for Server {
 }
 impl Server {
     fn start(home: &Path) -> Self {
+        // Enable MCP in this isolated profile. Connections default to off.
+        fs::write(
+            home.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -365,6 +392,10 @@ impl Server {
     }
     fn rpc(&self, method: &str, params: &str) -> String {
         let body = format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#);
+        let response = self.post(&body);
+        response.split_once("\r\n\r\n").unwrap().1.to_string()
+    }
+    fn post(&self, body: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(90)))
@@ -372,7 +403,7 @@ impl Server {
         write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",self.port,self.key.trim(),body.len(),body).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
-        response.split_once("\r\n\r\n").unwrap().1.to_string()
+        response
     }
     fn call(&self, args: &str) -> String {
         self.rpc(
@@ -398,6 +429,7 @@ fn eye_contact_served_rpc_isolates_missing_input_then_processes_a_real_movie() {
         "{err}"
     );
     assert_eq!(fs::read(home.join("result.mov")).unwrap(), b"prior");
+    assert!(server.rpc("ping", "{}").contains("\"result\":{}"));
     let reply = server.call(REQUEST);
     assert!(
         reply.contains("\"isError\":false") && reply.contains("\"blink_frames\":2"),
@@ -408,5 +440,59 @@ fn eye_contact_served_rpc_isolates_missing_input_then_processes_a_real_movie() {
     assert!(
         second.contains("\"isError\":false") && second.contains("\"frames\":6"),
         "{second}"
+    );
+}
+
+#[test]
+fn eye_contact_served_cancellation_during_export_preserves_the_existing_movie() {
+    let home = directory("cancellation");
+    let source = home.join("source.mov");
+    let output = home.join("result.mov");
+    movie(&output);
+    let prior = fs::read(&output).unwrap();
+    let tracks = read_tracks(&output).unwrap();
+    let frame = read_sample(&mut File::open(&output).unwrap(), &tracks[0], 0).unwrap();
+    let mut writer =
+        Mp4Writer::create(&source, W as u32, H as u32, 30, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], vec![]);
+    writer.set_video_sample_depth(64);
+    for _ in 0..96 {
+        writer.write_video_sample(&frame, true).unwrap();
+    }
+    writer.finish().unwrap();
+    let server = Server::start(&home);
+    let staged = || {
+        fs::read_dir(&home).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".result.mov.tmp-")
+        })
+    };
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.call(REQUEST));
+        // Wait until publication has actually begun staging, independently
+        // of how long it takes this machine to schedule the request.
+        let start = std::time::Instant::now();
+        while !staged() && !request.is_finished() && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(staged(), "The export must reach the writer");
+        let reply = server.post(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#,
+        );
+        assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
+        let cancelled = request.join().unwrap();
+        assert!(
+            cancelled.contains("\"isError\":true") && cancelled.contains("cancelled"),
+            "{cancelled}"
+        );
+    });
+    assert!(!staged());
+    assert!(fs::read(&output).unwrap() == prior);
+    let next = server.call(r#"{"action":"analyze","source":"result.mov"}"#);
+    assert!(
+        next.contains("\"isError\":false") && next.contains("\"frames\":6"),
+        "{next}"
     );
 }

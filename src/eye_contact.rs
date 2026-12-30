@@ -235,7 +235,7 @@ impl Image {
     // Find the two canthi and vertical lid crossings from the scleral runs.
     // Each half uses its own cheek reference, so directional lighting cancels
     // out. The iris centroid is subsequently refined inside this aperture.
-    fn eye(&self, p: Candidate, distance: f32) -> Option<(Eye, f32)> {
+    fn eye(&self, p: Candidate, distance: f32, reference: f32) -> Option<(Eye, f32)> {
         let (x, y) = (p.x as f32, p.y as f32);
         let radius = p.radius as f32;
         let reach = distance * 0.42;
@@ -243,6 +243,7 @@ impl Image {
         let mut edges = [0.; 2];
         let mut gaps = Vec::new();
         let mut contrast = 0.;
+        let mut brightest = dark;
         for (i, dir) in [-1., 1.].into_iter().enumerate() {
             let cheek = self.sample(x + dir * distance * 0.12, y + distance * 0.23);
             let at = |offset: f32, dy: f32| self.sample(x + dir * offset, y + dy);
@@ -267,6 +268,7 @@ impl Image {
                 return None;
             }
             contrast += peak - dark;
+            brightest = brightest.max(peak);
             let threshold = (peak - ((peak - dark) * 0.25).clamp(10., 42.)).max(dark + 20.);
             let mut far = 0;
             let mut first = None;
@@ -308,7 +310,10 @@ impl Image {
             edges[i] = x + dir * (far as f32 + 0.5);
         }
         let width = edges[1] - edges[0];
-        if !(0.25..=0.72).contains(&(width / distance)) || gaps.len() < 2 {
+        if !(0.25..=0.72).contains(&(width / distance))
+            || gaps.len() < 2
+            || brightest < reference - 12.
+        {
             return None;
         }
         gaps.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
@@ -356,6 +361,57 @@ impl Image {
         Some((eye, contrast * 0.5))
     }
 
+    // A proposed eye pair predicts the scale of the cheeks. Measure each
+    // side separately to allow different illumination across the face. A
+    // textured patch or another dark feature below an iris is poor support.
+    fn cheek(&self, p: Candidate, d: f32) -> Option<f32> {
+        let mut sum = 0.;
+        let mut squares = 0.;
+        for dy in [0.26, 0.36, 0.46] {
+            for dx in [-0.12, 0., 0.12] {
+                let luma = self.sample(p.x as f32 + d * dx, p.y as f32 + d * dy).y;
+                sum += luma;
+                squares += luma * luma;
+            }
+        }
+        let mean = sum / 9.;
+        let deviation = (squares / 9. - mean * mean).max(0.).sqrt();
+        let depth = mean - self.at(p.x, p.y).y;
+        (deviation < 24. && depth > 12. + deviation).then_some(mean)
+    }
+
+    // The largest gradient can occur just above the iris or on one side
+    // of a catchlight. If that row has no measurable opening, search within
+    // the same radial peak, without moving into adjacent eye corners.
+    fn aperture(&self, p: Candidate, d: f32, reference: f32) -> Option<(Eye, f32)> {
+        if let Some(measurement) = self.eye(p, d, reference) {
+            return Some(measurement);
+        }
+        let step = (p.radius / 3).max(1);
+        let mut best = None;
+        let mut score = 0.;
+        for dy in [-2isize, -1, 0, 1, 2] {
+            for dx in [-1isize, 0, 1] {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let q = Candidate {
+                    x: p.x.saturating_add_signed(dx * step as isize),
+                    y: p.y.saturating_add_signed(dy * step as isize),
+                    ..p
+                };
+                if let Some((eye, contrast)) = self.eye(q, d, reference) {
+                    let quality = contrast * (1. - (eye.width() / d - 0.46).abs());
+                    if quality > score {
+                        best = Some((eye, contrast));
+                        score = quality;
+                    }
+                }
+            }
+        }
+        best
+    }
+
     // Search in face-relative coordinates for the shadow below the nose
     // and the horizontal contrast of the lip seam.
     fn feature(&self, mid: Point, d: f32, low: f32, high: f32, span: f32) -> (Point, f32) {
@@ -394,11 +450,20 @@ impl Image {
             x: (b.x + a.x) as f32 * 0.5,
             y: (a.y + b.y) as f32 * 0.5,
         };
-        if mid.y + d * 0.47 >= self.height as f32 {
+        if mid.y + d * 0.80 >= self.height as f32 {
             return None;
         }
-        let (left, l) = self.eye(a, d)?;
-        let (right, r) = self.eye(b, d)?;
+        let cheeks = [self.cheek(a, d)?, self.cheek(b, d)?];
+        // The bridge between the two dark sockets should be illuminated
+        // comparably to the cheeks, even when one side is in shadow.
+        let bridge = self.sample(mid.x, mid.y).y;
+        let sockets = (self.at(a.x, a.y).y + self.at(b.x, b.y).y) * 0.5;
+        let dim = cheeks[0].min(cheeks[1]);
+        if bridge + 0.35 * (dim - sockets).max(0.) < dim {
+            return None;
+        }
+        let (left, l) = self.aperture(a, d, cheeks[0])?;
+        let (right, r) = self.aperture(b, d, cheeks[1])?;
         let ratio = left.width() / right.width();
         if !(0.60..=1.67).contains(&ratio) {
             return None;
@@ -415,7 +480,14 @@ impl Image {
         }
         let (nose, ns) = self.feature(mid, d, 0.32, 0.72, 0.08);
         let (mouth, ms) = self.feature(mid, d, 0.80, 1.36, 0.19);
-        if mouth.y - nose.y < d * 0.24 {
+        // Project onto the normal of the eye line, so a tilted head still
+        // has its nose between the sockets and the mouth. Eyebrow pairs
+        // frequently put the actual eyes at the predicted nose position.
+        let below = |p: Point| ((p.y - mid.y) * dx - (p.x - mid.x) * dy) / d;
+        if mouth.y - nose.y < d * 0.24
+            || (nose.x - mouth.x).abs() > d * 0.32
+            || !(0.39..=0.78).contains(&(below(nose) / below(mouth)))
+        {
             return None;
         }
         let symmetry = (1. - (1. - ratio).abs() - dy.abs() / d).max(0.);
@@ -424,11 +496,30 @@ impl Image {
             + 0.21 * (a.score.min(b.score) / 95.).min(1.)
             + 0.22 * (ms / 40.).clamp(0., 1.)
             + 0.11 * (ns / 28.).clamp(0., 1.);
-        // The two eyes usually occupy sockets darker than the bridge of
-        // the nose. A single bright island with two dark edges is not a face.
-        let bridge = self.sample(mid.x, mid.y).y;
-        let sockets = (self.at(a.x, a.y).y + self.at(b.x, b.y).y) * 0.5;
         confidence *= 0.60 + 0.40 * ((bridge - sockets) / 45.).clamp(0., 1.);
+        // Penalize asymmetric patches, isolated bright edges and narrow
+        // horizontal strokes masquerading as an open eye.
+        let cheek_balance = ((cheeks[0] - cheeks[1]).abs() - 20.).max(0.);
+        confidence *= 1. - (cheek_balance / 120.).min(1.);
+        let aperture_delta = (left.openness() - right.openness()).abs();
+        confidence *= 1. - (aperture_delta - 0.12).clamp(0., 1.);
+        // Reject corners whose apparent dark centre is much weaker than
+        // the neighbouring iris in the same socket.
+        for (eye, cheek) in [(left, cheeks[0]), (right, cheeks[1])] {
+            let patch = |x: f32| {
+                let mut sum = 0.;
+                for j in [-0.04, 0., 0.04] {
+                    for i in [-0.035, 0., 0.035] {
+                        sum += self.sample(x + d * i, eye.iris.y + d * j).y;
+                    }
+                }
+                sum / 9.
+            };
+            let core = patch(eye.iris.x);
+            let other = patch(eye.iris.x - 0.22 * d).min(patch(eye.iris.x + 0.22 * d));
+            let depth = (cheek - core).max(1.);
+            confidence *= 1. - ((core - other) / depth - 0.10).clamp(0., 1.);
+        }
         Some(Landmarks {
             eyes: [left, right],
             nose,
@@ -527,7 +618,7 @@ impl Tracker {
             rows.extend((side..h - side).step_by((r / 3).max(1)).map(|y| (y, r)));
             r += r.div_ceil(3);
         }
-        let (candidates, _) = parallel_map_workers(
+        let (candidates, scan_receipt) = parallel_map_workers(
             &self.topology,
             "eye_contact_correction",
             workers,
@@ -555,58 +646,90 @@ impl Tracker {
             unique.push(p);
         }
         unique.sort_by_key(|p| p.x);
-        let mut best: Option<Landmarks> = None;
-        let mut score = 0.;
-        for (i, &a) in unique.iter().enumerate() {
-            for &b in &unique[i + 1..] {
-                let dx = b.x - a.x;
-                if dx > a.radius * 22 {
-                    break;
-                }
-                if dx < a.radius.max(b.radius) * 6
-                    || dx > b.radius * 22
-                    || a.radius.max(b.radius) > a.radius.min(b.radius) * 2
-                    || a.y.abs_diff(b.y) * 3 > dx
-                {
-                    continue;
-                }
-                if let Some(mut face) = image.pair(a, b) {
-                    if face.confidence < s.min_confidence {
+        // Each possible left eye owns its search to the right. Reduction is
+        // in raster order so thread completion order cannot change a tie.
+        let indices: Vec<_> = (0..unique.len()).collect();
+        let previous = self.previous;
+        let (pairs, pair_receipt) = parallel_map_workers(
+            &self.topology,
+            "eye_contact_correction",
+            workers,
+            s.workers > 0,
+            &indices,
+            |&i| {
+                let a = unique[i];
+                let (mut score, mut best) = (0., None);
+                for &b in &unique[i + 1..] {
+                    let dx = b.x - a.x;
+                    if dx > a.radius * 22 {
+                        break;
+                    }
+                    if dx < a.radius.max(b.radius) * 6
+                        || dx > b.radius * 22
+                        || a.radius.max(b.radius) > a.radius.min(b.radius) * 2
+                        || a.y.abs_diff(b.y) * 3 > dx
+                    {
                         continue;
                     }
-                    let project = |p: &mut Point| {
-                        p.x = (p.x + 0.5) * scale - 0.5;
-                        p.y = (p.y + 0.5) * height as f32 / h as f32 - 0.5;
-                    };
-                    for e in &mut face.eyes {
-                        for p in [
-                            &mut e.iris,
-                            &mut e.left,
-                            &mut e.right,
-                            &mut e.upper,
-                            &mut e.lower,
-                        ] {
-                            project(p);
+                    if let Some(mut face) = image.pair(a, b) {
+                        if face.confidence < s.min_confidence {
+                            continue;
+                        }
+                        let project = |p: &mut Point| {
+                            p.x = (p.x + 0.5) * scale - 0.5;
+                            p.y = (p.y + 0.5) * height as f32 / h as f32 - 0.5;
+                        };
+                        for e in &mut face.eyes {
+                            for p in [
+                                &mut e.iris,
+                                &mut e.left,
+                                &mut e.right,
+                                &mut e.upper,
+                                &mut e.lower,
+                            ] {
+                                project(p);
+                            }
+                        }
+                        project(&mut face.nose);
+                        project(&mut face.mouth);
+                        let tracked = previous.is_some_and(|old| nearby(&old, &face));
+                        if let Some(old) = previous {
+                            // On reopening, a corner can look like a second iris.
+                            // Penalize a sudden change in interocular distance if
+                            // one socket is still at its tracked position.
+                            let [l, r] = old.eyes.map(|eye| eye.iris);
+                            let [u, v] = face.eyes.map(|eye| eye.iris);
+                            let span = l.distance(r);
+                            if l.distance(u).min(r.distance(v)) < span * 0.12 {
+                                let disparity = (u.distance(v) / span - 1.).abs();
+                                face.confidence *= 1. - smooth((disparity - 0.10) / 0.25);
+                                if face.confidence < s.min_confidence {
+                                    continue;
+                                }
+                            }
+                        }
+                        let separation = (face.mouth.y - face.nose.y) / (dx as f32 * scale);
+                        let width_ratio = (face.eyes[0].width() + face.eyes[1].width())
+                            / (2. * dx as f32 * scale);
+                        let rank = face.confidence
+                            - (width_ratio - 0.46).abs() * 0.42
+                            - (separation - 0.5).abs() * 0.35
+                            + if tracked { 0.24 } else { 0. }
+                            + dx as f32 / w as f32 * 0.15;
+                        if rank > score {
+                            score = rank;
+                            best = Some(face);
                         }
                     }
-                    project(&mut face.nose);
-                    project(&mut face.mouth);
-                    let tracked = self.previous.is_some_and(|old| nearby(&old, &face));
-                    let separation = (face.mouth.y - face.nose.y) / (dx as f32 * scale);
-                    let width_ratio =
-                        (face.eyes[0].width() + face.eyes[1].width()) / (2. * dx as f32 * scale);
-                    let rank = face.confidence
-                        - (width_ratio - 0.46).abs() * 0.42
-                        - (separation - 0.5).abs() * 0.35
-                        + if tracked { 0.24 } else { 0. }
-                        + dx as f32 / w as f32 * 0.15;
-                    if rank > score {
-                        score = rank;
-                        best = Some(face);
-                    }
                 }
-            }
-        }
+                (score, best)
+            },
+        );
+        let mut best = pairs
+            .into_iter()
+            .rev()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, face)| face);
         let mut state = State::NoFace;
         if let Some(face) = &mut best {
             let amount = release(face.yaw, s.gaze_yaw_low, s.gaze_yaw_high)
@@ -663,17 +786,20 @@ impl Tracker {
                     (c.y + 0.5) * h as f32 / height as f32 - 0.5,
                 );
                 let size = eye.width() / scale;
-                let contrast = |dx: f32| {
-                    let u = x + dx * size;
-                    let surround = (image.sample(u, y - size * 0.22).y
-                        + image.sample(u, y + size * 0.22).y)
-                        * 0.5;
-                    let gap = (size * s.blink_sensitivity * 0.5).ceil() as i32;
-                    (-gap..=gap)
-                        .map(|j| surround - image.sample(u, y + j as f32).y)
-                        .fold(0., f32::max)
-                };
-                contrast(-0.2).min(contrast(0.2)) > 18.
+                let gap = (size * s.blink_sensitivity * 0.5).ceil() as i32;
+                (-gap..=gap).any(|j| {
+                    // Require a continuous line across the tracked lid. Two
+                    // independent dark pixels also occur on unrelated cuts.
+                    [-0.24, -0.12, 0., 0.12, 0.24].into_iter().all(|dx| {
+                        let u = x + dx * size;
+                        let v = y + j as f32;
+                        let rim = image
+                            .sample(u, v - size * 0.22)
+                            .y
+                            .min(image.sample(u, v + size * 0.22).y);
+                        rim - image.sample(u, v).y > 18.
+                    })
+                })
             });
             if closed {
                 state = State::Blink;
@@ -687,7 +813,10 @@ impl Tracker {
         Ok(Measurement {
             face: best,
             state,
-            workers: receipt.threads,
+            workers: receipt
+                .threads
+                .max(scan_receipt.threads)
+                .max(pair_receipt.threads),
         })
     }
 
@@ -968,6 +1097,97 @@ mod tests {
             },
         ] {
             assert!(Tracker::new(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn eye_contact_rejects_patterned_backgrounds_and_occluded_eyes() {
+        let mut seed = 123u32;
+        let mut tracker = Tracker::new(Settings::default()).unwrap();
+        for size in [0, 3, 7, 16] {
+            let mut data = Vec::with_capacity(W * H * 4);
+            for row in 0..H {
+                for col in 0..W {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = if size == 0 {
+                        (seed >> 24) as u8
+                    } else if (row / size + col / size) % 2 == 0 {
+                        24
+                    } else {
+                        228
+                    };
+                    data.extend([v, v, v, 255]);
+                }
+            }
+            let original = data.clone();
+            let m = tracker.filter_bgra(&mut data, W, H).unwrap();
+            assert_eq!(m.state, State::NoFace, "pattern {size} {m:?}");
+            assert!(original == data);
+        }
+        let mut open = portrait(4, 0, 7);
+        tracker.filter_bgra(&mut open, W, H).unwrap();
+        let closed = portrait(4, 0, 0);
+        let mut wink = portrait(4, 0, 7);
+        for (a, b) in wink.chunks_exact_mut(4 * W).zip(closed.chunks_exact(4 * W)) {
+            a[..2 * W].copy_from_slice(&b[..2 * W]);
+        }
+        let old = wink.clone();
+        let m = tracker.filter_bgra(&mut wink, W, H).unwrap();
+        assert_eq!(m.state, State::Blink, "{m:?}");
+        assert!(wink == old);
+    }
+
+    #[test]
+    fn eye_contact_shifted_socket_after_blink_waits_for_a_consistent_pair() {
+        let mut tracker = Tracker::new(Settings::default()).unwrap();
+        let mut frame = portrait(4, 0, 7);
+        tracker.filter_bgra(&mut frame, W, H).unwrap();
+        let mut blink = portrait(4, 0, 0);
+        tracker.filter_bgra(&mut blink, W, H).unwrap();
+        // A strong response near the inner corner of one reopening eye
+        // should not cause a jump to a narrower pair of landmarks.
+        let mut ambiguous = portrait(4, 0, 7);
+        for row in ambiguous.chunks_exact_mut(W * 4) {
+            row.copy_within(108 * 4..148 * 4, 92 * 4);
+            for pixel in row[132 * 4..148 * 4].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[110, 156, 197, 255]);
+            }
+        }
+        let old = ambiguous.clone();
+        let m = tracker.filter_bgra(&mut ambiguous, W, H).unwrap();
+        assert_ne!(m.state, State::Corrected, "{m:?}");
+        assert!(old == ambiguous);
+        let mut reopened = portrait(-4, 0, 7);
+        let result = tracker.filter_bgra(&mut reopened, W, H).unwrap();
+        assert_eq!(result.state, State::Corrected);
+        for (eye, cx) in result.face.unwrap().eyes.iter().zip(EYES) {
+            assert!((eye.iris.x - (cx - 4) as f32).abs() < 1.);
+        }
+    }
+
+    #[test]
+    fn eye_contact_subsampled_detection_projects_shifts_to_the_full_raster() {
+        let input = portrait(4, 0, 7);
+        let mut tracker = Tracker::new(Settings {
+            analysis_width: W,
+            temporal_smoothing: 0.,
+            ..Settings::default()
+        })
+        .unwrap();
+        let mut full = Vec::new();
+        for row in input.chunks_exact(4 * W) {
+            for _ in 0..2 {
+                for px in row.chunks_exact(4) {
+                    full.extend_from_slice(px);
+                    full.extend_from_slice(px);
+                }
+            }
+        }
+        let m = tracker.filter_bgra(&mut full, W * 2, H * 2).unwrap();
+        assert_eq!(m.state, State::Corrected);
+        for (eye, cx) in m.face.unwrap().eyes.iter().zip(EYES) {
+            assert!((eye.iris.x - (cx + 4) as f32 * 2. - 0.5).abs() < 2.);
+            assert!(eye.shift.x < -6.);
         }
     }
 

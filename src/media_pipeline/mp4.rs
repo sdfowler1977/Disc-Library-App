@@ -419,6 +419,7 @@ struct SubtitleState {
 
 struct AudioState {
     spec: AudioTrackSpec,
+    aac_config: Option<Vec<u8>>,
     sizes: AccountedVec<u32>,
     durations: AccountedVec<u32>,
     media_start: u64,
@@ -496,6 +497,9 @@ pub struct Mp4Writer {
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
+    /// Source transform, display width and display height for same-size edits.
+    track_display: Option<[u8; 44]>,
+    picture_layout: Vec<([u8; 4], Vec<u8>)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
     /// The boxes of the visual sample entry that carry the high dynamic
@@ -636,6 +640,8 @@ impl Mp4Writer {
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
+            track_display: None,
+            picture_layout: Vec::new(),
             color_nclx: None,
             color_icc: None,
             hdr_boxes: Vec::new(),
@@ -768,6 +774,48 @@ impl Mp4Writer {
         self.hdr_boxes = boxes;
     }
 
+    /// Preserve rotation, display size, aspect, clean aperture and field order
+    /// when replacing the first video stream without resizing its raster.
+    pub fn copy_video_layout(&mut self, moov: &[u8]) -> R<()> {
+        for (tag, (start, end)) in iter_boxes(moov) {
+            if &tag != b"trak" {
+                continue;
+            }
+            let track = &moov[start..end];
+            let Some(media) = find_box(track, b"mdia") else { continue };
+            if find_box(media, b"hdlr").and_then(|b| b.get(8..12)) != Some(b"vide") {
+                continue;
+            }
+            let header = find_box(track, b"tkhd").ok_or("Missing picture track header")?;
+            let at = match header.first() {
+                Some(0) => 40,
+                Some(1) => 52,
+                _ => return Err("Unknown picture track header".into()),
+            };
+            let display = header.get(at..at + 44).ok_or("Missing picture transform")?;
+            let entries = find_box(media, b"minf")
+                .and_then(|b| find_box(b, b"stbl"))
+                .and_then(|b| find_box(b, b"stsd"))
+                .and_then(|b| b.get(8..))
+                .ok_or("Missing picture description")?;
+            let (_, (lo, hi)) = iter_boxes(entries).next().ok_or("Missing picture entry")?;
+            let entry = &entries[lo..hi];
+            let mut layout = Vec::new();
+            for (kind, len) in [(b"pasp", 8), (b"clap", 32), (b"fiel", 2)] {
+                if let Some(body) = find_child_box(entry, 78, kind) {
+                    if body.len() != len && body.len() != len + 4 {
+                        return Err("Invalid picture layout box".into());
+                    }
+                    layout.push((*kind, body.to_vec()));
+                }
+            }
+            self.track_display = Some(display.try_into().map_err(|_| "Invalid picture transform")?);
+            self.picture_layout = layout;
+            return Ok(());
+        }
+        Err("Missing picture track".into())
+    }
+
     /// Preserve a rational source picture rate in the MP4 media clock.
     pub fn set_picture_rate(&mut self, numerator: u32, denominator: u32) -> R<()> {
         if numerator == 0 || denominator == 0 {
@@ -797,6 +845,7 @@ impl Mp4Writer {
         let yolo = self.yolo;
         self.audio.push(AudioState {
             spec,
+            aac_config: None,
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
@@ -807,6 +856,21 @@ impl Mp4Writer {
             default_override: None,
         });
         index
+    }
+
+    /// Pass through the complete AudioSpecificConfig, including explicit
+    /// sample rates and optional spectral band or stereo extensions.
+    pub fn set_aac_config(&mut self, track: usize, config: &[u8]) -> R<()> {
+        let state = self.audio.get_mut(track).ok_or("Unknown audio track")?;
+        let AudioCodec::Aac { audio_specific_config } = &state.spec.codec else {
+            return Err("Expected an AAC track".into());
+        };
+        // The enclosing ES descriptor has a four-byte expandable size.
+        if !config.starts_with(audio_specific_config) || config.len() > 0x0fff_ffff - 29 {
+            return Err("Invalid AAC decoder configuration".into());
+        }
+        state.aac_config = Some(config.to_vec());
+        Ok(())
     }
 
     /// Explicitly set whether an audio track is marked enabled/default in its
@@ -1630,9 +1694,13 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-        tkhd_body.extend_from_slice(&identity_matrix());
-        tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
-        tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
+        if let Some(display) = &self.track_display {
+            tkhd_body.extend_from_slice(display);
+        } else {
+            tkhd_body.extend_from_slice(&identity_matrix());
+            tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
+            tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
+        }
         let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
 
         let wide_duration = media_dur > u64::from(u32::MAX);
@@ -1711,7 +1779,7 @@ impl Mp4Writer {
         // sample entry itself. The colour description is written above from
         // the writer's own reading of the picture, so the copy the signalling
         // carries is left out here.
-        for (code, body) in &self.hdr_boxes {
+        for (code, body) in self.hdr_boxes.iter().chain(&self.picture_layout) {
             if *code == *b"colr" && self.color_nclx.is_some() {
                 continue;
             }
@@ -1838,7 +1906,9 @@ impl Mp4Writer {
         let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
             AudioCodec::Aac {
                 audio_specific_config,
-            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+            } => (b"mp4a", 16u16, write_aac_descriptors(
+                state.aac_config.as_deref().unwrap_or(audio_specific_config), avg_bps,
+            )),
             AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(&state.header)),
             AudioCodec::Alac { magic_cookie } => {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
@@ -2374,22 +2444,35 @@ fn normalize_iso639_2t(code: [u8; 3]) -> [u8; 3] {
 }
 
 pub fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
-    let mut body = Vec::with_capacity(40);
-    body.push(0x03);
-    body.push(25);
+    write_aac_descriptors(asc, bitrate_bps)
+}
+
+fn write_aac_descriptors(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
+    fn size_bytes(n: usize) -> usize {
+        (usize::BITS - n.leading_zeros()).div_ceil(7).max(1) as usize
+    }
+    fn prefix(out: &mut Vec<u8>, tag: u8, len: usize) {
+        out.push(tag);
+        for i in (0..size_bytes(len)).rev() {
+            let bits = ((len >> (7 * i)) & 127) as u8;
+            out.push(if i == 0 { bits } else { bits | 128 });
+        }
+    }
+    let decoder = 13 + 1 + size_bytes(asc.len()) + asc.len();
+    let stream = 3 + 1 + size_bytes(decoder) + decoder + 3;
+    let mut body = Vec::with_capacity(stream + 5);
+    prefix(&mut body, 3, stream);
     body.extend_from_slice(&1u16.to_be_bytes());
     body.push(0x00);
 
-    body.push(0x04);
-    body.push(17);
+    prefix(&mut body, 4, decoder);
     body.push(0x40);
     body.push(0x15);
     body.extend_from_slice(&[0x00, 0x06, 0x00]);
     body.extend_from_slice(&bitrate_bps.to_be_bytes());
     body.extend_from_slice(&bitrate_bps.to_be_bytes());
 
-    body.push(0x05);
-    body.push(asc.len() as u8);
+    prefix(&mut body, 5, asc.len());
     body.extend_from_slice(asc);
 
     body.push(0x06);
@@ -5806,6 +5889,17 @@ mod tests {
         nested.extend_from_slice(&short[14..]);
         assert_eq!(find_audio_specific_config(&nested), Some([0x11, 0x88]));
         assert_eq!(find_audio_specific_config(&nested[..nested.len()-1]), None);
+    }
+
+    #[test]
+    fn eye_contact_aac_remux_preserves_extensions_across_descriptor_length_boundaries() {
+        for count in [2, 5, 104, 105, 113, 127, 128, 16383, 16384] {
+            let mut config = vec![0x11, 0x90];
+            config.resize(count, 0);
+            let atom = write_aac_descriptors(&config, 128000);
+            let (_, parsed, _, _) = parse_esds_audio_config(&atom[8..]).unwrap();
+            assert_eq!(parsed, config);
+        }
     }
 
     #[test]

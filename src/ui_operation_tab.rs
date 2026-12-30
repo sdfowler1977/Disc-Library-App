@@ -12026,7 +12026,8 @@ impl OperationPanel {
             fields.retain(|field| match field.split(':').next() {
                 Some("source") => matches!(self.action, "correct" | "analyze"),
                 Some("output") => matches!(self.action, "correct" | "camera"),
-                Some("device" | "duration_ms") => self.action == "camera",
+                Some("device" | "duration_ms" | "width" | "height" | "frame_rate"
+                    | "pixel_format" | "camera_input") => self.action == "camera",
                 Some("live_enabled") => self.action == "live",
                 _ => true,
             });
@@ -15160,6 +15161,7 @@ impl App {
             self.operation.action = if value == "eye_contact_correction" {
                 self.operation.output.clear();
                 self.operation.workers.clear();
+                self.operation.height.clear();
                 "correct"
             } else if value == "watch_state" {
                 self.operation.source.clear();
@@ -17145,6 +17147,8 @@ impl App {
                 "output" => "MP4 or MOV path".into(),
                 "device" => "Configured camera".into(),
                 "duration_ms" => "Enter recording length".into(),
+                "width" | "height" | "camera_input" | "pixel_format" => "Camera setting".into(),
+                "frame_rate" => "Camera setting or 30000/1001".into(),
                 "workers" if default == 0 => "Automatic".into(),
                 "analysis_width" if default == 0 => "Source width".into(),
                 _ => format!("Default   {default}"),
@@ -19274,6 +19278,11 @@ impl App {
                         "output" => "Corrected video",
                         "device" => "Camera name, path or index",
                         "duration_ms" => "Capture duration (ms)",
+                        "width" => "Capture width (px)",
+                        "height" => "Capture height (px)",
+                        "frame_rate" => "Capture rate (fps)",
+                        "pixel_format" => "Pixel format",
+                        "camera_input" => "Camera input index",
                         "correction_strength" => "Correction strength (0–1)",
                         "blink_sensitivity" => "Blink sensitivity (0–1)",
                         "gaze_yaw_low" => "Horizontal fade start (°)",
@@ -19542,8 +19551,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "eye_contact_correction");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19562,7 +19571,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19576,7 +19585,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -36999,9 +37008,22 @@ mod operation_tests {
         assert_eq!(report["corrected_frames"], 0);
         app.action("op:action:camera").unwrap();
         app.draw(&mut canvas);
-        for key in ["device", "output", "duration_ms"] {
+        for key in ["device", "output", "duration_ms", "width", "height", "frame_rate", "pixel_format", "camera_input"] {
             assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")));
         }
+        for (key, value) in [("device", "0"), ("width", "1280"), ("height", "720"),
+            ("duration_ms", "5000"), ("frame_rate", "30000/1001"), ("pixel_format", "YUYV"), ("camera_input", "0")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        let fields = crate::engine_cli::operation_input("eye_contact_correction", &app.operation.payload().unwrap(), true).unwrap();
+        assert_eq!(fields["camera_input"], 0);
+        assert_eq!(fields["frame_rate"], "30000/1001");
+        assert_eq!(fields["height"], 720);
+        assert_eq!(fields["width"], 1280);
+        assert!(fields.get("source").is_none());
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "eye-contact-camera.png");
         app.action("op:action:live").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:toggle:live_enabled"));

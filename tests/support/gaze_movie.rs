@@ -42,6 +42,13 @@ pub fn movie(path: &Path) {
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     writer.set_video_sample_depth(64);
     writer.set_color_info(1, 1, 1, true);
+    writer.set_hdr_boxes(vec![
+        (
+            *b"pasp",
+            [128u32.to_be_bytes(), 117u32.to_be_bytes()].concat(),
+        ),
+        (*b"fiel", vec![1, 0]),
+    ]);
     writer.set_picture_rate(90_000, TICKS[0]).unwrap();
     let aac = AacEncoder::new(48000, 2, 192);
     let main = writer.add_audio(AudioTrackSpec::aac(
@@ -52,6 +59,9 @@ pub fn movie(path: &Path) {
         aac.audio_specific_config(),
     ));
     let second = writer.add_audio(AudioTrackSpec::pcm("Mix", *b"eng", 48000, 1, 24u16));
+    let mut config = aac.audio_specific_config().to_vec();
+    config.extend([0x56, 0xe5, 0]); // Enhancement explicitly absent.
+    writer.set_aac_config(main, &config).unwrap();
     writer.set_audio_default(main, true);
     writer.set_audio_default(second, false);
     writer.set_audio_lead_ms(second, 10);

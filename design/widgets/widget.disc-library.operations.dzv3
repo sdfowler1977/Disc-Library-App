@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:42fc1b0f5d81c984c3be50116f45449b44591accf9c77e45c05339f3e0251bb1",
+  "content_digest": "sha256:474065f62c96d8270fa0a58c56c770bdc85e631649e6bc8f9ce1583c6b6a856f",
   "controls": {
     "eye_contact_correction": {
       "label": "Eye contact correction",
@@ -19,6 +19,11 @@
         "device:text",
         "output:path",
         "duration_ms:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:text",
+        "pixel_format:text",
+        "camera_input:uint",
         "live_enabled:bool",
         "correction_strength:float",
         "blink_sensitivity:float",

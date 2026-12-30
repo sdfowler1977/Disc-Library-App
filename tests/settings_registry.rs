@@ -39,6 +39,19 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn eye_contact_preferences_round_trip_without_limiting_workers_or_losing_precision() {
+    let key = "eye_contact_correction";
+    let mut registry = SettingsRegistry::new();
+    let (default, origin) = registry.get_with_origin(key).unwrap();
+    assert_eq!(origin, Origin::BuiltInDefault);
+    let tuning = r#"{"live_enabled":true,"workers":1025,"blink_sensitivity":0.18375,"gaze_pitch_high":28.5}"#;
+    registry.set_user(key, SettingValue::Text(tuning.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), tuning);
+    assert_eq!(SettingsRegistry::new().get_with_origin(key).unwrap().0, default);
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

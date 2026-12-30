@@ -33,11 +33,14 @@ pub(crate) fn schema() -> Value {
     let share = json!({"type":"number","minimum":0,"maximum":1});
     let angle = json!({"type":"number","minimum":0,"maximum":90});
     let uint = json!({"type":"integer","minimum":0});
+    let dimension = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     let text = json!({"type":"string","minLength":1});
     json!({
         "action":{"type":"string","enum":["correct","analyze","camera","live"]},
         "source":text, "output":text, "device":text,
         "duration_ms":{"type":"integer","minimum":1},
+        "width":dimension,"height":dimension,"frame_rate":text,"pixel_format":text,
+        "camera_input":{"type":"integer","minimum":0,"maximum":u32::MAX},
         "correction_strength":share, "blink_sensitivity":share,
         "temporal_smoothing":share, "min_confidence":share,
         "gaze_yaw_low":angle, "gaze_yaw_high":angle, "gaze_pitch_low":angle, "gaze_pitch_high":angle,
@@ -89,6 +92,7 @@ pub(crate) fn settings(input: &Value, defaults: bool) -> R<Settings> {
 
 fn check(cancel: Option<&AtomicBool>) -> R<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        || crate::net::operation_cancelled()
         || disc_os_ffi::fs::shutdown_requested()
     {
         Err("Eye contact correction cancelled".into())
@@ -215,6 +219,11 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
         ("output", matches!(action, "correct" | "camera")),
         ("duration_ms", action == "camera"),
         ("device", action == "camera"),
+        ("width", action == "camera"),
+        ("height", action == "camera"),
+        ("frame_rate", action == "camera"),
+        ("pixel_format", action == "camera"),
+        ("camera_input", action == "camera"),
     ] {
         if !allowed && input.get(key).is_some() {
             return Err(format!("{key} does not apply to {action}"));
@@ -622,7 +631,11 @@ fn recorded(
         )?;
         let encoder = Encoder::new(&mut writer, &header)?;
         if iso {
-            let tracks = mp4::read_tracks_budgeted(source, shared_mode().is_yolo())?;
+            let yolo = shared_mode().is_yolo();
+            let movie = mp4::top_level_box_budgeted(source, b"moov", yolo)?;
+            let tracks = mp4::tracks_from_header_budgeted(movie.as_slice(), yolo)?;
+            writer.copy_video_layout(movie.as_slice())?;
+            drop(movie);
             let video = tracks
                 .iter()
                 .find(|t| t.is_video())
@@ -638,11 +651,11 @@ fn recorded(
                         .ok_or("Invalid picture duration")
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            writer.set_picture_rate(video.timescale, deltas[0])?;
+            let first = *deltas.first().ok_or("Missing picture durations")?;
             writer.set_video_delay_ms(video.start_delay_ms)?;
             // The video clock is already exact. Preserve the edit without
             // multiplying variable frame durations by a different timescale.
-            writer.set_picture_rate(video.timescale, deltas[0])?;
+            writer.set_picture_rate(video.timescale, first)?;
             durations = Some(deltas);
             writer.set_hdr_boxes(video.hdr_boxes.clone());
             copy_tracks(source, tracks.tracks(), &mut writer, cancel)?;
@@ -759,6 +772,9 @@ fn copy_tracks(
             return Err("Missing audio layout".into());
         }
         let index = writer.add_audio(spec);
+        if track.codec == "mp4a" {
+            writer.set_aac_config(index, track.aac_config())?;
+        }
         writer.set_audio_default(index, track.enabled);
         writer.set_audio_lead_ms(index, track.start_delay_ms);
         let ticks = |n: u128| {

@@ -12102,6 +12102,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::tga_sequence::operation_with_cancel(&merged, Some(cancel));
         }
+        if k == "eye_contact_correction" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::eye_contact_media::operation(&merged, Some(cancel));
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
