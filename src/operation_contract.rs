@@ -386,6 +386,34 @@ fn properties_tilt_shift(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+#[inline(never)]
+fn properties_motion_blur(_name: &str, props: &mut Value) {
+            props["strength"] = json!({"type":"number","minimum":0});
+            props["angle"] = json!({"type":"number"});
+            props["center_x"] = json!({"type":"number"});
+            props["center_y"] = json!({"type":"number"});
+            props["samples"] = json!({"type":"integer","minimum":0});
+            props["shutter_angle"] = json!({"type":"number","minimum":0});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_frames"] = json!({"type":"integer","minimum":1});
+            props["temporal_decay"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["max_cached_frames"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["keyframes"]["items"] = json!({
+                "type": "object",
+                "required": ["frame"],
+                "additionalProperties": false,
+                "properties": {
+                    "frame": {"type": "integer", "minimum": 0},
+                    "strength": {"type": "number", "minimum": 0},
+                    "angle": {"type": "number"},
+                    "center_x": {"type": "number"},
+                    "center_y": {"type": "number"}
+                }
+            });
+}
+
 fn properties_watercolor_effect(_name: &str, props: &mut Value) {
 
             props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
@@ -750,6 +778,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("halftone_print", properties_halftone_print),
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
+    ("motion_blur", properties_motion_blur),
     ("watercolor_effect", properties_watercolor_effect),
     ("psd_sequence", properties_psd_sequence),
     ("dds_sequence", properties_dds_sequence),
@@ -1253,6 +1282,81 @@ mod tests {
             )
             .is_err(),
             "contract must refuse unknown fields"
+        );
+    }
+
+    #[test]
+    fn motion_blur_contract_exposes_all_controls_without_artificial_caps() {
+        let entry = direct("motion_blur", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in [
+            "workers",
+            "max_cached_frames",
+            "samples",
+            "strength",
+            "shutter_angle",
+            "temporal_frames",
+        ] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "motion_blur.{key} must not carry an artificial maximum: {}",
+                props[key]
+            );
+        }
+        check(
+            "motion_blur",
+            &json!({
+                "source": "in.png",
+                "output": "out.png",
+                "mode": "zoom",
+                "strength": 150.0,
+                "angle": 45.0,
+                "center_x": 0.25,
+                "center_y": 0.75,
+                "sample_quality": "custom",
+                "samples": 129,
+                "shutter_angle": 720.0,
+                "blend": 0.85,
+                "temporal": true,
+                "temporal_frames": 9,
+                "temporal_decay": 0.6,
+                "keyframes": [
+                    {"frame": 0, "strength": 0.0, "angle": 0.0, "center_x": 0.2, "center_y": 0.5},
+                    {"frame": 12, "strength": 48.0, "angle": 90.0, "center_x": 0.8, "center_y": 0.5}
+                ],
+                "workers": 128,
+                "max_cached_frames": 256,
+                "bitrate_kbps": 12000
+            }),
+            false,
+        )
+        .expect("contract accepts high custom values, keyframes, and unclamped workers");
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "blend": 1.5}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse blend > 1"
+        );
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "temporal_frames": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse temporal_frames == 0"
+        );
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "max_cached_frames": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_cached_frames"
         );
     }
 }
