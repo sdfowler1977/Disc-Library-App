@@ -97,6 +97,22 @@ fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<
     Ok(())
 }
 
+fn validate_collection_text_list(value: Option<&Value>, field: &str) -> R<()> {
+    let values = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("The collection field {field:?} must be a list of text."))?;
+    if values.is_empty()
+        || values
+            .iter()
+            .any(|value| value.as_str().map(str::trim).is_none_or(str::is_empty))
+    {
+        return Err(format!(
+            "The collection field {field:?} must contain nonempty text values."
+        ));
+    }
+    Ok(())
+}
+
 /// The path one operation request names, when it names one.
 fn operation_path(input: &Value, key: &str) -> R<Option<PathBuf>> {
     match input.get(key) {
@@ -2260,7 +2276,7 @@ fn validate_strict_operation_fields(
             let action = match fields.get("action") {
                 None | Some(Value::Null) => {
                     return Err(
-                        "The catalog operation needs an action: scan, report, save, recover or status."
+                        "The catalog operation needs an action: scan, report, save, recover, status or a collection action."
                             .into(),
                     );
                 }
@@ -2277,6 +2293,13 @@ fn validate_strict_operation_fields(
                 "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
+                "collections" | "auto_group_franchises" => &["action", "root"],
+                "create_collection" => &["action", "root", "name"],
+                "rename_collection" => &["action", "root", "collection", "new_name"],
+                "order_collections" => &["action", "root", "names"],
+                "order_items" => &["action", "root", "collection", "items"],
+                "delete_collection" => &["action", "root", "collection"],
+                "assign_items" | "remove_items" => &["action", "root", "collection", "items"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
             };
             reject_unknown_fields(
@@ -2288,6 +2311,15 @@ fn validate_strict_operation_fields(
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
+            }
+            if matches!(action.as_str(), "order_collections") {
+                validate_collection_text_list(fields.get("names"), "names")?;
+            }
+            if matches!(
+                action.as_str(),
+                "order_items" | "assign_items" | "remove_items"
+            ) {
+                validate_collection_text_list(fields.get("items"), "items")?;
             }
         }
         "library_search" => {
@@ -11281,6 +11313,9 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
         },
         digest_content: settings
             .get_bool("library.digest_content")
+            .unwrap_or(true),
+        auto_group_franchises: settings
+            .get_bool("library.auto_group_franchises")
             .unwrap_or(true),
     }
 }

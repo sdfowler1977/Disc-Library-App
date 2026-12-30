@@ -2761,6 +2761,7 @@ mod tests {
             catalog_dir: catalog_dir.clone(),
             scan: ScanOptions::default(),
             digest_content: false,
+            auto_group_franchises: false,
         };
         let report = operation(
             &json!({"action": "index", "root": root.display().to_string()}),
