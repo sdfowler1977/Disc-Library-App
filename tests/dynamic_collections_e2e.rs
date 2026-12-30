@@ -1499,3 +1499,155 @@ fn the_standing_action_default_survives_settings_validation() {
 
     scratch.cleanup();
 }
+
+/// Byte-size predicates use exact 64-bit unsigned integers across both the
+/// command line and the served MCP surface: files differing by one byte above
+/// the binary64 precision boundary (`2^53`) are distinguished cleanly, and
+/// non-integer or out-of-range byte counts are refused without touching the
+/// store.
+#[test]
+fn byte_size_predicates_preserve_exact_64_bit_integers_across_cli_and_served_rpc() {
+    let scratch = Scratch::new("exact-size");
+    library_tree(&scratch.library);
+    scratch.scan();
+
+    // First verify exact byte-size selection over the real scanned MP4 files.
+    let dune_path = scratch.library.join("Movies/Dune.2021.mp4");
+    let dune_bytes = fs::metadata(&dune_path).unwrap().len();
+    let exact_real = scratch.operation(json!({
+        "action": "create",
+        "name": "Exact Real Size",
+        "rules": all(vec![
+            condition("folder", "ends_with", "Movies"),
+            condition("size", "equals", &dune_bytes.to_string()),
+        ]),
+    }));
+    assert_eq!(exact_real["members"], 1);
+    assert_eq!(member_paths(&exact_real), vec![dune_path.display().to_string()]);
+
+    // Now test the 2^53 and u64::MAX precision boundaries where binary64
+    // collapses adjacent integers into the same float.
+    let boundary = 1u64 << 53; // 9007199254740992
+    let boundary_plus_one = boundary + 1; // 9007199254740993
+    let max_minus_one = u64::MAX - 1;
+    let max_u64 = u64::MAX;
+    let catalog_path = scratch.catalog_dir().join("catalog.json");
+    let mut catalog: Value = serde_json::from_str(&read_text(&catalog_path)).unwrap();
+    let entries = catalog["entries"].as_array_mut().unwrap();
+    for (name, bytes) in [
+        ("Archive2p53", boundary),
+        ("Archive2p53Plus1", boundary_plus_one),
+        ("ArchiveNearMax", max_minus_one),
+        ("ArchiveMax", max_u64),
+    ] {
+        entries.push(json!({
+            "path": scratch.library.join(format!("Archive/{name}.mp4")).display().to_string(),
+            "size": bytes,
+            "modified_ns": 1_700_000_000_000_000_000i64,
+            "title": {"kind": "movie", "name": name},
+            "fingerprint": null,
+            "digest": null,
+        }));
+    }
+    fs::write(&catalog_path, catalog.to_string()).unwrap();
+
+    // CLI exact equals and ordering across 2^53 vs 2^53 + 1.
+    let eq_plus_one = scratch.operation(json!({
+        "action": "create",
+        "name": "Boundary Plus One",
+        "rules": condition("size", "equals", &boundary_plus_one.to_string()),
+    }));
+    assert_eq!(eq_plus_one["members"], 1);
+    assert_eq!(
+        eq_plus_one["member_list"][0]["size"].as_u64(),
+        Some(boundary_plus_one)
+    );
+
+    let after_boundary = scratch.operation(json!({
+        "action": "create",
+        "name": "After Boundary",
+        "rules": condition("size", "after", &boundary.to_string()),
+    }));
+    let after_sizes: Vec<u64> = after_boundary["member_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(after_sizes.len(), 3);
+    assert!(!after_sizes.contains(&boundary));
+    assert!(after_sizes.contains(&boundary_plus_one));
+    assert!(after_sizes.contains(&max_minus_one));
+    assert!(after_sizes.contains(&max_u64));
+
+    // Non-integer, negative, and overflowing byte sizes are refused and leave
+    // the store byte-identical.
+    let store_before = read_text(&scratch.store_file());
+    for bad in ["10.5", "-1", "1e16", "18446744073709551616"] {
+        let err = scratch.operation_error(json!({
+            "action": "create",
+            "name": "Invalid Size",
+            "rules": condition("size", "equals", bad),
+        }));
+        assert!(
+            err.contains("whole number of bytes"),
+            "refusal for {bad} should require a whole number of bytes, got: {err}"
+        );
+    }
+    assert_eq!(read_text(&scratch.store_file()), store_before);
+
+    // Served MCP surface preserves the same exact 64-bit integer behavior and
+    // refuses invalid byte counts locally without affecting unrelated tools.
+    let mut server = LiveServer::start(&scratch.data);
+    let served_eq = server.call_direct(
+        OPERATION,
+        json!({
+            "action": "create",
+            "name": "Served Max U64",
+            "rules": condition("size", "equals", &max_u64.to_string()),
+        }),
+    );
+    assert_eq!(served_eq["members"], 1);
+    assert_eq!(served_eq["member_list"][0]["size"].as_u64(), Some(max_u64));
+
+    let served_before = server.call_direct(
+        OPERATION,
+        json!({
+            "action": "create",
+            "name": "Served Between 2p53 And Max",
+            "rules": all(vec![
+                condition("size", "at_least", &boundary_plus_one.to_string()),
+                condition("size", "before", &max_u64.to_string()),
+            ]),
+        }),
+    );
+    let between_sizes: Vec<u64> = served_before["member_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["size"].as_u64().unwrap())
+        .collect();
+    assert_eq!(between_sizes.len(), 2);
+    assert!(between_sizes.contains(&boundary_plus_one));
+    assert!(between_sizes.contains(&max_minus_one));
+
+    let refused = server.call_error(
+        OPERATION,
+        json!({
+            "action": "create",
+            "name": "Served Fractional Size",
+            "rules": condition("size", "equals", "9007199254740992.5"),
+        }),
+    );
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("whole number of bytes"), "{text}");
+
+    let still_ok = server.call(OPERATION, json!({"action": "members", "name": "Served Max U64"}));
+    assert_eq!(still_ok["members"].as_array().unwrap().len(), 1);
+    assert_eq!(still_ok["members"][0]["size"].as_u64(), Some(max_u64));
+
+    server.stop();
+    scratch.cleanup();
+}

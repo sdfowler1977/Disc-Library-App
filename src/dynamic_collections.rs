@@ -305,9 +305,17 @@ fn validate_rule(rule: &Rule, depth: u64, max_rules: u64, max_depth: u64) -> R<(
                         NUMERIC_OPS.join(", ")
                     ));
                 }
-                parse_number(value).ok_or_else(|| {
-                    format!("The {field} condition value '{value}' is not a number")
-                })?;
+                if field == "size" {
+                    parse_byte_size(value).ok_or_else(|| {
+                        format!(
+                            "The size condition value '{value}' must be a non-negative whole number of bytes"
+                        )
+                    })?;
+                } else {
+                    parse_number(value).ok_or_else(|| {
+                        format!("The {field} condition value '{value}' is not a number")
+                    })?;
+                }
             }
         }
     }
@@ -330,6 +338,14 @@ fn count_conditions(rule: &Rule) -> u64 {
 
 fn parse_number(value: &str) -> Option<f64> {
     value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_byte_size(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
 }
 
 /// Parses a rule request value into a `Rule`.
@@ -1146,10 +1162,23 @@ fn matches_condition(field: &str, op: &str, value: &str, facts: &Facts) -> bool 
         }
         return hit;
     }
+    if field == "size" {
+        let Some(wanted) = parse_byte_size(value) else {
+            return false;
+        };
+        return match op {
+            "equals" => facts.size == wanted,
+            "not_equals" => facts.size != wanted,
+            "before" => facts.size < wanted,
+            "after" => facts.size > wanted,
+            "at_least" => facts.size >= wanted,
+            "at_most" => facts.size <= wanted,
+            _ => false,
+        };
+    }
     let actual: Option<f64> = match field {
         "year" => facts.year,
         "duration" => facts.duration,
-        "size" => Some(facts.size as f64),
         _ => None,
     };
     let wanted = match parse_number(value) {
@@ -2074,6 +2103,103 @@ mod tests {
         fs::write(&file, store.to_string()).unwrap();
         assert!(refresh_all_stale(&config).is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), store.to_string());
+    }
+
+    #[test]
+    fn size_validation_requires_exact_unsigned_byte_integers() {
+        for valid in ["0", "42", " 9007199254740993 ", "18446744073709551615"] {
+            validate_rule_tree(&rule("size", "equals", valid))
+                .unwrap_or_else(|error| panic!("'{valid}' should be accepted: {error}"));
+        }
+        for invalid in [
+            "-1",
+            "+10",
+            "10.5",
+            "10.0",
+            "1e16",
+            "18446744073709551616",
+            "NaN",
+            "inf",
+            "bytes",
+        ] {
+            let error = validate_rule_tree(&rule("size", "equals", invalid))
+                .expect_err(&format!("'{invalid}' must be refused"));
+            assert!(
+                error.contains(invalid) && error.contains("whole number of bytes"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_predicates_compare_exact_64_bit_byte_counts() {
+        let temp = TempDir::new("exact-size");
+        let config = config(&temp);
+        let boundary = 1u64 << 53; // 9007199254740992
+        let boundary_plus_one = boundary + 1; // 9007199254740993 (same f64 as 2^53)
+        let boundary_plus_two = boundary + 2; // 9007199254740994
+        let near_max = u64::MAX - 1;
+        let max = u64::MAX;
+        write_catalog(
+            &temp,
+            vec![
+                movie("/lib/Boundary.mp4", "Boundary", boundary),
+                movie("/lib/BoundaryPlusOne.mp4", "BoundaryPlusOne", boundary_plus_one),
+                movie("/lib/BoundaryPlusTwo.mp4", "BoundaryPlusTwo", boundary_plus_two),
+                movie("/lib/NearMax.mp4", "NearMax", near_max),
+                movie("/lib/Max.mp4", "Max", max),
+            ],
+        );
+
+        let selected = |name: &str, op: &str, wanted: u64| -> Vec<u64> {
+            let created = operation(
+                &json!({
+                    "action": "create",
+                    "name": name,
+                    "rules": rule("size", op, &wanted.to_string()),
+                }),
+                &config,
+            )
+            .expect("the exact byte-size collection is created");
+            let mut sizes: Vec<u64> = created["member_list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|member| member["size"].as_u64().unwrap())
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+
+        assert_eq!(
+            selected("eq_plus_one", "equals", boundary_plus_one),
+            vec![boundary_plus_one]
+        );
+        assert_eq!(
+            selected("ne_plus_one", "not_equals", boundary_plus_one),
+            vec![boundary, boundary_plus_two, near_max, max]
+        );
+        assert_eq!(
+            selected("before_plus_one", "before", boundary_plus_one),
+            vec![boundary]
+        );
+        assert_eq!(
+            selected("after_boundary", "after", boundary),
+            vec![boundary_plus_one, boundary_plus_two, near_max, max]
+        );
+        assert_eq!(
+            selected("at_least_plus_one", "at_least", boundary_plus_one),
+            vec![boundary_plus_one, boundary_plus_two, near_max, max]
+        );
+        assert_eq!(
+            selected("at_most_boundary", "at_most", boundary),
+            vec![boundary]
+        );
+        assert_eq!(selected("eq_max", "equals", max), vec![max]);
+        assert_eq!(
+            selected("before_max", "before", max),
+            vec![boundary, boundary_plus_one, boundary_plus_two, near_max]
+        );
     }
 
     #[test]
