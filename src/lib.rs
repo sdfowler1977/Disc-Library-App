@@ -89,6 +89,7 @@ pub mod halftone_print;
 pub mod oil_paint;
 pub mod kaleidoscope;
 pub mod tilt_shift;
+pub mod motion_blur;
 pub mod watercolor_effect;
 pub mod overrides;
 pub mod render_delay_filter;
