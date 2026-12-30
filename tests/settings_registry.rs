@@ -39,6 +39,18 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn b_frame_setting_matches_the_encoder_field_range() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX)))
+        .expect("the encoder's maximum b-frame count is accepted");
+    assert_eq!(registry.get_int("output.bframes").unwrap(), i64::from(u8::MAX));
+    assert!(registry
+        .set_user("output.bframes", SettingValue::Int(i128::from(u8::MAX) + 1))
+        .is_err());
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

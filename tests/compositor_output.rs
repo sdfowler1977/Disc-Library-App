@@ -757,6 +757,26 @@ fn high_fps_vfr_durations_explicit_workers_and_widget_parity() {
     }
 }
 
+#[test]
+fn public_cli_render_accepts_b_frames_above_three_and_refuses_outside_the_encoder_field() {
+    let session = Session::new();
+    let mut render = request("bframes-four.mp4");
+    render["frames"] = json!(8);
+    render["b_frames"] = json!(4);
+    let report = session.render(&render);
+    assert_eq!(report["encode"]["b_frames"], 4);
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&session.0.join("bframes-four.mp4"))
+        .expect("the compositor writes a readable MP4");
+    let video = tracks.iter().find(|track| track.is_video()).expect("video track");
+    assert_eq!(video.sample_durations.len(), 8);
+
+    let mut outside_field = request("bframes-overflow.mp4");
+    outside_field["frames"] = json!(1);
+    outside_field["b_frames"] = json!(u16::from(u8::MAX) + 1);
+    session.refuse(&outside_field);
+    assert!(!session.0.join("bframes-overflow.mp4").exists());
+}
+
 struct ServedSession {
     port: u16,
     key: String,
@@ -845,6 +865,7 @@ fn served_rpc_exposes_schema_renders_media_and_isolates_scoped_failures() {
         .expect("studio_compositor published in tools/list");
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(props["fps"]["maximum"], json!(u32::MAX));
+    assert_eq!(props["b_frames"]["maximum"], json!(u8::MAX));
     assert!(props.get("frame_durations_ms").is_some());
     assert!(props.get("audio_resync").is_some());
     assert!(props.get("workers").is_some());
@@ -876,6 +897,30 @@ fn served_rpc_exposes_schema_renders_media_and_isolates_scoped_failures() {
         serde_json::from_str(render_reply["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(render_doc["format"], "png");
     assert!(session.0.join("rpc_out.png").is_file());
+
+    // 3a. The served API accepts a B-frame count above the old compositor cap.
+    let mut video_args = request("rpc_bframes.mp4");
+    video_args["frames"] = json!(8);
+    video_args["b_frames"] = json!(4);
+    let video_reply = server.rpc(
+        "tools/call",
+        json!({"name": "studio_compositor", "arguments": video_args}),
+    );
+    assert_ne!(video_reply["isError"], json!(true), "{video_reply}");
+    let video_doc: Value =
+        serde_json::from_str(video_reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(video_doc["encode"]["b_frames"], 4);
+    assert!(session.0.join("rpc_bframes.mp4").is_file());
+
+    let mut rejected_video_args = request("rpc_bframes_overflow.mp4");
+    rejected_video_args["frames"] = json!(1);
+    rejected_video_args["b_frames"] = json!(u16::from(u8::MAX) + 1);
+    let rejected_video = server.rpc(
+        "tools/call",
+        json!({"name": "studio_compositor", "arguments": rejected_video_args}),
+    );
+    assert_eq!(rejected_video["isError"], json!(true), "{rejected_video}");
+    assert!(!session.0.join("rpc_bframes_overflow.mp4").exists());
 
     // 4. Scoped failure (missing source image) returns an error without disturbing status or unrelated tools.
     let mut bad_args = request("rpc_fail.png");

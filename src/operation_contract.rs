@@ -600,7 +600,7 @@ fn properties(name: &str, props: &mut Value) {
             props["passes"] = json!({"type": "integer", "enum": [1, 2]});
             props["qp"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
             props["crf"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
-            props["b_frames"] = json!({"type": "integer", "minimum": 0, "maximum": 3});
+            props["b_frames"] = json!({"type": "integer", "minimum": 0, "maximum": u8::MAX});
             props["profile"] = json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]});
             props["color_space"] = json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]});
             props["full_range"] = json!({"type": "boolean"});

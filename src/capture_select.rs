@@ -1622,7 +1622,9 @@ impl CompositorVideoEncodeOptions {
             }
         }
         if let Ok(bf) = reg.get_int("output.bframes") {
-            opts.b_frames = bf.clamp(0, 3) as u8;
+            if let Ok(bf) = u8::try_from(bf) {
+                opts.b_frames = bf;
+            }
         }
         if let Ok(prof) = reg.get_text("output.profile") {
             let norm = prof.trim().to_ascii_lowercase();
@@ -1732,9 +1734,6 @@ impl CompositorVideoEncodeOptions {
         }
         if self.keyframe_interval == 0 {
             return Err("keyframe_interval must be positive".into());
-        }
-        if self.b_frames > 3 {
-            return Err("b_frames must be between 0 and 3".into());
         }
         if !matches!(
             self.profile.as_str(),
@@ -3987,5 +3986,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(win_phys.grab, CaptureRect::new(150, 120, 1200, 900));
+    }
+
+    #[test]
+    fn compositor_b_frame_setting_and_encoder_accept_the_full_u8_range() {
+        let mut registry = crate::settings_registry::SettingsRegistry::new();
+        registry
+            .set_user(
+                "output.bframes",
+                crate::settings_registry::SettingValue::Int(i128::from(u8::MAX)),
+            )
+            .expect("the registry accepts the encoder field's maximum");
+        let options = CompositorVideoEncodeOptions::from_registry(&registry);
+        assert_eq!(options.b_frames, u8::MAX);
+        assert!(options.validate().is_ok());
     }
 }

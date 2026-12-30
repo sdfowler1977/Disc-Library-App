@@ -13781,7 +13781,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.qp_crf", "Constant quality QP / CRF level", 18, Unit::Level, Rule::NonNegative),
         ("output.keyframe_interval_sec", "Keyframe interval (zero auto)", 2, Unit::Seconds, Rule::NonNegative),
-        ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::NonNegative),
+        ("output.bframes", "Consecutive B-frames", 2, Unit::Count, Rule::BoundedInt { min: 0, max: u8::MAX as i64 }),
         ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
         ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
         ("output.split_megabytes", "Split recording file size", 0, Unit::Megabytes, Rule::NonNegative),
