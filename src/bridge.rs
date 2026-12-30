@@ -8256,6 +8256,10 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // Ensure baseline OS system environment variables (such as Windows
+        // SystemRoot for Winsock provider expansion) are present even when
+        // launched under a cleared environment.
+        disc_os_ffi::fs::ensure_system_env();
         // Individual widget operations own their input validation. Local
         // protocol listeners depend on configured endpoints, never on optional
         // design files on disk.
@@ -9067,12 +9071,17 @@ impl Desktop {
     }
 }
 
-pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
-            let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
-            if name == "autopilot" {
+#[inline(never)]
+fn operation_tool_autopilot(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::autopilot::input_properties();
-            } else if name == "network_delivery" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_network_delivery(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9085,7 +9094,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "retry_backoff_ms": {"type": "integer"},
                     "reserve_bytes": {"type": "integer"}
                 });
-            } else if name == "memory_budget" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_memory_budget(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9097,19 +9111,34 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
-            } else if name == "library_catalog" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_library_catalog(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status"]},
+                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status", "collections", "create_collection", "rename_collection", "order_collections", "order_items", "delete_collection", "assign_items", "remove_items", "auto_group_franchises"]},
                     "root": {"type": "string"},
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"},
-                    "digest": {"type": ["boolean", "null"]}
+                    "digest": {"type": ["boolean", "null"]},
+                    "name": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}},
+                    "items": {"type": "array", "items": {"type": "string"}}
                 });
-            } else if name == "library_search" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_library_search(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9132,16 +9161,47 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "genre": {"type": "string"},
                     "collection": {"type": "string"},
                     "person": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "album_artist": {"type": "string"},
+                    "album": {"type": "string"},
+                    "composer": {"type": "string"},
+                    "track_number": {"type": "integer", "minimum": 0},
+                    "disc_number": {"type": "integer", "minimum": 0},
+                    "min_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "max_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "has_chapters": {"type": "boolean"},
+                    "has_cover_art": {"type": "boolean"},
                     "min_duration_seconds": {"type": "integer", "minimum": 0},
                     "max_duration_seconds": {"type": "integer", "minimum": 0},
                     "has_duplicate": {"type": "boolean"},
+                    "refresh": {"type": ["string", "boolean"]},
+                    "fields": {"type": "string"},
                     "sort": {"type": ["string", "array", "object"]},
                     "limit": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
                     "saved": {"type": "string"},
                     "name": {"type": "string"}
                 });
-            } else if name == "workload_scheduler" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_media_metadata(entry: &mut V) {
+
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string"},
+                    "root": {"type": "string"},
+                    "fields": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0}
+                });
+            
+}
+
+#[inline(never)]
+fn operation_tool_workload_scheduler(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9151,7 +9211,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "channels": {"type": "integer"},
                     "preferred": {"type": "string"}
                 });
-            } else if name == "accel_kernels" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_accel_kernels(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9164,7 +9229,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
-            } else if name == "legacy_intake" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_legacy_intake(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9207,7 +9277,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "workers": {"type": "integer", "minimum": 0},
                     "audio_resync_ms": {"type": "integer"}
                 });
-            } else if name == "radio_podcast" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_radio_podcast(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = json!({
                     "input": {"type": ["object", "string"]},
@@ -9294,20 +9369,35 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }
                 }
                 entry["inputSchema"]["properties"] = props;
-            } else if name == "crash_safe_recover" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_crash_safe_recover(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
                     "path": {"type": "string", "minLength": 1}
                 });
-            } else if name == "recording_recovery_prompt" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_recording_recovery_prompt(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
                     "action": {"type": "string", "enum": crate::recording_recovery_prompt::ACTIONS},
                     "path": {"type": "string", "minLength": 1}
                 });
-            } else if name == "radio_recorder" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_radio_recorder(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 if let Some(m) = json!({
@@ -9371,7 +9461,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     props.extend(m.clone());
                 }
                 entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
-            } else if name == "podcast_manager" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_podcast_manager(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9395,7 +9490,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                     "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
                 });
-            } else if name == "per_app_audio" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_per_app_audio(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9419,7 +9519,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "mute_speakers": {"type": "boolean"},
                     "duration_ms": {"type": "integer", "minimum": 1}
                 });
-            } else if name == "game_capture" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_game_capture(entry: &mut V) {
+
                 let max_edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -9435,7 +9540,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "width": {"type": "integer", "minimum": 1, "maximum": max_edge},
                     "height": {"type": "integer", "minimum": 1, "maximum": max_edge}
                 });
-            } else if name == "output_projector" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_output_projector(entry: &mut V) {
+
                 // The bounds a projector request carries are the bounds the
                 // host and the renderer impose: a window edge is the edge
                 // the renderer draws, and a monitor index names one of the
@@ -9473,7 +9583,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "save_projectors_on_exit": {"type": "boolean"},
                     "preserve_aspect_ratio": {"type": "boolean"}
                 });
-            } else if name == "restore_presets" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_restore_presets(entry: &mut V) {
+
                 let containers = crate::restore_presets::containers();
                 let recipe_schema = json!({
                     "type": "object",
@@ -9722,7 +9837,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "maximum": 10000000
                     }
                 });
-            } else if name == "layout_scaling" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_layout_scaling(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9761,7 +9881,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
-            } else if name == "scene_collections" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_scene_collections(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9810,7 +9935,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });
-            } else if name == "scene_cut" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_scene_cut(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9851,7 +9981,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
-            } else if name == "intro_credits_markers" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_intro_credits_markers(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -9891,7 +10026,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "workers": {"type": "integer", "minimum": 0},
                     "auto_skip": {"type": "boolean"}
                 });
-            } else if name == "beat_analysis" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_beat_analysis(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {"type": "string", "enum": ["analyze", "export", "split"]},
@@ -9941,13 +10081,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "workers": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::beat_analysis_constraints();
-            } else if matches!(
-                name,
-                "vhs_calibration" | "vhs_restore"
-            ) {
+            
+}
+
+#[inline(never)]
+fn operation_tool_vhs_calibration(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-            } else if name == "auto_reframe" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_auto_reframe(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
                 let mut props = serde_json::Map::new();
@@ -10001,7 +10148,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }),
                 );
                 entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
-            } else if name == "recording_pause" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_recording_pause(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -10011,7 +10163,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
-            } else if name == "ab_compare" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_ab_compare(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -10058,7 +10215,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "profile": {"type": "string", "enum": ["baseline", "main", "high"]}
                 });
                 entry["inputSchema"]["required"] = json!(["source", "second", "output"]);
-            } else if name == "color_scopes" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_color_scopes(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let curve_points_schema = json!({
                     "type": "array",
@@ -10148,7 +10310,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "motion_tracking_masks" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_motion_tracking_masks(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10207,7 +10374,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["preserve", "discard", "black"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "caption_burn_in" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_caption_burn_in(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10347,7 +10519,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     props.insert(bool_key.into(), json!({"type": "boolean"}));
                 }
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "loudness_normalizer" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_loudness_normalizer(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10405,7 +10582,36 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "audio_reverb" {
+}
+
+#[inline(never)]
+fn operation_tool_audio_phaser(entry: &mut V) {
+                entry["inputSchema"] = json!({
+                    "type":"object", "additionalProperties":false,
+                    "required":["source", "output"],
+                    "properties":{
+                        "source":{"type":"string","minLength":1},
+                        "output":{"type":"string","minLength":1},
+                        "stages":{"type":"integer","minimum":1},
+                        "rate_hz":{"type":"number","minimum":0,"description":"Sweep rate below track Nyquist, zero holds the initial phase"},
+                        "depth":{"type":"number","minimum":0,"maximum":1},
+                        "center_hz":{"type":"number","exclusiveMinimum":0,"description":"All-pass center below track Nyquist"},
+                        "feedback":{"type":"number","exclusiveMinimum":-1,"exclusiveMaximum":1},
+                        "stereo_phase_deg":{"type":"number","description":"Right speaker modulation offset in degrees"},
+                        "mix":{"type":"number","minimum":0,"maximum":1,"description":"0 is dry, 1 is wet"},
+                        "track":{"type":"integer","minimum":0,"description":"Zero-based physical audio track, omitted for all"},
+                        "bitrate_kbps":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Lossy audio export bitrate, zero for automatic or lossless output"},
+                        "workers":{"type":"integer","minimum":0,"description":"0 for automatic multicore scheduling"},
+                        "resource_mode":{"type":"string","enum":["auto","standard","performance","yolo"]},
+                        "overwrite":{"type":"boolean"}
+                    }
+                });
+}
+
+
+#[inline(never)]
+fn operation_tool_audio_reverb(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10490,7 +10696,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "surround_upmix" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_surround_upmix(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10692,7 +10903,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "clip_color_match" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_clip_color_match(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -10743,7 +10959,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
                 props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "radio_hub" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_radio_hub(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10797,7 +11018,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "split_songs": {"type": "boolean"},
                     "skip_ads": {"type": "boolean"}
                 });
-            } else if name == "podcast_hub" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_podcast_hub(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10820,7 +11046,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "force": {"type": "boolean"},
                     "keep_latest": {"type": "integer", "minimum": 1}
                 });
-            } else if name == "audiobook_hub" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audiobook_hub(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10848,7 +11079,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
                 });
-            } else if name == "dlna" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_dlna(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10870,7 +11106,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "timeout_ms": {"type": "integer", "minimum": 1},
                     "title": {"type": "string"}
                 });
-            } else if name == "audio_track_splitter" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_track_splitter(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10941,10 +11182,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
-            } else if name == "music_video_rip" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_music_video_rip(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = music_video_rip_properties();
-            } else if name == "spectral_audio_editor" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_spectral_audio_editor(entry: &mut V) {
+
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
@@ -10975,7 +11226,76 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
                 entry["inputSchema"]["required"] = json!(["source"]);
                 entry["inputSchema"]["additionalProperties"] = json!(false);
-            } else if name == "cd_rip" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_fingerprint(entry: &mut V) {
+
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "fingerprint", "scan", "match", "index"],
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "audio_track": {
+                        "description": "Source track for fingerprint, scan or match query. Use primary (default), all or a one-based number in container order. Matching searches all reference tracks.",
+                        "default": "primary",
+                        "oneOf": [
+                            {"type": "integer", "minimum": 1},
+                            {"type": "string", "pattern": "^(primary|all|[1-9][0-9]*)$"}
+                        ]
+                    },
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "index_path": {"type": "string", "minLength": 1},
+                    "threshold_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "min_match_seconds": {"type": "number", "minimum": 0},
+                    "analysis_sample_rate": {"type": "integer", "minimum": 1},
+                    "fft_size": {"type": "integer", "minimum": 256},
+                    "hop_samples": {"type": "integer", "minimum": 1},
+                    "max_peaks_per_frame": {"type": "integer", "minimum": 0},
+                    "max_times_per_hash": {"type": "integer", "minimum": 0},
+                    "min_freq_hz": {"type": "number", "minimum": 0},
+                    "max_freq_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                    "relative_floor": {"type": "number", "minimum": 0},
+                    "frame_dynamic_floor": {"type": "number", "minimum": 0, "maximum": 1},
+                    "peak_neighbours": {"type": "integer", "minimum": 1},
+                    "floor_window_bins": {"type": "integer", "minimum": 1},
+                    "pair_frame_distances": {
+                        "oneOf": [
+                            {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"type": "integer", "minimum": 1}
+                            },
+                            {
+                                "type": "string",
+                                "minLength": 1
+                            }
+                        ]
+                    },
+                    "max_pair_frame_distance": {"type": "integer", "minimum": 0},
+                    "frequency_bins_per_bucket": {"type": "integer", "minimum": 1},
+                    "hash_dt_hz": {"type": "number", "exclusiveMinimum": 0},
+                    "offset_hz": {"type": "number", "exclusiveMinimum": 0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "recursive": {"type": "boolean"},
+                    "prune": {"type": "boolean"},
+                    "reindex": {"type": "boolean"},
+                    "input": {"type": ["object", "string"]},
+                });
+                entry["inputSchema"]["required"] = json!([]);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+            
+}
+
+#[inline(never)]
+fn operation_tool_cd_rip(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -11034,10 +11354,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "genre": {"type": "string"},
                     "year": {"type": "string"}
                 });
-            } else if name == "premiere_ingest" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_premiere_ingest(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::premiere_ingest::IngestRequest::properties();
-            } else if name == "audials_autotag" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audials_autotag(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -11083,28 +11413,58 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "match_genre": {"type": "boolean"},
                     "wishlist_dir": {"type": "string", "minLength": 1}
                 });
-            } else if name == "captions" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_captions(entry: &mut V) {
+
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
                 // and the engine refuses fields and actions it does not
                 // declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-            } else if name == "timecode_slate" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_timecode_slate(entry: &mut V) {
+
                 // The timecode tool is strict on the wire the same way: the
                 // shipped DZV3 widget injects its typed field properties into
                 // this schema and the engine refuses fields and actions it
                 // does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-            } else if name == "render_delay" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_render_delay(entry: &mut V) {
+
                 // The render delay tool is strict on the wire the same way:
                 // the shipped DZV3 widget injects its typed field properties
                 // into this schema and the engine refuses fields and actions
                 // it does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-            } else if name == "streaming_outputs" {
+}
+
+#[inline(never)]
+fn operation_tool_source_scroll(entry: &mut V) {
+                // The source scroll tool is strict on the wire the same way:
+                // the shipped DZV3 widget injects its typed field properties
+                // into this schema and the engine refuses fields and actions
+                // it does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+}
+
+
+#[inline(never)]
+fn operation_tool_streaming_outputs(entry: &mut V) {
+
                 let streaming_limits = crate::engine_cli::active_streaming_limits();
                 let frames_schema = match streaming_limits.effective_max_fanout_frames() {
                     Some(max) => json!({"type": "integer", "minimum": 1, "maximum": max}),
@@ -11284,7 +11644,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "transport_rist" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_transport_rist(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 for (k, v) in [
@@ -11346,20 +11711,45 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     props.insert(k.into(), v);
                 }
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "disc_mastering" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_disc_mastering(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
-            } else if name == "ad_breaks" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_ad_breaks(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::ad_breaks::properties();
-            } else if name == crate::iso_archive::OPERATION {
+            
+}
+
+#[inline(never)]
+fn operation_tool_crate_iso_archive_operation(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
-            } else if name == "conversion_profiles" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_conversion_profiles(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
-            } else if name == crate::live_chapter_markers::OPERATION {
+            
+}
+
+#[inline(never)]
+fn operation_tool_crate_live_chapter_markers_operation(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11377,7 +11767,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "journal": {"type": "string"},
                     "finalize": {"type": "boolean"}
                 });
-            } else if name == "live_voice_chain" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_live_voice_chain(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
                 entry["inputSchema"]["not"] = json!({
@@ -11408,7 +11803,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     };
                 }
                 entry["inputSchema"]["properties"] = props;
-            } else if name == "audio_loudness" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_loudness(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
                 entry["inputSchema"]["properties"] = json!({
@@ -11427,7 +11827,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "lookahead_ms": {"type": "number", "minimum": 0.0, "maximum": 250.0},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
-            } else if name == "audio_mastering" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_mastering(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
                 entry["inputSchema"]["properties"] = json!({
@@ -11454,7 +11859,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "gate_release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
-            } else if name == "audio_route" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_route(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["sources", "output"]);
                 entry["inputSchema"]["properties"] = json!({
@@ -11498,7 +11908,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
-            } else if name == "speech_boost" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_speech_boost(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
                 entry["inputSchema"]["properties"] = json!({
@@ -11538,7 +11953,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
-            } else if name == "spoken_language" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_spoken_language(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11566,7 +11986,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "enum": ["preserve_all", "prefer_detected", "keep_tagged"]
                     }
                 });
-            } else if name == "audio_ducking" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_audio_ducking(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11602,7 +12027,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "hold_ms": {"type": "number", "minimum": 0.0, "maximum": 5000.0},
                     "max_output_tracks": {"type": "integer", "minimum": 1}
                 });
-            } else if name == "whep_studio" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_whep_studio(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11617,7 +12047,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
-            } else if name == "sdi_input" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_sdi_input(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11674,7 +12109,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "key_pts_offset_ms": {"type": "integer"},
                     "key_pts_drift_ms_per_frame": {"type": "integer"}
                 });
-            } else if name == crate::chroma_key::OPERATION {
+            
+}
+
+#[inline(never)]
+fn operation_tool_crate_chroma_key_operation(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -11730,7 +12170,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "integer", "minimum": 1}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "library_export" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_library_export(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -11767,7 +12212,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "fanart_name": {"type": "string"},
                     "banner_name": {"type": "string"}
                 });
-            } else if name == "broadcast_capture" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_broadcast_capture(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut bc_props = serde_json::Map::new();
                 for (k, v) in [
@@ -11822,7 +12272,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     bc_props.insert(k.to_owned(), v);
                 }
                 entry["inputSchema"]["properties"] = V::Object(bc_props);
-            } else if name == "stream_health" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_stream_health(entry: &mut V) {
+
                 // The stream health tool is strict on the wire: the engine
                 // refuses a field or an action this schema does not declare,
                 // and every level the adaptive bitrate ladder moves against
@@ -11901,7 +12356,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
                 });
-            } else if name == "jpeg2000" {
+            
+}
+
+#[inline(never)]
+fn operation_tool_jpeg2000(entry: &mut V) {
+
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -11955,11 +12415,93 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "frame_count": {"type": "integer", "minimum": 1},
                     "output_format": {"type": "string", "enum": ["pam", "png", "ppm", "pgm"]}
                 });
-            } else {
+            
+}
+
+static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
+    ("autopilot", operation_tool_autopilot),
+    ("network_delivery", operation_tool_network_delivery),
+    ("memory_budget", operation_tool_memory_budget),
+    ("library_catalog", operation_tool_library_catalog),
+    ("library_search", operation_tool_library_search),
+    ("media_metadata", operation_tool_media_metadata),
+    ("workload_scheduler", operation_tool_workload_scheduler),
+    ("accel_kernels", operation_tool_accel_kernels),
+    ("legacy_intake", operation_tool_legacy_intake),
+    ("radio_podcast", operation_tool_radio_podcast),
+    ("crash_safe_recover", operation_tool_crash_safe_recover),
+    ("recording_recovery_prompt", operation_tool_recording_recovery_prompt),
+    ("radio_recorder", operation_tool_radio_recorder),
+    ("podcast_manager", operation_tool_podcast_manager),
+    ("per_app_audio", operation_tool_per_app_audio),
+    ("game_capture", operation_tool_game_capture),
+    ("output_projector", operation_tool_output_projector),
+    ("restore_presets", operation_tool_restore_presets),
+    ("layout_scaling", operation_tool_layout_scaling),
+    ("scene_collections", operation_tool_scene_collections),
+    ("scene_cut", operation_tool_scene_cut),
+    ("intro_credits_markers", operation_tool_intro_credits_markers),
+    ("beat_analysis", operation_tool_beat_analysis),
+    ("vhs_calibration", operation_tool_vhs_calibration),
+    ("vhs_restore", operation_tool_vhs_calibration),
+    ("auto_reframe", operation_tool_auto_reframe),
+    ("recording_pause", operation_tool_recording_pause),
+    ("ab_compare", operation_tool_ab_compare),
+    ("color_scopes", operation_tool_color_scopes),
+    ("motion_tracking_masks", operation_tool_motion_tracking_masks),
+    ("caption_burn_in", operation_tool_caption_burn_in),
+    ("loudness_normalizer", operation_tool_loudness_normalizer),
+    ("audio_phaser", operation_tool_audio_phaser),
+    ("audio_reverb", operation_tool_audio_reverb),
+    ("surround_upmix", operation_tool_surround_upmix),
+    ("clip_color_match", operation_tool_clip_color_match),
+    ("radio_hub", operation_tool_radio_hub),
+    ("podcast_hub", operation_tool_podcast_hub),
+    ("audiobook_hub", operation_tool_audiobook_hub),
+    ("dlna", operation_tool_dlna),
+    ("audio_track_splitter", operation_tool_audio_track_splitter),
+    ("music_video_rip", operation_tool_music_video_rip),
+    ("spectral_audio_editor", operation_tool_spectral_audio_editor),
+    ("audio_fingerprint", operation_tool_audio_fingerprint),
+    ("cd_rip", operation_tool_cd_rip),
+    ("premiere_ingest", operation_tool_premiere_ingest),
+    ("audials_autotag", operation_tool_audials_autotag),
+    ("captions", operation_tool_captions),
+    ("timecode_slate", operation_tool_timecode_slate),
+    ("render_delay", operation_tool_render_delay),
+    ("source_scroll", operation_tool_source_scroll),
+    ("streaming_outputs", operation_tool_streaming_outputs),
+    ("transport_rist", operation_tool_transport_rist),
+    ("disc_mastering", operation_tool_disc_mastering),
+    ("ad_breaks", operation_tool_ad_breaks),
+    (crate::iso_archive::OPERATION, operation_tool_crate_iso_archive_operation),
+    ("conversion_profiles", operation_tool_conversion_profiles),
+    (crate::live_chapter_markers::OPERATION, operation_tool_crate_live_chapter_markers_operation),
+    ("live_voice_chain", operation_tool_live_voice_chain),
+    ("audio_loudness", operation_tool_audio_loudness),
+    ("audio_mastering", operation_tool_audio_mastering),
+    ("audio_route", operation_tool_audio_route),
+    ("speech_boost", operation_tool_speech_boost),
+    ("spoken_language", operation_tool_spoken_language),
+    ("audio_ducking", operation_tool_audio_ducking),
+    ("whep_studio", operation_tool_whep_studio),
+    ("sdi_input", operation_tool_sdi_input),
+    (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
+    ("library_export", operation_tool_library_export),
+    ("broadcast_capture", operation_tool_broadcast_capture),
+    ("stream_health", operation_tool_stream_health),
+    ("jpeg2000", operation_tool_jpeg2000),
+];
+
+pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
+    let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
+    if let Some(&(_, build)) = OPERATION_TOOL_SCHEMAS.iter().find(|&&(k, _)| k == name) {
+        build(&mut entry);
+    } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             }
-            entry
+    entry
 }
 impl App for Desktop {
     fn studio_socket(&self, socket: std::net::TcpStream, nonce: &str, pending: &[u8], live: &AtomicBool) -> R<()> {
@@ -12067,9 +12609,27 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "combing_detection" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::combing_video::operation(&merged, cancel, None);
+        }
+        if k == "audio_tremolo" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tremolo_media::operation(&merged, cancel);
+        }
+        if k == "audio_phaser" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::audio_phaser::operation(&merged, cancel);
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "bloom_effect" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::bloom_operation(&merged, cancel);
         }
         if k == "tiff_sequence_export" {
             crate::engine_cli::sync_memory_budget_settings()?;
@@ -13845,6 +14405,7 @@ pub fn studio_remote(args: &[String]) -> R<()> {
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {
+    disc_os_ffi::fs::ensure_system_env();
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     let _ = crate::engine_cli::sync_memory_budget_settings();
@@ -17638,5 +18199,30 @@ audio_mute track=1 mute=false
         // Targeting the matching second_id reaps it cleanly (returning the worker's error).
         assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
         assert!(studio.lock().capture.is_none());
+    }
+
+    #[test]
+    fn start_headless_fills_served_banner_endpoint_address() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("headless-served-banner");
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
+        let (state, _rx) = State::start_headless(Some(0)).expect("headless MCP listener starts");
+        let addresses = state.addresses();
+        assert!(
+            !addresses.is_empty(),
+            "headless server must emit at least one served banner endpoint"
+        );
+        let mcp = addresses
+            .iter()
+            .find(|url| url.ends_with("/mcp"))
+            .expect("served banner includes the /mcp endpoint");
+        assert!(
+            mcp.starts_with("http://127.0.0.1:"),
+            "served banner endpoint must target loopback: {mcp}"
+        );
+        let port = state.bound_port().expect("listener reports bound port");
+        assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
     }
 }

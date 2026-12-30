@@ -16,6 +16,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::source_scroll_filter;
 pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
@@ -3089,6 +3090,23 @@ fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
 }
 
 #[test]
+fn media_metadata_refresh_fields_and_sort_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("library.search.refresh").unwrap(), "incremental");
+    assert_eq!(reg.get_text("library.search.fields").unwrap(), "");
+    for field in ["artist", "album", "bitrate", "track"] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into())).unwrap();
+    }
+    reg.set_user("library.search.refresh", SettingValue::Text("always".into())).unwrap();
+    reg.set_user("library.search.fields", SettingValue::Text("streams,cover_art".into())).unwrap();
+    assert!(reg.set_user("library.search.refresh", SettingValue::Text("never".into())).is_err());
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(loaded.get_text("library.search.refresh").unwrap(), "always");
+    assert_eq!(loaded.get_text("library.search.fields").unwrap(), "streams,cover_art");
+    assert_eq!(loaded.get_text("library.search.default_sort").unwrap(), "track");
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
@@ -3202,6 +3220,153 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
         reloaded_workers.get_int("library.search.workers").unwrap(),
         1024
     );
+}
+
+#[test]
+fn audio_fingerprint_track_selection_round_trips_and_rejects_invalid_positions() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_fingerprint.audio_track";
+    assert_eq!(registry.get_text(key).unwrap(), "primary");
+    for selection in ["2", "all", "primary", "1234"] {
+        registry.set_user(key, SettingValue::Text(selection.into())).unwrap();
+        let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        assert_eq!(saved.get_text(key).unwrap(), selection);
+        assert!(saved.audit().is_empty());
+    }
+    for bad in ["", "0", "-1", "1.5", "1,2", "second", "18446744073709551616"] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    assert_eq!(registry.get_text(key).unwrap(), "1234");
+}
+
+#[test]
+fn audio_fingerprint_operational_parameters_register_validate_and_audit_cleanly() {
+    let mut reg = SettingsRegistry::new();
+
+    // Every newly exposed peak-selection, hashing, and alignment parameter is
+    // registered with its exact documented built-in default.
+    assert_eq!(reg.get_float("audio_fingerprint.min_freq_hz").unwrap(), 70.0);
+    assert_eq!(
+        reg.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.92
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.relative_floor").unwrap(),
+        0.30
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.frame_dynamic_floor").unwrap(),
+        0.001
+    );
+    assert_eq!(reg.get_int("audio_fingerprint.peak_neighbours").unwrap(), 2);
+    assert_eq!(
+        reg.get_int("audio_fingerprint.floor_window_bins").unwrap(),
+        16
+    );
+    assert_eq!(
+        reg.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1,2,4"
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        4
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        32
+    );
+    assert_eq!(reg.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 16.0);
+    assert_eq!(reg.get_float("audio_fingerprint.offset_hz").unwrap(), 64.0);
+
+    // Valid overrides are accepted across all 11 settings.
+    reg.set_user("audio_fingerprint.min_freq_hz", SettingValue::Float(100.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.8))
+        .unwrap();
+    reg.set_user("audio_fingerprint.relative_floor", SettingValue::Float(0.45))
+        .unwrap();
+    reg.set_user("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(0.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.peak_neighbours", SettingValue::Int(3))
+        .unwrap();
+    reg.set_user("audio_fingerprint.floor_window_bins", SettingValue::Int(24))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.pair_frame_distances",
+        SettingValue::Text("1, 3, 6".into()),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(0))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        SettingValue::Int(16),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.hash_dt_hz", SettingValue::Float(32.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.offset_hz", SettingValue::Float(128.0))
+        .unwrap();
+
+    assert!(reg.audit().is_empty(), "valid audio_fingerprint settings audit cleanly");
+
+    // Persistence round-trip preserves all 11 overrides.
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_fingerprint.min_freq_hz").unwrap(), 100.0);
+    assert_eq!(
+        reloaded.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.8
+    );
+    assert_eq!(
+        reloaded.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1, 3, 6"
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        0
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        16
+    );
+    assert_eq!(reloaded.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 32.0);
+    assert_eq!(reloaded.get_float("audio_fingerprint.offset_hz").unwrap(), 128.0);
+
+    // Invalid values are refused by every setting's rule.
+    for (key, bad) in [
+        ("audio_fingerprint.min_freq_hz", SettingValue::Float(-1.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(1.1)),
+        ("audio_fingerprint.relative_floor", SettingValue::Float(-0.5)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(-0.1)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(1.1)),
+        ("audio_fingerprint.peak_neighbours", SettingValue::Int(0)),
+        ("audio_fingerprint.floor_window_bins", SettingValue::Int(0)),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text(String::new()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("0,2".into()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("1,abc".into()),
+        ),
+        ("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(-1)),
+        (
+            "audio_fingerprint.frequency_bins_per_bucket",
+            SettingValue::Int(0),
+        ),
+        ("audio_fingerprint.hash_dt_hz", SettingValue::Float(0.0)),
+        ("audio_fingerprint.offset_hz", SettingValue::Float(-4.0)),
+    ] {
+        assert!(
+            reg.set_user(key, bad.clone()).is_err(),
+            "{key}={bad:?} must be refused"
+        );
+    }
 }
 
 #[test]
@@ -3362,6 +3527,83 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
 }
 
 #[test]
+fn audio_tremolo_preferences_survive_reload_without_request_fields() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_tremolo";
+    let mut prefs: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(prefs["mode"], "tremolo");
+    assert_eq!(prefs["workers"], 0);
+    prefs["mode"] = json!("auto_pan");
+    prefs["waveform"] = json!("smoothed_square");
+    prefs["phase_deg"] = json!(-450.5);
+    prefs["workers"] = json!(100_000);
+    prefs["resource_mode"] = json!("yolo");
+    let value = SettingValue::Text(prefs.to_string());
+    registry.set_user(key, value.clone()).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get(key).unwrap(), value);
+    for invalid in [
+        json!({"output":"previous.wav"}), json!({"overwrite":true}), json!({"track":1}),
+        json!({"workers":-1}), json!({"mix":2}), json!({"square_smoothing":0}),
+        json!({"rate_hz":"zero"}), json!({"waveform":"unknown"}), json!([]),
+    ] {
+        assert!(loaded.set_user(key, SettingValue::Text(invalid.to_string())).is_err());
+        assert_eq!(loaded.get(key).unwrap(), value);
+    }
+    assert!(loaded.audit().iter().all(|f| f.key != key));
+}
+
+#[test]
+fn source_scroll_settings_accept_any_finite_speed_and_refuse_invalid_values() {
+    let mut registry = SettingsRegistry::new();
+
+    for (key, speed) in [
+        ("source_scroll.speed_x", 5000.0),
+        ("source_scroll.speed_x", -100_000.0),
+        ("source_scroll.speed_x", 1.0e9),
+        ("source_scroll.speed_y", -5000.0),
+        ("source_scroll.speed_y", 250_000.0),
+    ] {
+        registry
+            .set_user(key, SettingValue::Float(speed))
+            .unwrap_or_else(|e| panic!("{key} must accept finite speed {speed}: {e}"));
+        assert_eq!(registry.get_float(key).unwrap(), speed);
+    }
+
+    registry
+        .set_user(
+            "source_scroll.sources",
+            SettingValue::Text(r#"{"camera:0":{"speed_x":10000,"speed_y":-25000}}"#.into()),
+        )
+        .expect("per-source scroll speeds above 4096 px/s must be accepted");
+
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            registry
+                .set_user("source_scroll.speed_x", SettingValue::Float(non_finite))
+                .is_err(),
+            "source_scroll.speed_x must reject non-finite speed {non_finite}"
+        );
+        assert!(
+            registry
+                .set_user("source_scroll.speed_y", SettingValue::Float(non_finite))
+                .is_err(),
+            "source_scroll.speed_y must reject non-finite speed {non_finite}"
+        );
+    }
+
+    assert!(
+        registry
+            .set_user(
+                "source_scroll.bounds",
+                SettingValue::Text(r#"{"x":{"min":50,"max":10}}"#.into()),
+            )
+            .is_err(),
+        "source_scroll.bounds must reject backwards bounds"
+    );
+}
+
+#[test]
 fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
     let mut reg = SettingsRegistry::new();
     reg.set_user("memory_budget.mode", SettingValue::Text("standard".into()))
@@ -3440,4 +3682,106 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         .is_err(),
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
+}
+
+#[test]
+fn combing_detection_defaults_match_the_live_settings_and_preserve_worker_counts() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == "combing_detection")
+            .unwrap()
+            .2,
+    )
+    .unwrap();
+    let fields = defaults.as_object().unwrap();
+    for (field, value) in fields {
+        let key = format!("combing_detection.{field}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for (key, value) in [
+        ("sensitivity", SettingValue::Float(-0.001)),
+        ("motion_threshold", SettingValue::Float(1.001)),
+        ("min_duration_ms", SettingValue::Int(-1)),
+        ("min_pixels", SettingValue::Int(0)),
+        ("outline_width", SettingValue::Int(0)),
+        ("region_width", SettingValue::Int(-1)),
+        ("artifacts", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(registry
+            .set_user(&format!("combing_detection.{key}"), value)
+            .is_err());
+    }
+    registry
+        .set_user("combing_detection.workers", SettingValue::Int(513))
+        .unwrap();
+    assert_eq!(registry.get_int("combing_detection.workers").unwrap(), 513);
+}
+
+#[test]
+fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_json() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 0);
+
+    registry
+        .set_user("motion_blur.max_cached_frames", SettingValue::Int(12))
+        .unwrap();
+    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 12);
+
+    registry
+        .set_user(
+            "motion_blur.max_cached_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_u64("motion_blur.max_cached_frames").unwrap(),
+        u64::MAX
+    );
+
+    for refused in [
+        SettingValue::Int(-1),
+        SettingValue::Int(i128::from(u64::MAX) + 1),
+        SettingValue::Text("eight".into()),
+        SettingValue::Float(4.5),
+    ] {
+        assert!(
+            registry
+                .set_user("motion_blur.max_cached_frames", refused.clone())
+                .is_err(),
+            "motion_blur.max_cached_frames must refuse {refused:?}"
+        );
+    }
+
+    let mut via_cli = SettingsRegistry::new();
+    let set = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "motion_blur.max_cached_frames=16".to_owned(),
+        ],
+        &mut via_cli,
+    );
+    match set {
+        CliOutcome::Set(view) => assert_eq!(view.value, SettingValue::Int(16)),
+        other => panic!("CLI must set motion_blur.max_cached_frames: {other:?}"),
+    }
+
+    let mut via_rpc = SettingsRegistry::new();
+    let set_resp: Value = serde_json::from_str(&rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "motion_blur.max_cached_frames", "value": 24}"#,
+    ))
+    .unwrap();
+    assert_eq!(set_resp["ok"], json!(true));
+    let get_resp: Value = serde_json::from_str(&rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.get", "key": "motion_blur.max_cached_frames"}"#,
+    ))
+    .unwrap();
+    assert_eq!(get_resp["result"]["value"], json!(24));
+
+    let doc = via_rpc.to_json_string();
+    let reloaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(reloaded.get_u64("motion_blur.max_cached_frames").unwrap(), 24);
 }
