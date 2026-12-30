@@ -854,6 +854,51 @@ impl App {
         }
     }
 
+    fn draw_capture_performance(&self, c: &mut Canvas, x: i32, y: i32, width: i32) {
+        let Some(status) = crate::capture_performance::live_status() else { return };
+        if status["enabled"] != true {
+            c.txt(x, y, width, "Performance monitoring is off", 11, false, MUTED);
+            return;
+        }
+        let sample = &status["latest"];
+        if sample.is_null() {
+            c.txt(x, y, width, "Waiting for the first frame", 11, false, MUTED);
+            return;
+        }
+        let metric = |name: &str, decimals: usize| {
+            sample[name].as_f64().map_or_else(|| "–".to_owned(), |v| format!("{v:.decimals$}"))
+        };
+        let loads = format!("CPU {}%   RAM {}%", metric("cpu_load_percent", 0), metric("memory_load_percent", 0));
+        let timings = format!("Render {}   Encode {}   Lag {} ms",
+            metric("render_ms", 1), metric("encoder_ms", 1), metric("write_lag_ms", 1));
+        let losses = format!("Drops {}   Underruns {}", status["dropped_frames"], status["audio_underruns"]);
+        let active = status["warnings"]["active"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let critical = active.iter().any(|warning| warning["severity"] == "critical");
+        let level = if critical { "Critical" } else { "Warning" };
+        let color = if critical { RED } else { AMBER };
+        let names = active.iter().map(|warning| match warning["metric"].as_str() {
+            Some("cpu_load_percent") => "CPU",
+            Some("memory_load_percent") => "RAM",
+            Some("render_ms") => "render",
+            Some("encoder_ms") => "encode",
+            Some("write_lag_ms") => "write lag",
+            Some("dropped_frames") => "drops",
+            Some("audio_underruns") => "audio",
+            _ => "capture",
+        }).collect::<Vec<_>>().join(", ");
+        let (line, alert) = if width >= 540 {
+            (format!("{loads}    {timings}    {losses}"), String::new())
+        } else {
+            (format!("{loads}   {timings}"), losses)
+        };
+        c.txt(x, y, width, &line, 10, false, SOFT);
+        if active.is_empty() {
+            c.txt(x, y + 14, width, &format!("Monitoring   {alert}"), 10, false, MUTED);
+        } else {
+            c.txt(x, y + 14, width, &format!("{level} · {names}   {alert}"), 10, true, color);
+        }
+    }
+
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let mode = if self.edit.queen {
@@ -883,7 +928,7 @@ impl App {
 
         // Top row: Declarative Capture Monitor Picker (left) + Recording Settings Standard MP4 (right).
         let top = 82;
-        let top_h = 232;
+        let top_h = if self.has_active_capture() { 264 } else { 232 };
         let gap = 10;
         let lw = ((full_w - gap) * 56) / 100;
         let rx = left + lw + gap;
@@ -1120,6 +1165,10 @@ impl App {
             if active_capture.is_some() { "Stop capture" } else { "Start capture" },
             if active_capture.is_some() { 4 } else { 1 },
         );
+
+        if active_capture.is_some() {
+            self.draw_capture_performance(c, left_x, top + 234, lw - pad * 2);
+        }
 
         if !self.capture_details {
             self.draw_guided(c, rx, top, rw, top_h);
@@ -1704,8 +1753,8 @@ impl App {
             self.edit.eject,
         );
         let half1 = (iw1 - 6) / 2;
-        self.btn(c, x1 + 12, b1 + 91, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
-        self.btn(c, x1 + 12 + half1 + 6, b1 + 91, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
+        self.btn(c, x1 + 12, b1 + 90, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
+        self.btn(c, x1 + 12 + half1 + 6, b1 + 90, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
 
         let pb_label = self
             .pb_list
