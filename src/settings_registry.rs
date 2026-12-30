@@ -6298,6 +6298,29 @@ pub fn validate_descriptor_value(
     if descriptor.key == "audio_fingerprint.audio_track" {
         FingerprintTrack::parse(&value.to_json())?;
     }
+    if descriptor.key == "audio_tremolo" {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(value.as_text().ok_or("Expected tremolo preferences")?)
+                .map_err(|e| format!("Invalid tremolo preferences: {e}"))?;
+        for (key, v) in fields {
+            let valid = match key.as_str() {
+                "mode" => matches!(v.as_str(), Some("tremolo" | "auto_pan")),
+                "waveform" => matches!(v.as_str(), Some("sine" | "triangle" | "smoothed_square")),
+                "rate_hz" => v.as_f64().is_some_and(|x| x > 0.0),
+                "phase_deg" | "stereo_offset_deg" => v.as_f64().is_some_and(f64::is_finite),
+                "depth" | "mix" => v.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)),
+                "square_smoothing" => v.as_f64().is_some_and(|x| x > 0.0 && x <= 0.5),
+                "workers" | "buffer_frames" => v.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+                "bitrate_kbps" => v.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+                "format" => v.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)),
+                "resource_mode" => matches!(v.as_str(), Some("auto" | "standard" | "performance" | "yolo")),
+                _ => return Err(format!("Cannot save {key} as a tremolo preference")),
+            };
+            if !valid {
+                return Err(format!("Invalid tremolo preference {key}"));
+            }
+        }
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6631,6 +6654,11 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "combing_detection",
+        "Combing and blended fields in video. Analyze source with an optional JSON report, or preview to an annotated MP4 or MOV output. Region coordinates are in source pixels. Zero width or height extends to the picture edge. Sensitivity and motion threshold range from 0 to 1.",
+        r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -6684,6 +6712,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "halftone_print",
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",
     ),
     (
@@ -6941,6 +6974,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_tremolo",
+        "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
+        r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_phaser",
+        "Audio phaser for recordings and video soundtracks. Cascaded all-pass stages with a sinusoidal sweep. Select a zero-based track or leave it blank for all tracks. Output extension selects the container. (source, output, stages, rate_hz, depth, center_hz, feedback, stereo_phase_deg, mix, track, bitrate_kbps, workers, resource_mode, overwrite)",
+        r#"{"stages":4,"rate_hz":0.5,"depth":0.8,"center_hz":1000,"feedback":0.25,"stereo_phase_deg":90,"mix":0.5,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
@@ -6952,8 +6995,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "subtitle_alignment",
-        "Automatic alignment of text subtitle tracks and files to the speech detected in a media file's audio: constant offset and framerate drift fitting with multiple segments for inserted or deleted material, previewed before a manual offset is added, then written as a new subtitle file or as a new media file carrying the aligned subtitles as a timed-text track, leaving the source untouched (action, source, sources, subtitles, output, output_directory, media_output, name_template, report, offset_ms, source_fps, target_fps, detect_drift, detect_segments, segment_gap_ms, min_segment_cues, max_offset_ms, search_window_ms, frame_ms, speech_margin_db, attack_ms, min_speech_ms, min_gap_ms, track, format, overwrite, workers, resource_mode)",
-        r#"{"offset_ms":0,"detect_drift":true,"detect_segments":true,"segment_gap_ms":750,"min_segment_cues":2,"max_offset_ms":600000,"search_window_ms":30000,"frame_ms":20,"speech_margin_db":12,"attack_ms":40,"min_speech_ms":100,"min_gap_ms":250,"format":"auto","name_template":"{name}"}"#,
+        "Automatic alignment of text subtitle tracks and files to the speech detected in a media file's audio: constant offset and framerate drift fitting with multiple segments for inserted or deleted material, previewed before a manual offset is added, then written as a new subtitle file or as a new media file carrying the aligned subtitles as a timed-text track (MP4, MOV, or MKV), leaving the source untouched (action, source, sources, subtitles, output, output_directory, media_output, name_template, report, offset_ms, source_fps, target_fps, detect_drift, detect_segments, segment_gap_ms, min_segment_cues, max_offset_ms, search_window_ms, max_candidates_per_cue, offset_pair_budget, offset_sample_cues, max_offset_peaks, passage_offset_peaks, max_piecewise_peaks, frame_ms, speech_margin_db, attack_ms, min_speech_ms, min_gap_ms, track, format, overwrite, workers, resource_mode)",
+        r#"{"offset_ms":0,"detect_drift":true,"detect_segments":true,"segment_gap_ms":750,"min_segment_cues":2,"max_offset_ms":600000,"search_window_ms":30000,"max_candidates_per_cue":0,"offset_pair_budget":0,"offset_sample_cues":0,"max_offset_peaks":10,"passage_offset_peaks":3,"max_piecewise_peaks":8,"frame_ms":20,"speech_margin_db":12,"attack_ms":40,"min_speech_ms":100,"min_gap_ms":250,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "audio_mastering",
@@ -10677,6 +10720,30 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
             SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
     }
+    for (key, label, value) in [
+        ("combing_detection.sensitivity", "Field artifact sensitivity", 0.6),
+        ("combing_detection.motion_threshold", "Minimum temporal luma change (zero includes stationary combs)", 0.0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Fraction,
+            SettingValue::Float(value), Rule::Fraction, BOTH_MODES, 1));
+    }
+    for (key, label, unit, default, minimum) in [
+        ("combing_detection.min_duration_ms", "Minimum continuous artifact duration", Unit::Milliseconds, 0, 0),
+        ("combing_detection.min_pixels", "Minimum connected artifact area", Unit::Pixels, 8, 1),
+        ("combing_detection.tracking_radius", "Region tracking distance between frames", Unit::Pixels, 4, 0),
+        ("combing_detection.region_x", "Left edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_y", "Top edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_width", "Region width (zero to right edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.region_height", "Region height (zero to bottom edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.outline_width", "Preview outline thickness", Unit::Pixels, 2, 1),
+        ("combing_detection.workers", "Analysis workers (zero for all cores)", Unit::Count, 0, 0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default),
+            Rule::MinInt { min: minimum }, BOTH_MODES, 1));
+    }
+    entries.push(descriptor("combing_detection.artifacts", "Field artifact types", ValueType::Text,
+        Unit::Choice, SettingValue::Text("both".into()),
+        Rule::Choice(&["both", "combing", "blended_fields"]), BOTH_MODES, 1));
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -14505,6 +14572,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "combing_detection"
+        || key.starts_with("combing_detection.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"

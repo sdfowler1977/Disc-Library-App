@@ -23,7 +23,10 @@ use crate::media_pipeline::{
     containers,
     h264::{strip_non_playback_sei, RealH264Encoder},
     metadata,
-    mkv::{self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+    mkv::{
+        self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvSubtitleTrack,
+        MkvVideoTrack,
+    },
     mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
     types::MediaTags,
 };
@@ -800,6 +803,7 @@ fn write_matroska(
     video: Option<&CompressedVideo>,
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
+    subtitle: SubtitleTrack<'_>,
 ) -> Result<(), String> {
     let mkv_video = video.map(|v| {
         let mut ts_ticks = 0u64;
@@ -878,7 +882,29 @@ fn write_matroska(
         });
     }
 
-    mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+    let mut mkv_subtitles = Vec::new();
+    if let Some((sub_name, cues)) = subtitle {
+        let mut packets = Vec::with_capacity(cues.len());
+        for (start_ms, end_ms, text) in cues {
+            let duration_ms = end_ms.saturating_sub(*start_ms).max(1);
+            packets.push(MkvPacket {
+                timestamp_ms: *start_ms,
+                duration_ms,
+                keyframe: true,
+                data: text.as_bytes().to_vec(),
+            });
+        }
+        mkv_subtitles.push(MkvSubtitleTrack {
+            codec_id: "S_TEXT/UTF8".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: clean_track_name(sub_name),
+            default_track: true,
+            packets,
+        });
+    }
+
+    mkv::write_mkv_with_subtitles(path, mkv_video.as_ref(), &mkv_audio, &mkv_subtitles)
 }
 
 /// Verified receipt returned after writing and re-probing an output media file on disk.
@@ -1146,8 +1172,8 @@ pub fn write_media(
 
 /// Write a `MediaProgram` with one embedded timed-text subtitle track.
 ///
-/// The subtitle track muxes as the MP4/MOV `sbtl`/`tx3g` timed text every
-/// player reads; every other format refuses it. `subtitle` names the track
+/// The subtitle track muxes as MP4/MOV `sbtl`/`tx3g` timed text or Matroska
+/// `S_TEXT/UTF8`; every other format refuses it. `subtitle` names the track
 /// and carries `(start_ms, end_ms, text)` triples in presentation order.
 pub fn write_media_with_subtitles(
     path: &Path,
@@ -1157,9 +1183,12 @@ pub fn write_media_with_subtitles(
     format_opt: Option<&str>,
 ) -> Result<WriteReceipt, String> {
     let format = AudioFormat::resolve_output(path, format_opt)?;
-    if !matches!(format, AudioFormat::Mp4 | AudioFormat::Mov) {
+    if !matches!(
+        format,
+        AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::Mkv
+    ) {
         return Err(format!(
-            "A timed-text subtitle track muxes into MP4 or MOV, but {} resolves to {}",
+            "A timed-text subtitle track muxes into MP4, MOV, or MKV, but {} resolves to {}",
             path.display(),
             format.extension()
         ));
@@ -1399,15 +1428,13 @@ fn write_media_inner(
             bitrate_kbps,
             subtitle,
         ),
-        AudioFormat::Mkv => {
-            if subtitle.is_some() {
-                return Err(
-                    "A timed-text subtitle track muxes into MP4 or MOV, but MKV was requested"
-                        .to_string(),
-                );
-            }
-            write_matroska(path, encoded_video.as_ref(), &tracks, default_flags)
-        }
+        AudioFormat::Mkv => write_matroska(
+            path,
+            encoded_video.as_ref(),
+            &tracks,
+            default_flags,
+            subtitle,
+        ),
     };
 
     if let Err(err) = write_res {
@@ -1421,6 +1448,19 @@ fn write_media_inner(
             return Err(err);
         }
     };
+    if subtitle.is_some() && fmt == AudioFormat::Mkv {
+        let detail = match containers::probe_matroska_detail(path) {
+            Ok(detail) => detail,
+            Err(err) => {
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
+        };
+        if detail.subtitles == 0 {
+            let _ = fs::remove_file(path);
+            return Err("MKV output verification failed: missing timed-text subtitle track".into());
+        }
+    }
     Ok(WriteReceipt {
         format: fmt,
         audio_tracks: verified_tracks,

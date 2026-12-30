@@ -27,7 +27,7 @@ use crate::captions_engine::{
     parse_ttml, parse_vtt, try_write_mcc, try_write_scc, write_srt, write_ttml, write_vtt,
     AssDocument, AssEvent, Cue,
 };
-use crate::media_pipeline::compute::{active_pool_threads, parallel_for_measured};
+use crate::media_pipeline::compute::{active_pool_threads, parallel_for_measured, ConversionSchedule};
 use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
 
 type R<T> = Result<T, String>;
@@ -55,6 +55,12 @@ pub const FIELDS: &[&str] = &[
     "min_segment_cues",
     "max_offset_ms",
     "search_window_ms",
+    "max_candidates_per_cue",
+    "offset_pair_budget",
+    "offset_sample_cues",
+    "max_offset_peaks",
+    "passage_offset_peaks",
+    "max_piecewise_peaks",
     "frame_ms",
     "speech_margin_db",
     "attack_ms",
@@ -79,6 +85,12 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "min_segment_cues",
     "max_offset_ms",
     "search_window_ms",
+    "max_candidates_per_cue",
+    "offset_pair_budget",
+    "offset_sample_cues",
+    "max_offset_peaks",
+    "passage_offset_peaks",
+    "max_piecewise_peaks",
     "frame_ms",
     "speech_margin_db",
     "attack_ms",
@@ -218,6 +230,23 @@ struct Config {
     max_offset_ms: f64,
     /// The largest cue-to-speech distance the matcher accepts, in milliseconds.
     search_window_ms: f64,
+    /// Maximum candidate speech segments kept per cue during DP matching;
+    /// `0` means uncapped (evaluate every candidate within the local radius).
+    max_candidates_per_cue: usize,
+    /// Target `(cue, segment)` delta-pair budget for offset peak discovery;
+    /// `0` means uncapped (evaluate every cue-segment pair in the window).
+    offset_pair_budget: usize,
+    /// Maximum evenly sampled cues used for offset peak discovery;
+    /// `0` means uncapped (use every cue).
+    offset_sample_cues: usize,
+    /// Maximum global offset consensus peaks evaluated; `0` means uncapped.
+    max_offset_peaks: usize,
+    /// Maximum early/late passage offset peaks evaluated for drift and
+    /// piecewise segmentation; `0` means uncapped.
+    passage_offset_peaks: usize,
+    /// Maximum offset peaks passed into piecewise Viterbi segmentation;
+    /// `0` means uncapped.
+    max_piecewise_peaks: usize,
     /// The voice-activity frame length, in milliseconds.
     frame_ms: usize,
     /// The decibels above the noise floor a frame needs to count as speech.
@@ -248,6 +277,12 @@ impl Default for Config {
             min_segment_cues: 2,
             max_offset_ms: 600_000.0,
             search_window_ms: 30_000.0,
+            max_candidates_per_cue: 0,
+            offset_pair_budget: 0,
+            offset_sample_cues: 0,
+            max_offset_peaks: 10,
+            passage_offset_peaks: 3,
+            max_piecewise_peaks: 8,
             frame_ms: 20,
             speech_margin_db: 12.0,
             attack_ms: 40.0,
@@ -303,6 +338,19 @@ fn config_of(input: &Value) -> R<Config> {
         number_of(input, "search_window_ms")?.unwrap_or(config.search_window_ms);
     if config.search_window_ms < 1.0 {
         return Err("search_window_ms must be at least 1 ms".into());
+    }
+    for (key, slot) in [
+        ("max_candidates_per_cue", &mut config.max_candidates_per_cue),
+        ("offset_pair_budget", &mut config.offset_pair_budget),
+        ("offset_sample_cues", &mut config.offset_sample_cues),
+        ("max_offset_peaks", &mut config.max_offset_peaks),
+        ("passage_offset_peaks", &mut config.passage_offset_peaks),
+        ("max_piecewise_peaks", &mut config.max_piecewise_peaks),
+    ] {
+        if let Some(value) = count_of(input, key)? {
+            *slot = usize::try_from(value)
+                .map_err(|_| format!("{key} carries {value}, which exceeds host addressable range"))?;
+        }
     }
     config.frame_ms = match count_of(input, "frame_ms")? {
         Some(value) => usize::try_from(value)
@@ -742,6 +790,9 @@ struct AlignmentFit {
     manual_offset_ms: f64,
     /// The number of matched pairs.
     matched: usize,
+    /// Statistical degrees of freedom remaining after fitting every segment's
+    /// parameters (`matched - fitted_parameters`).
+    degrees_of_freedom: usize,
     /// The median residual of the final piecewise model, in milliseconds.
     residual_median_ms: f64,
     /// The median absolute deviation of the final model, in milliseconds.
@@ -903,15 +954,16 @@ fn match_cues_greedy(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -
 /// Globally optimal strictly-increasing cue-to-segment assignment around
 /// per-cue predicted speech onset targets, bounded by both `window_ms`
 /// (relative to the raw cue start) and `local_radius` (relative to the
-/// predicted target).
+/// predicted target). When `max_candidates_per_cue` is `0`, every candidate
+/// speech segment inside the window is evaluated without truncation.
 fn match_around_targets(
     cues: &[Cue],
     segments: &[SpeechSegment],
     window_ms: f64,
     local_radius: f64,
+    max_candidates_per_cue: usize,
     target_for: impl Fn(usize) -> f64,
 ) -> Vec<Option<usize>> {
-    const MAX_CANDS_PER_CUE: usize = 16;
     if cues.is_empty() || segments.is_empty() {
         return vec![None; cues.len()];
     }
@@ -940,9 +992,9 @@ fn match_around_targets(
             let err = (segments[seg_idx].start_ms as f64 - target).abs();
             cue_cands.push((seg_idx, err));
         }
-        if cue_cands.len() > MAX_CANDS_PER_CUE {
+        if max_candidates_per_cue > 0 && cue_cands.len() > max_candidates_per_cue {
             cue_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-            cue_cands.truncate(MAX_CANDS_PER_CUE);
+            cue_cands.truncate(max_candidates_per_cue);
             cue_cands.sort_unstable_by_key(|entry| entry.0);
         }
         pending_updates.clear();
@@ -976,6 +1028,9 @@ fn match_around_targets(
 /// Discover the strongest global offset consensus peaks across `(cues, segments)`
 /// under a fixed `prior_scale`, using two-scale sliding-window distinct-cue
 /// density with per-cue kernel refinement.
+///
+/// Setting `offset_pair_budget`, `offset_sample_cues`, or `max_peaks` to `0`
+/// leaves that dimension uncapped.
 fn find_offset_peaks(
     cues: &[Cue],
     cue_indices: &[usize],
@@ -983,15 +1038,15 @@ fn find_offset_peaks(
     prior_scale: f64,
     window_ms: f64,
     frame_ms: usize,
+    offset_pair_budget: usize,
+    offset_sample_cues: usize,
     max_peaks: usize,
 ) -> Vec<f64> {
-    if cue_indices.is_empty() || segments.is_empty() || max_peaks == 0 {
+    if cue_indices.is_empty() || segments.is_empty() {
         return Vec::new();
     }
-    const MAX_PAIRS: usize = 120_000;
-    let sampled: Vec<usize> = if cue_indices.len() <= 32 {
-        cue_indices.to_vec()
-    } else {
+    let mut target_cues = cue_indices.len();
+    if offset_pair_budget > 0 && cue_indices.len() > 1 {
         let probe_step = (cue_indices.len() / 16).max(1);
         let mut probe_sum = 0usize;
         let mut probe_count = 0usize;
@@ -1003,14 +1058,20 @@ fn find_offset_peaks(
             probe_count += 1;
         }
         let avg_per_cue = (probe_sum / probe_count.max(1)).max(1);
-        let target_cues = (MAX_PAIRS / avg_per_cue).clamp(32, 300);
-        if cue_indices.len() <= target_cues {
-            cue_indices.to_vec()
-        } else {
-            (0..target_cues)
-                .map(|k| cue_indices[k * (cue_indices.len() - 1) / (target_cues - 1)])
-                .collect()
-        }
+        let budget_cues = (offset_pair_budget / avg_per_cue).max(1);
+        target_cues = target_cues.min(budget_cues);
+    }
+    if offset_sample_cues > 0 {
+        target_cues = target_cues.min(offset_sample_cues);
+    }
+    let sampled: Vec<usize> = if cue_indices.len() <= target_cues {
+        cue_indices.to_vec()
+    } else if target_cues <= 1 {
+        vec![cue_indices[cue_indices.len() / 2]]
+    } else {
+        (0..target_cues)
+            .map(|k| cue_indices[k * (cue_indices.len() - 1) / (target_cues - 1)])
+            .collect()
     };
 
     let mut deltas: Vec<(f64, u32, f32)> = Vec::new();
@@ -1112,7 +1173,7 @@ fn find_offset_peaks(
             let refined = median(&refined_vals);
             accepted_centers.push(refined);
             scored_peaks.push((score, refined));
-            if accepted_centers.len() >= max_peaks * 2 {
+            if max_peaks > 0 && accepted_centers.len() >= max_peaks.saturating_mul(2) {
                 break;
             }
         }
@@ -1127,7 +1188,7 @@ fn find_offset_peaks(
     for &(_score, center) in &scored_peaks {
         if peaks.iter().all(|&existing| (existing - center).abs() >= dedup_gap) {
             peaks.push(center);
-            if peaks.len() >= max_peaks {
+            if max_peaks > 0 && peaks.len() >= max_peaks {
                 break;
             }
         }
@@ -1175,6 +1236,7 @@ fn match_piecewise_peaks(
     local_radius: f64,
     frame_ms: usize,
     min_segment_cues: usize,
+    max_candidates_per_cue: usize,
 ) -> Vec<Option<usize>> {
     let k = peaks.len();
     if cues.is_empty() || segments.is_empty() || k < 2 {
@@ -1182,7 +1244,7 @@ fn match_piecewise_peaks(
     }
     let radius = local_radius.max(1.0);
     let sigma = (frame_ms as f64 * 6.0).max(120.0);
-    let switch_penalty = (min_segment_cues as f64 * 0.75).clamp(1.2, 4.0);
+    let switch_penalty = (min_segment_cues as f64 * 0.75).max(1.2);
     let mut prev_dp = vec![0.0f64; k];
     let mut back = vec![vec![0usize; k]; cues.len()];
 
@@ -1227,9 +1289,14 @@ fn match_piecewise_peaks(
         chosen[cue_idx] = state;
         state = back[cue_idx][state];
     }
-    match_around_targets(cues, segments, window_ms, radius, |cue_idx| {
-        prior_scale * cues[cue_idx].start_ms as f64 + peaks[chosen[cue_idx]]
-    })
+    match_around_targets(
+        cues,
+        segments,
+        window_ms,
+        radius,
+        max_candidates_per_cue,
+        |cue_idx| prior_scale * cues[cue_idx].start_ms as f64 + peaks[chosen[cue_idx]],
+    )
 }
 
 /// Build `Pair` values from a candidate matching.
@@ -1355,10 +1422,12 @@ fn match_cues_with_config(
         prior_scale,
         window_ms,
         config.frame_ms,
-        10,
+        config.offset_pair_budget,
+        config.offset_sample_cues,
+        config.max_offset_peaks,
     );
     let tight_radius = (config.frame_ms as f64 * 12.0).max(250.0).min(window_ms);
-    let med_radius = config.segment_gap_ms.clamp(600.0, 2_500.0).min(window_ms);
+    let med_radius = config.segment_gap_ms.max(600.0).min(window_ms);
 
     let mut priors: Vec<(f64, f64)> = peaks.iter().map(|&offset| (prior_scale, offset)).collect();
     if peaks.iter().all(|&offset| offset.abs() > tight_radius * 0.5) {
@@ -1379,7 +1448,9 @@ fn match_cues_with_config(
             prior_scale,
             window_ms,
             config.frame_ms,
-            3,
+            config.offset_pair_budget,
+            config.offset_sample_cues,
+            config.passage_offset_peaks,
         );
         let late_peaks = find_offset_peaks(
             cues,
@@ -1388,7 +1459,9 @@ fn match_cues_with_config(
             prior_scale,
             window_ms,
             config.frame_ms,
-            3,
+            config.offset_pair_budget,
+            config.offset_sample_cues,
+            config.passage_offset_peaks,
         );
         for &p in early_peaks.iter().chain(late_peaks.iter()) {
             if multi_peaks.iter().all(|&existing| (existing - p).abs() >= 120.0) {
@@ -1421,10 +1494,15 @@ fn match_cues_with_config(
         }
     };
 
-    for (idx, &(scale, offset)) in priors.iter().enumerate() {
-        let med_match = match_around_targets(cues, segments, window_ms, med_radius, |i| {
-            scale * cues[i].start_ms as f64 + offset
-        });
+    for &(scale, offset) in &priors {
+        let med_match = match_around_targets(
+            cues,
+            segments,
+            window_ms,
+            med_radius,
+            config.max_candidates_per_cue,
+            |i| scale * cues[i].start_ms as f64 + offset,
+        );
         // One-step ICP refit around the candidate prior.
         let pairs = pairs_from_matches(cues, segments, &med_match);
         if pairs.len() >= 2 {
@@ -1434,17 +1512,27 @@ fn match_cues_with_config(
             if ref_scale_ok
                 && ((ref_offset - offset).abs() > 10.0 || (ref_scale - scale).abs() > 0.0005)
             {
-                let refined = match_around_targets(cues, segments, window_ms, med_radius, |i| {
-                    ref_scale * cues[i].start_ms as f64 + ref_offset
-                });
+                let refined = match_around_targets(
+                    cues,
+                    segments,
+                    window_ms,
+                    med_radius,
+                    config.max_candidates_per_cue,
+                    |i| ref_scale * cues[i].start_ms as f64 + ref_offset,
+                );
                 push_unique(refined);
             }
         }
         push_unique(med_match);
-        if idx < 4 && (med_radius - tight_radius).abs() > 50.0 {
-            let tight_match = match_around_targets(cues, segments, window_ms, tight_radius, |i| {
-                scale * cues[i].start_ms as f64 + offset
-            });
+        if (med_radius - tight_radius).abs() > 50.0 {
+            let tight_match = match_around_targets(
+                cues,
+                segments,
+                window_ms,
+                tight_radius,
+                config.max_candidates_per_cue,
+                |i| scale * cues[i].start_ms as f64 + offset,
+            );
             push_unique(tight_match);
         }
     }
@@ -1453,16 +1541,19 @@ fn match_cues_with_config(
         && cues.len() >= config.min_segment_cues.saturating_mul(2)
         && multi_peaks.len() >= 2
     {
-        multi_peaks.truncate(8);
+        if config.max_piecewise_peaks > 0 {
+            multi_peaks.truncate(config.max_piecewise_peaks);
+        }
         let piecewise = match_piecewise_peaks(
             cues,
             segments,
             &multi_peaks,
             prior_scale,
             window_ms,
-            med_radius.min(1_500.0),
+            med_radius,
             config.frame_ms,
             config.min_segment_cues,
+            config.max_candidates_per_cue,
         );
         push_unique(piecewise);
     }
@@ -1475,9 +1566,14 @@ fn match_cues_with_config(
     // Also evaluate the raw global peak set if no candidate matched yet.
     if candidates.is_empty() && !peaks.is_empty() {
         let p = peaks.remove(0);
-        let fallback = match_around_targets(cues, segments, window_ms, window_ms, |i| {
-            prior_scale * cues[i].start_ms as f64 + p
-        });
+        let fallback = match_around_targets(
+            cues,
+            segments,
+            window_ms,
+            window_ms,
+            config.max_candidates_per_cue,
+            |i| prior_scale * cues[i].start_ms as f64 + p,
+        );
         if fallback.iter().any(Option::is_some) {
             candidates.push(fallback);
         }
@@ -1558,12 +1654,26 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
         })
         .collect();
 
+    let explicit_fps = config.source_fps.is_some() && config.target_fps.is_some();
+    let fitted_params: usize = segments
+        .iter()
+        .map(|segment| {
+            if !explicit_fps && config.detect_drift && segment.pairs >= 3 {
+                2
+            } else {
+                1
+            }
+        })
+        .sum();
+    let degrees_of_freedom = pairs.len().saturating_sub(fitted_params);
+
     Ok(AlignmentFit {
         offset_ms: offset,
         scale,
         drift_detected,
         manual_offset_ms: config.offset_ms,
         matched: pairs.len(),
+        degrees_of_freedom,
         residual_median_ms: median(&residuals),
         residual_mad_ms: median_absolute_deviation(&residuals),
         segments,
@@ -1896,13 +2006,21 @@ fn cue_segment_assignment(cue_count: usize, fit: &AlignmentFit, pairs: &[Pair]) 
     assignment.into_iter().map(|entry| entry.unwrap_or(0)).collect()
 }
 
-/// The confidence the match and the residual carry.
-fn confidence(matched: usize, cue_count: usize, residual_mad_ms: f64) -> &'static str {
-    let ratio = if cue_count == 0 {
-        0.0
-    } else {
-        matched as f64 / cue_count as f64
-    };
+/// The confidence the match, degrees of freedom, and residual carry.
+///
+/// Fewer than two matched cues — or a fit with zero remaining degrees of
+/// freedom (where residual MAD is trivially zero by construction) — cannot
+/// establish a reliable file-wide alignment and always reports `"low"`.
+fn confidence(
+    matched: usize,
+    cue_count: usize,
+    residual_mad_ms: f64,
+    degrees_of_freedom: usize,
+) -> &'static str {
+    if matched < 2 || cue_count == 0 || degrees_of_freedom == 0 {
+        return "low";
+    }
+    let ratio = matched as f64 / cue_count as f64;
     if ratio >= 0.9 && residual_mad_ms <= 50.0 {
         "high"
     } else if ratio >= 0.6 && residual_mad_ms <= 250.0 {
@@ -1969,7 +2087,12 @@ fn analysis_document(analysis: &Analysis) -> Value {
             "median": analysis.fit.residual_median_ms,
             "mad": analysis.fit.residual_mad_ms,
         },
-        "confidence": confidence(analysis.fit.matched, analysis.cues.len(), analysis.fit.residual_mad_ms),
+        "confidence": confidence(
+            analysis.fit.matched,
+            analysis.cues.len(),
+            analysis.fit.residual_mad_ms,
+            analysis.fit.degrees_of_freedom,
+        ),
         "preview": preview_rows(analysis, &assignment),
     })
 }
@@ -2113,7 +2236,18 @@ fn media_destination(analysis: &Analysis, request: &Request) -> R<PathBuf> {
         .and_then(|value| value.to_str())
         .unwrap_or("subtitles");
     let name = request.name_template.replace("{name}", stem);
-    Ok(directory.join(format!("{name}.mp4")))
+    let source_ext = analysis
+        .source
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext = match source_ext.as_str() {
+        "mkv" => "mkv",
+        "mov" => "mov",
+        _ => "mp4",
+    };
+    Ok(directory.join(format!("{name}.{ext}")))
 }
 
 /// Write one new media file carrying the aligned subtitles as a timed-text
@@ -2130,9 +2264,9 @@ fn write_muxed_media(
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
-    if extension != "mp4" && extension != "mov" {
+    if !matches!(extension.as_str(), "mp4" | "mov" | "mkv") {
         return Err(format!(
-            "The aligned subtitle mux writes MP4 or MOV; the media_output {} carries the {extension} extension",
+            "The aligned subtitle mux writes MP4, MOV, or MKV; the media_output {} carries the {extension} extension",
             destination.display()
         ));
     }
@@ -2191,25 +2325,61 @@ pub fn resolve_resource_policy(resource_mode: Option<ResourceMode>) -> BudgetPol
     }
 }
 
+thread_local! {
+    static IN_ORDERED_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct OrderedWorkGuard(bool);
+
+impl OrderedWorkGuard {
+    fn enter() -> Self {
+        let prev = IN_ORDERED_WORK.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for OrderedWorkGuard {
+    fn drop(&mut self) {
+        IN_ORDERED_WORK.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Reserve one job per participating worker before sharing the rest of the
-/// queue. The pool measures actual participants, including serial fallback.
+/// queue. Honors explicit worker counts above the shared pool width via a
+/// dedicated `ConversionSchedule`, while keeping nested calls serial and
+/// measuring actual participating OS threads.
 fn ordered_work<T: Send + Sync>(
     count: usize,
     workers: usize,
     work: impl Fn(usize) -> T + Sync,
 ) -> (Vec<T>, usize) {
-    let width = active_pool_threads(workers.max(1).min(count));
-    if width <= 1 {
-        return ((0..count).map(work).collect(), width);
+    if count == 0 {
+        return (Vec::new(), 0);
+    }
+    let desired = workers.max(1).min(count);
+    if desired <= 1 || IN_ORDERED_WORK.with(std::cell::Cell::get) {
+        let _guard = OrderedWorkGuard::enter();
+        return ((0..count).map(work).collect(), 1);
     }
     let results: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
-    let next = AtomicUsize::new(width);
-    let used = parallel_for_measured(width, |mut index| {
-        while index < count {
-            results[index].get_or_init(|| work(index));
-            index = next.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    });
+    let next = AtomicUsize::new(desired);
+    let dispatch = || {
+        parallel_for_measured(desired, |mut index| {
+            let _guard = OrderedWorkGuard::enter();
+            while index < count {
+                results[index].get_or_init(|| work(index));
+                index = next.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        })
+    };
+    let used = if desired <= active_pool_threads(desired) {
+        dispatch()
+    } else {
+        let io_bytes = memory_budget::shared_system_policy()
+            .runtime_limits()
+            .io_chunk_bytes;
+        ConversionSchedule::new(desired, io_bytes).run(dispatch)
+    };
     let ordered = results
         .into_iter()
         .map(|slot| slot.into_inner().expect("completed alignment work"))
@@ -2219,13 +2389,16 @@ fn ordered_work<T: Send + Sync>(
 
 /// Parallelize across sources or, for a single source, across audio frames.
 /// Never multiply the request's worker budget by the number of sources.
+/// Explicit user-requested worker counts are honored without clamping per R16;
+/// automatic YOLO uses all available CPU cores.
 fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)> {
     let limits = policy.runtime_limits();
     let workers = match request.config.workers {
+        0 if policy.mode.is_yolo() => limits.cpu_cores,
         0 => limits.parallel_encodes,
         requested => requested,
     }
-    .clamp(1, limits.cpu_cores);
+    .max(1);
     if let [source] = request.sources.as_slice() {
         let (document, used) = process_source(request, source, workers)?;
         return Ok((vec![document], used));
@@ -2694,10 +2867,39 @@ mod tests {
 
     #[test]
     fn confidence_reads_the_match_ratio_and_residual() {
-        assert_eq!(confidence(10, 10, 10.0), "high");
-        assert_eq!(confidence(6, 10, 100.0), "medium");
-        assert_eq!(confidence(3, 10, 1_000.0), "low");
-        assert_eq!(confidence(0, 0, 0.0), "low");
+        assert_eq!(confidence(10, 10, 10.0, 8), "high");
+        assert_eq!(confidence(2, 2, 0.0, 1), "high");
+        assert_eq!(confidence(6, 10, 100.0, 4), "medium");
+        assert_eq!(confidence(3, 10, 1_000.0, 1), "low");
+        assert_eq!(confidence(1, 1, 0.0, 0), "low");
+        assert_eq!(confidence(1, 1, 0.0, 1), "low");
+        assert_eq!(confidence(2, 2, 0.0, 0), "low");
+        assert_eq!(confidence(0, 0, 0.0, 0), "low");
+    }
+
+    #[test]
+    fn single_matched_cue_reports_low_confidence() {
+        let dir = scratch("single-cue-confidence");
+        let media = dir.join("single.wav");
+        audio_io::write_media(&media, &burst_program(), None, 0)
+            .expect("the fixture media is written");
+        let subtitles = dir.join("single.srt");
+        std::fs::write(
+            &subtitles,
+            "1\n00:00:01,000 --> 00:00:01,200\nSingle cue only\n\n",
+        )
+        .expect("the single-cue subtitle is written");
+        let summary = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("single-cue analysis succeeds");
+        let file = &summary["files"][0];
+        assert_eq!(file["cues"], json!(1));
+        assert_eq!(file["matched"], json!(1));
+        assert_eq!(file["residual_ms"]["mad"], json!(0.0));
+        assert_eq!(file["confidence"], json!("low"));
     }
 
     #[test]
@@ -2717,18 +2919,55 @@ mod tests {
 
     #[test]
     fn worker_count_matches_threads_running_ordered_jobs_and_nested_fallback() {
-        let cores = memory_budget::host_cpu_cores();
         let (jobs, used) = ordered_work(11, 3, |index| {
             let (_, nested) = ordered_work(5, 3, |i| i);
             (index, std::thread::current().id(), nested)
         });
         let threads: std::collections::HashSet<_> = jobs.iter().map(|job| job.1).collect();
         assert_eq!(threads.len(), used);
-        assert!((cores.min(2)..=cores.min(3)).contains(&used));
+        assert_eq!(used, 3);
         for (index, job) in jobs.iter().enumerate() {
             assert_eq!(job.0, index);
             assert_eq!(job.2, 1);
         }
+    }
+
+    #[test]
+    fn yolo_explicit_worker_request_above_cpu_cores_is_honored_without_clamping() {
+        let (media, subtitles) = fixture("yolo-workers");
+        let cores = memory_budget::host_cpu_cores();
+        let requested = cores + 2;
+
+        let serial = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "workers": 1,
+        }))
+        .expect("serial analysis succeeds");
+
+        let yolo_auto = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "resource_mode": "yolo",
+        }))
+        .expect("YOLO auto analysis succeeds");
+        assert_eq!(yolo_auto["resource_mode"], json!("yolo"));
+        assert_eq!(yolo_auto["workers"], json!(cores));
+        assert_eq!(yolo_auto["files"], serial["files"]);
+
+        let yolo_explicit = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "resource_mode": "yolo",
+            "workers": requested,
+        }))
+        .expect("YOLO explicit worker count above cpu_cores succeeds");
+        assert_eq!(yolo_explicit["resource_mode"], json!("yolo"));
+        assert_eq!(yolo_explicit["workers"], json!(requested));
+        assert_eq!(yolo_explicit["files"], serial["files"]);
     }
 
     #[test]
@@ -3076,18 +3315,178 @@ mod tests {
     }
 
     #[test]
-    fn the_mux_refuses_a_container_other_than_mp4_or_mov() {
+    fn the_mux_writes_matroska_with_aligned_utf8_subtitles_and_refuses_unsupported_containers() {
         let (media, subtitles) = fixture("mux-container");
-        let output = media.with_file_name("aligned.mkv");
+        let mkv_output = media.with_file_name("aligned.mkv");
+        let result = operation(&json!({
+            "action": "mux",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "media_output": mkv_output.display().to_string(),
+        }))
+        .expect("MKV mux writes timed-text subtitles");
+        assert!(mkv_output.exists(), "the MKV output is written");
+        assert_eq!(result["files"][0]["subtitle_samples"], json!(2));
+        let bytes = std::fs::read(&mkv_output).expect("MKV bytes read");
+        assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+
+        let detail = crate::media_pipeline::containers::probe_matroska_detail(&mkv_output)
+            .expect("MKV detail probes");
+        assert_eq!(detail.audio_tracks, 1);
+        assert_eq!(detail.subtitles, 1);
+
+        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&mkv_output)
+            .expect("MKV demuxes cleanly");
+        let sub_track = demuxed
+            .tracks
+            .iter()
+            .find(|track| track.track_type == 17)
+            .expect("MKV carries a subtitle track");
+        assert_eq!(sub_track.codec_id, "S_TEXT/UTF8");
+        let sub_blocks: Vec<_> = demuxed
+            .blocks
+            .iter()
+            .filter(|blk| blk.track_number == sub_track.track_number)
+            .collect();
+        assert_eq!(sub_blocks.len(), 2);
+        assert_eq!(std::str::from_utf8(&sub_blocks[0].data).unwrap(), "Hello there");
+        assert!((sub_blocks[0].pts_ms as i64 - 1_000).abs() <= 25);
+        assert!(sub_blocks[0].duration_ms.unwrap_or(0) >= 180);
+        assert_eq!(std::str::from_utf8(&sub_blocks[1].data).unwrap(), "General Kenobi");
+        assert!((sub_blocks[1].pts_ms as i64 - 2_200).abs() <= 25);
+
+        let reloaded = audio_io::read_media(&mkv_output).expect("MKV audio reads back");
+        assert_eq!(reloaded.audio.len(), 1);
+
+        // Unsupported non-container extension is refused cleanly.
+        let wav_output = media.with_file_name("aligned.wav");
         let error = operation(&json!({
             "action": "mux",
             "source": media.display().to_string(),
             "subtitles": subtitles.display().to_string(),
-            "media_output": output.display().to_string(),
+            "media_output": wav_output.display().to_string(),
         }))
-        .expect_err("MKV refuses the timed text track");
-        assert!(error.contains("MP4 or MOV"), "{error}");
-        assert!(!output.exists());
+        .expect_err("WAV refuses the timed text track");
+        assert!(error.contains("MP4, MOV, or MKV"), "{error}");
+        assert!(!wav_output.exists());
+    }
+
+    #[test]
+    fn configurable_search_parameters_lift_legacy_caps_and_validate() {
+        let cfg = config_of(&json!({
+            "max_candidates_per_cue": 0,
+            "offset_pair_budget": 0,
+            "offset_sample_cues": 0,
+            "max_offset_peaks": 0,
+            "passage_offset_peaks": 0,
+            "max_piecewise_peaks": 0,
+        }))
+        .expect("uncapped search settings validate");
+        assert_eq!(cfg.max_candidates_per_cue, 0);
+        assert_eq!(cfg.offset_pair_budget, 0);
+        assert_eq!(cfg.offset_sample_cues, 0);
+        assert_eq!(cfg.max_offset_peaks, 0);
+        assert_eq!(cfg.passage_offset_peaks, 0);
+        assert_eq!(cfg.max_piecewise_peaks, 0);
+
+        let high = config_of(&json!({
+            "max_candidates_per_cue": 1_000_000,
+            "offset_pair_budget": 10_000_000,
+            "offset_sample_cues": 100_000,
+            "max_offset_peaks": 500,
+            "passage_offset_peaks": 100,
+            "max_piecewise_peaks": 250,
+        }))
+        .expect("large search settings are never artificially capped");
+        assert_eq!(high.max_candidates_per_cue, 1_000_000);
+        assert_eq!(high.offset_pair_budget, 10_000_000);
+        assert_eq!(high.offset_sample_cues, 100_000);
+        assert_eq!(high.max_offset_peaks, 500);
+        assert_eq!(high.passage_offset_peaks, 100);
+        assert_eq!(high.max_piecewise_peaks, 250);
+
+        for key in [
+            "max_candidates_per_cue",
+            "offset_pair_budget",
+            "offset_sample_cues",
+            "max_offset_peaks",
+            "passage_offset_peaks",
+            "max_piecewise_peaks",
+        ] {
+            assert!(config_of(&json!({ key: -1 })).is_err(), "{key} rejects negative");
+            assert!(config_of(&json!({ key: 1.5 })).is_err(), "{key} rejects fraction");
+            let mut saved = Map::new();
+            saved.insert(key.into(), json!(0));
+            validate_defaults(&saved).expect("saved default validates");
+        }
+
+        // 1. max_candidates_per_cue = 0 evaluates beyond the old hardcoded 16-candidate cap.
+        // 22 closely-spaced segments sit inside a 1000 ms radius around cue[20] at 1_000 ms.
+        let segments: Vec<SpeechSegment> = (0..22u64)
+            .map(|i| speech(1_000 + i * 25, 1_000 + i * 25 + 20))
+            .collect();
+        let cues: Vec<Cue> = (0..22u64)
+            .map(|i| cue(1_000 + i * 25, 1_000 + i * 25 + 20, &format!("C{i}")))
+            .collect();
+        // Force a constant target at 1_000 ms so segments 0..16 are closest to target while
+        // segments 16..22 are farther from target and were previously discarded when capped at 16.
+        let uncapped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 0, |_| 1_000.0);
+        let uncapped_matched = uncapped.iter().filter(|m| m.is_some()).count();
+        let capped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 16, |_| 1_000.0);
+        let capped_matched = capped.iter().filter(|m| m.is_some()).count();
+        assert_eq!(uncapped_matched, 22, "uncapped DP matches all 22 segments");
+        assert_eq!(capped_matched, 16, "explicit cap of 16 limits DP to 16 segments");
+
+        // 2. max_offset_peaks = 0 discovers more than the old hardcoded 10 global peaks.
+        let mut peak_cues = Vec::new();
+        let mut peak_segs = Vec::new();
+        for cluster in 0..14u64 {
+            let offset = cluster * 800;
+            let base = 20_000 + cluster * 20_000;
+            for j in 0..3u64 {
+                let t = base + j * 1_500;
+                peak_cues.push(cue(t, t + 200, "p"));
+                peak_segs.push(speech(t + offset, t + offset + 200));
+            }
+        }
+        let all_idx: Vec<usize> = (0..peak_cues.len()).collect();
+        let uncapped_peaks =
+            find_offset_peaks(&peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 0);
+        let capped_peaks =
+            find_offset_peaks(&peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 10);
+        assert!(
+            uncapped_peaks.len() >= 14,
+            "uncapped peak search discovers all 14 clusters, got {}",
+            uncapped_peaks.len()
+        );
+        assert_eq!(capped_peaks.len(), 10);
+
+        // 3. max_piecewise_peaks = 0 allows > 8 piecewise offset passages without truncation.
+        let mut pw_cues = Vec::new();
+        let mut pw_segs = Vec::new();
+        for p in 0..10u64 {
+            let offset = p * 2_000;
+            let base = 2_000 + p * 6_000;
+            for j in 0..3u64 {
+                let t = base + j * 1_000;
+                pw_cues.push(cue(t, t + 200, "seg"));
+                pw_segs.push(speech(t + offset, t + offset + 200));
+            }
+        }
+        let pw_cfg = Config {
+            detect_drift: false,
+            detect_segments: true,
+            max_offset_peaks: 0,
+            passage_offset_peaks: 0,
+            max_piecewise_peaks: 0,
+            max_candidates_per_cue: 0,
+            ..Config::default()
+        };
+        let pw_matches = match_cues_with_config(&pw_cues, &pw_segs, &pw_cfg);
+        let pw_pairs = pairs_from_matches(&pw_cues, &pw_segs, &pw_matches);
+        assert_eq!(pw_pairs.len(), 30);
+        let pw_fit = fit_alignment(&pw_pairs, &pw_cfg).expect("10-passage fit succeeds");
+        assert_eq!(pw_fit.segments.len(), 10);
     }
 
     #[test]

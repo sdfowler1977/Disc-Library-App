@@ -325,11 +325,12 @@ fn a_short_source_only_counts_workers_with_complete_frames() {
     assert_eq!(serial["workers"], 1);
     assert_eq!(serial["files"][0]["preview"][0]["new_start_ms"], 20);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    for run in [automatic, wide] {
-        let used = run["workers"].as_u64().unwrap() as usize;
-        assert!((cores.min(2)..=cores.min(4)).contains(&used), "{run}");
-        assert_eq!(run["files"], serial["files"]);
-    }
+    let auto_used = automatic["workers"].as_u64().unwrap() as usize;
+    assert!((cores.min(2)..=cores.min(4)).contains(&auto_used), "{automatic}");
+    assert_eq!(automatic["files"], serial["files"]);
+    let wide_used = wide["workers"].as_u64().unwrap() as usize;
+    assert_eq!(wide_used, 4, "explicit workers bounded by complete frames: {wide}");
+    assert_eq!(wide["files"], serial["files"]);
 }
 
 #[test]
@@ -1121,6 +1122,17 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(props["detect_drift"]["type"], json!("boolean"));
     assert_eq!(props["min_segment_cues"]["type"], json!("integer"));
     assert_eq!(props["min_segment_cues"]["minimum"], json!(0));
+    for key in [
+        "max_candidates_per_cue",
+        "offset_pair_budget",
+        "offset_sample_cues",
+        "max_offset_peaks",
+        "passage_offset_peaks",
+        "max_piecewise_peaks",
+    ] {
+        assert_eq!(props[key]["type"], json!("integer"), "{key}");
+        assert_eq!(props[key]["minimum"], json!(0), "{key}");
+    }
     assert_eq!(props["source"]["type"], json!("string"));
     assert_eq!(props["sources"]["type"], json!("array"));
 
@@ -1202,7 +1214,15 @@ fn sample_value(name: &str) -> Value {
         "offset_ms" | "source_fps" | "target_fps" | "segment_gap_ms" | "max_offset_ms"
         | "search_window_ms" | "frame_ms" | "speech_margin_db" | "attack_ms" | "min_speech_ms"
         | "min_gap_ms" => json!(4),
-        "min_segment_cues" | "track" | "workers" => json!(2),
+        "min_segment_cues"
+        | "max_candidates_per_cue"
+        | "offset_pair_budget"
+        | "offset_sample_cues"
+        | "max_offset_peaks"
+        | "passage_offset_peaks"
+        | "max_piecewise_peaks"
+        | "track"
+        | "workers" => json!(2),
         _ => json!("/tmp/subtitle-alignment-probe"),
     }
 }
@@ -1286,6 +1306,12 @@ fn the_operations_widget_carries_the_control_and_a_valid_digest() {
         "min_segment_cues",
         "max_offset_ms",
         "search_window_ms",
+        "max_candidates_per_cue",
+        "offset_pair_budget",
+        "offset_sample_cues",
+        "max_offset_peaks",
+        "passage_offset_peaks",
+        "max_piecewise_peaks",
         "frame_ms",
         "speech_margin_db",
         "attack_ms",
@@ -1405,7 +1431,7 @@ fn a_scoped_failure_names_what_it_will_not_do_and_writes_nothing() {
         }),
     );
     assert!(
-        error.contains("MP4 or MOV"),
+        error.contains("MP4, MOV, or MKV"),
         "the refusal names the containers the mux writes: {error}"
     );
     assert!(!wav_delivery.exists(), "a refused mux writes no file");
@@ -1529,6 +1555,7 @@ fn resource_mode_auto_works_across_cli_settings_and_served_rpc() {
     );
     assert_eq!(cli_auto["resource_mode"], json!("standard"));
     assert_eq!(cli_auto["files"][0]["matched"], json!(1));
+    assert_eq!(cli_auto["files"][0]["confidence"], json!("low"));
 
     // 2. Settings registry accepts saving {"resource_mode":"auto"}.
     let saved_auto = settings_set(&data, r#"{"resource_mode":"auto"}"#);
@@ -1589,6 +1616,7 @@ fn resource_mode_auto_works_across_cli_settings_and_served_rpc() {
     );
     assert_eq!(rpc_auto["resource_mode"], json!("standard"));
     assert_eq!(rpc_auto["files"][0]["matched"], json!(1));
+    assert_eq!(rpc_auto["files"][0]["confidence"], json!("low"));
 
     // Invalid resource_mode stays a clean scoped error on CLI and RPC without harming subsequent calls.
     let cli_bad = operation_fails(
@@ -1764,4 +1792,189 @@ fn dense_speech_on_real_spoken_audio_recovers_true_global_offset() {
             "dense cue landed on true burst {true_start} ms: {cue:?}"
         );
     }
+}
+
+#[test]
+fn yolo_honors_explicit_worker_count_above_cpu_cores_on_real_media() {
+    let dir = scratch("yolo-workers-real");
+    let data = dir.data();
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let subtitles = dir.join("spoken.srt");
+    fs::write(&subtitles, srt_text(&[(1_000, 2_000, "Real speech line")])).unwrap();
+
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let requested = cores + 2;
+
+    let yolo_explicit = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "yolo",
+            "workers": requested,
+        }),
+    );
+    assert_eq!(yolo_explicit["resource_mode"], json!("yolo"));
+    assert_eq!(
+        yolo_explicit["workers"],
+        json!(requested),
+        "YOLO must honor explicit worker requests above cpu_cores: {yolo_explicit}"
+    );
+    assert_eq!(yolo_explicit["files"][0]["matched"], json!(1));
+    assert_eq!(yolo_explicit["files"][0]["confidence"], json!("low"));
+
+    let yolo_auto = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo_auto["resource_mode"], json!("yolo"));
+    assert_eq!(
+        yolo_auto["workers"],
+        json!(cores),
+        "YOLO without explicit workers uses all available CPU cores: {yolo_auto}"
+    );
+    assert_eq!(yolo_auto["files"], yolo_explicit["files"]);
+}
+
+#[test]
+fn alignment_search_parameters_are_configurable_across_cli_settings_and_rpc() {
+    let dir = scratch("search-params");
+    let data = dir.data();
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let subtitles = dir.join("spoken.srt");
+    fs::write(
+        &subtitles,
+        srt_text(&[(1_000, 2_000, "Line one"), (3_000, 4_000, "Line two")]),
+    )
+    .unwrap();
+
+    // Save custom search parameters including 0 (uncapped) and values above the legacy caps.
+    let saved = settings_set(
+        &data,
+        r#"{"max_candidates_per_cue":0,"offset_pair_budget":0,"offset_sample_cues":0,"max_offset_peaks":24,"passage_offset_peaks":12,"max_piecewise_peaks":20}"#,
+    );
+    assert!(saved.status.success(), "{}", combined(&saved));
+
+    let cli_res = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "max_candidates_per_cue": 64,
+            "offset_pair_budget": 500_000,
+            "offset_sample_cues": 1_000,
+            "max_offset_peaks": 0,
+            "passage_offset_peaks": 0,
+            "max_piecewise_peaks": 0,
+        }),
+    );
+    assert_eq!(cli_res["processed"], json!(1));
+    assert!(cli_res["files"][0]["matched"].as_u64().unwrap() >= 1);
+
+    let server = Serve::start_in(&dir.join("rpc-data"));
+    let rpc_res = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "max_candidates_per_cue": 0,
+            "offset_pair_budget": 0,
+            "offset_sample_cues": 0,
+            "max_offset_peaks": 0,
+            "passage_offset_peaks": 0,
+            "max_piecewise_peaks": 0,
+        }),
+    );
+    assert_eq!(rpc_res["processed"], json!(1));
+    assert!(rpc_res["files"][0]["matched"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn the_mux_writes_matroska_with_embedded_subtitles_and_preserved_audio() {
+    let dir = scratch("mux-mkv");
+    let data = dir.data();
+    let (media, subtitles) = constant_offset_pair(dir.path());
+    let media_before = fs::read(&media).expect("the media reads");
+    let subtitles_before = fs::read(&subtitles).expect("the subtitles read");
+    let muxed = dir.join("aligned.mkv");
+
+    let summary = operation(
+        &data,
+        json!({
+            "action": "mux",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "media_output": muxed.to_string_lossy(),
+        }),
+    );
+
+    assert_eq!(summary["action"], json!("mux"));
+    assert!(muxed.exists(), "the muxed MKV is written");
+    assert!(summary["files"][0]["media_bytes"].as_u64().expect("bytes read") > 0);
+    assert_eq!(summary["files"][0]["subtitle_samples"], json!(2));
+
+    let bytes = fs::read(&muxed).expect("the muxed MKV reads");
+    assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "EBML Matroska header");
+    assert!(
+        bytes.windows(b"S_TEXT/UTF8".len()).any(|w| w == b"S_TEXT/UTF8"),
+        "MKV carries S_TEXT/UTF8 subtitle track"
+    );
+    assert!(
+        bytes.windows(b"First line".len()).any(|w| w == b"First line")
+            && bytes.windows(b"Second line".len()).any(|w| w == b"Second line"),
+        "MKV carries aligned subtitle text payloads"
+    );
+
+    // Re-analyze the delivered MKV through the CLI to prove audio survived intact.
+    let replay = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": muxed.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(replay["files"][0]["speech_segments"], json!(2));
+    assert_eq!(replay["files"][0]["matched"], json!(2));
+    assert_eq!(replay["files"][0]["confidence"], json!("high"));
+
+    // Also mux real spoken MP3 into MKV.
+    let real_mp3 = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let one_cue = dir.join("one.srt");
+    fs::write(&one_cue, srt_text(&[(1_000, 2_000, "Spoken dialogue line")])).unwrap();
+    let real_mkv = dir.join("english_aligned.mkv");
+    let real_summary = operation(
+        &data,
+        json!({
+            "action": "mux",
+            "source": real_mp3.to_string_lossy(),
+            "subtitles": one_cue.to_string_lossy(),
+            "media_output": real_mkv.to_string_lossy(),
+        }),
+    );
+    assert!(real_mkv.exists());
+    assert_eq!(real_summary["files"][0]["confidence"], json!("low"));
+    assert_eq!(real_summary["files"][0]["subtitle_samples"], json!(1));
+    let real_bytes = fs::read(&real_mkv).unwrap();
+    assert_eq!(&real_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(real_bytes
+        .windows(b"Spoken dialogue line".len())
+        .any(|w| w == b"Spoken dialogue line"));
+
+    assert_eq!(fs::read(&media).expect("the media reads"), media_before);
+    assert_eq!(
+        fs::read(&subtitles).expect("the subtitles read"),
+        subtitles_before
+    );
 }
