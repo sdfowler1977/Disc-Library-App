@@ -6164,6 +6164,28 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// A saved effect cannot select media, start playback or authorize replacement.
+pub fn validate_bitcrusher_defaults(fields: &Map<String, Value>) -> Result<(), String> {
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "bit_depth" => value.as_u64().is_some_and(|x| (1..=32).contains(&x)),
+            "rate_divisor" => value.as_f64().is_some_and(|x| x.is_finite() && x >= 1.0),
+            "mix" => value.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)),
+            "dither" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::Dither::parse(x).is_ok()),
+            "seed" => value.is_u64(),
+            "hardware" => value.is_boolean(),
+            "workers" | "buffer_frames" => value.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+            "bitrate_kbps" => value.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+            "resource_mode" => value.as_str().is_some_and(|x| x == "auto" || crate::memory_budget::ResourceMode::parse_strict(x).is_some()),
+            _ => return Err(format!("Cannot save audio_bitcrusher field {key:?}")),
+        };
+        if !valid {
+            return Err(format!("Invalid audio_bitcrusher field {key:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a parsed setting value against its descriptor rule and any
 /// key-specific bounds (such as `restore_presets.target_height` and
 /// user-authored custom presets for `restore_presets.default_preset`).
@@ -6183,6 +6205,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_bitcrusher" {
+        let values = serde_json::from_str::<Map<String, Value>>(value.as_text().unwrap_or_default())
+            .map_err(|e| format!("Invalid bitcrusher settings: {e}"))?;
+        validate_bitcrusher_defaults(&values)?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6809,6 +6836,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_bitcrusher",
+        "Bitcrusher for audio files and video soundtracks. Render to the output extension or preview the sound. Track is zero-based, omitted for all tracks on render or the first on preview. Rate divisor is the hold period in source frames. Mix goes from 0 dry to 1 wet. Zero workers and buffer frames select automatic sizing.",
+        r#"{"bit_depth":8,"rate_divisor":4,"dither":"off","seed":0,"mix":1,"workers":0,"buffer_frames":0,"resource_mode":"auto","hardware":true,"bitrate_kbps":0}"#,
     ),
     (
         "audio_reverb",

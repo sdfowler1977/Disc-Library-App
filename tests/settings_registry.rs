@@ -38,6 +38,23 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_bitcrusher";
+    let good = r#"{"bit_depth":1,"rate_divisor":2.75,"mix":0.45,"dither":"highpass","seed":7,"hardware":false,"buffer_frames":2048,"workers":129,"resource_mode":"yolo","bitrate_kbps":160}"#;
+    registry.set_user(key, SettingValue::Text(good.into())).unwrap();
+    for bad in [
+        r#"{"output":"mix.wav"}"#, r#"{"track":1}"#, r#"{"overwrite":true}"#,
+        r#"{"dither":"wrong"}"#, r#"{"bit_depth":33}"#, r#"{"rate_divisor":0.5}"#,
+        r#"{"mix":1.01}"#, r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
+    ] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), good);
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

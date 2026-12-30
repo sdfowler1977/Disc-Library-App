@@ -7202,6 +7202,7 @@ pub fn help() -> String {
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
+         --audio-bitcrusher [render|preview] JSON    source, output, bit_depth, rate_divisor, dither, seed, mix, track, workers, buffer_frames, resource_mode, bitrate_kbps, hardware, overwrite\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
@@ -7469,6 +7470,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "audio_bitcrusher"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -8014,6 +8016,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_bitcrusher" {
+        crate::settings_registry::validate_bitcrusher_defaults(&values)?;
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8506,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_bitcrusher" => {
+            let fields = operation_input(name, input, false)?;
+            bitcrusher_operation(&fields, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8526,6 +8535,62 @@ pub fn operation_cancellable(
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub(crate) fn bitcrusher_operation(
+    x: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    use disc_library::audio_bitcrusher::{Dither, Settings};
+    let count = |key: &str| -> R<usize> {
+        x[key].as_u64().and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid {key}"))
+    };
+    let preview = x["action"] == "preview";
+    let output = x["output"].as_str().map(Path::new);
+    if preview && (output.is_some() || x["overwrite"] == true) {
+        return Err("Preview does not write a file. Omit output and overwrite.".into());
+    }
+    let request = crate::bitcrusher_media::Request {
+        source: Path::new(x["source"].as_str().ok_or("Missing source")?),
+        output: if preview { None } else { Some(output.ok_or("Missing output")?) },
+        settings: Settings {
+            bit_depth: u8::try_from(count("bit_depth")?).map_err(|_| "Invalid bit_depth")?,
+            rate_divisor: x["rate_divisor"].as_f64().ok_or("Invalid rate_divisor")?,
+            dither: Dither::parse(x["dither"].as_str().ok_or("Invalid dither")?)?,
+            seed: x["seed"].as_u64().ok_or("Invalid seed")?,
+            mix: x["mix"].as_f64().ok_or("Invalid mix")?,
+        },
+        track: x.get("track").map(|_| count("track")).transpose()?,
+        overwrite: x["overwrite"] == true,
+        hardware: x["hardware"] == true,
+        bitrate_kbps: u32::try_from(count("bitrate_kbps")?).map_err(|_| "Invalid bitrate_kbps")?,
+        workers: count("workers")?,
+        buffer_frames: count("buffer_frames")?,
+        mode: crate::memory_budget::ResourceMode::parse_strict(x["resource_mode"].as_str().unwrap_or("auto")),
+    };
+    let report = request.run(cancel)?;
+    let tracks: Vec<_> = report.tracks.iter().map(|t| json!({
+        "track":t.index, "channels":t.channels, "frames":t.frames, "sample_rate":t.rate,
+        "effective_rate_hz":f64::from(t.rate) / request.settings.rate_divisor,
+        "buffer_frames":t.buffer_frames, "peak":t.peak, "changed_samples":t.changed,
+    })).collect();
+    Ok(json!({
+        "action":if preview { "preview" } else { "render" },
+        "source":request.source, "output":request.output, "output_bytes":report.bytes,
+        "audio_tracks":report.audio_tracks, "video_preserved":report.video_preserved,
+        "tracks":tracks, "bit_depth":x["bit_depth"], "rate_divisor":x["rate_divisor"],
+        "dither":x["dither"], "seed":x["seed"], "mix":x["mix"],
+        "workers":report.workers, "workers_used":report.participants,
+        "resource_mode":report.mode.key(),
+        "monitor":report.monitor.map(|m| json!({"backend":m.backend,
+            "hardware_active":m.hardware_active, "frames":m.samples_written, "rate":m.sample_rate})),
+    }))
+}
+
+pub(crate) fn bitcrusher_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_bitcrusher", &json!({}), true, true)
 }
 
 pub fn gui_watch_folder_auto_convert(
@@ -9063,6 +9128,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "audio_bitcrusher"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10391,6 +10457,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
         }
+        "audio_bitcrusher" => bitcrusher_operation(&x, None),
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)

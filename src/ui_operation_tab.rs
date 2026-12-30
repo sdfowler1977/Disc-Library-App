@@ -10382,7 +10382,34 @@ fn operation_result_lines(
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
+    if kind == "audio_bitcrusher" && response.is_none() && raw_result.is_empty() {
+        return Some((vec![
+            "A divisor of 4 captures one sample every four frames. Playback speed stays the same.".into(),
+            "Mix runs from 0 (original) to 1 (effect only).".into(),
+            "Dither adds noise before rounding. Rect is rectangular, Tri is triangular and HP Tri is high-pass triangular.".into(),
+            "Leave track blank to render all tracks or preview the first.".into(),
+        ], "Audio bitcrusher"));
+    }
     if let Some(resp) = response {
+        if kind == "audio_bitcrusher" {
+            let mut lines = vec![format!("{} bits  ·  {}× hold  ·  {:.1}% wet  ·  Dither {}",
+                resp["bit_depth"], resp["rate_divisor"], resp["mix"].as_f64().unwrap_or_default() * 100.0,
+                resp["dither"].as_str().unwrap_or_default())];
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved   {path}"));
+            } else if resp["monitor"]["hardware_active"] == true {
+                lines.push(format!("Preview   {} frames played",resp["monitor"]["frames"]));
+            } else {
+                lines.push("Preview processed without a playback device".into());
+            }
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                lines.push(format!("Track {}  ·  {} ch  ·  {} frames  ·  {} Hz  ·  {:.2} Hz capture",
+                    track["track"],track["channels"],track["frames"],track["sample_rate"],
+                    track["effective_rate_hz"].as_f64().unwrap_or_default()));
+            }
+            lines.push(format!("CPU workers used   {} of {}",resp["workers_used"],resp["workers"]));
+            return Some((lines, "Audio bitcrusher"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11221,6 +11248,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_bitcrusher"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11800,11 +11828,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    bitcrusher_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.bitcrusher_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11905,6 +11937,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             watch_folder_stop: None,
+            bitcrusher_stop: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -11912,6 +11945,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_bitcrusher" {
+            fields.retain(|field| match field.split(':').next().unwrap_or("") {
+                "hardware" => self.action == "preview",
+                "output" | "overwrite" | "bitrate_kbps" => self.action == "render",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13080,7 +13121,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
-        if raw.is_empty() && self.kind == "live_voice_chain" {
+        if raw.is_empty() && self.kind == "audio_bitcrusher" {
+            self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else {
             raw
@@ -13120,7 +13163,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_bitcrusher") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13146,6 +13189,7 @@ impl OperationPanel {
             "transport_srt"
                 | "transport_rist"
                 | "render_queue"
+                | "audio_bitcrusher"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
@@ -14649,6 +14693,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-bitcrusher" {
+            if let Some(stop) = &self.operation.bitcrusher_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-movie" {
             if let Some(movie) = &self.operation.movie { movie.cancel(); }
             return Ok(());
@@ -15147,7 +15198,12 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "audio_bitcrusher" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::bitcrusher_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -15166,6 +15222,9 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "audio_bitcrusher" {
+                self.operation.bool_defaults.insert("hardware".into(), self.operation.remap_defaults["hardware"] == true);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16358,7 +16417,7 @@ impl App {
                 }
                 self.operation.last_response = None;
                 self.operation.result.clear();
-            } else if self.operation.kind == "per_app_audio" && self.operation.action != value {
+            } else if matches!(self.operation.kind, "per_app_audio" | "audio_bitcrusher") && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -16632,7 +16691,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let bitcrusher_folder = self.operation.kind == "audio_bitcrusher" && field == "output";
+            let folder = color_report || timecode_report || movie || bitcrusher_folder || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16701,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if bitcrusher_folder {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16711,14 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if bitcrusher_folder {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let format = disc_library::audio_codecs::AudioFormat::from_path(source)
+                        .unwrap_or(disc_library::audio_codecs::AudioFormat::Wav);
+                    path.push(format!("{stem}-bitcrusher.{}", format.extension()));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16797,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_bitcrusher") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16806,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_bitcrusher" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bitcrusher_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|fields| crate::engine_cli::bitcrusher_operation(&fields, Some(&stop)));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17062,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_bitcrusher" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "New media file".into(),
+                "track" if self.operation.action == "preview" => "First track".into(),
+                "track" => "All tracks".into(),
+                "workers" | "buffer_frames" | "bitrate_kbps" if saved == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {saved}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17527,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.bitcrusher_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18668,7 +18756,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "audio_bitcrusher" {
+                    let title = if key == "hardware" { "Audio device" } else { "Replace output" };
+                    format!("{title}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18758,6 +18849,8 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_bitcrusher", "resource_mode") => "Resource mode".into(),
+                        ("audio_bitcrusher", "dither") => "Dither".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -18872,6 +18965,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "audio_bitcrusher"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -18945,7 +19039,13 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "audio_bitcrusher" {
+                        match *choice {
+                            "off" => "Off", "rectangular" => "Rect", "triangular" => "Tri",
+                            "highpass" => "HP Tri", "auto" => "Auto", "standard" => "Std",
+                            "performance" => "Perf", "yolo" => "YOLO", other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19091,7 +19191,15 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "audio_bitcrusher" {
+                    match key {
+                        "source" => "Source audio or video", "output" => "Output file",
+                        "bit_depth" => "Bit depth (1–32)", "rate_divisor" => "Rate divisor (1 or more)",
+                        "mix" => "Wet mix (0–1)", "seed" => "Dither seed", "track" => "Track index (from 0)",
+                        "workers" => "CPU workers", "buffer_frames" => "Frames per buffer",
+                        "bitrate_kbps" => "Lossy audio bitrate (kbps)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19415,6 +19523,8 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "audio_bitcrusher" {
+                if self.operation.action == "preview" { "Preview audio" } else { "Save media" }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19574,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.bitcrusher_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bitcrusher", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31050,94 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_bitcrusher_panel_previews_renders_and_recovers_with_saved_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bitcrusher-panel");
+        let source = data.path.join("tone.mp4");
+        let output = data.path.join("mix.mp4");
+        write_adaptive_panel_movie(&source);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.apply_studio_json_setting("audio_bitcrusher", r#"{"dither":"highpass","mix":0.4,"hardware":false}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_bitcrusher").unwrap();
+        assert_eq!(app.operation.display_choice("dither"), "highpass");
+        let mut reached = std::collections::BTreeSet::new();
+        for mode in ["render","preview"] {
+            app.action(&format!("op:action:{mode}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+        }
+        for hit in [
+            "op:field:source","op:field:output","op:action:render","op:action:preview",
+            "op:field:mix","op:field:rate_divisor","op:field:bit_depth","op:field:seed",
+            "op:choice:dither:triangular","op:choice:dither:highpass","op:field:track",
+            "op:toggle:overwrite","op:toggle:hardware","op:field:workers",
+            "op:choice:resource_mode:yolo","op:field:buffer_frames","op:field:bitrate_kbps",
+        ] {
+            assert!(reached.contains(hit), "Missing {hit}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [("source", source.to_str().unwrap()), ("bit_depth","6"),
+            ("rate_divisor","3.25"), ("mix","0.8"), ("seed","19")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:dither:triangular").unwrap();
+        execute(&mut app,&mut canvas);
+        let preview = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(preview["monitor"]["hardware_active"], false);
+        assert!(preview["monitor"]["frames"].as_u64().unwrap() > 0);
+        assert!(!output.exists());
+        app.action("op:action:render").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:fields:1").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:fields:0").unwrap();
+        app.operation.fields.insert("track".into(),"5".into());
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("track 5"), "{}",app.operation.result);
+        assert!(!output.exists() && app.operation.last_response.is_none());
+        app.operation.fields.remove("track");
+        execute(&mut app,&mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["video_preserved"], true);
+        assert_eq!(result["workers_used"], 3);
+        assert_eq!(result["dither"], "triangular");
+        assert_eq!(result["mix"], 0.8);
+        assert_eq!(result["rate_divisor"], 3.25);
+        assert_eq!(result["seed"], 19);
+        assert_eq!(result["bit_depth"], 6);
+        assert!(result["tracks"][0]["changed_samples"].as_u64().unwrap() > 0);
+        let movie = crate::footage::read(&output).unwrap();
+        assert_eq!((movie.width,movie.height,movie.frames.len()),(128,96,10));
+        assert_eq!(movie.audio.len(),1);
+        if let Some(dir) = std::env::var_os("DISC_BITCRUSHER_SNAPSHOTS") {
+            for (page,name) in [(0,"effect"),(1,"resources")] {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                let path = PathBuf::from(&dir).join(format!("bitcrusher-{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(),"Audio bitcrusher");
+            }
+        }
+        let published = std::fs::read(&output).unwrap();
+        app.operation.fields.insert("buffer_frames".into(), "1".into());
+        app.operation.fields.insert("overwrite".into(), "true".into());
+        app.action("op:execute").unwrap();
+        assert!(app.operation.running);
+        app.action("op:cancel-bitcrusher").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.to_ascii_lowercase().contains("cancel"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(std::fs::read(&output).unwrap(), published);
     }
 
     #[test]

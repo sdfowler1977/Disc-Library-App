@@ -16,6 +16,15 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "audio_bitcrusher" => {
+            props["bit_depth"] = json!({"type":"integer","minimum":1,"maximum":32});
+            props["rate_divisor"] = json!({"type":"number","minimum":1});
+            props["mix"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+            for path in ["source", "output"] {
+                props[path]["minLength"] = json!(1);
+            }
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -494,6 +503,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let schema = &mut entry["inputSchema"];
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "audio_bitcrusher" {
+        schema["required"] = json!(["source"]);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
