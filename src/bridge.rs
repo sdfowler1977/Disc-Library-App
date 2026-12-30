@@ -12637,6 +12637,10 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::stereo_media::operation(&merged, cancel);
         }
+        if k == "bloom_effect" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::bloom_operation(&merged, cancel);
+        }
         if k == "tiff_sequence_export" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
