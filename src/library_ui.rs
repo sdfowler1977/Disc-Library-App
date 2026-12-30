@@ -4014,12 +4014,22 @@ impl App {
                         } else {
                             String::new()
                         };
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{} file(s) over {} season(s){repeated}",
+                            "{} file(s) over {} season(s){repeated}{marked}",
                             row.files, row.seasons
                         )
                     } else {
-                        format!("{} file(s)", row.files)
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
+                        format!("{} file(s){marked}", row.files)
                     };
                     rows_text.push((row.title.clone(), detail, row.repeated > 0));
                 }

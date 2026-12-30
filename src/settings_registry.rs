@@ -5333,6 +5333,13 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("intro_credits_markers.") {
+            crate::intro_credits_markers::validate_default_field(field, value.to_json())
+                .map_err(|reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                })?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -5722,6 +5729,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("intro_credits_markers.") {
+                if let Err(reason) =
+                    crate::intro_credits_markers::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -5834,6 +5851,19 @@ impl SettingsRegistry {
                                 field,
                                 value.to_json(),
                             ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("intro_credits_markers.") {
+                            if let Err(reason) =
+                                crate::intro_credits_markers::validate_default_field(
+                                    field,
+                                    value.to_json(),
+                                )
+                            {
                                 findings.push(AuditFinding {
                                     key: key.clone(),
                                     reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -6620,6 +6650,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "subtitle_image_recognition",
+        "Read the picture of image subtitles as text (source, output, format, mode, language, track_language, offset_ms, minimum_confidence, review_threshold, space_gap, workers, overwrite, report)",
+        "{}",
+    ),
+    (
         "dpx_sequence_export",
         "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
@@ -6894,6 +6929,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "music_video_rip",
         "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, workers, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
         r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
+    ),
+    (
+        "intro_credits_markers",
+        "Find, edit, and export intro, recap, preview, and end-credits markers from real audio and video (analyze, markers, export; source, sources, output, sidecar, overwrite, save, marker, index, kind, start_ms, end_ms, note, formats, duration_ms, sample_fps, black_threshold, black_spread, black_min_ms, silence_threshold_db, silence_min_ms, audio_block_ms, match_threshold, match_min_ms, match_step_ms, repeat_search_seconds, intro_min_ms, credits_edge_density, credits_min_ms, credits_tail_share, min_confidence, max_frames, workers, auto_skip)",
+        r#"{"sample_fps":2.0,"black_threshold":16,"black_spread":24,"black_min_ms":400,"silence_threshold_db":-45.0,"silence_min_ms":700,"audio_block_ms":200,"match_threshold":0.82,"match_min_ms":3000,"match_step_ms":1000,"repeat_search_seconds":120,"intro_min_ms":5000,"credits_edge_density":20.0,"credits_min_ms":4000,"credits_tail_share":0.35,"min_confidence":0.35,"max_frames":0,"workers":0,"auto_skip":false}"#,
     ),
     (
         "audio_ducking",
@@ -7770,6 +7810,54 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.format", "The format the recognised subtitles are written in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("srt".into()),
+        Rule::Choice(&["srt", "vtt", "tx3g"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.mode", "What happens to the original subtitles", ValueType::Text, Unit::Choice,
+        SettingValue::Text("convert".into()),
+        Rule::Choice(&["convert", "keep", "both"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.language", "The language the subtitles are read in", ValueType::Text, Unit::None,
+        SettingValue::Text("eng".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.track_language", "The subtitle track to read, when the source holds more than one", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.offset_ms", "The time every cue is moved by, in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.minimum_confidence", "The confidence below which a cue is held for review", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.0), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.review_threshold", "The confidence below which a word is looked at again", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.55), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.space_gap", "The gap in pixels that starts a new word, or zero to let the line measure it", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.workers", "The number of workers the frames are read with, or zero for every core", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.overwrite", "Whether an existing output is written over", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.report", "The file the report of the reading is written to", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
     ));
     for (key, label, unit, value, rule) in [
         (
@@ -10208,6 +10296,222 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(6),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // The intro/credits marker detector: the sampling rate, the thresholds
+    // for black frames, silence, and credit-like visuals, the cross-episode
+    // matching window, the report floor, and the player's skip policy. Every
+    // knob is a setting the user can hold, and each default is the value the
+    // detector ships with.
+    entries.push(descriptor(
+        "intro_credits_markers.sample_fps",
+        "Intro marker analysis frame sampling rate",
+        ValueType::Float,
+        Unit::FramesPerSecond,
+        SettingValue::Float(2.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_threshold",
+        "Intro marker black frame luma threshold",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_spread",
+        "Intro marker black frame spread allowance",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(24),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.black_min_ms",
+        "Intro marker minimum black run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(400),
+        Rule::BoundedInt {
+            min: 0,
+            max: 600_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.silence_threshold_db",
+        "Intro marker silence threshold",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.silence_min_ms",
+        "Intro marker minimum silence run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(700),
+        Rule::BoundedInt {
+            min: 0,
+            max: 600_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.audio_block_ms",
+        "Intro marker audio analysis block in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(200),
+        Rule::BoundedInt { min: 50, max: 2_000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_threshold",
+        "Intro marker cross-episode match threshold",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.82),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_min_ms",
+        "Intro marker minimum repeated span in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(3_000),
+        Rule::BoundedInt {
+            min: 500,
+            max: 60_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.match_step_ms",
+        "Intro marker match search step in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(1_000),
+        Rule::BoundedInt {
+            min: 100,
+            max: 10_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.repeat_search_seconds",
+        "Intro marker repeat search horizon in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(120),
+        Rule::BoundedInt {
+            min: 10,
+            max: 1_800,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.intro_min_ms",
+        "Intro marker minimum intro length in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(5_000),
+        Rule::BoundedInt {
+            min: 0,
+            max: 300_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_edge_density",
+        "Intro marker credit text edge density threshold",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(20.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_min_ms",
+        "Intro marker minimum credits run in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(4_000),
+        Rule::BoundedInt {
+            min: 500,
+            max: 120_000,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.credits_tail_share",
+        "Intro marker credits tail share of the episode",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.min_confidence",
+        "Intro marker report confidence floor",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.max_frames",
+        "Intro marker maximum decoded frames per file",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.workers",
+        "Intro marker analysis worker threads",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "intro_credits_markers.auto_skip",
+        "Intro marker player skip enabled",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ));
@@ -13814,6 +14118,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "subtitle_image_recognition"
+        || key.starts_with("subtitle_image_recognition.")
         || key == "dpx_sequence_export"
         || key.starts_with("dpx_sequence_export.")
         || key == "radiance_hdr_export"
