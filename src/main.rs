@@ -50,6 +50,7 @@ mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_phaser;
 mod audio_reverb;
+mod stereo_media;
 mod tremolo_media;
 mod vibrato;
 mod surround_upmix;

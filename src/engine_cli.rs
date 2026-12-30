@@ -7914,6 +7914,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audio_track_splitter"
             | "music_video_rip"
             | "audio_ducking"
+            | "audio_stereo_widening"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -8509,6 +8510,9 @@ fn operation_defaults_inner(
     }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "audio_stereo_widening" {
+        crate::stereo_media::validate_defaults(&values)?;
     }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
@@ -9152,6 +9156,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::generation_loss_operation::operation(&x, cancel, &Default::default())
         }
+        "audio_stereo_widening" => {
+            let x = operation_input(name, input, false)?;
+            crate::stereo_media::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9359,6 +9367,9 @@ pub(crate) fn gui_generation_loss(input: &str, progress: &crate::generation_loss
     sync_memory_budget_settings()?;
     let fields = operation_input("generation_loss_detection", input, true)?;
     crate::generation_loss_operation::operation(&fields, &progress.cancel, &progress.frames)
+}
+pub(crate) fn stereo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
 }
 
 pub(crate) fn combing_panel_defaults() -> R<Value> {
@@ -9827,7 +9838,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "bloom_effect"
                 | "watch_state"
@@ -11240,6 +11251,9 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
         }
+        "audio_stereo_widening" => crate::stereo_media::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)
