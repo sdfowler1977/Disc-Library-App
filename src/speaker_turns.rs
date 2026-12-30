@@ -1,4 +1,5 @@
 //! Shared command, served and Operations-panel entry for speaker diarization.
+mod advisory;
 mod media;
 mod publication;
 mod subtitles;
@@ -45,7 +46,7 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> Result<Value,
             .as_f64()
             .ok_or_else(|| format!("Invalid speaker_diarization.{key}"))
     };
-    let config = Config {
+    let mut config = Config {
         workers: size("workers")?,
         speaker_count: size("speaker_count")?,
         sensitivity: scalar("sensitivity")?,
@@ -91,6 +92,39 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> Result<Value,
         &config,
         stop,
     )?;
+    let mut ai = advisory::run(
+        &config,
+        &result,
+        x.get("ai_assist").and_then(Value::as_bool).unwrap_or(true),
+        x.get("ai_proposal_acceptance")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        cancel,
+    );
+    check(stop)?;
+    if let Some(updated) = ai.updated {
+        match speaker_diarization::analyze(
+            &audio.samples[recording.trim * audio.channels..],
+            audio.channels,
+            rate,
+            &updated,
+            stop,
+        ) {
+            Ok(next) => {
+                config = updated;
+                result = next;
+            }
+            Err(error) => {
+                check(stop)?;
+                ai.report["status"] = json!("rejected_by_engine");
+                ai.report["accepted"] = json!(false);
+                ai.report["message"] = json!(format!(
+                    "The deterministic analyzer rejected the accepted proposal: {error}"
+                ));
+                ai.report["applied_parameters"] = Value::Null;
+            }
+        }
+    }
     for t in &mut result.turns {
         t.start += recording.delay;
         t.end += recording.delay;
@@ -124,11 +158,13 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> Result<Value,
     }
     let mut segments = Vec::new();
     for t in &result.turns {
-        if selected.binary_search(&t.speaker).is_ok() {
-            segments.push(
-                json!({"speaker":t.speaker,"start_frame":t.start,"end_frame":t.end,
-                "start_ms":milliseconds(t.start,rate),"end_ms":milliseconds(t.end,rate)}),
-            );
+        if t.speakers
+            .iter()
+            .any(|speaker| selected.binary_search(speaker).is_ok())
+        {
+            segments.push(json!({"speaker":t.speaker,"speakers":t.speakers,
+                "start_frame":t.start,"end_frame":t.end,
+                "start_ms":milliseconds(t.start,rate),"end_ms":milliseconds(t.end,rate)}));
         }
     }
     let response = json!({
@@ -139,7 +175,18 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> Result<Value,
         "speaker_count":result.speakers,"selected_speakers":selected,
         "segments":segments,"cues":cues,"output":output,"tracks":tracks,"report":report,
         "workers":config.worker_slots(),"workers_used":result.workers_used,"resource_mode":budget.mode.key(),
-        "activity_db":result.activity_db,"settings":x
+        "execution":{"vector_backend":result.execution.vector_backend,
+        "distance_kernels":result.execution.distance_kernels,
+        "vector_kernels":result.execution.vector_kernels,
+        "scalar_kernels":result.execution.scalar_kernels},
+        "activity_db":result.activity_db,"ai":ai.report,
+        "effective_settings":{
+            "speaker_count":config.speaker_count,"sensitivity":config.sensitivity,
+            "threshold_db":config.threshold_db,"min_speech_ms":config.min_speech_ms,
+            "gap_ms":config.gap_ms,"window_ms":config.window_ms,
+            "cluster_threshold":config.cluster_threshold,"switch_penalty":config.switch_penalty,
+            "workers":config.workers
+        },"settings":x
     });
     if let Some(path) = report {
         let json = serde_json::to_vec_pretty(&response).map_err(|e| e.to_string())?;
@@ -218,16 +265,19 @@ mod speaker_diarization_tests {
         let turns = [
             Turn {
                 speaker: 1,
+                speakers: vec![1],
                 start: 100,
                 end: 700,
             },
             Turn {
                 speaker: 2,
+                speakers: vec![2],
                 start: 700,
                 end: 1500,
             },
             Turn {
                 speaker: 1,
+                speakers: vec![1],
                 start: 1500,
                 end: 1950,
             },

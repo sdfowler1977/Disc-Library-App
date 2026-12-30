@@ -221,7 +221,7 @@ impl Recording {
         let io = |e: std::io::Error| format!("Cannot write speaker {id}: {e}");
         file.write_all(&header).map_err(io)?;
         let mut buffer = Vec::new();
-        let mut spans = turns.iter().filter(|t| t.speaker == id).peekable();
+        let mut spans = turns.iter().filter(|t| t.speakers.contains(&id)).peekable();
         let chunk = (memory_budget::shared_io_chunk_bytes().unwrap_or(64 << 10) / stride).max(1);
         let mut start = 0;
         while start < self.frames() {

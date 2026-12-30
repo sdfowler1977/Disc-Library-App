@@ -2772,6 +2772,10 @@ fn speaker_diarization_controls_share_engine_defaults_and_preserve_user_choices(
         registry.get_int("speaker_diarization.window_ms").unwrap(),
         defaults.window_ms as i64
     );
+    assert!(registry.get_bool("speaker_diarization.ai_assist").unwrap());
+    assert!(!registry
+        .get_bool("speaker_diarization.ai_proposal_acceptance")
+        .unwrap());
     for (key, value) in [
         ("speakers", SettingValue::Text("2,4".into())),
         ("workers", SettingValue::Int(1025)),

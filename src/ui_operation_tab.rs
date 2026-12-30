@@ -18129,6 +18129,8 @@ impl App {
                 "report" => "Optional JSON file".into(),
                 "workers" | "speaker_count" if default == 0 => "Automatic (0)".into(),
                 "speakers" => default.as_str().unwrap_or("all").to_owned(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "audio_phaser" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -20575,6 +20577,8 @@ impl App {
                         "min_speech_ms" => "Shortest speech (ms)", "gap_ms" => "Bridge pauses up to (ms)",
                         "window_ms" => "Voice window (ms)", "cluster_threshold" => "Voice distance threshold",
                         "switch_penalty" => "Speaker change penalty", "workers" => "CPU workers",
+                        "ai_assist" => "Provider parameter proposals",
+                        "ai_proposal_acceptance" => "Accept and apply the refined proposal",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
@@ -22888,7 +22892,9 @@ mod operation_tests {
         for spec in widget_list("speaker_diarization", "fields") {
             let key = spec.split(':').next().unwrap();
             let action = match key {
-                "overwrite" => "op:toggle:overwrite".into(),
+                "overwrite" | "ai_assist" | "ai_proposal_acceptance" => {
+                    format!("op:toggle:{key}")
+                }
                 "resource_mode" => "op:choice:resource_mode:yolo".into(),
                 _ => format!("op:field:{key}"),
             };

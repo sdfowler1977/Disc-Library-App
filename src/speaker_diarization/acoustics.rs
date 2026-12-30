@@ -18,6 +18,8 @@ pub(super) struct Frame {
     pub level: f64,
     pub periodicity: f64,
     pub pitch: f64,
+    pub secondary_periodicity: f64,
+    pub secondary_pitch: f64,
     pub cepstrum: [f64; COEFFS],
     pub concentration: f64,
 }
@@ -64,7 +66,7 @@ impl FilterBank {
         }
     }
 
-    fn measure(&self, signal: &[f64], start: usize, floor: f64) -> Frame {
+    fn measure(&self, signal: &[f64], start: usize, floor: f64, sensitivity: f64) -> Frame {
         let mut real = [0.0; FFT];
         let mut imag = [0.0; FFT];
         let mut energy = 0.0;
@@ -133,6 +135,42 @@ impl FilterBank {
                 frame.pitch = 12.0 * (f64::from(dsp::ANALYSIS_RATE) / peak).log2();
             }
         }
+        if best > 0.0 {
+            let mut second = 0.0;
+            let score_floor = best * (0.50 + 0.30 * sensitivity);
+            let separation = 4.0 - 3.0 * sensitivity;
+            let voice_floor = 0.65 - 0.45 * sensitivity;
+            for lag in first..=last {
+                let (a, b, c) = (corr(lag - 1), corr(lag), corr(lag + 1));
+                if !(b > a && b >= c) {
+                    continue;
+                }
+                let score = b.min(1.0) - 0.12 * lag as f64 / last as f64;
+                if score <= second
+                    || score < score_floor
+                    || b < voice_floor.max(0.55 + 0.25 * sensitivity)
+                {
+                    continue;
+                }
+                let peak = lag as f64 + 0.5 * (a - c) / (a - 2.0 * b + c);
+                if !peak.is_finite() || peak <= 0.0 {
+                    continue;
+                }
+                let pitch = 12.0 * (f64::from(dsp::ANALYSIS_RATE) / peak).log2();
+                let interval = (pitch - frame.pitch).abs();
+                // A second autocorrelation peak at an integer multiple of the
+                // primary period is usually a harmonic, not another voice.
+                let harmonic = [12.0, 19.02, 24.0, 27.86]
+                    .into_iter()
+                    .any(|step| (interval - step).abs() < 0.8);
+                if interval < separation || harmonic {
+                    continue;
+                }
+                frame.secondary_periodicity = b.min(1.0);
+                frame.secondary_pitch = pitch;
+                second = score;
+            }
+        }
         frame
     }
 }
@@ -192,7 +230,19 @@ pub(super) fn frames(
                         let mut mono = Vec::new();
                         mono.try_reserve_exact(block)
                             .map_err(|_| "Insufficient space for speech resampling")?;
+                        let mut left_channel = Vec::new();
+                        let mut right_channel = Vec::new();
+                        if channels > 1 {
+                            left_channel
+                                .try_reserve_exact(block)
+                                .map_err(|_| "Insufficient space for channel analysis")?;
+                            right_channel
+                                .try_reserve_exact(block)
+                                .map_err(|_| "Insufficient space for channel analysis")?;
+                        }
                         let mut signal = Vec::new();
+                        let mut left_signal = Vec::new();
+                        let mut right_signal = Vec::new();
                         let mut signal_start = 0;
                         for (offset, output) in chunk.iter_mut().enumerate() {
                             check(stop)?;
@@ -202,6 +252,8 @@ pub(super) fn frames(
                                 let begin = origin * rate as usize;
                                 let end = n.min((time / 1000 + 2).saturating_mul(rate as usize));
                                 mono.clear();
+                                left_channel.clear();
+                                right_channel.clear();
                                 for row in
                                     samples[begin * channels..end * channels].chunks_exact(channels)
                                 {
@@ -223,6 +275,10 @@ pub(super) fn frames(
                                         }
                                     };
                                     mono.push(value);
+                                    if channels > 1 {
+                                        left_channel.push(f64::from(row[0]));
+                                        right_channel.push(f64::from(row[1]));
+                                    }
                                 }
                                 let base = origin * dsp::ANALYSIS_RATE as usize;
                                 signal_start = ((start + offset) * HOP).saturating_sub(SIZE / 2);
@@ -238,9 +294,70 @@ pub(super) fn frames(
                                     dsp::ANALYSIS_RATE,
                                     range_start..range_end,
                                 );
+                                if channels > 1 {
+                                    left_signal = dsp::resample_range(
+                                        &left_channel,
+                                        rate,
+                                        dsp::ANALYSIS_RATE,
+                                        range_start..range_end,
+                                    );
+                                    right_signal = dsp::resample_range(
+                                        &right_channel,
+                                        rate,
+                                        dsp::ANALYSIS_RATE,
+                                        range_start..range_end,
+                                    );
+                                }
                             }
                             let index = (start + offset) * HOP - signal_start;
-                            *output = bank.measure(&signal, index, config.threshold_db);
+                            let mut frame = bank.measure(
+                                &signal,
+                                index,
+                                config.threshold_db,
+                                config.sensitivity,
+                            );
+                            if channels > 1 {
+                                let left = bank.measure(
+                                    &left_signal,
+                                    index,
+                                    config.threshold_db,
+                                    config.sensitivity,
+                                );
+                                let right = bank.measure(
+                                    &right_signal,
+                                    index,
+                                    config.threshold_db,
+                                    config.sensitivity,
+                                );
+                                let voice_floor = 0.65 - 0.45 * config.sensitivity;
+                                let separation = 4.0 - 3.0 * config.sensitivity;
+                                if left.periodicity >= voice_floor
+                                    && right.periodicity >= voice_floor
+                                    && (left.pitch - right.pitch).abs() >= separation
+                                {
+                                    let (primary, secondary) =
+                                        if left.periodicity >= right.periodicity {
+                                            (&left, &right)
+                                        } else {
+                                            (&right, &left)
+                                        };
+                                    frame.periodicity = primary.periodicity;
+                                    frame.pitch = primary.pitch;
+                                    frame.secondary_periodicity = secondary.periodicity;
+                                    frame.secondary_pitch = secondary.pitch;
+                                } else {
+                                    let primary = if left.periodicity >= right.periodicity {
+                                        &left
+                                    } else {
+                                        &right
+                                    };
+                                    if primary.periodicity > frame.periodicity {
+                                        frame.periodicity = primary.periodicity;
+                                        frame.pitch = primary.pitch;
+                                    }
+                                }
+                            }
+                            *output = frame;
                         }
                         Ok::<_, String>(())
                     })

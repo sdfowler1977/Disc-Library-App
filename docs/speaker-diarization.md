@@ -32,6 +32,8 @@ For served RPC, call the `speaker_diarization` tool with the same object as `arg
 | `workers` | 0 | Available CPU cores or an explicit worker count. Each active worker needs at least one analysis frame |
 | `resource_mode` | `auto` | Inherit the current policy or choose `standard`, `performance` or `yolo` |
 | `overwrite` | false | Allow replacement of regular output files after all exports are staged |
+| `ai_assist` | true | Ask configured providers to propose, critique and refine parameter changes. With no provider, report that AI is unavailable and run the deterministic analyzer |
+| `ai_proposal_acceptance` | false | Accept a valid refined proposal and rerun the deterministic analyzer with those parameters |
 
 Save non-path defaults with Settings or `--settings-set speaker_diarization.sensitivity=0.65`. A saved JSON object at `speaker_diarization` overrides individual defaults for the keys it contains. Explicit operation fields take precedence. Provide file paths with the operation.
 
@@ -41,7 +43,9 @@ Each cue gets the voice with the greatest total overlap. The earliest matching t
 
 Tracks retain the soundtrack clock and channels. Each contains the original mix during its speaker's turns and silence elsewhere. WAVE inputs retain their sample representation and playback metadata. Other inputs use decoded floating-point samples. Movie audio start offsets are reflected in turn times and track alignment. Outputs are staged together. An error or cancellation rolls back replacements. Overwriting requires a filesystem that supports hard links for recovery.
 
-One dominant voice is assigned at a time. Simultaneous voices, music under dialogue, similar voices and very short replies can cause errors. An overlapping voice remains audible in the assigned turn. Review the timeline before using the tracks as dialogue edits.
+The result can list more than one active speaker on a turn. Stereo recordings are measured per channel so distinct channel voices can be attributed concurrently; mono recordings use secondary periodicity evidence when it separates from the primary voice. Closely matched pitches, more than two simultaneous voices, music under dialogue and very short replies can still cause errors. Speaker tracks retain the original channel mix during every assigned turn, so an overlapping voice remains audible. Review the timeline before using the tracks as dialogue edits.
+
+The returned `execution` object records the CPU vector backend and the number of scalar and vector distance kernels that actually ran. The `ai` object reports provider availability, proposal, critique, refinement and acceptance. AI receives only parameter and measurement summaries, not recording samples or subtitle text. AI output never writes files or issues output commands; only the deterministic analyzer and staged publisher produce the operation result.
 
 ## Research references
 

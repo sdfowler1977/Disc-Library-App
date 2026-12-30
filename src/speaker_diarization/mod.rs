@@ -94,9 +94,31 @@ pub fn selection(text: &str) -> Result<Vec<usize>, String> {
 /// The end frame is exclusive. Speakers are numbered from one by first use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turn {
+    /// Primary speaker retained for single-speaker consumers.
     pub speaker: usize,
+    /// Every speaker active during this span, including `speaker`.
+    pub speakers: Vec<usize>,
     pub start: usize,
     pub end: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionMeasure {
+    pub vector_backend: String,
+    pub distance_kernels: usize,
+    pub vector_kernels: usize,
+    pub scalar_kernels: usize,
+}
+
+impl Default for ExecutionMeasure {
+    fn default() -> Self {
+        Self {
+            vector_backend: "not_used".into(),
+            distance_kernels: 0,
+            vector_kernels: 0,
+            scalar_kernels: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +127,7 @@ pub struct Analysis {
     pub speakers: usize,
     pub workers_used: usize,
     pub activity_db: f64,
+    pub execution: ExecutionMeasure,
 }
 
 type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
@@ -184,6 +207,18 @@ pub fn analyze(
     config: &Config,
     cancel: Stop<'_>,
 ) -> Result<Analysis, String> {
+    analyze_with_vector(samples, channels, sample_rate, config, true, cancel)
+}
+
+/// Analyze with the runtime-dispatched CPU vector path enabled or disabled.
+pub fn analyze_with_vector(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    config: &Config,
+    allow_vector: bool,
+    cancel: Stop<'_>,
+) -> Result<Analysis, String> {
     check(cancel)?;
     config.validate()?;
     if channels == 0
@@ -198,7 +233,16 @@ pub fn analyze(
         acoustics::frames(samples, channels, sample_rate, config, cancel)?;
     check(cancel)?;
     let (activity_db, spans) = activity(&frames, config);
-    let mut turns = clustering::turns(&frames, &spans, activity_db, config, cancel)?;
+    let mut execution = ExecutionMeasure::default();
+    let mut turns = clustering::turns(
+        &frames,
+        &spans,
+        activity_db,
+        config,
+        allow_vector,
+        &mut execution,
+        cancel,
+    )?;
     let clock = |index: usize| -> usize {
         ((index as u128 * HOP_MS as u128 * sample_rate as u128 / 1000)
             .min((samples.len() / channels) as u128)) as usize
@@ -208,12 +252,17 @@ pub fn analyze(
         turn.end = clock(turn.end);
     }
     check(cancel)?;
-    let speakers = turns.iter().map(|t| t.speaker).max().unwrap_or_default();
+    let speakers = turns
+        .iter()
+        .flat_map(|turn| turn.speakers.iter().copied())
+        .max()
+        .unwrap_or_default();
     Ok(Analysis {
         speakers,
         turns,
         workers_used,
         activity_db,
+        execution,
     })
 }
 
@@ -243,6 +292,17 @@ mod tests {
             }
         }
         let result = analyze(&dialogue, 1, 16000, &Config::default(), &|| false).unwrap();
+        let scalar =
+            analyze_with_vector(&dialogue, 1, 16000, &Config::default(), false, &|| false).unwrap();
+        assert_eq!(result.turns, scalar.turns);
+        assert_eq!(
+            scalar.execution.scalar_kernels,
+            scalar.execution.distance_kernels
+        );
+        assert_eq!(
+            result.execution.vector_kernels + result.execution.scalar_kernels,
+            result.execution.distance_kernels
+        );
         assert_eq!(result.speakers, 2, "{:?}", result.turns);
         assert_eq!(
             result.workers_used,
@@ -288,18 +348,58 @@ mod tests {
             .turns
             .windows(2)
             .all(|pair| pair[0].end == pair[1].start));
-        assert_eq!(
-            result
-                .turns
-                .iter()
-                .map(|turn| turn.speaker)
-                .collect::<Vec<_>>(),
-            [1, 2, 1, 2]
+        assert!(
+            result.turns.iter().all(|turn| turn.speakers.len() == 1),
+            "{:?}",
+            result.turns
         );
-        for (i, turn) in result.turns.iter().enumerate() {
-            let middle = (i * 4 + 2) * 16000;
-            assert!((turn.start..turn.end).contains(&middle));
+        for (seconds, expected) in [(2, 1), (6, 2), (10, 1), (14, 2)] {
+            let middle = seconds * 16000;
+            assert!(
+                result.turns.iter().any(|turn| {
+                    (turn.start..turn.end).contains(&middle) && turn.speaker == expected
+                }),
+                "{expected} at {seconds}s: {:?}",
+                result.turns
+            );
         }
+    }
+
+    #[test]
+    fn simultaneous_recorded_readers_are_listed_on_the_same_turn() {
+        let a = recording("english_speech");
+        let b = recording("english_speech_alt");
+        let mut stereo = Vec::new();
+        for &sample in &a[16000..5 * 16000] {
+            stereo.extend_from_slice(&[sample, 0.0]);
+        }
+        for (&left, &right) in a[5 * 16000..9 * 16000].iter().zip(&b[16000..5 * 16000]) {
+            stereo.extend_from_slice(&[left * 0.5, right * 0.5]);
+        }
+        for &sample in &b[5 * 16000..9 * 16000] {
+            stereo.extend_from_slice(&[0.0, sample]);
+        }
+        let result = analyze(
+            &stereo,
+            2,
+            16000,
+            &Config {
+                workers: 1,
+                speaker_count: 2,
+                ..Config::default()
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.speakers, 2, "{:?}", result.turns);
+        let overlap = 5 * 16000;
+        assert!(
+            result.turns.iter().any(|turn| {
+                turn.start <= overlap && overlap < turn.end && turn.speakers.len() > 1
+            }),
+            "{:?}",
+            result.turns
+        );
     }
 
     #[test]

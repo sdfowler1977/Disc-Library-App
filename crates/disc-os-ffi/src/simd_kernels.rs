@@ -165,6 +165,127 @@ pub fn active_vector_backend(allow_simd: bool) -> &'static str {
     "cpu_scalar"
 }
 
+/// Sum squared distances between equally sized vectors with the widest
+/// runtime-supported CPU vector instructions this kernel implements. The
+/// returned backend names the code path that actually ran.
+pub fn squared_distance_f64(left: &[f64], right: &[f64], allow_simd: bool) -> (f64, &'static str) {
+    if left.len() != right.len() || !allow_simd {
+        return (scalar_squared_distance_f64(left, right), "cpu_scalar");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: the runtime feature check above guards the AVX-512 target-feature
+        // function, and both slices have equal lengths.
+        return (unsafe { squared_distance_f64_avx512(left, right) }, "cpu_avx512f");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the runtime feature check above guards the AVX2 target-feature
+        // function, and both slices have equal lengths.
+        return (unsafe { squared_distance_f64_avx2(left, right) }, "cpu_avx2");
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: the runtime feature check above guards the NEON target-feature
+        // function, and both slices have equal lengths.
+        return (unsafe { squared_distance_f64_neon(left, right) }, "cpu_neon");
+    }
+    (scalar_squared_distance_f64(left, right), "cpu_scalar")
+}
+
+#[inline]
+fn scalar_squared_distance_f64(left: &[f64], right: &[f64]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| {
+            let delta = a - b;
+            delta * delta
+        })
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn squared_distance_f64_avx512(left: &[f64], right: &[f64]) -> f64 {
+    use std::arch::x86_64::{
+        __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_setzero_pd,
+        _mm512_storeu_pd, _mm512_sub_pd,
+    };
+    let mut lanes: __m512d = unsafe { _mm512_setzero_pd() };
+    let mut index = 0;
+    while index + 8 <= left.len() {
+        // SAFETY: eight values remain in both equally sized slices.
+        let a = unsafe { _mm512_loadu_pd(left.as_ptr().add(index)) };
+        let b = unsafe { _mm512_loadu_pd(right.as_ptr().add(index)) };
+        let delta = unsafe { _mm512_sub_pd(a, b) };
+        lanes = unsafe { _mm512_add_pd(lanes, _mm512_mul_pd(delta, delta)) };
+        index += 8;
+    }
+    let mut partial = [0.0; 8];
+    // SAFETY: `partial` contains eight writable `f64` lanes.
+    unsafe { _mm512_storeu_pd(partial.as_mut_ptr(), lanes) };
+    let mut total = partial.into_iter().sum::<f64>();
+    while index < left.len() {
+        let delta = left[index] - right[index];
+        total += delta * delta;
+        index += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn squared_distance_f64_avx2(left: &[f64], right: &[f64]) -> f64 {
+    use std::arch::x86_64::{
+        __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let mut lanes: __m256d = unsafe { _mm256_setzero_pd() };
+    let mut index = 0;
+    while index + 4 <= left.len() {
+        // SAFETY: four values remain in both equally sized slices.
+        let a = unsafe { _mm256_loadu_pd(left.as_ptr().add(index)) };
+        let b = unsafe { _mm256_loadu_pd(right.as_ptr().add(index)) };
+        let delta = unsafe { _mm256_sub_pd(a, b) };
+        lanes = unsafe { _mm256_add_pd(lanes, _mm256_mul_pd(delta, delta)) };
+        index += 4;
+    }
+    let mut partial = [0.0; 4];
+    // SAFETY: `partial` contains four writable `f64` lanes.
+    unsafe { _mm256_storeu_pd(partial.as_mut_ptr(), lanes) };
+    let mut total = partial.into_iter().sum::<f64>();
+    while index < left.len() {
+        let delta = left[index] - right[index];
+        total += delta * delta;
+        index += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn squared_distance_f64_neon(left: &[f64], right: &[f64]) -> f64 {
+    use std::arch::aarch64::{vgetq_lane_f64, vld1q_f64, vmulq_f64, vsubq_f64};
+    let mut total = 0.0;
+    let mut index = 0;
+    while index + 2 <= left.len() {
+        // SAFETY: two values remain in both equally sized slices.
+        let a = unsafe { vld1q_f64(left.as_ptr().add(index)) };
+        let b = unsafe { vld1q_f64(right.as_ptr().add(index)) };
+        let delta = unsafe { vsubq_f64(a, b) };
+        let square = unsafe { vmulq_f64(delta, delta) };
+        total += unsafe { vgetq_lane_f64(square, 0) };
+        total += unsafe { vgetq_lane_f64(square, 1) };
+        index += 2;
+    }
+    while index < left.len() {
+        let delta = left[index] - right[index];
+        total += delta * delta;
+        index += 1;
+    }
+    total
+}
+
 /// Exact 16-bit to 8-bit narrowing: `x * 257` round-trips back to `x` for all `0..=255`.
 #[inline]
 pub fn narrow_u16_to_u8(v: u16) -> u8 {
@@ -6014,6 +6135,26 @@ mod tests {
         resample_vertical_rgba_f32(&rows, &vw, &mut v_scalar, false);
         for (x, y) in v_simd.iter().zip(v_scalar.iter()) {
             assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn squared_distance_dispatch_reports_the_kernel_that_ran() {
+        for length in [0usize, 1, 3, 4, 5, 29, 65] {
+            let left: Vec<_> = (0..length).map(|i| (i as f64 - 7.25) / 11.0).collect();
+            let right: Vec<_> = (0..length)
+                .map(|i| (i as f64 * 0.75 + 3.5) / 13.0)
+                .collect();
+            let (scalar, scalar_backend) = squared_distance_f64(&left, &right, false);
+            assert_eq!(scalar_backend, "cpu_scalar");
+            let (vector, backend) = squared_distance_f64(&left, &right, true);
+            assert!((scalar - vector).abs() <= f64::EPSILON * scalar.abs().max(1.0) * length as f64);
+            assert!(
+                backend == "cpu_scalar"
+                    || backend == "cpu_avx512f"
+                    || backend == "cpu_avx2"
+                    || backend == "cpu_neon"
+            );
         }
     }
 }

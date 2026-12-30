@@ -1653,6 +1653,8 @@
         "cluster_threshold:float",
         "switch_penalty:float",
         "workers:uint",
+        "ai_assist:bool",
+        "ai_proposal_acceptance:bool",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
       ]

@@ -9799,6 +9799,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "speaker_diarization.overwrite", "Replace existing speaker outputs", ValueType::Bool,
         Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
     ));
+    entries.push(descriptor(
+        "speaker_diarization.ai_assist", "Enable optional provider-backed parameter proposals", ValueType::Bool,
+        Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "speaker_diarization.ai_proposal_acceptance", "Apply the refined parameter proposal in this run", ValueType::Bool,
+        Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(
