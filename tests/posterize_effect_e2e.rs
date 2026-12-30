@@ -1722,10 +1722,24 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "watercolor_effect",
         "halftone_print",
         "library_playlists",
+        "audio_vibrato",
     ] {
         assert!(
             controls.get(name).is_some(),
             "the merged widget declaration lost the {name} control"
+        );
+    }
+    let vibrato_fields: Vec<&str> = controls["audio_vibrato"]["fields"]
+        .as_array()
+        .expect("the audio vibrato control fields")
+        .iter()
+        .map(|field| field.as_str().expect("a field name"))
+        .collect();
+    for field in ["rate_hz:float", "depth_cents:float", "waveform:choice:sine|triangle|smoothed_square"]
+    {
+        assert!(
+            vibrato_fields.contains(&field),
+            "the audio vibrato control lost the {field} field: {vibrato_fields:?}"
         );
     }
     let playlist_fields: Vec<&str> = controls["library_playlists"]["fields"]
@@ -1785,7 +1799,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
             "the served catalog lost the posterize {field} control"
         );
     }
-    let master_side: [(&str, &[&str]); 4] = [
+    let master_side: [(&str, &[&str]); 5] = [
         (
             "kaleidoscope",
             &["segments", "center_x", "rotation", "zoom", "blend", "sampling"],
@@ -1814,6 +1828,19 @@ fn the_merged_surface_keeps_both_sides_wired() {
         (
             "bloom_effect",
             &["threshold", "softness", "radius", "intensity", "tint", "blend"],
+        ),
+        (
+            "audio_vibrato",
+            &[
+                "waveform",
+                "rate_hz",
+                "depth_cents",
+                "phase_deg",
+                "stereo_offset_deg",
+                "fade_in_ms",
+                "mix",
+                "square_smoothing",
+            ],
         ),
     ];
     for (name, fields) in master_side {
@@ -1861,6 +1888,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "motion_blur",
         "bloom_effect",
         "library_playlists",
+        "audio_vibrato",
     ] {
         assert!(
             rows.iter()
