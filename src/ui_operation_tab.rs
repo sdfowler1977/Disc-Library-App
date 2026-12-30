@@ -11409,14 +11409,25 @@ fn operation_result_lines(
     None
 }
 
+// Keep the filename in view when both movies share a long directory.
+// Only the label is shortened. Editing and submission use the original path.
+fn restoration_path_label(path: &str, width: i32, height: i32) -> String {
+    let reversed: String = path.chars().rev().collect();
+    disc_library::ui_font::fit_text(&reversed, width, height, true)
+        .chars().rev().collect()
+}
+
 fn restoration_lines(resp: &OperationValue) -> Vec<String> {
+    let path = std::path::Path::new(resp["output"].as_str().unwrap_or_default());
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
     vec![
         format!("{} × {} pixels   ·   {}/{} fps   ·   {} frames",
             resp["width"], resp["height"], resp["target_fps_num"], resp["target_fps_den"], resp["video_frames"]),
         format!("{} source frames   ·   {} scene cuts   ·   {} occluded samples",
             resp["source_frames"], resp["scene_cuts"], resp["occluded_samples"]),
         format!("{} audio tracks   ·   {} CPU workers", resp["audio_tracks"], resp["workers"]),
-        resp["output"].as_str().unwrap_or_default().to_owned(),
+        folder.map_or_else(|| format!("Saved   {filename}"), |p| format!("Saved   {filename}   ·   {}", p.display())),
     ]
 }
 
@@ -17325,6 +17336,11 @@ impl App {
             w - 76
         } else {
             w
+        };
+        let value = if self.operation.kind == "space_time_restoration" && path_field {
+            restoration_path_label(&value, c.px(entry_width - 10), c.px(13))
+        } else {
+            value
         };
         self.btn(
             c,
@@ -24642,6 +24658,18 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn space_time_restoration_path_labels_keep_distinct_filenames() {
+        let folder = "a long folder shared by the source and destination";
+        for filename in ["walk.mp4", "result.mov"] {
+            let long = format!("{folder}/{filename}");
+            let label = restoration_path_label(&long, 180, 13);
+            assert!(label.starts_with('…') && label.ends_with(filename), "{label}");
+            assert_eq!(restoration_path_label(filename, 180, 13), filename);
+            assert!(disc_library::ui_font::measure_width(&label, 13, true) <= 180);
+        }
     }
 
     #[test]
