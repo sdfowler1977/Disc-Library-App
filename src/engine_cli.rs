@@ -3713,6 +3713,11 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "online_metadata" => {
+            // The operation owns its field list, so a field it does not
+            // read is refused here rather than reaching the module.
+            crate::online_metadata::validate_request_fields(fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -8307,6 +8312,11 @@ pub(crate) fn validate_dotted_operation_setting(
         map.insert(field.to_owned(), value.to_json());
         crate::timecode_slate::validate_defaults(&Value::Object(map))?;
     }
+    if let Some(field) = key.strip_prefix("online_metadata.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::online_metadata::validate_defaults(&map)?;
+    }
     if let Some(field) = key.strip_prefix("animated_gif.") {
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
@@ -8586,6 +8596,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
+        "online_metadata" => validate_strict_operation_fields(name, fields),
         "library_search" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
@@ -8904,6 +8915,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The online metadata operation reads a different field set per action,
+    // so a saved default is dropped for the fields the action does not read.
+    let online_metadata_allowed = if name == "online_metadata" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("status");
+        let allowed = crate::online_metadata::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -9246,10 +9272,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         } else if name == "png_sequence" {
             crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "online_metadata" {
+            crate::online_metadata::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = action_allowed
             .or(library_export_allowed)
             .or(library_search_allowed)
+            .or(online_metadata_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -9401,6 +9431,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         "nested_sequences" => Some("nested_sequences."),
+        // The online metadata operation keeps its service address, its
+        // credential and its artwork preferences under their own names, so a
+        // saved service configuration is merged into every request.
+        "online_metadata" => Some("online_metadata."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -9572,6 +9606,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // into a request that action would refuse, even when the setting
             // still carries its built-in value.
             if let Some(allowed) = action_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            // The online metadata operation reads a different field set per
+            // action, so a saved setting the chosen action does not read is
+            // left out rather than carried into a request the action refuses.
+            if let Some(allowed) = online_metadata_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -10561,6 +10603,7 @@ fn run_operation_inner(
             crate::clip_color_match::operation(&x)
         }
         "library_export" => crate::library_export::operation(&x),
+        "online_metadata" => crate::online_metadata::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         "ad_breaks" => {
             sync_memory_budget_settings()?;

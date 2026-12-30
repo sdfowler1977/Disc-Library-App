@@ -11097,6 +11097,94 @@ fn operation_result_lines(
             }
             return Some((lines, "Library"));
         }
+        if kind == "online_metadata" {
+            let count = resp["count"].as_u64().unwrap_or(0);
+            let mut lines = vec![match resp["action"].as_str()? {
+                "status" => format!(
+                    "Lookup {} · service {}",
+                    if resp["enabled"] == true {
+                        "allowed"
+                    } else {
+                        "switched off"
+                    },
+                    resp["endpoint"].as_str().unwrap_or("not configured")
+                ),
+                "search" => format!("{count} candidates"),
+                "match" => format!(
+                    "{} · {count} candidates",
+                    resp["reason"].as_str().unwrap_or("")
+                ),
+                "fetch" => resp["file_stem"].as_str().unwrap_or("").to_owned(),
+                "write" => resp["file_stem"].as_str().unwrap_or("").to_owned(),
+                "rename" => resp["file_stem"].as_str().unwrap_or("").to_owned(),
+                _ => return None,
+            }];
+            if resp["action"] == "status" {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Credential {}",
+                        if resp["credential_present"] == true {
+                            "set"
+                        } else {
+                            "not set"
+                        }
+                    ),
+                );
+            }
+            for candidate in resp["candidates"].as_array().into_iter().flatten() {
+                let title = candidate["title"].as_str().unwrap_or("");
+                let year = candidate["year"].as_u64().unwrap_or(0);
+                let score = candidate["score"].as_f64().unwrap_or(0.0);
+                let mut description = if year > 0 {
+                    format!("{title} ({year})")
+                } else {
+                    title.to_owned()
+                };
+                description.push_str(&format!(" · {:.2}", score));
+                push_wrapped(&mut lines, description);
+            }
+            if let Some(selected) = resp.get("selected") {
+                let title = selected["title"].as_str().unwrap_or("");
+                let year = selected["year"].as_u64().unwrap_or(0);
+                if year > 0 {
+                    push_wrapped(&mut lines, format!("Chosen · {title} ({year})"));
+                } else {
+                    push_wrapped(&mut lines, format!("Chosen · {title}"));
+                }
+            }
+            if let Some(metadata) = resp.get("metadata") {
+                let title = metadata["title"].as_str().unwrap_or("");
+                let year = metadata["year"].as_u64().unwrap_or(0);
+                if year > 0 {
+                    push_wrapped(&mut lines, format!("{title} ({year})"));
+                } else {
+                    push_wrapped(&mut lines, title.to_owned());
+                }
+                if let Some(plot) = metadata["plot"].as_str() {
+                    push_wrapped(&mut lines, plot.to_owned());
+                }
+            }
+            if let Some(result) = resp.get("result") {
+                for path in result["written"].as_array().into_iter().flatten() {
+                    if let Some(path) = path.as_str() {
+                        push_wrapped(&mut lines, path.to_owned());
+                    }
+                }
+                for path in result["skipped"].as_array().into_iter().flatten() {
+                    if let Some(path) = path.as_str() {
+                        push_wrapped(&mut lines, format!("Skipped · {path}"));
+                    }
+                }
+                if let Some(target) = result["target"].as_str() {
+                    push_wrapped(&mut lines, target.to_owned());
+                }
+                if result["renamed"] == true {
+                    push_wrapped(&mut lines, "Renamed".to_owned());
+                }
+            }
+            return Some((lines, "Online metadata"));
+        }
         if kind == "timecode_slate" {
             let lines = format_timecode_slate_lines(resp);
             if !lines.is_empty() {
@@ -11206,6 +11294,7 @@ fn operation_result_lines(
                 | "clip_color_match"
                 | "video_stabilizer"
                 | "library_export"
+                | "online_metadata"
                 | "timecode_slate"
                 | "video_capture_device"
                 | "animated_gif"
@@ -12883,6 +12972,16 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "online_metadata" {
+            // Each action reads its own fields, so the panel only shows the
+            // ones the chosen action will actually use.
+            if let Ok(allowed) = crate::online_metadata::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "motion_tracking_masks" {
             if let Ok(allowed) = crate::motion_tracking_masks::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -13212,6 +13311,7 @@ impl OperationPanel {
                 | "contact_sheet"
                 | "hdr_metadata"
                 | "target_quality_encoding"
+                | "online_metadata"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -15071,6 +15171,8 @@ impl App {
                 "status"
             } else if value == "library_export" {
                 "scan"
+            } else if value == "online_metadata" {
+                "status"
             } else if value == "spectral_audio_editor" {
                 "analyze"
             } else if value == "recording_recovery_prompt" {
@@ -16323,6 +16425,13 @@ impl App {
                     self.operation.last_response = None;
                 }
             }
+            if self.operation.kind == "online_metadata" {
+                crate::online_metadata::allowed_fields_for_action(value)?;
+                if self.operation.action != value {
+                    self.operation.result.clear();
+                    self.operation.last_response = None;
+                }
+            }
             if self.operation.kind == "preview_viewport" {
                 if !widget_list(self.operation.kind, "actions").contains(&value) {
                     return Err("Unknown viewport action".into());
@@ -16639,6 +16748,7 @@ impl App {
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
+                || (self.operation.kind == "online_metadata" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
@@ -17084,7 +17194,8 @@ impl App {
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
         let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
-            || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
+            || (self.operation.kind == "library_export" && self.operation.action != "embed_art")
+            || (self.operation.kind == "online_metadata" && key == "output"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
@@ -17106,7 +17217,7 @@ impl App {
                 }
             } else if value.is_empty() {
                 &hint
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if key == "passphrase" || key == "stream_key" || key == "credential" {
                 "••••••••"
             } else {
                 &value
@@ -17116,7 +17227,7 @@ impl App {
         if active {
             let shown = if value.is_empty() {
                 ""
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if key == "passphrase" || key == "stream_key" || key == "credential" {
                 "••••••••"
             } else {
                 &value
@@ -18184,6 +18295,12 @@ impl App {
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
+            ("online_metadata", "status") => "Check whether the online lookup is switched on and whether a service address and credential are set.",
+            ("online_metadata", "search") => "Enter a title and, when you know it, the year. The service answers with candidates to choose from.",
+            ("online_metadata", "match") => "Choose a media file or folder to match. The match is only chosen for you when it is unambiguous.",
+            ("online_metadata", "fetch") => "Enter the identifier of the candidate you chose to read the full description and its artwork.",
+            ("online_metadata", "write") => "Choose the media item and the candidate to save. The metadata and the artwork are written beside it.",
+            ("online_metadata", "rename") => "Choose the media item and the candidate to rename. The item takes the title and the year.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
             ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
@@ -18340,6 +18457,12 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
+                ("online_metadata", "status") => "Status",
+                ("online_metadata", "search") => "Search",
+                ("online_metadata", "match") => "Match",
+                ("online_metadata", "fetch") => "Fetch",
+                ("online_metadata", "write") => "Write",
+                ("online_metadata", "rename") => "Rename",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
@@ -18742,6 +18865,32 @@ impl App {
                         ("library_export", "target") => "Library layout".into(),
                         ("library_export", "kinds") => "Media types (blank includes all)".into(),
                         ("library_export", "collision") => "Existing files".into(),
+                        ("online_metadata", "enabled") => "Allow online lookup".into(),
+                        ("online_metadata", "endpoint") => "Service address".into(),
+                        ("online_metadata", "credential") => "Service credential".into(),
+                        ("online_metadata", "credential_parameter") => "Credential parameter".into(),
+                        ("online_metadata", "credential_mode") => "Credential carriage".into(),
+                        ("online_metadata", "image_base") => "Poster image base".into(),
+                        ("online_metadata", "fanart_base") => "Fan artwork base".into(),
+                        ("online_metadata", "language") => "Preferred language".into(),
+                        ("online_metadata", "kind") => "Media kind".into(),
+                        ("online_metadata", "target") => "Library layout".into(),
+                        ("online_metadata", "collision") => "Existing files".into(),
+                        ("online_metadata", "artwork") => "Save artwork".into(),
+                        ("online_metadata", "overwrite") => "Replace existing files".into(),
+                        ("online_metadata", "dry_run") => "Preview only".into(),
+                        ("online_metadata", "title") => "Title".into(),
+                        ("online_metadata", "year") => "Year".into(),
+                        ("online_metadata", "query") => "Search text".into(),
+                        ("online_metadata", "id") => "Chosen candidate".into(),
+                        ("online_metadata", "source") => "Media item".into(),
+                        ("online_metadata", "output") => "Write beside".into(),
+                        ("online_metadata", "season") => "Season".into(),
+                        ("online_metadata", "episode") => "Episode".into(),
+                        ("online_metadata", "limit") => "Candidates".into(),
+                        ("online_metadata", "timeout_ms") => "Timeout (ms)".into(),
+                        ("online_metadata", "auto_score") => "Automatic match score (%)".into(),
+                        ("online_metadata", "auto_margin") => "Automatic match lead (%)".into(),
                         ("live_voice_chain", "format") => "Output format".into(),
                         ("live_voice_chain", "voice_preset") => "Voice preset".into(),
                         ("live_voice_chain", "voice_suppression_quality") => "Analysis quality".into(),

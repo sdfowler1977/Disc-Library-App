@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:30c5b9536df5e7c504d5c75b3b1a83897ed50f73370c3a0b2634c26efcceb77b",
+  "content_digest": "sha256:fe0ac3e28fe1eeef4ca581453c7a8e59d734f83bcbbb352d7068c520b32d3e70",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3037,6 +3037,46 @@
         "poster_name:text",
         "fanart_name:text",
         "banner_name:text"
+      ]
+    },
+    "online_metadata": {
+      "label": "Online metadata",
+      "actions": [
+        "status",
+        "search",
+        "match",
+        "fetch",
+        "write",
+        "rename"
+      ],
+      "fields": [
+        "enabled:bool",
+        "endpoint:text",
+        "credential:text",
+        "credential_parameter:text",
+        "credential_mode:choice:query|header",
+        "image_base:text",
+        "fanart_base:text",
+        "language:text",
+        "kind:choice:movie|tvshow|episode",
+        "target:choice:kodi|jellyfin|plex",
+        "collision:choice:rename|skip|overwrite|fail",
+        "artwork:bool",
+        "overwrite:bool",
+        "dry_run:bool",
+        "xml_indent:bool",
+        "timeout_ms:uint",
+        "auto_score:uint",
+        "auto_margin:uint",
+        "title:text",
+        "year:uint",
+        "query:text",
+        "id:text",
+        "source:path",
+        "output:path",
+        "season:uint",
+        "episode:uint",
+        "limit:uint"
       ]
     },
     "library_search": {

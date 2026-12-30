@@ -6928,6 +6928,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
+        "online_metadata",
+        "Online metadata, artwork and sidecar metadata for the library (status, search, match, fetch, write or rename, with endpoint, credential, image_base, kind, title, year, id, source, output, target, collision, artwork, overwrite, dry_run, language and timeout_ms)",
+        r#"{"enabled":false,"kind":"movie","target":"kodi","collision":"rename","artwork":true,"overwrite":false,"dry_run":false,"xml_indent":true,"timeout_ms":15000,"auto_score":90,"auto_margin":5}"#,
+    ),
+    (
         "library_search",
         "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
         "{}",
@@ -13248,6 +13253,186 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::NonNegative,
         BOTH_MODES,
         3,
+    ));
+    entries.push(descriptor(
+        "online_metadata.enabled",
+        "Allow online metadata lookup",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.endpoint",
+        "Metadata service address",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.credential",
+        "Metadata service credential (kept out of sidecar files, logs and errors)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.credential_parameter",
+        "Query parameter the credential is carried in",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("api_key".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.credential_mode",
+        "How the credential is carried to the service",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("query".to_owned()),
+        Rule::Choice(&["query", "header"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.image_base",
+        "Poster image base address",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.fanart_base",
+        "Fan artwork base address (empty for the poster base)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.language",
+        "Preferred language for the service answer",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.kind",
+        "Media kind the service describes",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("movie".to_owned()),
+        Rule::Choice(&["movie", "tvshow", "episode"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.target",
+        "Media server layout the sidecar metadata targets",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("kodi".to_owned()),
+        Rule::Choice(&["kodi", "jellyfin", "plex"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.collision",
+        "What to do when a destination name is taken",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("rename".to_owned()),
+        Rule::Choice(&["rename", "skip", "overwrite", "fail"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.artwork",
+        "Save posters and fan artwork beside the media",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.overwrite",
+        "Allow replacing files that already exist",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.dry_run",
+        "Preview the work without writing anything",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.xml_indent",
+        "Indent the sidecar metadata",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.timeout_ms",
+        "Service timeout in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(15000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.auto_score",
+        "Score a candidate must reach to be chosen without a choice (%)",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(90),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "online_metadata.auto_margin",
+        "Lead the best candidate must hold over the runner-up (%)",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(5),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "web_page.transparent",

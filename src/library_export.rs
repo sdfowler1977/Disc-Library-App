@@ -433,7 +433,7 @@ pub struct XmlNode {
 }
 
 impl XmlNode {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
             attributes: Vec::new(),
@@ -442,17 +442,17 @@ impl XmlNode {
         }
     }
 
-    fn attr(&mut self, key: &str, value: &str) -> &mut Self {
+    pub fn attr(&mut self, key: &str, value: &str) -> &mut Self {
         self.attributes.push((key.to_string(), value.to_string()));
         self
     }
 
-    fn child(&mut self, name: &str) -> &mut Self {
+    pub fn child(&mut self, name: &str) -> &mut Self {
         self.children.push(XmlNode::new(name));
         self.children.last_mut().expect("a pushed child")
     }
 
-    fn set_text(&mut self, value: &str) -> &mut Self {
+    pub fn set_text(&mut self, value: &str) -> &mut Self {
         self.text = value.to_string();
         self
     }
@@ -2601,22 +2601,22 @@ fn walk_library(root: &Path, wanted: &[String], audio: bool) -> R<Vec<ScanItem>>
 /// Playback metadata for one library item. Encoder, quality and release
 /// strings never reach this structure; only playback data does.
 #[derive(Clone, Debug, Default)]
-struct Metadata {
-    title: String,
-    original_title: Option<String>,
-    year: Option<u32>,
-    plot: Option<String>,
-    tagline: Option<String>,
-    genre: Vec<String>,
-    studio: Option<String>,
-    director: Vec<String>,
-    actors: Vec<(String, Option<String>)>,
-    rating: Option<f64>,
-    premiered: Option<String>,
-    mpaa: Option<String>,
-    showtitle: Option<String>,
-    season: Option<u32>,
-    episode: Option<u32>,
+pub struct Metadata {
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<u32>,
+    pub plot: Option<String>,
+    pub tagline: Option<String>,
+    pub genre: Vec<String>,
+    pub studio: Option<String>,
+    pub director: Vec<String>,
+    pub actors: Vec<(String, Option<String>)>,
+    pub rating: Option<f64>,
+    pub premiered: Option<String>,
+    pub mpaa: Option<String>,
+    pub showtitle: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -2882,7 +2882,9 @@ fn template_values(meta: &Metadata, kind: &str, target: &str) -> BTreeMap<String
     values
 }
 
-fn tidy_name(rendered: &str) -> String {
+/// Tidy a rendered name: the white space is folded to single spaces and the
+/// empty brackets that a template can leave behind are dropped.
+pub fn tidy_name(rendered: &str) -> String {
     let mut out = String::with_capacity(rendered.len());
     let mut previous_space = true;
     for character in rendered.chars() {
@@ -3003,7 +3005,11 @@ fn repeated(node: &mut XmlNode, name: &str, values: &[String]) {
     }
 }
 
-fn build_movie_document(target: &str, meta: &Metadata, art: &BTreeMap<String, String>) -> XmlNode {
+pub fn build_movie_document(
+    target: &str,
+    meta: &Metadata,
+    art: &BTreeMap<String, String>,
+) -> XmlNode {
     let plex = target == "plex";
     let mut root = XmlNode::new(if plex { "Movie" } else { "movie" });
     root.child("title").set_text(&meta.title);
@@ -3073,7 +3079,7 @@ fn build_movie_document(target: &str, meta: &Metadata, art: &BTreeMap<String, St
     root
 }
 
-fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
+pub fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
     let plex = target == "plex";
     let mut root = XmlNode::new(if plex { "Episode" } else { "episodedetails" });
     root.child("title").set_text(&meta.title);
@@ -3109,7 +3115,11 @@ fn build_episode_document(target: &str, meta: &Metadata) -> XmlNode {
     root
 }
 
-fn build_show_document(target: &str, meta: &Metadata, art: &BTreeMap<String, String>) -> XmlNode {
+pub fn build_show_document(
+    target: &str,
+    meta: &Metadata,
+    art: &BTreeMap<String, String>,
+) -> XmlNode {
     let plex = target == "plex";
     let mut root = XmlNode::new(if plex { "TVShow" } else { "tvshow" });
     // A show document always describes the show, never the episode that
@@ -3203,7 +3213,7 @@ fn inspect(path: &Path) -> R<Option<std::fs::Metadata>> {
 
 // Check even the last component, including dangling links. No directories
 // need to exist for a dry run. Treat template syntax consistently on all hosts.
-fn safe_child(root: &Path, relative: &Path) -> R<PathBuf> {
+pub fn safe_child(root: &Path, relative: &Path) -> R<PathBuf> {
     if relative.as_os_str().is_empty() {
         return Err("Empty library path".into());
     }
@@ -3265,9 +3275,11 @@ fn path_key(path: &Path) -> PathBuf {
     }
 }
 
-type Claims = BTreeSet<PathBuf>;
+/// Paths already claimed by one export run, so two planned outputs never
+/// collide with one another.
+pub type Claims = BTreeSet<PathBuf>;
 
-fn resolve_destination(
+pub fn resolve_destination(
     destination: &Path,
     policy: &str,
     claimed: &mut Claims,
@@ -3386,7 +3398,7 @@ fn publish(path: &Path, replace: bool, build: impl FnOnce(&mut std::fs::File) ->
     result
 }
 
-fn write_file(path: &Path, bytes: &[u8], replace: bool) -> R<()> {
+pub fn write_file(path: &Path, bytes: &[u8], replace: bool) -> R<()> {
     publish(path, replace, |file| {
         file.write_all(bytes).map_err(|e| e.to_string())
     })

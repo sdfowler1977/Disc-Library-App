@@ -11123,6 +11123,39 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "fanart_name": {"type": "string"},
                     "banner_name": {"type": "string"}
                 });
+            } else if name == "online_metadata" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::online_metadata::ACTIONS},
+                    "enabled": {"type": "boolean"},
+                    "endpoint": {"type": "string"},
+                    "credential": {"type": "string"},
+                    "credential_parameter": {"type": "string"},
+                    "credential_mode": {"type": "string", "enum": crate::online_metadata::CREDENTIAL_MODES},
+                    "image_base": {"type": "string"},
+                    "fanart_base": {"type": "string"},
+                    "language": {"type": "string"},
+                    "kind": {"type": "string", "enum": crate::online_metadata::KINDS},
+                    "target": {"type": "string", "enum": crate::online_metadata::TARGETS},
+                    "collision": {"type": "string", "enum": crate::online_metadata::COLLISIONS},
+                    "artwork": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
+                    "dry_run": {"type": "boolean"},
+                    "xml_indent": {"type": "boolean"},
+                    "timeout_ms": {"type": "integer", "minimum": 0},
+                    "auto_score": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "auto_margin": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "title": {"type": "string"},
+                    "year": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "query": {"type": "string"},
+                    "id": {"type": "string"},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "season": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "episode": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "limit": {"type": "integer", "minimum": 0}
+                });
             } else if name == "broadcast_capture" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut bc_props = serde_json::Map::new();

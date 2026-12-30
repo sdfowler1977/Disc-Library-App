@@ -70,6 +70,7 @@ mod library;
 mod library_catalog;
 mod library_search;
 pub use disc_library::library_export;
+pub use disc_library::online_metadata;
 mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;

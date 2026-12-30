@@ -10,6 +10,7 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **File & Audio Conversion**: In-process conversion across `.mp4`, `.m4v`, `.mov`, `.mkv`, `.m2ts`, `.ts`, `.mpg`, `.mpeg`, `.vob`, `.m2v`, `.avi`, `.wmv`, `.flac`, `.wav`, `.m4a`, `.ac3`, `.mp3`, `.ogg`, and `.srt`. Supports constant frame rate (CFR) cadence enforcement, 1-pass and 2-pass VBR with target and maximum bitrate ceilings, CBR, CQP, CRF, edit-ready All-Intra mezzanine output, lossless container-level A/V resynchronization with waveform cross-correlation auto-sync, EBU R128 loudness mastering, multi-stage audio restoration, and chapter-split album export.
 - **Super-Resolution & Tape Restoration**: In-process multicore CPU and hardware-accelerated video enhancement and legacy analog tape restoration (interlaced field handling, chroma alignment, temporal denoising, dropout and hum cleanup) across disc, file conversion, and live capture paths.
 - **Internet Radio & Podcast Recording (`--radio-podcast`)**: Searchable station directory with `.m3u`/`.m3u8`/`.pls` playlist import, live HTTP/HTTPS stream recording with interleaved metadata track splitting and tagging, radio wishlists, recurring scheduled recordings, and RSS 2.0 / Atom 1.0 podcast subscriptions with automatic episode downloading and verification.
+- **Online Metadata, Artwork & Sidecar Metadata (`--online-metadata`)**: Movie and television descriptions, posters and fan artwork fetched over an in-house HTTPS client from a configurable service with a user-supplied credential, written beside the saved media as well-formed sidecar documents, with `Title (Year)` renaming, previews, and existing files kept unless the overwrite is explicitly allowed.
 - **Live Capture & Broadcast Studio**: Standard Mode (automated defaults with full tuning access) and Professional Mode (multi-pane studio workspace), both exposing **[application audio](docs/application_audio.md)** (per-process and per-window capture to separate files or labeled Studio tracks with independent program, stream, VOD, and isolated routing), sources, scenes, transitions, video/audio filters, multi-track audio mixing, hotkeys, replay buffers, output projectors, scene collections/profiles, crash-safe hybrid MP4 recording, virtual camera output, hardware H.264/HEVC/AV1 encoding with multicore CPU fallback, and native RTMP/RTMPS, SRT, WHIP/WHEP, HLS, MPEG-DASH, RTSP, and MPEG-TS stream protocols.
 - **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
@@ -110,6 +111,52 @@ sizing or choose even pixel dimensions of at least 16. The frame rate is
 MOV also accepts `h264`. Use `--settings-describe` to inspect the `slideshow.*`
 defaults and `--settings-set slideshow.duration_ms=5000` to change the hold time.
 Explicit request fields take priority over saved preferences.
+
+## Online metadata, artwork and sidecar metadata
+
+Open **Operations → Online metadata** in the app, or use `--online-metadata`
+on the command line, or call the `online_metadata` tool on the served
+MCP/JSON-RPC port. The same operation answers on every surface.
+
+The lookup is off until you switch it on and give it a service address. Set the
+address, the credential, the language and the media kind in **Settings**, and
+save them as `online_metadata.endpoint`, `online_metadata.credential`,
+`online_metadata.language` and `online_metadata.kind`. The credential is sent
+with the request and is never written into a sidecar document, a log line or an
+error message.
+
+The operation has six actions:
+
+| Action | What it does |
+|---|---|
+| `status` | Reports the saved configuration and whether a lookup can run. |
+| `search` | Looks a title up by title and year and lists the candidates. |
+| `match` | Chooses one candidate, but only when a single one is clearly ahead. |
+| `fetch` | Reads one description back, by identifier. |
+| `write` | Writes the description and the artwork beside the media. |
+| `rename` | Gives the media the `Title (Year)` name. |
+
+Pick a candidate yourself with `match` or `write` by passing the identifier of
+the one you want; the automatic choice is only made when the answer is
+unambiguous. How strict an automatic choice is, is yours to set:
+`online_metadata.auto_score` is the score a candidate must reach and
+`online_metadata.auto_margin` the lead it must hold over the runner-up.
+
+`write` saves the poster and the fan artwork next to the item and writes the
+sidecar document beside it. Run it with `dry_run` first to see every file it
+would write without touching the disk. Existing files and existing metadata are
+kept. A file is only replaced when you also allow the overwrite, and a name
+that is already taken is either given a counter or refused, according to the
+collision policy (`rename`, `skip`, `overwrite` or `fail`).
+
+A network failure, a refused credential or an answer the program cannot read is
+reported as an error that names the host and stops that one operation. Ripping,
+playback and the rest of the library keep working.
+
+```sh
+disc-library --online-metadata '{"action":"search","enabled":true,"endpoint":"https://service.example/api","title":"The Long Voyage","year":1972}'
+disc-library --online-metadata '{"action":"write","enabled":true,"endpoint":"https://service.example/api","id":"101","source":"/media/The Long Voyage (1972)","dry_run":true}'
+```
 
 ## Quick Build & Verification
 

@@ -51,6 +51,7 @@ pub mod midi_control;
 pub mod midi_file;
 pub mod media_organizer;
 pub mod library_export;
+pub mod online_metadata;
 pub mod media_hub;
 pub mod cover_art;
 pub mod audials_autotag;
