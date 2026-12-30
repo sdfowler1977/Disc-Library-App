@@ -4715,6 +4715,12 @@ fn camcorder_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+// Retain the filename and extension when long paths share a directory.
+fn camcorder_path_label(value: &str, width: i32, height: i32) -> String {
+    let reversed: String = value.chars().rev().collect();
+    crate::ui_font::fit_text(&reversed, width, height, true).chars().rev().collect()
+}
+
 fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(warning) = response["warning"].as_str() {
@@ -11110,7 +11116,7 @@ fn operation_result_lines(
             }
         }
         if kind == CAMCORDER {
-            return Some((camcorder_lines(resp), "Readings"));
+            return Some((camcorder_lines(resp), "Page"));
         }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
@@ -17280,6 +17286,8 @@ impl App {
         } else {
             w
         };
+        let path_label = (self.operation.kind == CAMCORDER && path_field && !active)
+            .then(|| camcorder_path_label(&value, c.px(entry_width - 12), c.px(13)));
         self.btn(
             c,
             x,
@@ -17298,7 +17306,7 @@ impl App {
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
-                &value
+                path_label.as_deref().unwrap_or(&value)
             },
             if active { 2 } else { 0 },
         );
@@ -18348,6 +18356,10 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            (CAMCORDER, _) if self.operation.field_page == 1 =>
+                "Confirm a reading when enough samples match. Allow a few missed samples for flicker or tape damage.",
+            (CAMCORDER, _) if self.operation.field_page == 2 =>
+                "Use Auto for light or dark lettering. Set the threshold to zero for automatic contrast separation.",
             (CAMCORDER, "movie") => "Save a chaptered MP4 or MOV copy. The original video and audio samples stay intact.",
             (CAMCORDER, "chapters") => "Save chapter times and names for confirmed title cards and recording dates.",
             (CAMCORDER, "metadata") => "Save recording dates, clock readings, titles and chapter points in a JSON file.",
@@ -18471,7 +18483,7 @@ impl App {
                 (CAMCORDER, "metadata") => "Metadata",
                 (CAMCORDER, "chapters") => "Chapters",
                 (CAMCORDER, "subtitles") => "Subtitles",
-                (CAMCORDER, "movie") => "Movie copy",
+                (CAMCORDER, "movie") => "Movie",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18803,8 +18815,17 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
-        let start = self.operation.field_page * 9;
-        let visible = fields.len().saturating_sub(start).min(9);
+        let (start, visible, pages) = if self.operation.kind == CAMCORDER {
+            // Keep the output fields, temporal agreement and optical controls
+            // on their own pages, even when Analyze hides the destination.
+            let index = |prefix: &str| fields.iter().position(|s| s.starts_with(prefix)).unwrap_or(fields.len());
+            let offsets = [0, index("year_start:"), index("polarity:"), fields.len()];
+            let page = self.operation.field_page.min(offsets.len() - 2);
+            (offsets[page], offsets[page + 1].saturating_sub(offsets[page]), offsets.len() - 1)
+        } else {
+            let start = self.operation.field_page.saturating_mul(9);
+            (start, fields.len().saturating_sub(start).min(9), fields.len().div_ceil(9))
+        };
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
             let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
@@ -19079,7 +19100,7 @@ impl App {
                     });
                 }
                 let compact_segmented =
-                    self.operation.kind == "spherical_video"
+                    matches!(self.operation.kind, "spherical_video" | CAMCORDER)
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19569,10 +19590,9 @@ impl App {
                 self.operation_field(c, fx, fy, col, key, &label);
             }
         }
-        if fields.len() > 9 {
-            let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+        if pages > 1 {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | CAMCORDER);
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19591,7 +19611,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19605,7 +19625,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -36716,6 +36736,8 @@ mod operation_tests {
         let source = data.path.join("lake.mp4");
         let output = data.path.join("chapters.txt");
         crate::camcorder_movie::movie(&source);
+        assert!(camcorder_path_label(&source.to_string_lossy(), 200, 13).ends_with("lake.mp4"));
+        assert!(camcorder_path_label(&output.to_string_lossy(), 200, 13).ends_with("chapters.txt"));
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
@@ -36733,6 +36755,11 @@ mod operation_tests {
         for page in 0..3 {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
+            let page_field = ["source", "min_hits", "workers"][page];
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{page_field}")));
+            if page < 2 {
+                assert!(app.hits.iter().any(|h| h.action == format!("op:fields:{}", page + 1)));
+            }
             reached.extend(app.hits.iter().map(|h| h.action.clone()));
         }
         for field in widget_list(CAMCORDER, "fields") {
@@ -36777,6 +36804,12 @@ mod operation_tests {
         assert_eq!(result["chapters"][0]["label"], "LAKE TRIP", "{result}");
         assert!(std::fs::read_to_string(&output).unwrap().contains("SUNSET"));
         assert!(app.operation.result.contains("LAKE TRIP"));
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.job_page, 1);
+        app.action("op:jobs:0").unwrap();
         if let Ok(dir) = std::env::var("DISC_LIBRARY_CAMCORDER_SNAPSHOTS") {
             for page in 0..3 {
                 app.action(&format!("op:fields:{page}")).unwrap();

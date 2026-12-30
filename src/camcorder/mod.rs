@@ -110,7 +110,27 @@ impl FrameReader for Dv {
     }
 }
 
-fn video(path: &Path) -> R<(SourceStreamInfo, Box<dyn FrameReader>)> {
+// Round each presentation boundary relative to the first picture, then
+// difference. Rounding each duration separately would drift on long tapes.
+fn presentation_durations(pts_ns: &mut [i128], last_us: u32) -> R<Vec<u32>> {
+    pts_ns.sort_unstable();
+    let first = *pts_ns.first().ok_or("No video presentation times")?;
+    let mut times = Vec::with_capacity(pts_ns.len());
+    let mut previous = 0;
+    for &pts in &pts_ns[1..] {
+        let current = pts
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(500))
+            .ok_or("Picture clock overflow")?
+            / 1000;
+        times.push(u32::try_from(current - previous).map_err(|_| "Invalid picture duration")?);
+        previous = current;
+    }
+    times.push(last_us);
+    Ok(times)
+}
+
+fn video(path: &Path, cancel: Option<&AtomicBool>) -> R<(SourceStreamInfo, Box<dyn FrameReader>)> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut header = [0; 320];
     if file.read_exact(&mut header).is_ok() && crate::tape_media::is_iec_dv_frame(&header) {
@@ -144,19 +164,18 @@ fn video(path: &Path) -> R<(SourceStreamInfo, Box<dyn FrameReader>)> {
         let mut stream = crate::legacy_footage::matroska_stream::Stream::open(path, false)?;
         let mut pts = Vec::new();
         while let Some(p) = stream.next_video()? {
+            check_cancel(cancel)?;
             pts.push(p.pts_ns);
         }
-        pts.sort_unstable();
         let scale = 1_000_000;
-        let last = (u64::from(info.default_duration) * scale / u64::from(info.timescale)).max(1);
+        let clock = u64::from(info.timescale);
+        if clock == 0 {
+            return Err("Invalid picture clock".into());
+        }
+        let last = ((u64::from(info.default_duration) * scale + clock / 2) / clock).max(1);
         info.timescale = scale as u32;
         info.default_duration = u32::try_from(last).map_err(|_| "Invalid picture duration")?;
-        for pair in pts.windows(2) {
-            let duration = u32::try_from((pair[1] - pair[0]) / 1000)
-                .map_err(|_| "Invalid picture duration")?;
-            info.sample_durations.push(duration);
-        }
-        info.sample_durations.push(info.default_duration);
+        info.sample_durations = presentation_durations(&mut pts, info.default_duration)?;
     }
     Ok((info, reader))
 }
@@ -177,7 +196,7 @@ struct Scan {
 
 fn scan(source: &Path, opts: &Options, cancel: Option<&AtomicBool>) -> R<Scan> {
     check_cancel(cancel)?;
-    let (info, mut reader) = video(source)?;
+    let (info, mut reader) = video(source, cancel)?;
     let (w, h) = (info.width, info.height);
     let pixels = w
         .checked_mul(h)
@@ -374,7 +393,9 @@ mod tests {
     use crate::camcorder_movie::{lettering, HEIGHT, WIDTH};
 
     fn options() -> Options {
-        let defaults = serde_json::from_str(crate::settings_registry::CAMCORDER_DEFAULTS).unwrap();
+        let defaults = crate::settings_registry::CAMCORDER_DEFAULTS
+            .parse()
+            .unwrap();
         Options::parse(&defaults).unwrap()
     }
 
@@ -382,6 +403,18 @@ mod tests {
         let mut pixels = vec![if light { 24 } else { 216 }; WIDTH * HEIGHT];
         lettering(&mut pixels, text, 10, 50, if light { 219 } else { 30 });
         pixels.into_iter().flat_map(|v| [v, v, v]).collect()
+    }
+
+    #[test]
+    fn fractional_picture_periods_do_not_accumulate_rounding_error() {
+        let mut pts = (0..=30_000i128)
+            .rev()
+            .map(|n| n * 1_001_000_000 / 30 - 50_000_000)
+            .collect::<Vec<_>>();
+        let durations = presentation_durations(&mut pts, 33_367).unwrap();
+        assert_eq!(durations[..30_000].iter().sum::<u32>(), 1_001_000_000);
+        assert_eq!(&durations[..3], &[33_367, 33_366, 33_367]);
+        assert!(presentation_durations(&mut [i128::MAX, i128::MIN], 1).is_err());
     }
 
     #[test]
@@ -416,6 +449,58 @@ mod tests {
             "0,0,0,1",
         ] {
             assert!(recognition::regions(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn separated_segments_and_narrow_digit_spacing() {
+        let opts = options();
+        for text in ["00:00:00", "11:11:11", "12:01:28", "03:10:57", "23:59:59"] {
+            let mut picture =
+                crate::timecode_slate::SlatePicture::try_new(WIDTH as u32, HEIGHT as u32, 8, false)
+                    .unwrap();
+            picture.timecode(10, 35, 2, text, [255; 3], 1.);
+            let pixels = picture
+                .rgb
+                .iter()
+                .map(|v| (v >> 8) as u8)
+                .collect::<Vec<_>>();
+            let lines = recognition::recognize(&pixels, WIDTH, HEIGHT, &opts, None).unwrap();
+            assert_eq!(lines.len(), 1, "{text} {lines:?}");
+            assert_eq!(lines[0].text, text);
+            assert_eq!(
+                stamp::parse(&lines[0].text, "auto", 1970).1.as_deref(),
+                Some(text)
+            );
+        }
+    }
+
+    #[test]
+    fn touching_proportional_letters_on_a_textured_background() {
+        let mut opts = options();
+        opts.titles = recognition::regions("full").unwrap();
+        for text in ["JAN. 18 '92", "LAKE TRIP", "FEB 29, 2000"] {
+            let mut pixels = (0..WIDTH * HEIGHT)
+                .flat_map(|i| [(i % 160 + 50) as u8; 3])
+                .collect::<Vec<_>>();
+            let mut pen = 10;
+            for ch in text.chars() {
+                let (rows, advance) = disc_library::ui_font::glyph_6x9(ch);
+                for y in 0..18 {
+                    for x in 0..10 {
+                        if rows[y / 2] & (32 >> (x / 2)) != 0 {
+                            let pos = 3 * ((y + 50) * WIDTH + pen + x);
+                            pixels[pos..pos + 3].copy_from_slice(&[236, 180, 12]);
+                        }
+                    }
+                }
+                pen += 2 * advance as usize;
+            }
+            let lines = recognition::recognize(&pixels, WIDTH, HEIGHT, &opts, None).unwrap();
+            assert!(
+                lines.iter().any(|line| line.title && line.text == text),
+                "{text} {lines:?}"
+            );
         }
     }
 

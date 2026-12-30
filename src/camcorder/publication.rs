@@ -156,6 +156,15 @@ fn replace<F>(body: &[u8], tag: &[u8; 4], edit: F) -> R<Vec<u8>>
 where
     F: FnOnce(Option<&[u8]>) -> R<Vec<u8>>,
 {
+    replace_matching(body, tag, |_| true, edit)
+}
+
+fn replace_matching(
+    body: &[u8],
+    tag: &[u8; 4],
+    matches: impl Fn(&[u8]) -> bool,
+    edit: impl FnOnce(Option<&[u8]>) -> R<Vec<u8>>,
+) -> R<Vec<u8>> {
     let mut rest = body;
     let mut range = None;
     while !rest.is_empty() {
@@ -178,7 +187,7 @@ where
         if len < prefix || len > rest.len() {
             return Err("Invalid movie metadata size".into());
         }
-        if &header[4..8] == tag {
+        if &header[4..8] == tag && matches(&rest[prefix..len]) {
             if range.is_some() {
                 return Err("Duplicate movie metadata box".into());
             }
@@ -231,32 +240,28 @@ fn date_items(udta: &[u8], date: &str, dates: &str) -> R<Vec<u8>> {
         }
         prefix.extend(replace(&children, b"ilst", |list| {
             let item = mp4::encode_ilst_text(b"\xa9day", date);
-            let mut result = replace(list.unwrap_or_default(), b"\xa9day", |_| {
+            let result = replace(list.unwrap_or_default(), b"\xa9day", |_| {
                 Ok(item[8..].to_vec())
             })?;
             // Preserve unrelated freeform tags. Replace only the recording
             // date list this operation owns when a copy is processed again.
-            let key = mp4::encode_ilst_freeform("recording", "dates", "");
-            let mut cursor = 0;
-            while cursor < result.len() {
-                let len = u32::from_be_bytes(result[cursor..cursor + 4].try_into().unwrap());
-                let len = match len {
-                    0 => result.len() - cursor,
-                    1 => u64::from_be_bytes(result[cursor + 8..cursor + 16].try_into().unwrap())
-                        as usize,
-                    n => n as usize,
-                };
-                if result[cursor + 4..cursor + len].starts_with(&key[4..key.len() - 16]) {
-                    result.drain(cursor..cursor + len);
-                } else {
-                    cursor += len;
-                }
-            }
-            result.extend(mp4::encode_ilst_freeform("recording", "dates", dates));
-            Ok(result)
+            let ours = |body: &[u8]| {
+                mp4::find_box(body, b"mean").and_then(|s| s.get(4..)) == Some(b"recording")
+                    && mp4::find_box(body, b"name").and_then(|s| s.get(4..)) == Some(b"dates")
+            };
+            replace_matching(&result, b"----", ours, |_| {
+                Ok(mp4::encode_ilst_freeform("recording", "dates", dates)[8..].to_vec())
+            })
         })?);
         Ok(prefix)
     })
+}
+
+fn merge_label(text: &mut String, label: &str) {
+    if text != label && !text.strip_suffix(label).is_some_and(|s| s.ends_with(" · ")) {
+        text.push_str(" · ");
+        text.push_str(label);
+    }
 }
 
 fn movie_header(header: &[u8], scan: &Scan, metadata: &Value) -> R<Vec<u8>> {
@@ -277,12 +282,7 @@ fn movie_header(header: &[u8], scan: &Scan, metadata: &Value) -> R<Vec<u8>> {
                 for (&ticks, label) in &scan.report.chapters {
                     entries
                         .entry(scan.ms(ticks))
-                        .and_modify(|text| {
-                            if text != label {
-                                text.push_str(" · ");
-                                text.push_str(label);
-                            }
-                        })
+                        .and_modify(|text| merge_label(text, label))
                         .or_insert_with(|| label.clone());
                 }
                 let chapters = entries
@@ -419,4 +419,45 @@ pub(super) fn save(
         fs::hard_link(&stage.0, path)
     }
     .map_err(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_existing_and_detected_chapters_survive_repeated_exports() {
+        let mut original = "Summer".to_string();
+        for _ in 0..2 {
+            merge_label(&mut original, "LAKE TRIP · 1998-03-14");
+        }
+        assert_eq!(original, "Summer · LAKE TRIP · 1998-03-14");
+    }
+
+    #[test]
+    fn recording_date_update_preserves_other_tags_and_rejects_invalid_boxes() {
+        let mut items = mp4::encode_ilst_freeform("archive", "dates", "Original text");
+        items.extend(mp4::encode_ilst_freeform("recording", "note", "Tape"));
+        let mut children = vec![0; 4];
+        children.extend(atom(b"ilst", &items).unwrap());
+        let udta = atom(b"meta", &children).unwrap();
+        let first = date_items(&udta, "1992-03-04", "1992-03-04").unwrap();
+        let second = date_items(&first, "1993-03-04", "1993-03-04").unwrap();
+        assert_eq!(first.len(), second.len());
+        let meta = mp4::find_box(&second, b"meta").unwrap();
+        let list = mp4::find_box(&meta[4..], b"ilst").unwrap();
+        assert!(list.starts_with(&items));
+        assert!(list.ends_with(&mp4::encode_ilst_freeform(
+            "recording",
+            "dates",
+            "1993-03-04"
+        )));
+        for bytes in [
+            b"\0\0\0\x01meta".as_slice(),
+            b"\0\0\0\x07meta",
+            b"\0\0\0\0free",
+        ] {
+            assert!(date_items(bytes, "1993-03-04", "1993-03-04").is_err());
+        }
+    }
 }

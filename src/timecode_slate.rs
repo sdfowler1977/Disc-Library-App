@@ -20,6 +20,8 @@ mod media;
 #[path = "timecode_slate_render.rs"]
 mod render;
 pub(crate) use render::glyph_of;
+#[cfg(test)]
+pub(crate) use render::Picture as SlatePicture;
 
 pub type R<T> = Result<T, String>;
 

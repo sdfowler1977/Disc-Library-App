@@ -199,7 +199,11 @@ fn glyph(mask: &[u8], stride: usize, r: Rect, line: Rect) -> (char, usize) {
         let ch = if r.w() > 2 * r.h() {
             '-'
         } else if (r.y - line.y) * 2 > h {
-            '.'
+            if r.h() > r.w() && (r.y..r.bottom).any(|y| mask[y * stride + r.right - 1] == 0) {
+                ','
+            } else {
+                '.'
+            }
         } else {
             '\''
         };
@@ -237,12 +241,31 @@ pub(super) struct Line {
     bounds: Rect,
 }
 
-// Flood fill on eight neighbours keeps diagonal strokes connected. Component
-// extents, rather than a whole-row projection, isolate letters on busy scenes.
+// Flood horizontal runs, looking one pixel past both ends on adjacent
+// scanlines to keep diagonal strokes connected. This visits large solid
+// backgrounds without pushing an entry per pixel onto the work stack.
 fn components(mask: &mut [u8], w: usize, cancel: Option<&AtomicBool>) -> R<Vec<Rect>> {
     let mut result = Vec::new();
     let mut queue = Vec::new();
     let h = mask.len() / w;
+    let add_run = |mask: &mut [u8], x: usize, y: usize| {
+        let line = &mut mask[y * w..(y + 1) * w];
+        let mut left = x;
+        let mut right = x + 1;
+        while left > 0 && line[left - 1] == 1 {
+            left -= 1;
+        }
+        while right < w && line[right] == 1 {
+            right += 1;
+        }
+        line[left..right].fill(2);
+        Rect {
+            x: left,
+            right,
+            y,
+            bottom: y + 1,
+        }
+    };
     for pos in 0..mask.len() {
         if pos % w == 0 {
             check_cancel(cancel)?;
@@ -250,38 +273,69 @@ fn components(mask: &mut [u8], w: usize, cancel: Option<&AtomicBool>) -> R<Vec<R
         if mask[pos] != 1 {
             continue;
         }
-        mask[pos] = 2;
-        queue.push(pos);
-        let mut r = Rect {
-            x: w,
-            y: h,
-            right: 0,
-            bottom: 0,
-        };
-        while let Some(p) = queue.pop() {
-            let (x, y) = (p % w, p / w);
-            r = r.join(Rect {
-                x,
-                y,
-                right: x + 1,
-                bottom: y + 1,
-            });
-            for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                    let q = yy * w + xx;
-                    if mask[q] == 1 {
-                        mask[q] = 2;
-                        queue.push(q);
+        let mut r = add_run(mask, pos % w, pos / w);
+        queue.push(r);
+        while let Some(run) = queue.pop() {
+            check_cancel(cancel)?;
+            for y in [run.y.wrapping_sub(1), run.bottom] {
+                if y >= h {
+                    continue;
+                }
+                let mut x = run.x.saturating_sub(1);
+                while x < w && x <= run.right {
+                    if mask[y * w + x] == 1 {
+                        let neighbour = add_run(mask, x, y);
+                        x = neighbour.right;
+                        r = r.join(neighbour);
+                        queue.push(neighbour);
+                    } else {
+                        x += 1;
                     }
                 }
             }
         }
-        if r.w() < w && r.h() < h + 1 {
+        if r.w() < w {
             result.push(r);
         }
     }
     result.sort_unstable_by_key(|r| (r.y, r.x));
     Ok(result)
+}
+
+// Compression and proportional spacing can close the last column of air
+// between two characters. Accept a seam only when both resulting characters
+// fit better individually than the single wide shape.
+fn split_pair(
+    mask: &[u8],
+    stride: usize,
+    r: Rect,
+    row: Rect,
+    single: usize,
+) -> Option<[(char, usize); 2]> {
+    if r.w() < row.h() || r.w() * 2 > row.h() * 3 || r.h() * 4 < row.h() * 3 {
+        return None;
+    }
+    let mut best = None;
+    let mut score = single * 2;
+    let margin = (r.w() / 5).max(1);
+    for seam in r.x + margin..=r.right - margin {
+        let cross = (r.y..r.bottom)
+            .filter(|y| {
+                let pos = y * stride + seam;
+                mask[pos - 1] != 0 && mask[pos] != 0
+            })
+            .count();
+        if cross * 2 > r.h() {
+            continue;
+        }
+        let first = glyph(mask, stride, Rect { right: seam, ..r }, row);
+        let second = glyph(mask, stride, Rect { x: seam, ..r }, row);
+        if first.1.min(second.1) > single && first.1 + second.1 > score {
+            best = Some([first, second]);
+            score = first.1 + second.1;
+        }
+    }
+    best
 }
 
 fn read_line(
@@ -293,19 +347,32 @@ fn read_line(
 ) -> Option<Line> {
     let mut text = String::new();
     let mut sum = 0;
+    let mut count = 0;
     let mut min = 100;
     let mut right = boxes.first()?.x;
     for &r in boxes {
-        if r.x.saturating_sub(right) * 2 > row.h() && !text.is_empty() {
+        let (ch, score) = glyph(mask, area.w(), r, row);
+        // A right-aligned segmented 1 leaves an empty left half-cell.
+        let space = if ch == '1' && r.w() * 4 < r.h() {
+            row.h() * 3 / 4
+        } else {
+            row.h() / 2
+        };
+        if r.x.saturating_sub(right) > space && !text.is_empty() {
             text.push(' ');
         }
-        let (ch, score) = glyph(mask, area.w(), r, row);
-        text.push(ch);
-        sum += score;
-        min = min.min(score);
+        let pair = split_pair(mask, area.w(), r, row, score);
+        let single = [(ch, score)];
+        let letters = pair.as_ref().map_or(single.as_slice(), |p| p.as_slice());
+        for &(ch, score) in letters {
+            text.push(ch);
+            sum += score;
+            min = min.min(score);
+            count += 1;
+        }
         right = r.right;
     }
-    let confidence = sum / boxes.len();
+    let confidence = sum / count;
     if confidence < options.confidence || min * 4 < options.confidence * 3 {
         return None;
     }
@@ -336,6 +403,27 @@ fn lines(
         .copied()
         .filter(|r| r.h() >= options.height && r.w() * 2 <= r.h() * 3)
         .collect::<Vec<_>>();
+    // A segmented 0 or 1 has two halves separated by the unlit centre
+    // bar. A whole row of these has no full-height component to anchor it.
+    let mut above = std::collections::BTreeMap::new();
+    for &part in &parts {
+        if part.h() * 3 < options.height || part.w() * 2 > part.h() * 3 {
+            continue;
+        }
+        if let Some(prev) = above.insert((part.x, part.right), part) {
+            if prev.h() == part.h()
+                && part.y >= prev.bottom
+                && (part.y - prev.bottom) * 2 <= part.h()
+                && part.bottom - prev.y >= options.height
+            {
+                let combined = prev.join(part);
+                let (ch, score) = glyph(mask, area.w(), combined, combined);
+                if matches!(ch, '0' | '1') && score >= options.confidence {
+                    anchors.push(combined);
+                }
+            }
+        }
+    }
     anchors.sort_unstable_by_key(|r| std::cmp::Reverse(r.h()));
     let mut seen = Vec::<Rect>::new();
     for a in anchors {

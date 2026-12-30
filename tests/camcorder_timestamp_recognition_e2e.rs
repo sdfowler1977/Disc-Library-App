@@ -19,6 +19,11 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Tape(PathBuf);
 impl Tape {
     fn new() -> Self {
+        let tape = Self::directory();
+        camcorder::movie(&tape.source());
+        tape
+    }
+    fn directory() -> Self {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/tmp");
         fs::create_dir_all(&root).unwrap();
         let path = root.join(format!(
@@ -27,9 +32,7 @@ impl Tape {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        let tape = Self(path);
-        camcorder::movie(&tape.source());
-        tape
+        Self(path)
     }
     fn source(&self) -> PathBuf {
         self.0.join("video.mp4")
@@ -164,6 +167,60 @@ fn camcorder_cli_recognizes_picture_text_and_retains_playable_media() {
     let serial = tape.scan(json!({"source":output,"workers":1}));
     assert_eq!(serial["titles"], result["titles"]);
     assert_eq!(serial["times"], result["times"]);
+}
+
+#[test]
+fn camcorder_movie_choices_repeat_safely_and_respect_worker_policy() {
+    let tape = Tape::new();
+    tape.ok(&["--settings-set", "memory_budget.mode=yolo"]);
+    let source = tape.source();
+    let dated = tape.0.join("dates.mp4");
+    let report = tape.scan(json!({
+        "source":source, "action":"movie", "output":dated, "chapter_source":"none"
+    }));
+    assert_eq!(
+        report["workers"],
+        disc_library::memory_budget::host_cpu_cores()
+    );
+    assert_eq!(report["chapters"], json!([]));
+    assert_eq!(mp4::read_mp4_metadata(&dated).unwrap().year, Some(1998));
+    assert_eq!(mp4::read_chapters(&dated).unwrap().len(), 1);
+    let indexed = tape.0.join("index.mp4");
+    fs::write(&indexed, b"earlier file").unwrap();
+    let report = tape.scan(json!({
+        "source": dated, "action":"movie", "output":indexed, "overwrite":true,
+        "write_dates":false, "workers":2
+    }));
+    assert_eq!(report["metadata"], json!({}));
+    assert_eq!(report["workers_used"], 2);
+    check_movie(&source, &indexed);
+
+    // The source now has a trailing movie header, an existing date list
+    // and chapters at each detection. Repeated export must not grow them.
+    let repeated = tape.0.join("repeat.mp4");
+    readings(&tape.scan(json!({
+        "source":indexed, "action":"movie", "output":repeated, "workers":1
+    })));
+    check_movie(&source, &repeated);
+    assert_eq!(fs::read(&repeated).unwrap(), fs::read(&indexed).unwrap());
+
+    let titles = tape.0.join("titles.mp4");
+    tape.scan(json!({
+        "source":source, "action":"movie", "output":titles,
+        "chapter_source":"titles", "write_dates":false
+    }));
+    assert_eq!(
+        mp4::read_mp4_metadata(&titles).unwrap().year,
+        mp4::read_mp4_metadata(&source).unwrap().year
+    );
+    let chapters = mp4::read_chapters(&titles).unwrap();
+    assert_eq!(
+        chapters
+            .iter()
+            .map(|v| v.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Original", "LAKE TRIP", "SUNSET"]
+    );
 }
 
 #[test]
@@ -305,4 +362,129 @@ fn camcorder_served_rpc_success_failure_and_unrelated_operation() {
     );
     readings(&recovered);
     assert_eq!(recovered["chapters"], result["chapters"]);
+}
+
+// Uncompressed, bottom-up 24-bit AVI. A colour-only stamp remains legible
+// even when the moving picture and lettering have similar brightness.
+fn colour_tape(path: &Path) {
+    const W: usize = 320;
+    const H: usize = 240;
+    const FRAME: usize = W * H * 3;
+    const COUNT: usize = 12;
+    fn chunk(kind: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(bytes.len() % 2, 0);
+        [kind.as_slice(), &(bytes.len() as u32).to_le_bytes(), bytes].concat()
+    }
+    fn fields<const N: usize>(entries: &[(usize, usize)]) -> [u8; N] {
+        let mut bytes = [0; N];
+        for &(i, value) in entries {
+            bytes[i..i + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        bytes
+    }
+    let main = fields::<56>(&[
+        (0, 40_000),
+        (4, FRAME * 25),
+        (16, COUNT),
+        (24, 1),
+        (28, FRAME),
+        (32, W),
+        (36, H),
+    ]);
+    let mut stream = fields::<56>(&[
+        (20, 1),
+        (24, 25),
+        (32, COUNT),
+        (36, FRAME),
+        (40, u32::MAX as usize),
+    ]);
+    stream[..8].copy_from_slice(b"vidsDIB ");
+    stream[52..54].copy_from_slice(&(W as u16).to_le_bytes());
+    stream[54..].copy_from_slice(&(H as u16).to_le_bytes());
+    let bitmap = fields::<40>(&[(0, 40), (4, W), (8, H), (12, (24 << 16) + 1), (20, FRAME)]);
+    let stream_list = [
+        b"strl".to_vec(),
+        chunk(b"strh", &stream),
+        chunk(b"strf", &bitmap),
+    ]
+    .concat();
+    let header = [
+        b"hdrl".to_vec(),
+        chunk(b"avih", &main),
+        chunk(b"LIST", &stream_list),
+    ]
+    .concat();
+    let mut movie = b"movi".to_vec();
+    for frame in 0..COUNT {
+        let mut pixels = (0..W * H)
+            .flat_map(|i| {
+                let level = 40 + ((i % W + (i / W) * 2 + frame * 4) % 180) as u8;
+                [level; 3]
+            })
+            .collect::<Vec<_>>();
+        let mut stamp = |label: &str, x: usize, y: usize, bgr: [u8; 3]| {
+            let mut pen = x;
+            for ch in label.chars() {
+                let (rows, advance) = disc_library::ui_font::glyph_6x9(ch);
+                for dy in 0..27 {
+                    for dx in 0..15 {
+                        if rows[dy / 3] & (32 >> (dx / 3)) != 0 {
+                            let p = 3 * ((H - 1 - y - dy) * W + pen + dx);
+                            pixels[p..p + 3].copy_from_slice(&bgr);
+                        }
+                    }
+                }
+                pen += 3 * advance as usize;
+            }
+        };
+        if frame < 2 {
+            stamp("JAN. 18 '92", 24, 176, [13, 165, 248]);
+            stamp("3:25:17 PM", 24, 207, [12, 225, 34]);
+        } else if (4..=6).contains(&frame) {
+            stamp("REUNION", 90, 102, [15, 235, 242]);
+        } else if frame >= 9 {
+            stamp("04/05/93", 64, 182, [13, 165, 248]);
+        }
+        movie.extend(chunk(b"00db", &pixels));
+    }
+    let body = [
+        b"AVI ".to_vec(),
+        chunk(b"LIST", &header),
+        chunk(b"LIST", &movie),
+    ]
+    .concat();
+    fs::write(path, chunk(b"RIFF", &body)).unwrap();
+}
+
+#[test]
+fn camcorder_colour_flash_avi_and_ambiguous_tape_order() {
+    let tape = Tape::directory();
+    let source = tape.0.join("flash.avi");
+    colour_tape(&source);
+    let mut request = json!({
+        "source":source,"timestamp_regions":"0,65,100,35", "title_regions":"0,25,100,40",
+        "polarity":"light","min_height":14,"threshold":190,"min_confidence":92,
+        "contrast":55,"min_letters":5,"year_start":1970,"gap_samples":0,"workers":3
+    });
+    let report = tape.scan(request.clone());
+    assert_eq!(report["frames"], 12, "{report}");
+    assert_eq!(
+        report["metadata"]["recording_date"], "1992-01-18",
+        "{report}"
+    );
+    assert_eq!(report["metadata"]["recording_time"], "15:25:17", "{report}");
+    assert_eq!(report["dates"][0]["end_ms"], 80);
+    assert_eq!(report["titles"][0]["value"], "REUNION", "{report}");
+    assert_eq!(report["chapters"][1]["start_ms"], 160);
+    assert_eq!(report["chapters"][2]["start_ms"], 360);
+    assert_eq!(report["dates"][1]["value"], "1993-05-04");
+    assert_eq!(report["estimated_date_order"], true);
+    request["date_order"] = json!("mdy");
+    request["min_hits"] = json!(3);
+    let explicit = tape.scan(request);
+    assert_eq!(
+        explicit["metadata"]["recording_dates"],
+        json!(["1993-04-05"])
+    );
+    assert_eq!(explicit["estimated_date_order"], false);
 }
