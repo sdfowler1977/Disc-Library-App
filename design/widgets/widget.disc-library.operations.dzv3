@@ -4,8 +4,31 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:e1132dba39641847c884a75eb3b9af74ae3a306e169dffefc9d57cbebc1114c0",
   "controls": {
+    "teletext_subtitles": {
+      "label": "Teletext subtitles",
+      "actions": [
+        "inspect",
+        "extract",
+        "embed"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "page:uint",
+        "language:text",
+        "format:choice:srt|vtt|ttml",
+        "pid:uint",
+        "output_pid:uint",
+        "charset:text",
+        "boxes:choice:auto|boxed|all",
+        "timeline:choice:media|pts",
+        "final_hold_ms:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [

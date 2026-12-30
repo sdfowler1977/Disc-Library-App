@@ -12027,6 +12027,10 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "teletext_subtitles" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teletext_operation(&merged, cancel);
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));

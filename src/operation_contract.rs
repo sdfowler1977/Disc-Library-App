@@ -405,6 +405,13 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "teletext_subtitles" => {
+            props["page"] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":100,"maximum":899}]});
+            for key in ["pid","output_pid"] {
+                props[key] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":32,"maximum":8190}]});
+            }
+            props["final_hold_ms"] = json!({"type":"integer","minimum":1});
+        }
         "rolling_shutter" => {
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});

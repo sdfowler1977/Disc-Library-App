@@ -7496,6 +7496,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_recovery_prompt"
             | "podcast_manager"
             | "color_scopes"
+            | "teletext_subtitles"
             | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
@@ -8191,6 +8192,9 @@ fn operation_defaults_inner(
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "teletext_subtitles" {
+        teletext_config(&Value::Object(values.clone()))?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8491,6 +8495,73 @@ fn remote_recording_pause(
     }
 }
 
+fn teletext_config(x: &Value) -> R<disc_library::teletext_subtitles::Config> {
+    let mut cfg = disc_library::teletext_subtitles::Config::default();
+    for (name, value) in [
+        ("page", &mut cfg.page),
+        ("pid", &mut cfg.pid),
+        ("output_pid", &mut cfg.output_pid),
+    ] {
+        if let Some(n) = operation_uint(x, name)? {
+            *value = n.try_into().map_err(|_| format!("Invalid {name}"))?;
+        }
+    }
+    for (name, value) in [
+        ("language", &mut cfg.language),
+        ("charset", &mut cfg.charset),
+        ("boxes", &mut cfg.boxes),
+        ("format", &mut cfg.format),
+        ("timeline", &mut cfg.timeline),
+        ("resource_mode", &mut cfg.resource_mode),
+    ] {
+        if let Some(text) = operation_text(x, name)? {
+            *value = text.to_ascii_lowercase();
+        }
+    }
+    cfg.workers = operation_uint(x, "workers")?.unwrap_or(0)
+        .try_into().map_err(|_| "Invalid worker count")?;
+    cfg.final_hold_ms = operation_uint(x, "final_hold_ms")?.unwrap_or(cfg.final_hold_ms);
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub(crate) fn teletext_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    use disc_library::teletext_subtitles::{process, Action};
+    sync_memory_budget_settings()?;
+    let cfg = teletext_config(x)?;
+    let source = operation_path(x, "source")?.ok_or("A transport recording is required")?;
+    let output = operation_path(x, "output")?;
+    let action = x["action"].as_str().unwrap_or(if output.is_some() { "extract" } else { "inspect" });
+    let mode = match action {
+        "inspect" => Action::Inspect,
+        "extract" => Action::Extract,
+        "embed" => Action::Embed,
+        _ => return Err("Invalid teletext action".into()),
+    };
+    let report = process(&source, output.as_deref(), mode, &cfg, cancel)?;
+    let services: Vec<_> = report.services.iter().map(|s| json!({
+        "page":s.page, "pid":s.pid, "language":s.language, "hearing_impaired":s.hearing_impaired,
+        "headers":s.headers, "untimed_headers":s.untimed, "cue_count":s.cues, "designation":s.designation,
+    })).collect();
+    let selected = report.selected.map(|i| &services[i]);
+    let sample = report.cues.first().map(|cue| json!({
+        "start_ticks":cue.start,"end_ticks":cue.end,"text":cue.text,
+    }));
+    Ok(json!({
+        "operation":"teletext_subtitles", "action":action, "source":source, "output":output,
+        "format":if mode == Action::Embed { "dvb_ttml" } else { &cfg.format },
+        "page":selected.map(|s|&s["page"]), "pid":selected.map(|s|&s["pid"]),
+        "language":selected.map(|s|&s["language"]), "services":services, "sample":sample,
+        "output_pid":report.output_pid, "cue_count":report.cues.len(),
+        "clock_hz":90000, "origin_pts":report.origin_pts,
+        "end_ticks":report.cues.last().map(|cue|cue.end),
+        "packets":report.packets, "packet_bytes":report.packet_bytes, "bytes":report.bytes,
+        "damaged_symbols":report.damaged, "discontinuities":report.losses,
+        "pcr_fallbacks":report.pcr_fallbacks, "workers":report.workers,
+        "active_workers":report.active_workers, "resource_mode":report.resource_mode,
+    }))
+}
+
 pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false, None)
 }
@@ -8501,6 +8572,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "teletext_subtitles" => {
+            let x = operation_input(name, input, false)?;
+            teletext_operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9068,6 +9143,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "teletext_subtitles"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10540,6 +10616,10 @@ fn run_operation_inner(
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
+        }
+        "teletext_subtitles" => {
+            let token = crate::net::operation_token().unwrap_or_default();
+            teletext_operation(&x, &token)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;

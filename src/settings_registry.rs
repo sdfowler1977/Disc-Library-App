@@ -7131,6 +7131,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "teletext_subtitles",
+        "Teletext subtitles in MPEG transport recordings. Inspect services, extract SRT, WebVTT or TTML, or embed DVB timed text in a TS (source, output, page, language, format, pid, output_pid, charset, boxes, timeline, final_hold_ms, workers, resource_mode)",
+        r#"{"page":0,"pid":0,"language":"auto","charset":"auto","format":"srt","boxes":"auto","timeline":"media","final_hold_ms":3000,"output_pid":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "rolling_shutter",
         "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
         r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,

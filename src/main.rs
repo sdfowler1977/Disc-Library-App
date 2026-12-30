@@ -197,6 +197,9 @@ mod remote_disc;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/teletext.rs"]
+mod teletext_recording;
 fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
