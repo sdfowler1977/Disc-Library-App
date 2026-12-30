@@ -3,12 +3,14 @@
 mod cache;
 mod media;
 mod query;
+mod semantic;
 mod speech;
 #[cfg(test)]
 mod tests;
 mod vision;
 
 use crate::{
+    ai_providers::Capability,
     library_catalog::{Catalog, Config},
     memory_budget::{self, ResourceMode},
 };
@@ -17,6 +19,7 @@ use disc_library::media_pipeline::{
     types::MemoryPolicy,
 };
 pub use media::{audio_only, audio_track, jump};
+pub use semantic::AiStatus;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -37,6 +40,9 @@ pub struct Options {
     pub ocr_language: String,
     pub language_confidence: f64,
     pub speech_confidence: f64,
+    pub semantic_threshold: f64,
+    pub phonetic_confidence: f64,
+    pub ai_assist: String,
     pub pause: u64,
     pub workers: usize,
     pub recursive: bool,
@@ -56,6 +62,9 @@ pub struct Request {
     pub directory: PathBuf,
     pub root: Option<PathBuf>,
     pub source: Option<PathBuf>,
+    pub reference_image: Option<PathBuf>,
+    pub reference_video: Option<PathBuf>,
+    pub reference_audio: Option<PathBuf>,
     pub options: Options,
 }
 
@@ -96,6 +105,8 @@ struct Document {
     captions: bool,
     duration: u64,
     events: Vec<Event>,
+    visual_frames: Vec<vision::VisualFrame>,
+    acoustic_frames: Vec<speech::AcousticFrame>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,6 +128,7 @@ pub struct Report {
     pub active: usize,
     pub total: usize,
     pub hits: Vec<Hit>,
+    pub ai: AiStatus,
 }
 
 fn check(cancel: &AtomicBool) -> R<()> {
@@ -141,9 +153,17 @@ fn file_path(path: &Path) -> R<String> {
     if !p.is_file() {
         return Err(format!("Expected a media file at {}", p.display()));
     }
-    p.into_os_string()
+    let s = p
+        .into_os_string()
         .into_string()
-        .map_err(|_| "Media path is not valid Unicode".into())
+        .map_err(|_| "Media path is not valid Unicode".to_owned())?;
+    #[cfg(windows)]
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with(r"UNC\") {
+            return Ok(rest.to_owned());
+        }
+    }
+    Ok(s)
 }
 
 fn walk(
@@ -304,9 +324,9 @@ fn example_files(opts: &Options, cancel: &AtomicBool) -> R<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn analysis_key(opts: &Options, examples: &[PathBuf]) -> R<String> {
+fn analysis_key(opts: &Options, examples: &[PathBuf], ai_fingerprint: &str) -> R<String> {
     Ok(format!(
-        "{:?} {:?} {:?}",
+        "{:?} {:?} {:?} {}",
         (opts.visual, opts.ocr, opts.speech, opts.captions),
         (
             &opts.ocr_language,
@@ -318,7 +338,8 @@ fn analysis_key(opts: &Options, examples: &[PathBuf]) -> R<String> {
             opts.language_confidence,
             opts.pause
         ),
-        examples.iter().map(|p| stamp(p)).collect::<R<Vec<_>>>()?
+        examples.iter().map(|p| stamp(p)).collect::<R<Vec<_>>>()?,
+        ai_fingerprint
     ))
 }
 
@@ -382,16 +403,81 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
     if opts.end != 0 && opts.end <= opts.start {
         return Err("end_ms must be after start_ms or zero".into());
     }
+    if !matches!(opts.ai_assist.as_str(), "auto" | "off" | "on") {
+        return Err("ai_assist must be auto, off or on".into());
+    }
+    let has_conditioning = req.reference_image.is_some()
+        || req.reference_video.is_some()
+        || req.reference_audio.is_some();
+    let is_search = req.action == "search";
     let query = match req.action.as_str() {
-        "search" => Some(query::Query::parse(&req.query)?),
+        "search" => {
+            if req.query.trim().is_empty() && has_conditioning {
+                None
+            } else {
+                Some(query::Query::parse(&req.query)?)
+            }
+        }
         "index" | "reindex" => None,
         _ => return Err("Invalid moment search action".into()),
     };
     let schedule = Schedule::new(opts.workers);
+    let peers = semantic::PeerContext::load(&opts.ai_assist);
+    let mut ai_status = peers.status_for(
+        &opts.ai_assist,
+        if is_search {
+            Capability::Text
+        } else {
+            Capability::Vision
+        },
+    );
+
+    // Validate and decode any search-time conditioning media before acquiring
+    // or mutating index state so a missing reference file fails cleanly.
+    let conditioning = if is_search && has_conditioning {
+        let image = match &req.reference_image {
+            Some(path) => {
+                let p = file_path(path)?;
+                Some(vision::example(Path::new(&p), cancel)?)
+            }
+            None => None,
+        };
+        let video = match &req.reference_video {
+            Some(path) => {
+                let p = file_path(path)?;
+                Some(media::reference_video_frames(
+                    Path::new(&p),
+                    opts,
+                    &schedule,
+                    cancel,
+                )?)
+            }
+            None => None,
+        };
+        let audio = match &req.reference_audio {
+            Some(path) => {
+                let p = file_path(path)?;
+                Some(speech::reference_audio_frames(
+                    Path::new(&p),
+                    schedule.workers,
+                    cancel,
+                )?)
+            }
+            None => None,
+        };
+        query::Conditioning {
+            image,
+            video,
+            audio,
+        }
+    } else {
+        query::Conditioning::default()
+    };
+
     let index = req.directory.join(cache::FILE);
     // Readers can use a stable, atomically published snapshot even during a
     // long refresh. Only a writer needs access to the lock file.
-    let reader = query.is_some() && req.root.is_none() && req.source.is_none() && index.is_file();
+    let reader = is_search && req.root.is_none() && req.source.is_none() && index.is_file();
     let _lock = if reader {
         None
     } else {
@@ -411,12 +497,13 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
     // With no new selection, search the stored observations. In particular,
     // filtering a channel must not rewrite the index or require the user to
     // supply their speech examples again. Validate the underlying media.
-    let snapshot = query.is_some() && !old.is_empty() && req.root.is_none() && req.source.is_none();
+    let snapshot = is_search && !old.is_empty() && req.root.is_none() && req.source.is_none();
+    let ai_fingerprint = peers.vision_provider_fingerprint(&opts.ai_assist);
     let (examples, analysis) = if snapshot {
         (Vec::new(), String::new())
     } else {
         let files = example_files(opts, cancel)?;
-        let key = analysis_key(opts, &files)?;
+        let key = analysis_key(opts, &files, &ai_fingerprint)?;
         (files, key)
     };
     let keys = schedule.map(&selected, |path| {
@@ -452,30 +539,46 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
             .partition(|p| extension(p) == "wav");
         let vocabulary = speech::examples(&audio, schedule.workers, cancel)?;
         let scenes = schedule.map(&images, |p| vision::example(p, cancel))?;
-        let process =
-            |(source, key, sidecars): &(&String, String, Vec<PathBuf>)| -> R<(String, Document)> {
-                check(cancel)?;
-                let file = Path::new(source);
-                let mut doc = media::analyze(
-                    file,
-                    opts,
-                    &schedule,
-                    pending.len() == 1,
-                    &vocabulary,
-                    &scenes,
-                    sidecars,
-                    cancel,
-                )
-                .map_err(|e| format!("{source}: {e}"))?;
-                doc.stamp = key.clone();
-                doc.analysis = analysis.clone();
-                Ok(((*source).clone(), doc))
-            };
+        let process = |(source, key, sidecars): &(&String, String, Vec<PathBuf>)| -> R<(
+            String,
+            Document,
+            Option<AiStatus>,
+        )> {
+            check(cancel)?;
+            let file = Path::new(source);
+            let (mut doc, doc_ai) = media::analyze(
+                file,
+                opts,
+                &schedule,
+                pending.len() == 1,
+                &vocabulary,
+                &scenes,
+                sidecars,
+                &peers,
+                cancel,
+            )
+            .map_err(|e| format!("{source}: {e}"))?;
+            doc.stamp = key.clone();
+            doc.analysis = analysis.clone();
+            Ok(((*source).clone(), doc, doc_ai))
+        };
         if pending.len() == 1 {
-            let (path, doc) = process(&pending[0])?;
+            let (path, doc, doc_ai) = process(&pending[0])?;
             library.insert(path, doc);
+            if let Some(s) = doc_ai {
+                if s.used || !ai_status.used {
+                    ai_status = s;
+                }
+            }
         } else {
-            library.extend(schedule.map(&pending, process)?);
+            for (path, doc, doc_ai) in schedule.map(&pending, process)? {
+                library.insert(path, doc);
+                if let Some(s) = doc_ai {
+                    if s.used || !ai_status.used {
+                        ai_status = s;
+                    }
+                }
+            }
         }
     }
     let mut counts = [0; 3];
@@ -491,25 +594,43 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
         }] += 1;
     }
     let mut hits = Vec::new();
-    if let Some(query) = query {
-        for list in schedule.map(&selected, |path| {
-            let document = &library[path];
-            query.search(path, document.duration, &document.events, opts, cancel)
-        })? {
-            hits.extend(list);
-        }
-        hits.sort_by(|a, b| {
-            match opts.order.as_str() {
-                "earliest" => a.start.cmp(&b.start),
-                "latest" => b.start.cmp(&a.start),
-                "source" => a.path.cmp(&b.path),
-                "duration" => (b.end - b.start).cmp(&(a.end - a.start)),
-                _ => b.score.total_cmp(&a.score),
+    if is_search {
+        let mut ai_terms = Vec::new();
+        if query.is_some() && !req.query.trim().is_empty() && opts.ai_assist != "off" {
+            let (terms, expand_status) = peers.expand_query(&opts.ai_assist, &req.query, cancel)?;
+            ai_terms = terms;
+            if expand_status.used || !ai_status.used {
+                ai_status = expand_status;
             }
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.end.cmp(&b.end))
-        });
+        }
+        if let Some(query) = query {
+            for list in schedule.map(&selected, |path| {
+                let document = &library[path];
+                query.search_document(path, document, &conditioning, &ai_terms, opts, cancel)
+            })? {
+                hits.extend(list);
+            }
+        } else if !conditioning.is_empty() {
+            for list in schedule.map(&selected, |path| {
+                let document = &library[path];
+                query::search_conditioned_only(path, document, &conditioning, opts, cancel)
+            })? {
+                hits.extend(list);
+            }
+        }
+        // Sort deterministically first before optional AI reranking.
+        sort_hits(&mut hits, &opts.order);
+        if !req.query.trim().is_empty()
+            && opts.order == "relevance"
+            && opts.ai_assist != "off"
+            && hits.len() >= 2
+        {
+            let rerank_status = peers.rerank_hits(&opts.ai_assist, &req.query, &mut hits, cancel)?;
+            if rerank_status.used {
+                ai_status = rerank_status;
+                sort_hits(&mut hits, &opts.order);
+            }
+        }
     }
     let total = hits.len();
     let hits = hits
@@ -525,7 +646,7 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
     // A search of one file or subfolder must not evict other indexed titles.
     let subset = req.action == "search";
     if !pending.is_empty() || !old.is_empty() && !subset {
-        if analysis_key(opts, &example_files(opts, cancel)?)? != analysis {
+        if analysis_key(opts, &example_files(opts, cancel)?, &ai_fingerprint)? != analysis {
             return Err("Examples changed during indexing".into());
         }
         for (path, doc) in &library {
@@ -548,7 +669,23 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
         active: schedule.peak.load(Ordering::Relaxed),
         total,
         hits,
+        ai: ai_status,
     })
+}
+
+fn sort_hits(hits: &mut [Hit], order: &str) {
+    hits.sort_by(|a, b| {
+        match order {
+            "earliest" => a.start.cmp(&b.start),
+            "latest" => b.start.cmp(&a.start),
+            "source" => a.path.cmp(&b.path),
+            "duration" => (b.end - b.start).cmp(&(a.end - a.start)),
+            _ => b.score.total_cmp(&a.score),
+        }
+        .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| a.start.cmp(&b.start))
+        .then_with(|| a.end.cmp(&b.end))
+    });
 }
 
 pub fn field_for_action(action: &str, key: &str) -> bool {
@@ -573,6 +710,11 @@ pub fn field_for_action(action: &str, key: &str) -> bool {
                 | "start_ms"
                 | "end_ms"
                 | "max_gap_ms"
+                | "reference_image"
+                | "reference_video"
+                | "reference_audio"
+                | "semantic_threshold"
+                | "phonetic_confidence"
         ),
         _ => key != "timestamp_ms",
     }

@@ -3621,7 +3621,15 @@ fn archive_moment_search_settings_cover_scope_order_timing_and_confidence() {
         assert_eq!(registry.get_int(&key).unwrap(), 12345);
         assert!(registry.set_user(&key, SettingValue::Int(-1)).is_err());
     }
-    for field in ["ocr_confidence", "scene_threshold", "language_confidence", "speech_confidence", "visual_confidence"] {
+    for field in [
+        "ocr_confidence",
+        "scene_threshold",
+        "language_confidence",
+        "speech_confidence",
+        "visual_confidence",
+        "semantic_threshold",
+        "phonetic_confidence",
+    ] {
         let key = format!("archive_moment_search.{field}");
         registry.set_user(&key, SettingValue::Float(0.75)).unwrap();
         assert!(registry.set_user(&key, SettingValue::Float(1.01)).is_err());
@@ -3630,4 +3638,8 @@ fn archive_moment_search_settings_cover_scope_order_timing_and_confidence() {
         registry.set_user("archive_moment_search.order", SettingValue::Text(order.into())).unwrap();
     }
     assert!(registry.set_user("archive_moment_search.order", SettingValue::Text("invalid".into())).is_err());
+    for mode in ["auto", "off", "on"] {
+        registry.set_user("archive_moment_search.ai_assist", SettingValue::Text(mode.into())).unwrap();
+    }
+    assert!(registry.set_user("archive_moment_search.ai_assist", SettingValue::Text("invalid".into())).is_err());
 }

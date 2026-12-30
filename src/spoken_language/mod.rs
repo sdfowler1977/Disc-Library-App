@@ -234,11 +234,22 @@ pub fn analyze_samples_with_config(
     analyze_mono(&mono, sample_rate, config)
 }
 
-/// Time-aligned voice activity and gain-invariant spectral shape for
-/// locating spoken examples without decoding the same recording twice.
+/// Time-aligned voice activity, phonetic hints and gain-invariant spectral shape
+/// for locating spoken examples, audio scenes and phonetic matches without
+/// decoding the same recording twice.
 pub struct SpeechFrame {
     pub start_ms: u64,
     pub speech: bool,
+    pub music: bool,
+    /// Coarse acoustic class: 0=silence, 1=music, 2=vowel, 3=nasal, 4=fricative, 5=consonant.
+    pub phone_hint: u8,
+    pub energy_db: f32,
+    pub zcr: f32,
+    pub flatness: f32,
+    pub centroid_hz: f32,
+    pub voicing: f32,
+    pub f0_hz: f32,
+    pub formants: [f32; 2],
     pub spectrum: [f32; features::MEL_BANDS],
 }
 
@@ -271,7 +282,28 @@ pub fn speech_timeline(
         for band in &mut spectrum {
             *band /= norm;
         }
-        SpeechFrame { start_ms: f.time_ms, speech: class.is_speech(), spectrum }
+        let phone_hint = match class {
+            voice::FrameClass::Silence => 0,
+            voice::FrameClass::Music => 1,
+            voice::FrameClass::Vowel => 2,
+            voice::FrameClass::Nasal => 3,
+            voice::FrameClass::Fricative => 4,
+            voice::FrameClass::Consonant => 5,
+        };
+        SpeechFrame {
+            start_ms: f.time_ms,
+            speech: class.is_speech(),
+            music: matches!(class, voice::FrameClass::Music),
+            phone_hint,
+            energy_db: f.energy_db as f32,
+            zcr: f.zcr as f32,
+            flatness: f.flatness as f32,
+            centroid_hz: f.centroid_hz as f32,
+            voicing: f.voicing as f32,
+            f0_hz: f.f0_hz as f32,
+            formants: [f.formant(0) as f32, f.formant(1) as f32],
+            spectrum,
+        }
     }).collect();
     Ok((report, frames, active))
 }

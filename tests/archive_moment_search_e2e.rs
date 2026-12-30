@@ -579,3 +579,204 @@ fn named_picture_examples_refresh_and_search_does_not_evict_other_titles() {
     );
     assert_eq!(num(&updated, "total"), 1);
 }
+
+#[test]
+fn cli_natural_language_conditioned_image_video_audio_and_ai_peer() {
+    let home = Home::new("semantic-conditioned");
+    let source = home.file("archive.mov");
+    media::movie(&source);
+
+    // 1. Index once in Native mode (no AI provider configured).
+    let indexed = home.cli("index", &format!(r#"{{"source":{}}}"#, quote(&source)));
+    assert_eq!(num(&indexed, "analyzed"), 1);
+    assert_eq!(value(field(&indexed, "ai"), "status"), "unavailable");
+
+    let index_file = PathBuf::from(value(&indexed, "index"));
+    let snapshot = fs::read(&index_file).unwrap();
+
+    // 2. Open-vocabulary natural-language queries (cross-modal OCR cue, speech cue, overlap, negation).
+    let sign = home.cli("search", r#"{"query":"sign reading exit"}"#);
+    assert_eq!(num(&sign, "reused"), 1);
+    assert_eq!(num(&sign, "total"), 1, "{sign:?}");
+    assert_eq!(
+        value(&list(field(&list(field(&sign, "results"))[0], "events"))[0], "channel"),
+        "ocr"
+    );
+
+    let overlap = home.cli("search", r#"{"query":"visual:black while ocr:exit"}"#);
+    assert_eq!(num(&overlap, "total"), 1, "{overlap:?}");
+
+    let negated = home.cli("search", r#"{"query":"visual:red without blue"}"#);
+    assert_eq!(num(&negated, "total"), 1, "{negated:?}");
+
+    // 3. Search-time image-conditioned retrieval directly against the stored index (no reindex).
+    let red_ref = home.0.join("red_ref.ppm");
+    let mut ppm = b"P6\n40 24\n255\n".to_vec();
+    ppm.extend([240u8, 10, 10].repeat(40 * 24));
+    fs::write(&red_ref, ppm).unwrap();
+    let img_only = home.cli(
+        "search",
+        &format!(
+            r#"{{"reference_image":{},"visual_confidence":0.85}}"#,
+            quote(&red_ref)
+        ),
+    );
+    assert_eq!(num(&img_only, "reused"), 1);
+    assert_eq!(num(&img_only, "total"), 1, "{img_only:?}");
+    let img_hit = &list(field(&img_only, "results"))[0];
+    assert_eq!(num(img_hit, "start_ms"), 0);
+    assert_eq!(
+        value(&list(field(img_hit, "events"))[0], "evidence"),
+        "image match"
+    );
+
+    // 4. Search-time video-conditioned DTW retrieval (query clip = real playable movie).
+    let vid_only = home.cli(
+        "search",
+        &format!(
+            r#"{{"reference_video":{},"visual_confidence":0.85}}"#,
+            quote(&source)
+        ),
+    );
+    assert_eq!(num(&vid_only, "reused"), 1);
+    assert!(num(&vid_only, "total") >= 1, "{vid_only:?}");
+    assert_eq!(
+        value(
+            &list(field(&list(field(&vid_only, "results"))[0], "events"))[0],
+            "evidence"
+        ),
+        "video match"
+    );
+
+    // 5. Search-time audio-conditioned DTW retrieval (query WAV against stored acoustic frames).
+    let track = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(include_bytes!(
+        "fixtures/spoken_language/english_speech.mp3"
+    ))
+    .unwrap();
+    let ref_wav = home.0.join("clip.wav");
+    let slice_len = track.sample_rate as usize * track.channels;
+    wave(
+        &ref_wav,
+        track.sample_rate,
+        track.channels,
+        &track.samples[..slice_len],
+    );
+    let aud_only = home.cli(
+        "search",
+        &format!(
+            r#"{{"reference_audio":{},"speech_confidence":0.85}}"#,
+            quote(&ref_wav)
+        ),
+    );
+    assert_eq!(num(&aud_only, "reused"), 1);
+    assert!(num(&aud_only, "total") >= 1, "{aud_only:?}");
+    assert_eq!(
+        value(
+            &list(field(&list(field(&aud_only, "results"))[0], "events"))[0],
+            "evidence"
+        ),
+        "audio match"
+    );
+
+    // 6. Joint text + reference_image multimodal fusion and scoped missing-reference failure.
+    let joint = home.cli(
+        "search",
+        &format!(
+            r#"{{"query":"visual:red","reference_image":{},"visual_confidence":0.85}}"#,
+            quote(&red_ref)
+        ),
+    );
+    assert_eq!(num(&joint, "total"), 1, "{joint:?}");
+    home.refused(r#"{"reference_image":"missing_ref.png"}"#);
+    assert_eq!(snapshot, fs::read(&index_file).unwrap());
+
+    // 7. Explicit Native-only mode (`ai_assist: "off"`).
+    let off = home.cli("search", r#"{"query":"ocr:exit","ai_assist":"off"}"#);
+    assert_eq!(value(field(&off, "ai"), "status"), "disabled");
+
+    // 8. Optional pluggable AI peer over local loopback HTTP for open-vocabulary vision indexing.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop_flag.clone();
+    listener.set_nonblocking(true).unwrap();
+    let peer_thread = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head = String::from_utf8_lossy(&raw[..end]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let content = if req.contains("data:image/png;base64,") {
+                        r#"{"caption":"express locomotive arriving at misty harbour","objects":["locomotive","harbour"]}"#
+                    } else if req.contains("Expand a video archive search query") {
+                        r#"{"terms":["locomotive","harbour","train"]}"#
+                    } else {
+                        r#"{"scores":[{"index":0,"score":0.95}]}"#
+                    };
+                    let body = format!(
+                        r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+                        canonical_json(&Json::Str(content.into()))
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    fs::write(
+        home.0.join("providers.json"),
+        format!(
+            r#"{{"enabled":true,"providers":[{{"id":"loopback-vision","kind":"chat","url":"http://127.0.0.1:{port}","model":"demo","capabilities":["vision","text"]}}]}}"#
+        ),
+    )
+    .unwrap();
+    let ai_idx = home.cli(
+        "reindex",
+        &format!(r#"{{"source":{},"ai_assist":"on"}}"#, quote(&source)),
+    );
+    assert_eq!(value(field(&ai_idx, "ai"), "status"), "active");
+    let ai_search = home.cli("search", r#"{"query":"locomotive at misty harbour"}"#);
+    assert!(num(&ai_search, "total") >= 1, "{ai_search:?}");
+    let ai_ev = &list(field(&list(field(&ai_search, "results"))[0], "events"))[0];
+    assert_eq!(value(ai_ev, "evidence"), "ai vision");
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    peer_thread.join().unwrap();
+}

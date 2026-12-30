@@ -7267,7 +7267,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "archive_moment_search",
-        "Archive moment search (search, index, reindex or jump). Choose root or source, directory, query, order, start_ms, end_ms and max_gap_ms. Use visual:, ocr: or speech: and join steps with then.",
+        "Archive moment search (search, index, reindex or jump). Natural-language, image-conditioned, video-conditioned, audio-conditioned, OCR and spoken moment retrieval with optional pluggable AI vision and semantic reranking.",
         "{}",
     ),
     (
@@ -10880,6 +10880,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("archive_moment_search.visual_confidence", "Minimum picture example similarity", 0.90),
         ("archive_moment_search.speech_confidence", "Minimum spoken example similarity", 0.92),
         ("archive_moment_search.language_confidence", "Minimum speech language confidence", crate::spoken_language::default_minimum_confidence()),
+        ("archive_moment_search.semantic_threshold", "Minimum semantic natural-language match score", 0.35),
+        ("archive_moment_search.phonetic_confidence", "Minimum phonetic spoken term confidence", 0.78),
     ] {
         entries.push(descriptor(key, label, ValueType::Float, Unit::Ratio,
             SettingValue::Float(default), Rule::Fraction, BOTH_MODES, 1));
@@ -10910,6 +10912,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("archive_moment_search.order","Moment result order",
         ValueType::Text, Unit::Choice, SettingValue::Text("relevance".into()),
         Rule::Choice(&["relevance","earliest","latest","source","duration"]), BOTH_MODES, 1));
+    entries.push(descriptor("archive_moment_search.ai_assist","Optional AI peer assistance for vision indexing and semantic reranking",
+        ValueType::Text, Unit::Choice, SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto","off","on"]), BOTH_MODES, 1));
     // The spectral audio editor: the transform geometry the spectrogram and
     // the overlap-add renderer work at, and the depth the non-destructive
     // edit history keeps.

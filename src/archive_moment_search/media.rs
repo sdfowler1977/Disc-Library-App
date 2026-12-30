@@ -1,4 +1,4 @@
-use super::{check, extension, speech, vision, Document, Event, Options, Schedule, R};
+use super::{check, extension, semantic, speech, vision, Document, Event, Options, Schedule, R};
 use crate::{
     audio_mastering::Soundtrack,
     footage::{PrecisionFrame, PrecisionVideoReader},
@@ -42,7 +42,7 @@ pub fn audio_only(path: &Path) -> bool {
     }
 }
 
-fn audio(path: &Path) -> R<Vec<Soundtrack>> {
+pub(super) fn audio(path: &Path) -> R<Vec<Soundtrack>> {
     match detect(path) {
         Ok(SourceKind::Mp4) => crate::footage::read_mp4_audio_only(path),
         Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_audio_only(path),
@@ -75,14 +75,24 @@ struct Pictures<'a> {
     schedule: &'a Schedule,
     cancel: &'a AtomicBool,
     workers: usize,
+    keep_keyframes: bool,
     pending: Vec<Frame>,
     timeline: vision::Timeline,
 }
 
 impl Pictures<'_> {
     fn flush(&mut self, w: usize, h: usize) -> R<()> {
+        let keep = self.keep_keyframes;
         let process = |frame: &Frame| {
-            let mut s = vision::sample(&frame.rgb, w, h, frame.at, self.options, self.cancel)?;
+            let mut s = vision::sample_with_capture(
+                &frame.rgb,
+                w,
+                h,
+                frame.at,
+                self.options,
+                keep,
+                self.cancel,
+            )?;
             s.compare(self.scenes, self.options.visual_confidence);
             Ok(s)
         };
@@ -215,6 +225,76 @@ impl Pictures<'_> {
     }
 }
 
+/// Decode a search-time reference video clip into compact visual frame descriptors.
+pub(super) fn reference_video_frames(
+    path: &Path,
+    opts: &Options,
+    schedule: &Schedule,
+    cancel: &AtomicBool,
+) -> R<(String, Vec<vision::VisualFrame>)> {
+    check(cancel)?;
+    let query_opts = Options {
+        visual: true,
+        ocr: false,
+        speech: false,
+        captions: false,
+        interval: opts.interval,
+        threshold: opts.threshold,
+        visual_confidence: opts.visual_confidence,
+        ocr_confidence: opts.ocr_confidence,
+        ocr_language: opts.ocr_language.clone(),
+        language_confidence: opts.language_confidence,
+        speech_confidence: opts.speech_confidence,
+        semantic_threshold: opts.semantic_threshold,
+        phonetic_confidence: opts.phonetic_confidence,
+        ai_assist: "off".into(),
+        pause: opts.pause,
+        workers: opts.workers,
+        recursive: false,
+        extensions: Vec::new(),
+        start: 0,
+        end: 0,
+        gap: 0,
+        order: opts.order.clone(),
+        limit: 0,
+        offset: 0,
+        vocabulary: None,
+    };
+    let mut pictures = Pictures {
+        options: &query_opts,
+        scenes: &[],
+        schedule,
+        cancel,
+        workers: schedule.workers.max(1),
+        keep_keyframes: false,
+        pending: vec![],
+        timeline: Default::default(),
+    };
+    let duration = if matches!(
+        detect(path),
+        Ok(SourceKind::Mp4 | SourceKind::Matroska | SourceKind::Avi)
+    ) {
+        match PrecisionVideoReader::open(path, 2) {
+            Ok(mut reader) => pictures.read(&mut reader)?,
+            Err(_) => pictures.indexed(path)?,
+        }
+    } else {
+        pictures.indexed(path)?
+    };
+    let mut dummy = Vec::new();
+    let (frames, _) = pictures.timeline.finish(duration, &mut dummy);
+    if frames.is_empty() {
+        return Err(format!("No video frames in {}", path.display()));
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video query")
+        .replace('_', " ");
+    Ok((name, frames))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn analyze(
     path: &Path,
     opts: &Options,
@@ -223,13 +303,18 @@ pub(super) fn analyze(
     examples: &[speech::Example],
     scenes: &[vision::Example],
     sidecars: &[PathBuf],
+    peers: &semantic::PeerContext,
     cancel: &AtomicBool,
-) -> R<Document> {
+) -> R<(Document, Option<semantic::AiStatus>)> {
     let workers = if single { schedule.workers } else { 1 };
     let mut events = Vec::new();
+    let mut visual_frames = Vec::new();
+    let mut acoustic_frames = Vec::new();
     let mut duration = 0;
     let only_audio = audio_only(path);
     let mut has_audio = only_audio;
+    let mut ai_status: Option<semantic::AiStatus> = None;
+    let keep_keyframes = opts.visual && peers.has_vision(&opts.ai_assist);
     if !only_audio {
         let mut pictures = Pictures {
             options: opts,
@@ -237,6 +322,7 @@ pub(super) fn analyze(
             schedule,
             cancel,
             workers,
+            keep_keyframes,
             pending: vec![],
             timeline: Default::default(),
         };
@@ -263,7 +349,34 @@ pub(super) fn analyze(
             duration = pictures.indexed(path)?;
             has_audio = crate::media_pipeline::probe(path).is_ok_and(|p| p.audio > 0);
         }
-        pictures.timeline.finish(duration, &mut events);
+        let (vframes, keyframes) = pictures.timeline.finish(duration, &mut events);
+        visual_frames = vframes;
+        if keep_keyframes && !keyframes.is_empty() {
+            for kf in keyframes {
+                check(cancel)?;
+                let (caption, status) = peers.describe_frame(
+                    &opts.ai_assist,
+                    kf.width,
+                    kf.height,
+                    &kf.rgb,
+                    &kf.hint,
+                    cancel,
+                )?;
+                if let Some((text, conf)) = caption {
+                    events.push(Event::new(
+                        kf.start,
+                        kf.end,
+                        "visual",
+                        "ai vision",
+                        text,
+                        conf,
+                    ));
+                }
+                if status.used || ai_status.is_none() {
+                    ai_status = Some(status);
+                }
+            }
+        }
     }
     check(cancel)?;
     if has_audio && (opts.speech || only_audio) {
@@ -285,7 +398,11 @@ pub(super) fn analyze(
                 bytes,
                 memory_budget::effective_config().mode.is_yolo(),
             )?;
-            let active = speech::analyze(&track, examples, opts, workers, &mut events, cancel)?;
+            let (active, aframes) =
+                speech::analyze(&track, examples, opts, workers, &mut events, cancel)?;
+            if acoustic_frames.is_empty() {
+                acoustic_frames = aframes;
+            }
             schedule
                 .peak
                 .fetch_max(active, std::sync::atomic::Ordering::Relaxed);
@@ -306,13 +423,18 @@ pub(super) fn analyze(
     events.dedup_by(|a, b| {
         a.start == b.start && a.end == b.end && a.channel == b.channel && a.text == b.text
     });
-    Ok(Document {
-        stamp: String::new(),
-        analysis: String::new(),
-        captions: opts.speech && opts.captions,
-        duration,
-        events,
-    })
+    Ok((
+        Document {
+            stamp: String::new(),
+            analysis: String::new(),
+            captions: opts.speech && opts.captions,
+            duration,
+            events,
+            visual_frames,
+            acoustic_frames,
+        },
+        ai_status,
+    ))
 }
 
 pub struct Location {
@@ -376,7 +498,7 @@ pub fn jump(path: &Path, at: u64, opts: &Options, cancel: &AtomicBool) -> R<Loca
         opts,
     );
     let mut events = Vec::<Event>::new();
-    line.finish(1, &mut events);
+    let _ = line.finish(1, &mut events);
     Ok(Location {
         path: source,
         time: pic.media.time_ms,

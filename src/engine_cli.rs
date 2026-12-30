@@ -8690,6 +8690,9 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
         ocr_language: x["ocr_language"].as_str().ok_or("Expected a text language")?.to_owned(),
         speech_confidence: fraction("speech_confidence")?,
         language_confidence: fraction("language_confidence")?,
+        semantic_threshold: fraction("semantic_threshold")?,
+        phonetic_confidence: fraction("phonetic_confidence")?,
+        ai_assist: x["ai_assist"].as_str().ok_or("Missing ai_assist mode")?.to_owned(),
         pause: uint("pause_ms")?,
         start: uint("start_ms")?,
         end: uint("end_ms")?,
@@ -8722,6 +8725,9 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
         action: action.to_owned(),
         directory: operation_path(x, "directory")?.unwrap_or_else(||config.catalog_dir.clone()),
         root: operation_path(x, "root")?,
+        reference_image: operation_path(x, "reference_image")?,
+        reference_video: operation_path(x, "reference_video")?,
+        reference_audio: operation_path(x, "reference_audio")?,
         query: operation_text(x, "query")?.unwrap_or_default(),
         options: opts,
     };
@@ -8740,6 +8746,7 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
         "reused":report.sources-report.analyzed, "workers":report.workers, "active_workers":report.active,
         "counts":{"visual":report.counts[0],"ocr":report.counts[1],"speech":report.counts[2]},
         "total":report.total, "order":request.options.order, "offset":request.options.offset,
+        "ai":report.ai.to_json(),
         "results":hits
     }))
 }

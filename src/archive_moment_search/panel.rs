@@ -20,6 +20,12 @@ fn moment_label(key: &str) -> &str {
         "ocr_language" => "Text language (3 letters)",
         "speech_confidence" => "Spoken similarity (0–1)",
         "language_confidence" => "Language confidence (0–1)",
+        "semantic_threshold" => "Semantic match (0–1)",
+        "phonetic_confidence" => "Phonetic match (0–1)",
+        "ai_assist" => "AI semantic assist",
+        "reference_image" => "Reference image",
+        "reference_video" => "Reference video clip",
+        "reference_audio" => "Reference audio clip",
         "interval_ms" => "Sampling interval (ms)",
         "pause_ms" => "Speech pause (ms)",
         "timestamp_ms" => "Position (ms)",
@@ -43,6 +49,11 @@ fn moment_hint(key: &str, value: &OperationValue) -> String {
         "extensions" if value.as_str().unwrap_or("").is_empty() => "Library preferences".into(),
         "directory" if value.as_str().unwrap_or("").is_empty() => "Catalog folder".into(),
         "vocabulary" if value.as_str().unwrap_or("").is_empty() => "Optional".into(),
+        "reference_image" | "reference_video" | "reference_audio"
+            if value.as_str().unwrap_or("").is_empty() =>
+        {
+            "Optional".into()
+        }
         "interval_ms" if value == 0 => "Every frame".into(),
         "workers" if value == 0 => "Automatic".into(),
         "end_ms" if value == 0 => "End of clip".into(),

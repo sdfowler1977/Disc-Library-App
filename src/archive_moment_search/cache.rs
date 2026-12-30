@@ -1,5 +1,5 @@
 //! One atomically replaced snapshot. All input and query validation precedes publication.
-use super::{check, Document, Event, R};
+use super::{check, speech, vision, Document, Event, R};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -9,7 +9,8 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"Disc Library moment index\0";
-const FORMAT: u64 = 1;
+const FORMAT_LEGACY: u64 = 1;
+const FORMAT: u64 = 2;
 pub(super) type Library = BTreeMap<String, Document>;
 pub(super) const FILE: &str = "moments.index";
 
@@ -20,13 +21,17 @@ impl Reader<'_> {
         self.0 = rest;
         Ok(u64::from_le_bytes(word.try_into().unwrap()))
     }
-    fn string(&mut self) -> R<String> {
-        let len = usize::try_from(self.num()?).map_err(|e| e.to_string())?;
-        let (bytes, rest) = self
+    fn bytes(&mut self, len: usize) -> R<&[u8]> {
+        let (slice, rest) = self
             .0
             .split_at_checked(len)
-            .ok_or("Invalid moment index length")?;
+            .ok_or("Truncated moment index")?;
         self.0 = rest;
+        Ok(slice)
+    }
+    fn string(&mut self) -> R<String> {
+        let len = usize::try_from(self.num()?).map_err(|e| e.to_string())?;
+        let bytes = self.bytes(len)?;
         Ok(std::str::from_utf8(bytes)
             .map_err(|e| e.to_string())?
             .to_owned())
@@ -49,7 +54,8 @@ pub(super) fn load(path: &Path, rebuild: bool, cancel: &AtomicBool) -> R<Library
         file.read_exact(&mut header)
             .and_then(|_| file.read_exact(&mut format))
             .map_err(|e| format!("Unreadable moment index header: {e}"))?;
-        if header != MAGIC || u64::from_le_bytes(format) != FORMAT {
+        let tag = u64::from_le_bytes(format);
+        if header != MAGIC || !matches!(tag, FORMAT_LEGACY | FORMAT) {
             return Err("The destination is not a compatible moment index".into());
         }
         return Ok(Library::new());
@@ -61,7 +67,8 @@ pub(super) fn load(path: &Path, rebuild: bool, cancel: &AtomicBool) -> R<Library
             .strip_prefix(MAGIC)
             .ok_or("The destination is not a moment index")?,
     );
-    if r.num()? != FORMAT {
+    let format = r.num()?;
+    if !matches!(format, FORMAT_LEGACY | FORMAT) {
         return Err("Unsupported moment index format".into());
     }
     let mut library = Library::new();
@@ -97,6 +104,53 @@ pub(super) fn load(path: &Path, rebuild: bool, cancel: &AtomicBool) -> R<Library
             }
             events.push(event);
         }
+        let mut visual_frames = Vec::new();
+        let mut acoustic_frames = Vec::new();
+        if format == FORMAT {
+            let vcount = usize::try_from(r.num()?).map_err(|e| e.to_string())?;
+            visual_frames.reserve(vcount.min(4096));
+            for _ in 0..vcount {
+                check(cancel)?;
+                let at = r.num()?;
+                let raw_grid = r.bytes(vision::GRID * vision::GRID * 3)?;
+                let mut grid = [[0u8; 3]; vision::GRID * vision::GRID];
+                for (dst, src) in grid.iter_mut().zip(raw_grid.chunks_exact(3)) {
+                    *dst = [src[0], src[1], src[2]];
+                }
+                let raw_hog = r.bytes(vision::HOG_LEN)?;
+                let mut hog = [0u8; vision::HOG_LEN];
+                hog.copy_from_slice(raw_hog);
+                let raw_m = r.bytes(2)?;
+                let motion = [raw_m[0] as i8, raw_m[1] as i8];
+                visual_frames.push(vision::VisualFrame {
+                    at,
+                    grid,
+                    hog,
+                    motion,
+                });
+            }
+            let acount = usize::try_from(r.num()?).map_err(|e| e.to_string())?;
+            acoustic_frames.reserve(acount.min(4096));
+            for _ in 0..acount {
+                check(cancel)?;
+                let start_ms = r.num()?;
+                let speech_flag = r.bytes(1)?[0] != 0;
+                let raw_mel = r.bytes(speech::ACOUSTIC_MEL_LEN)?;
+                let mut mel = [0i8; speech::ACOUSTIC_MEL_LEN];
+                for (dst, &src) in mel.iter_mut().zip(raw_mel) {
+                    *dst = src as i8;
+                }
+                let raw_phone = r.bytes(speech::PHONETIC_CLASSES)?;
+                let mut phone = [0u8; speech::PHONETIC_CLASSES];
+                phone.copy_from_slice(raw_phone);
+                acoustic_frames.push(speech::AcousticFrame {
+                    start_ms,
+                    speech: speech_flag,
+                    mel,
+                    phone,
+                });
+            }
+        }
         if duration == 0
             || library
                 .insert(
@@ -107,6 +161,8 @@ pub(super) fn load(path: &Path, rebuild: bool, cancel: &AtomicBool) -> R<Library
                         captions,
                         duration,
                         events,
+                        visual_frames,
+                        acoustic_frames,
                     },
                 )
                 .is_some()
@@ -144,6 +200,26 @@ fn encode(library: &Library, out: &mut impl Write, cancel: &AtomicBool) -> io::R
             string(out, &e.origin)?;
             string(out, &e.text)?;
             out.write_all(&e.confidence.to_bits().to_le_bytes())?;
+        }
+        out.write_all(&(doc.visual_frames.len() as u64).to_le_bytes())?;
+        for vf in &doc.visual_frames {
+            check(cancel).map_err(io::Error::other)?;
+            out.write_all(&vf.at.to_le_bytes())?;
+            for cell in &vf.grid {
+                out.write_all(cell)?;
+            }
+            out.write_all(&vf.hog)?;
+            out.write_all(&[vf.motion[0] as u8, vf.motion[1] as u8])?;
+        }
+        out.write_all(&(doc.acoustic_frames.len() as u64).to_le_bytes())?;
+        for af in &doc.acoustic_frames {
+            check(cancel).map_err(io::Error::other)?;
+            out.write_all(&af.start_ms.to_le_bytes())?;
+            out.write_all(&[u8::from(af.speech)])?;
+            for &m in &af.mel {
+                out.write_all(&[m as u8])?;
+            }
+            out.write_all(&af.phone)?;
         }
     }
     out.flush()

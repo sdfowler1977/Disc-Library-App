@@ -17,12 +17,22 @@ fn properties(name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
     match name {
         "archive_moment_search" => {
-            for key in ["scene_threshold", "ocr_confidence", "speech_confidence", "language_confidence", "visual_confidence"] {
+            for key in [
+                "scene_threshold",
+                "ocr_confidence",
+                "speech_confidence",
+                "language_confidence",
+                "visual_confidence",
+                "semantic_threshold",
+                "phonetic_confidence",
+            ] {
                 props[key] = json!({"type":"number","minimum":0,"maximum":1});
             }
-            props["query"]["description"] = json!("Match words or quoted phrases. Use visual:, ocr: or speech:, | for alternatives and then for ordered steps in one source.");
-            props["source"]["minLength"] = json!(1);
-            props["root"]["minLength"] = json!(1);
+            props["ai_assist"]["enum"] = json!(["auto", "off", "on"]);
+            props["query"]["description"] = json!("Natural-language description, words or quoted phrases. Supports visual:, ocr: or speech:, | for alternatives, not/without for exclusions, while/during for overlapping steps and then/followed by/-> for ordered steps.");
+            for key in ["source", "root", "reference_image", "reference_video", "reference_audio"] {
+                props[key]["minLength"] = json!(1);
+            }
         }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});

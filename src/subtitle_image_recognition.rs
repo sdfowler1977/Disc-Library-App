@@ -380,7 +380,13 @@ fn read_frame(
     let lines = layout::segment(&mask, options.space_gap);
     let mut read_lines = Vec::new();
     for line in &lines {
-        if let Some(read) = read_line(line, templates, profile, options.review_threshold) {
+        if let Some(read) = read_line(
+            line,
+            templates,
+            profile,
+            options.review_threshold,
+            MIN_TEXT_SCORE.min(options.minimum_confidence),
+        ) {
             read_lines.push(read);
         }
     }
@@ -417,13 +423,13 @@ pub(crate) fn picture_lines(
     let templates = set.get_or_init(|| font::templates_for(profile.script));
     layout::segment(mask, 0)
         .iter()
-        .filter_map(|line| read_line(line, templates, profile, threshold))
+        .filter_map(|line| read_line(line, templates, profile, threshold, threshold))
         .filter(|line| line.confidence >= threshold)
         .collect()
 }
 
-/// Minimum average glyph match score required for a recognized line to be
-/// treated as real subtitle text rather than solid-block or random noise.
+/// Default minimum average glyph match score for subtitle extraction when
+/// the caller's configured confidence threshold is higher.
 const MIN_TEXT_SCORE: f32 = 0.34;
 
 /// Read one line of a frame.
@@ -432,6 +438,7 @@ fn read_line(
     templates: &[font::Template],
     profile: &language::Profile,
     review_threshold: f32,
+    min_line_score: f32,
 ) -> Option<ReadLine> {
     let (cap_height, x_height, baseline) = layout::line_metrics(line);
     let mut words = Vec::new();
@@ -503,7 +510,7 @@ fn read_line(
     }
 
     let avg_conf = words.iter().map(|w| w.confidence).sum::<f32>() / words.len() as f32;
-    if avg_conf < MIN_TEXT_SCORE {
+    if avg_conf < min_line_score {
         return None;
     }
 
