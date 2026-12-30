@@ -912,3 +912,212 @@ fn the_loop_operations_answer_over_rpc() {
     );
     assert_eq!(status["item"]["duration_ms"], fixture.duration_ms);
 }
+
+#[test]
+fn mp4_export_handles_reordered_bframes_edit_lists_and_active_subtitles() {
+    use disc_library::media_pipeline::{
+        aac::AacEncoder,
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RealH264Encoder},
+        mp4::{
+            sample_edits::{copy_selection, SampleEntry, TrackEdit},
+            AudioTrackSpec, Mp4Writer, SubtitleTrackSpec,
+        },
+        types::{MediaTags, MemoryPolicy},
+    };
+    use std::fs::File;
+
+    let work = work_dir("mp4-regressions");
+    let (w, h) = (64usize, 48usize);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let u = vec![128u8; (w / 2) * (h / 2)];
+    let v = vec![128u8; (w / 2) * (h / 2)];
+
+    // 1. Reordered B-frame video: 3 GOPs of 4 frames at 25 fps with backward PTS in decode order.
+    let bframe_src = work.join("bframe_source.mp4");
+    {
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&bframe_src, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let coded_order = [0usize, 3, 2, 1];
+        let offsets = [0i32, 2, 0, -2];
+        for gop in 0..3usize {
+            for (pos, &frame_in_gop) in coded_order.iter().enumerate() {
+                let frame_num = gop * 4 + frame_in_gop;
+                let y = vec![(90 + frame_num * 6) as u8; w * h];
+                let (sample, _) =
+                    enc.encode_yuv420p(&cpu, &y, &u, &v, frame_num as u64 * 40_000, pos == 0);
+                writer
+                    .write_video_sample_at(&sample.avcc_sample, pos == 0, offsets[pos])
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+    loops_call(
+        &work,
+        json!({"action":"set","source":bframe_src,"name":"bframe","start_ms":240,"end_ms":300}),
+    );
+    let bframe_out = work.join("bframe_clip.mp4");
+    let receipt = loops_call(
+        &work,
+        json!({"action":"export","source":bframe_src,"name":"bframe","output":bframe_out}),
+    );
+    assert_eq!(receipt["tracks"], 1);
+    let bf_tracks = mp4::read_tracks(&bframe_out).unwrap();
+    assert_eq!(
+        bf_tracks[0].sizes.len(),
+        4,
+        "reordered GOP must retain all 4 samples so the backward-PTS B-frame is not dropped"
+    );
+    let (ok, _, err) = run(&work, &["--probe".into(), bframe_out.to_string_lossy().into_owned()]);
+    assert!(ok, "bframe clip probes: {err}");
+
+    // 2. Edit-list offsets (audio media_start + empty-edit delay) & active-at-start subtitle cue.
+    let base_src = work.join("av_sub_base.mp4");
+    let tx3g = |text: &str| {
+        let mut out = Vec::with_capacity(2 + text.len());
+        out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out
+    };
+    {
+        let mut enc = RealH264Encoder::new(w, h, 10, 500);
+        let mut writer =
+            Mp4Writer::create(&base_src, w as u32, h as u32, 10, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let audio = AacEncoder::new(48_000, 1, 96);
+        let pcm: Vec<i16> = (0..150 * 1024)
+            .map(|i| (((i * 19) % 5000) as i16) - 2500)
+            .collect();
+        let packets = audio.encode_pcm(&pcm, 0);
+        let aid = writer.add_audio(AudioTrackSpec::aac(
+            "English",
+            *b"eng",
+            48_000,
+            1,
+            audio.audio_specific_config(),
+        ));
+        for packet in &packets {
+            writer
+                .write_audio_sample_with_duration(aid, &packet.data, packet.samples_per_channel)
+                .unwrap();
+        }
+        let sid = writer.add_text_subtitle(SubtitleTrackSpec {
+            name: "English CC".into(),
+            language_iso639_2: *b"eng",
+            width: w as u32,
+            height: h as u32,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        });
+        writer.write_subtitle_sample(sid, 0, 500, &tx3g("Opening")).unwrap();
+        writer
+            .write_subtitle_sample(sid, 500, 1000, &tx3g("ActiveAcrossStart"))
+            .unwrap();
+        writer
+            .write_subtitle_sample(sid, 1500, 700, &tx3g("TrailingCue"))
+            .unwrap();
+        for i in 0..30usize {
+            let y = vec![(80 + i * 4) as u8; w * h];
+            let (sample, _) =
+                enc.encode_yuv420p(&cpu, &y, &u, &v, i as u64 * 100_000, i % 5 == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    let offset_src = work.join("av_sub_elst.mp4");
+    {
+        let base_tracks = mp4::read_tracks(&base_src).unwrap();
+        let copy_all = |t: &mp4::Mp4Track| -> Vec<SampleEntry> {
+            (0..t.sizes.len())
+                .map(|index| SampleEntry::Copy {
+                    index,
+                    duration: None,
+                })
+                .collect()
+        };
+        let edits = vec![
+            TrackEdit {
+                samples: copy_all(&base_tracks[0]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+            // Audio: 500 ms trimmed at head (24_000 ticks) + 1200 ms empty-edit delay.
+            TrackEdit {
+                samples: copy_all(&base_tracks[1]),
+                media_start: 24_000,
+                delay_movie: 1200,
+            },
+            TrackEdit {
+                samples: copy_all(&base_tracks[2]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+        ];
+        copy_selection(
+            &base_src,
+            File::create_new(&offset_src).unwrap(),
+            &base_tracks,
+            &edits,
+            &[],
+        )
+        .unwrap();
+    }
+
+    loops_call(
+        &work,
+        json!({"action":"set","source":offset_src,"name":"elst-sub","start_ms":1000,"end_ms":2000}),
+    );
+    let offset_out = work.join("elst_sub_clip.mp4");
+    let receipt = loops_call(
+        &work,
+        json!({"action":"export","source":offset_src,"name":"elst-sub","output":offset_out}),
+    );
+    assert_eq!(receipt["tracks"], 3);
+
+    let out_tracks = mp4::read_tracks(&offset_out).unwrap();
+    let (mc, out_edits) = mp4::read_track_edits(&offset_out).unwrap();
+    assert_eq!(out_tracks.len(), 3);
+    // Audio started at 1200 ms with 24_000 tick trim; clip starts at 1000 ms ->
+    // audio retains 200 ms empty-edit delay and trims 448 ticks of sample 23.
+    assert_eq!(out_edits[1].0, 448);
+    let audio_delay_ms = (u128::from(out_edits[1].1) * 1000 + u128::from(mc) / 2) / u128::from(mc);
+    assert_eq!(audio_delay_ms, 200);
+
+    // Active subtitle cue [500, 1500) is kept and trimmed to [0, 500);
+    // trailing cue [1500, 2200) is trimmed to [500, 1000).
+    let sub = &out_tracks[2];
+    assert!(sub.is_subtitle() && sub.codec == "tx3g");
+    assert_eq!(out_edits[2], (0, 0));
+    let mut reader = File::open(&offset_out).unwrap();
+    let mut cursor = 0u64;
+    let mut cues = Vec::new();
+    for i in 0..sub.sizes.len() {
+        let raw = mp4::read_sample(&mut reader, sub, i).unwrap();
+        let dur = u64::from(sub.sample_durations[i]);
+        if raw.len() >= 2 {
+            let len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+            if len > 0 {
+                let txt = String::from_utf8(raw[2..2 + len].to_vec()).unwrap();
+                cues.push((cursor, cursor + dur, txt));
+            }
+        }
+        cursor += dur;
+    }
+    assert_eq!(
+        cues,
+        vec![
+            (0, 500, "ActiveAcrossStart".to_string()),
+            (500, 1000, "TrailingCue".to_string()),
+        ]
+    );
+    let (ok, _, err) = run(&work, &["--probe".into(), offset_out.to_string_lossy().into_owned()]);
+    assert!(ok, "elst+subtitle clip probes: {err}");
+}

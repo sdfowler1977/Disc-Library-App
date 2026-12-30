@@ -858,68 +858,97 @@ fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
         let (orig_media_start, orig_delay_movie) = edits[index];
         clocks.push(track_clock(t, orig_media_start, orig_delay_movie, movie_clock)?);
     }
-    let clip_start_ms = match tracks.iter().position(|t| t.is_video()) {
-        Some(index) => clocks[index]
-            .1
-            .get(video_index_at(
-                &tracks[index].sync_samples,
-                &clocks[index].1,
+    let video_selection = match tracks.iter().position(|t| t.is_video()) {
+        Some(index) => Some((
+            index,
+            select_video_range(
+                &tracks[index],
+                &clocks[index],
+                edits[index].0,
                 start_ms,
-            ))
-            .copied()
-            .unwrap_or(start_ms),
-        None => start_ms,
+                end_ms,
+            )?,
+        )),
+        None => None,
     };
+    let (clip_start_num, clip_start_den) = match video_selection {
+        Some((index, (_, _, video_vis_start_track))) => {
+            let v_scale = u64::from(tracks[index].timescale);
+            if u128::from(video_vis_start_track) * 1000 <= u128::from(start_ms) * u128::from(v_scale)
+            {
+                (video_vis_start_track, v_scale)
+            } else {
+                (start_ms, 1000)
+            }
+        }
+        None => (start_ms, 1000),
+    };
+    let clip_start_ms = scale_round(clip_start_num, 1000, clip_start_den)?;
     let mut track_edits: Vec<TrackEdit> = Vec::with_capacity(tracks.len());
     let mut counts: Vec<usize> = Vec::with_capacity(tracks.len());
     for (index, t) in tracks.iter().enumerate() {
         let (orig_media_start, orig_delay_movie) = edits[index];
-        let (decode_ticks, times) = &clocks[index];
-        // The video holds the samples whose presentation time reaches into
-        // `[start_ms, end_ms)`, snapped back onto a sync sample; the other
-        // tracks hold the matching span of the clip's real start.
-        let first = if t.is_video() {
-            video_index_at(&t.sync_samples, times, start_ms)
-        } else {
-            times.partition_point(|&v| v < clip_start_ms)
-        };
-        let last = first + times[first..].partition_point(|&v| v < end_ms);
-        if t.is_subtitle() && last <= first {
-            track_edits.push(TrackEdit {
-                samples: Vec::new(),
-                media_start: orig_media_start,
-                delay_movie: orig_delay_movie,
-            });
+        let clock = &clocks[index];
+        if t.is_subtitle() {
+            let edit = build_subtitle_track_edit(
+                t,
+                clock,
+                orig_media_start,
+                movie_clock,
+                clip_start_num,
+                clip_start_den,
+                end_ms,
+            )?;
+            let count = edit.samples.len();
+            track_edits.push(edit);
+            if count > 0 {
+                counts.push(count);
+            }
             continue;
         }
-        if first >= t.sizes.len() || last <= first {
-            return Err("The loop span holds no samples on a track".into());
-        }
+        // Video holds a contiguous decode-order slice starting at a sync
+        // sample that covers every reordered picture overlapping
+        // `[start_ms, end_ms)`. Audio holds every visible sample overlapping
+        // `[clip_start, end_ms)`.
+        let (first, last) = if let Some((video_idx, (first, last, _))) = video_selection {
+            if index == video_idx {
+                (first, last)
+            } else {
+                select_audio_range(
+                    t,
+                    clock,
+                    orig_media_start,
+                    clip_start_num,
+                    clip_start_den,
+                    end_ms,
+                )?
+            }
+        } else {
+            select_audio_range(
+                t,
+                clock,
+                orig_media_start,
+                clip_start_num,
+                clip_start_den,
+                end_ms,
+            )?
+        };
         let samples = (first..last)
             .map(|i| SampleEntry::Copy {
                 index: i,
                 duration: None,
             })
             .collect();
-        // The head of the track before the first kept sample was removed,
-        // so the recomputed edit list lands the first kept sample at zero.
-        let head_ms = times[first];
-        let cuts_before_first = if head_ms == 0 {
-            Vec::new()
-        } else {
-            vec![Cut {
-                start_ms: 0,
-                end_ms: head_ms,
-            }]
-        };
-        let (media_start, delay_movie) = recompute_track_elst(
+        let (media_start, delay_movie) = recompute_track_elst_for_clip(
             t,
+            clock,
             orig_media_start,
             orig_delay_movie,
             movie_clock,
             first,
-            decode_ticks[first],
-            &cuts_before_first,
+            last,
+            clip_start_num,
+            clip_start_den,
         )?;
         track_edits.push(TrackEdit {
             samples,
@@ -1088,70 +1117,260 @@ fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path, layout: 
 // The copy machinery, shared in shape with the ad break export
 // ---------------------------------------------------------------------------
 
-/// One removed span of a track, in milliseconds of the movie clock.
-#[derive(Clone, Copy, Debug)]
-struct Cut {
-    start_ms: u64,
-    end_ms: u64,
-}
-
-/// A duration in the movie clock, in milliseconds.
-fn ms(ticks: u64, timescale: u64) -> u64 {
-    if timescale == 0 {
-        return 0;
-    }
-    (ticks * 1000).div_ceil(timescale)
-}
-
-/// Round one side of a ratio to a whole number.
-fn scale_round(value: f64, numerator: u64, denominator: u64) -> u64 {
+/// Scale and round an integer timestamp between two clocks without floating-point loss.
+fn scale_round(value: u64, numerator: u64, denominator: u64) -> R<u64> {
     if denominator == 0 {
-        return value.round() as u64;
+        return Err("Invalid clock timescale".into());
     }
-    let result = value * numerator as f64 / denominator as f64;
-    if result.is_finite() {
-        result.max(0.0) as u64
-    } else {
-        0
-    }
+    u64::try_from(
+        (u128::from(value) * u128::from(numerator) + u128::from(denominator) / 2)
+            / u128::from(denominator),
+    )
+    .map_err(|_| "Timestamp scaling overflow".into())
 }
 
-/// The presentation time of every sample of one track, in milliseconds of
-/// the movie clock.
+/// Decode-order sample timing for one MP4 track mapped onto the movie clock.
+struct TrackClock {
+    decode_ticks: Vec<u64>,
+    /// Sample media presentation intervals `[media_starts[i], media_ends[i])` in track ticks.
+    media_starts: Vec<i128>,
+    media_ends: Vec<i128>,
+    /// Empty-edit delay converted to track timescale ticks.
+    orig_delay_track: i128,
+}
+
+/// Build the exact decode-order timing of one track using its `elst`
+/// `(orig_media_start, orig_delay_movie)`.
+///
+/// In MP4 edit lists, `orig_media_start` trims leading media ticks (shifting
+/// samples earlier on the movie clock), while `orig_delay_movie` inserts an
+/// empty edit before playback starts (shifting samples later on the movie clock).
 fn track_clock(
     t: &mp4::Mp4Track,
     orig_media_start: u64,
     orig_delay_movie: u64,
     movie_clock: u64,
-) -> R<(Vec<u64>, Vec<u64>)> {
-    let media = if t.timescale == 0 {
-        0
-    } else {
-        orig_media_start
-            .saturating_mul(movie_clock)
-            .checked_div(t.timescale as u64)
-            .ok_or_else(|| "The media start overflows the movie clock".to_owned())?
-    };
-    let c0 = media + ms(t.edit_delay_ticks, t.movie_timescale as u64);
-    let delay_ms = ms(orig_delay_movie, movie_clock);
-    let mut running = 0u64;
-    let mut times = Vec::with_capacity(t.sizes.len());
-    let mut decode_ticks = Vec::with_capacity(t.sizes.len());
-    for (index, &d) in t.sample_durations.iter().enumerate() {
-        decode_ticks.push(t.media_start + running);
-        let presentation = t
-            .composition_offsets
-            .get(index)
-            .copied()
-            .unwrap_or(0)
-            .max(0) as u64;
-        let at = c0
-            .saturating_add(ms(t.media_start + running + presentation, t.timescale as u64))
-            .saturating_sub(delay_ms);
-        times.push(at);
-        running += u64::from(d);
+) -> R<TrackClock> {
+    if movie_clock == 0 {
+        return Err("Invalid movie timescale".into());
     }
-    Ok((decode_ticks, times))
+    if t.timescale == 0 || t.sizes.len() != t.sample_durations.len() {
+        return Err("Incomplete sample timing".into());
+    }
+    if !t.is_subtitle() && (t.sizes.is_empty() || t.sample_durations.contains(&0)) {
+        return Err("Incomplete sample timing".into());
+    }
+    if !t.composition_offsets.is_empty() && t.composition_offsets.len() != t.sizes.len() {
+        return Err("Incomplete composition times".into());
+    }
+    let scale = u64::from(t.timescale);
+    let orig_delay_track = i128::from(scale_round(orig_delay_movie, scale, movie_clock)?);
+    let mut running = 0u64;
+    let mut decode_ticks = Vec::with_capacity(t.sizes.len());
+    let mut media_starts = Vec::with_capacity(t.sizes.len());
+    let mut media_ends = Vec::with_capacity(t.sizes.len());
+    for (index, &d) in t.sample_durations.iter().enumerate() {
+        decode_ticks.push(running);
+        let ctts = i128::from(t.composition_offsets.get(index).copied().unwrap_or(0));
+        let m_start = i128::from(running) + ctts;
+        let m_end = m_start + i128::from(d);
+        media_starts.push(m_start);
+        media_ends.push(m_end);
+        running = running
+            .checked_add(u64::from(d))
+            .ok_or("Track duration overflow")?;
+    }
+    let _ = orig_media_start;
+    Ok(TrackClock {
+        decode_ticks,
+        media_starts,
+        media_ends,
+        orig_delay_track,
+    })
+}
+
+/// The visible movie-clock interval `[start, end)` (in track timescale ticks)
+/// of sample `index` after applying `(orig_media_start, orig_delay_movie)`.
+/// Returns `None` when the sample ends at or before `orig_media_start`.
+fn visible_movie_interval(
+    clock: &TrackClock,
+    orig_media_start: u64,
+    index: usize,
+) -> Option<(i128, i128)> {
+    let m_start = clock.media_starts[index];
+    let m_end = clock.media_ends[index];
+    let edit_start = i128::from(orig_media_start);
+    if m_end <= edit_start {
+        return None;
+    }
+    let vis_m_start = m_start.max(edit_start);
+    let vis_p_start = clock.orig_delay_track + (vis_m_start - edit_start);
+    let vis_p_end = clock.orig_delay_track + (m_end - edit_start);
+    Some((vis_p_start, vis_p_end))
+}
+
+/// Select the contiguous decode-order slice `[first, last)` of a video track
+/// covering every visible frame whose presentation interval overlaps
+/// `[start_ms, end_ms)`, snapping `first` back onto a sync sample.
+///
+/// Because B-frame presentation times can move backward in decode order, this
+/// scans all samples rather than assuming monotonic presentation order.
+/// Returns `(first, last, video_vis_start_track)` where `video_vis_start_track`
+/// is the exact movie-clock start of the kept video in `track.timescale` ticks.
+fn select_video_range(
+    track: &mp4::Mp4Track,
+    clock: &TrackClock,
+    orig_media_start: u64,
+    start_ms: u64,
+    end_ms: u64,
+) -> R<(usize, usize, u64)> {
+    let scale = u64::from(track.timescale);
+    let start_track = i128::from(scale_round(start_ms, scale, 1000)?);
+    let end_track = i128::from(scale_round(end_ms, scale, 1000)?);
+    let mut first_needed: Option<usize> = None;
+    let mut last_needed: Option<usize> = None;
+    for index in 0..track.sizes.len() {
+        let Some((p_start, p_end)) = visible_movie_interval(clock, orig_media_start, index) else {
+            continue;
+        };
+        if p_end > start_track && p_start < end_track {
+            first_needed.get_or_insert(index);
+            last_needed = Some(index);
+        }
+    }
+    let (Some(first_needed), Some(last_needed)) = (first_needed, last_needed) else {
+        return Err("The loop span holds no samples on a track".into());
+    };
+    let is_sync = |index: usize| {
+        track.sync_samples.is_empty()
+            || track.sync_samples.binary_search(&(index as u32 + 1)).is_ok()
+    };
+    let first = (0..=first_needed)
+        .rev()
+        .find(|&i| is_sync(i))
+        .or_else(|| (first_needed..=last_needed).find(|&i| is_sync(i)))
+        .ok_or_else(|| "The loop span holds no sync video frame".to_owned())?;
+    let last = last_needed + 1;
+
+    let first_decode_tick = i128::from(clock.decode_ticks[first]);
+    let edit_start = i128::from(orig_media_start);
+    let min_vis_media = (first..last)
+        .filter(|&i| clock.media_ends[i] > edit_start)
+        .map(|i| clock.media_starts[i].max(first_decode_tick).max(edit_start))
+        .min()
+        .ok_or_else(|| "The loop span holds no samples on a track".to_owned())?;
+    let video_vis_start_track = u64::try_from(
+        (clock.orig_delay_track + (min_vis_media - edit_start)).max(0),
+    )
+    .map_err(|_| "Video presentation time overflow".to_owned())?;
+    Ok((first, last, video_vis_start_track))
+}
+
+/// Select the contiguous decode-order slice `[first, last)` of an audio track
+/// covering every visible sample overlapping `[clip_start, end_ms)`.
+fn select_audio_range(
+    track: &mp4::Mp4Track,
+    clock: &TrackClock,
+    orig_media_start: u64,
+    clip_start_num: u64,
+    clip_start_den: u64,
+    end_ms: u64,
+) -> R<(usize, usize)> {
+    let scale = u64::from(track.timescale);
+    let clip_start_track = i128::from(scale_round(clip_start_num, scale, clip_start_den)?);
+    let clip_end_track = i128::from(scale_round(end_ms, scale, 1000)?);
+    let mut first_needed: Option<usize> = None;
+    let mut last_needed: Option<usize> = None;
+    for index in 0..track.sizes.len() {
+        let Some((p_start, p_end)) = visible_movie_interval(clock, orig_media_start, index) else {
+            continue;
+        };
+        if p_end > clip_start_track && p_start < clip_end_track {
+            first_needed.get_or_insert(index);
+            last_needed = Some(index);
+        }
+    }
+    let (Some(first_needed), Some(last_needed)) = (first_needed, last_needed) else {
+        return Err("The loop span holds no samples on a track".into());
+    };
+    Ok((first_needed, last_needed + 1))
+}
+
+/// Select and trim every visible subtitle sample whose interval overlaps
+/// `[clip_start, end_ms)`, including cues that began before the clip start
+/// and continue into it.
+fn build_subtitle_track_edit(
+    track: &mp4::Mp4Track,
+    clock: &TrackClock,
+    orig_media_start: u64,
+    movie_clock: u64,
+    clip_start_num: u64,
+    clip_start_den: u64,
+    end_ms: u64,
+) -> R<TrackEdit> {
+    if track.sizes.is_empty() {
+        return Ok(TrackEdit {
+            samples: Vec::new(),
+            media_start: 0,
+            delay_movie: 0,
+        });
+    }
+    let scale = u64::from(track.timescale);
+    let clip_start_track = i128::from(scale_round(clip_start_num, scale, clip_start_den)?);
+    let clip_end_track = i128::from(scale_round(end_ms, scale, 1000)?);
+    let mut samples = Vec::new();
+    let mut first_out_start: Option<u64> = None;
+    let mut first_index: Option<usize> = None;
+    for index in 0..track.sizes.len() {
+        if track.sample_durations[index] == 0 {
+            continue;
+        }
+        let Some((p_start, p_end)) = visible_movie_interval(clock, orig_media_start, index) else {
+            continue;
+        };
+        let ov_start = p_start.max(clip_start_track);
+        let ov_end = p_end.min(clip_end_track);
+        if ov_end <= ov_start {
+            continue;
+        }
+        let out_start = u64::try_from(ov_start - clip_start_track)
+            .map_err(|_| "Subtitle start overflow".to_owned())?;
+        let new_dur = u32::try_from(ov_end - ov_start)
+            .map_err(|_| "Subtitle duration overflow".to_owned())?;
+        first_out_start.get_or_insert(out_start);
+        first_index.get_or_insert(index);
+        samples.push(SampleEntry::Copy {
+            index,
+            duration: Some(new_dur),
+        });
+    }
+    if samples.is_empty() {
+        return Ok(TrackEdit {
+            samples,
+            media_start: 0,
+            delay_movie: 0,
+        });
+    }
+    let c0 = first_index
+        .and_then(|idx| track.composition_offsets.get(idx).copied())
+        .unwrap_or(0);
+    let mut delay_track = i128::from(first_out_start.unwrap_or(0));
+    let media_start = if c0 >= 0 {
+        c0 as u64
+    } else {
+        delay_track += -i128::from(c0);
+        0
+    };
+    let delay_movie = scale_round(
+        u64::try_from(delay_track).map_err(|_| "Subtitle delay overflow".to_owned())?,
+        movie_clock,
+        scale,
+    )?;
+    Ok(TrackEdit {
+        samples,
+        media_start,
+        delay_movie,
+    })
 }
 
 /// The index of the first picture of the clip: the last sync sample at or
@@ -1159,132 +1378,92 @@ fn track_clock(
 /// picture without decoding what came before it. The sync table holds
 /// 1-based sample numbers. A track without one has every sample as a sync
 /// sample, so the clip begins at the last sample of the boundary.
+///
+/// Scans without assuming `times` is sorted so B-frame reordering never
+/// causes an early stop or skips a reference frame.
+#[cfg(test)]
 fn video_index_at(sync_samples: &[u32], times: &[u64], target_ms: u64) -> usize {
-    if sync_samples.is_empty() {
-        return times.partition_point(|&v| v <= target_ms).saturating_sub(1);
+    if times.is_empty() {
+        return 0;
     }
-    let is_sync = |index: usize| sync_samples.binary_search(&(index as u32 + 1)).is_ok();
-    let mut first = usize::MAX;
-    for (index, &v) in times.iter().enumerate() {
-        if !is_sync(index) {
-            continue;
-        }
-        if v <= target_ms {
-            first = index;
-        } else {
-            break;
+    let is_sync = |index: usize| {
+        sync_samples.is_empty()
+            || sync_samples.binary_search(&(index as u32 + 1)).is_ok()
+    };
+    let limit = times
+        .iter()
+        .position(|&v| v >= target_ms)
+        .unwrap_or(times.len() - 1);
+    let mut first = None;
+    for index in 0..=limit {
+        if is_sync(index) && times[index] <= target_ms {
+            first = Some(index);
         }
     }
-    if first != usize::MAX {
-        return first;
+    if let Some(index) = first {
+        return index;
     }
     // No sync sample reaches the boundary: the first one after it.
     for (index, &v) in times.iter().enumerate() {
-        if v >= target_ms && is_sync(index) {
+        if is_sync(index) && v >= target_ms {
             return index;
         }
     }
     times.len()
 }
 
-/// Recompute the edit list of one track so the samples the selection keeps
-/// start at zero and run in their original order.
-///
-/// The ad break export carries its own copy of this; the library cannot
-/// reach the binary module, so the loops export keeps the same computation.
-fn recompute_track_elst(
+/// Recompute the edit list of one track so the kept samples align with
+/// `clip_start_num / clip_start_den` on the movie clock while preserving
+/// source edit trims and empty-edit delays.
+fn recompute_track_elst_for_clip(
     t: &mp4::Mp4Track,
+    clock: &TrackClock,
     orig_media_start: u64,
     orig_delay_movie: u64,
     movie_clock: u64,
     first_kept: usize,
-    first_decode_tick: u64,
-    cuts_before_first: &[Cut],
+    last_kept: usize,
+    clip_start_num: u64,
+    clip_start_den: u64,
 ) -> R<(u64, u64)> {
-    if cuts_before_first.is_empty() && first_kept == 0 {
+    if clip_start_num == 0 && first_kept == 0 {
         return Ok((orig_media_start, orig_delay_movie));
     }
-    let track_ms = if t.timescale == 0 {
-        0
-    } else {
-        orig_media_start
-            .saturating_mul(movie_clock)
-            .checked_div(t.timescale as u64)
-            .ok_or_else(|| "The media start overflows the movie clock".to_owned())?
-    };
-    let c0 = track_ms + ms(t.edit_delay_ticks, t.movie_timescale as u64);
-    let orig_pts_track = t.media_start + first_decode_tick;
-    let cut_end_track = |cut: &Cut| -> Option<u64> {
-        let cut_end_ms = ms(cut.end_ms, movie_clock);
-        if cut_end_ms > c0 {
-            Some((cut_end_ms - c0) * t.timescale as u64 / movie_clock)
-        } else {
-            None
-        }
-    };
-    let mut removed_ms: u64 = 0;
-    for cut in cuts_before_first {
-        removed_ms = removed_ms
-            .checked_add(cut.end_ms.saturating_sub(cut.start_ms))
-            .filter(|sum| *sum <= u64::MAX)
-            .ok_or_else(|| "The removed duration overflows the movie clock".to_owned())?;
+    let scale = u64::from(t.timescale);
+    let first_decode_tick = i128::from(clock.decode_ticks[first_kept]);
+    let min_kept_media = (first_kept..last_kept)
+        .map(|i| clock.media_starts[i])
+        .min()
+        .unwrap_or(first_decode_tick)
+        .max(first_decode_tick);
+    let m_avail = i128::from(orig_media_start).max(min_kept_media);
+    let src_movie_avail = clock.orig_delay_track + (m_avail - i128::from(orig_media_start));
+    let clip_start_track = i128::from(scale_round(clip_start_num, scale, clip_start_den)?);
+
+    let mut out_delay_track = src_movie_avail - clip_start_track;
+    let mut m_start = m_avail;
+    if out_delay_track < 0 {
+        m_start += -out_delay_track;
+        out_delay_track = 0;
     }
-    let removed_track = if movie_clock == 0 {
-        0
-    } else {
-        removed_ms * t.timescale as u64 / movie_clock
-    };
-    // The head was trimmed. The trim is measured against the original
-    // presentation time of the first kept sample.
-    if let Some(last_cut) = cuts_before_first.last() {
-        let cut_end_ms = ms(last_cut.end_ms, movie_clock);
-        if cut_end_ms > c0 && orig_pts_track < cut_end_track(last_cut).unwrap_or(0) {
-            let orig_pts_track = orig_pts_track.max(removed_track);
-            let target_pts_track = orig_pts_track - removed_track;
-            let new_delay_movie = scale_round(
-                target_pts_track as f64,
-                movie_clock,
-                t.timescale as u64,
-            );
-            let media_start = t.media_start
-                + target_pts_track
-                - new_delay_movie * t.timescale as u64 / movie_clock.max(1);
-            return Ok((media_start, new_delay_movie));
-        }
+    let mut out_media_start = m_start - first_decode_tick;
+    if out_media_start < 0 {
+        out_delay_track += -out_media_start;
+        out_media_start = 0;
     }
-    let mut media_start = match cuts_before_first.first() {
-        Some(cut) if cut.start_ms == 0 => c0,
-        _ => t.media_start,
-    };
-    if let Some(cut) = cuts_before_first.first() {
-        if cut.start_ms > 0 {
-            let cut_start_ms = ms(cut.start_ms, movie_clock);
-            if cut_start_ms > c0 {
-                let trim_track = (cut_start_ms - c0) * t.timescale as u64 / movie_clock;
-                media_start = t.media_start + trim_track;
-            }
-        }
-    }
-    // Re-time the track from its first sample. The empty-edit delay keeps
-    // the original start offset; the media start moves by the samples the
-    // trim removed.
-    let first_presentation = if first_decode_tick >= media_start {
-        first_decode_tick - media_start
-    } else {
+    let media_start =
+        u64::try_from(out_media_start).map_err(|_| "Media start overflow".to_owned())?;
+    let delay_movie = if out_delay_track == 0 {
         0
-    };
-    let shift = if first_presentation >= removed_track {
-        first_presentation - removed_track
+    } else if clip_start_num == 0 && out_delay_track == clock.orig_delay_track {
+        orig_delay_movie
     } else {
-        0
+        scale_round(
+            u64::try_from(out_delay_track).map_err(|_| "Track delay overflow".to_owned())?,
+            movie_clock,
+            scale,
+        )?
     };
-    media_start = first_decode_tick.saturating_sub(shift);
-    let presentation_ms = if t.timescale == 0 {
-        0
-    } else {
-        (first_presentation as f64 * movie_clock as f64 / t.timescale as f64).round() as u64
-    };
-    let delay_movie = presentation_ms.saturating_sub(removed_ms);
     Ok((media_start, delay_movie))
 }
 
@@ -1725,6 +1904,403 @@ mod tests {
         )
         .expect_err("an unsupported source is refused");
         assert!(err.contains("Unrecognized loop source"), "{err}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn tx3g_payload(text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + text.len());
+        out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    fn read_tx3g_cues(path: &Path, track_index: usize) -> Vec<(u64, u64, String)> {
+        let tracks = mp4::read_tracks(path).unwrap();
+        let (movie_clock, edits) = mp4::read_track_edits(path).unwrap();
+        let sub = &tracks[track_index];
+        assert!(sub.is_subtitle() && sub.codec == "tx3g");
+        let (media_start, delay_movie) = edits[track_index];
+        let delay_ms = scale_round(delay_movie, 1000, movie_clock).unwrap();
+        let scale = u64::from(sub.timescale);
+        let mut reader = File::open(path).unwrap();
+        let mut cursor = 0u64;
+        let mut cues = Vec::new();
+        for i in 0..sub.sizes.len() {
+            let raw = mp4::read_sample(&mut reader, sub, i).unwrap();
+            let dur = u64::from(sub.sample_durations[i]);
+            let end = cursor + dur;
+            if end > media_start && raw.len() >= 2 {
+                let len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+                if len > 0 {
+                    let txt = String::from_utf8(raw[2..2 + len].to_vec()).unwrap();
+                    let s_ms = delay_ms
+                        + scale_round(cursor.saturating_sub(media_start), 1000, scale).unwrap();
+                    let e_ms = delay_ms
+                        + scale_round(end.saturating_sub(media_start), 1000, scale).unwrap();
+                    cues.push((s_ms, e_ms, txt));
+                }
+            }
+            cursor = end;
+        }
+        cues
+    }
+
+    fn write_base_av_sub_mp4(
+        path: &Path,
+        fps: u32,
+        frames: usize,
+        key_interval: usize,
+        audio_frames: usize,
+        cues: &[(u64, u64, &str)],
+    ) {
+        use crate::media_pipeline::{
+            aac::AacEncoder,
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
+            types::{MediaTags, MemoryPolicy},
+        };
+        let (w, h) = (64usize, 48usize);
+        let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, fps, 500);
+        let mut writer =
+            Mp4Writer::create(path, w as u32, h as u32, fps, &MediaTags::default(), &[]).unwrap();
+        writer.set_video_config(enc.avcc_record());
+
+        let audio = AacEncoder::new(48_000, 1, 96);
+        let pcm: Vec<i16> = (0..audio_frames * 1024)
+            .map(|i| (((i * 17) % 5000) as i16) - 2500)
+            .collect();
+        let packets = audio.encode_pcm(&pcm, 0);
+        let aid = writer.add_audio(AudioTrackSpec::aac(
+            "English",
+            *b"eng",
+            48_000,
+            1,
+            audio.audio_specific_config(),
+        ));
+        for packet in &packets {
+            writer
+                .write_audio_sample_with_duration(aid, &packet.data, packet.samples_per_channel)
+                .unwrap();
+        }
+
+        if !cues.is_empty() {
+            let sid = writer.add_text_subtitle(SubtitleTrackSpec {
+                name: "English CC".into(),
+                language_iso639_2: *b"eng",
+                width: w as u32,
+                height: h as u32,
+                palette_yuv: [0u8; 64],
+                enabled: true,
+            });
+            for &(start_ms, dur_ms, text) in cues {
+                writer
+                    .write_subtitle_sample(sid, start_ms, dur_ms, &tx3g_payload(text))
+                    .unwrap();
+            }
+        }
+
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let frame_us = 1_000_000u64 / u64::from(fps);
+        for i in 0..frames {
+            let y = vec![(80 + (i * 5) % 120) as u8; w * h];
+            let (sample, _) =
+                enc.encode_yuv420p(&cpu, &y, &uv, &uv, i as u64 * frame_us, i % key_interval == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn reordered_bframe_mp4_export_keeps_all_frames_in_span() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::{H264EncoderConfig, RealH264Encoder},
+            mp4::Mp4Writer,
+            types::{MediaTags, MemoryPolicy},
+        };
+
+        // Reordered decode-order presentation times must not be truncated by binary search.
+        let reordered_times = [0u64, 300, 100, 200, 400, 700, 500, 600, 800];
+        assert_eq!(video_index_at(&[], &reordered_times, 150), 0);
+        assert_eq!(video_index_at(&[1, 5, 9], &reordered_times, 250), 0);
+        assert_eq!(video_index_at(&[1, 5, 9], &reordered_times, 400), 4);
+        assert_eq!(video_index_at(&[1, 5, 9], &reordered_times, 550), 4);
+
+        let dir = scratch("reordered-bframes");
+        let source = dir.join("bframes.mp4");
+        let output = dir.join("clip.mp4");
+        let (w, h) = (64usize, 48usize);
+        let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&source, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+
+        // 3 GOPs of 4 frames at 25 fps (40 ms/frame), coded in order [0, 3, 2, 1]
+        // with offsets [0, 2, 0, -2], so decode-order PTS values move backward:
+        // [80, 200, 160, 120,  240, 360, 320, 280,  400, 520, 480, 440] ms.
+        let coded_order = [0usize, 3, 2, 1];
+        let offsets = [0i32, 2, 0, -2];
+        let u = vec![120u8; (w / 2) * (h / 2)];
+        let v = vec![140u8; (w / 2) * (h / 2)];
+        for gop in 0..3usize {
+            for (pos, &frame_in_gop) in coded_order.iter().enumerate() {
+                let frame_num = gop * 4 + frame_in_gop;
+                let y = vec![(90 + frame_num * 6) as u8; w * h];
+                let (sample, _) =
+                    enc.encode_yuv420p(&cpu, &y, &u, &v, frame_num as u64 * 40_000, pos == 0);
+                writer
+                    .write_video_sample_at(&sample.avcc_sample, pos == 0, offsets[pos])
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        // Span [240, 300) contains GOP 1's I-frame (240 ms) and B-frame (280 ms, decode idx 7),
+        // which sits after the P-frame (360 ms, decode idx 5) and B-frame (320 ms, decode idx 6).
+        let exported = export_mp4(&source, 240, 300, &output).unwrap();
+        assert_eq!(exported.tracks, 1);
+
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let (movie_clock, edits) = mp4::read_track_edits(&output).unwrap();
+        assert_eq!(tracks.len(), 1);
+        let video = &tracks[0];
+        assert_eq!(
+            video.sizes.len(),
+            4,
+            "all four GOP 1 samples must be kept so the backward-PTS B-frame at 280 ms is not omitted"
+        );
+        assert_eq!(edits[0], (2000, 0));
+
+        // Verify sorted presentation times on the clip clock cover 0 ms (240 ms) and 40 ms (280 ms).
+        let clock = track_clock(video, edits[0].0, edits[0].1, movie_clock).unwrap();
+        let mut clip_pts_ms: Vec<u64> = (0..video.sizes.len())
+            .filter_map(|i| visible_movie_interval(&clock, edits[0].0, i))
+            .map(|(s, _)| scale_round(s as u64, 1000, u64::from(video.timescale)).unwrap())
+            .collect();
+        clip_pts_ms.sort_unstable();
+        assert_eq!(clip_pts_ms, vec![0, 40, 80, 120]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mp4_edit_list_media_start_and_empty_delay_align_audio_and_subtitles() {
+        let dir = scratch("elst-offsets");
+        let base = dir.join("base.mp4");
+        // 30 frames @ 10 fps = 3000 ms, keyframes every 2 frames (200 ms), ~3.2 s audio.
+        write_base_av_sub_mp4(
+            &base,
+            10,
+            30,
+            2,
+            150,
+            &[(500, 1000, "First"), (1500, 1000, "Second")],
+        );
+        let base_tracks = mp4::read_tracks(&base).unwrap();
+        let all_samples = |t: &mp4::Mp4Track| -> Vec<SampleEntry> {
+            (0..t.sizes.len())
+                .map(|index| SampleEntry::Copy {
+                    index,
+                    duration: None,
+                })
+                .collect()
+        };
+
+        // Case A: audio has media_start = 48_000 (1000 ms trimmed at head), delay = 0.
+        let src_media_start = dir.join("media_start.mp4");
+        let edits_a = vec![
+            TrackEdit {
+                samples: all_samples(&base_tracks[0]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[1]),
+                media_start: 48_000,
+                delay_movie: 0,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[2]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+        ];
+        copy_selection(
+            &base,
+            File::create_new(&src_media_start).unwrap(),
+            &base_tracks,
+            &edits_a,
+            &[],
+        )
+        .unwrap();
+
+        let out_a = dir.join("clip_a.mp4");
+        export_mp4(&src_media_start, 600, 1600, &out_a).unwrap();
+        let tracks_a = mp4::read_tracks(&out_a).unwrap();
+        let (_, out_edits_a) = mp4::read_track_edits(&out_a).unwrap();
+        // 48_000 + 600 ms (28_800 ticks) = 76_800 ticks = exactly sample 75 * 1024!
+        assert_eq!(out_edits_a[1], (0, 0));
+        let mut src_reader = File::open(&src_media_start).unwrap();
+        let mut out_reader = File::open(&out_a).unwrap();
+        let src_tracks_a = mp4::read_tracks(&src_media_start).unwrap();
+        let expected_first = mp4::read_sample(&mut src_reader, &src_tracks_a[1], 75).unwrap();
+        let actual_first = mp4::read_sample(&mut out_reader, &tracks_a[1], 0).unwrap();
+        assert_eq!(
+            actual_first, expected_first,
+            "audio must start at source sample 75 (media_start + 600 ms), not sample 0"
+        );
+        assert!(
+            (46..=49).contains(&tracks_a[1].sizes.len()),
+            "1000 ms of 48 kHz AAC is ~47 samples, got {}",
+            tracks_a[1].sizes.len()
+        );
+
+        // Case B: audio has empty-edit delay = 600 ms (at movie_clock=1000), media_start = 0.
+        let src_delay = dir.join("delay.mp4");
+        let edits_b = vec![
+            TrackEdit {
+                samples: all_samples(&base_tracks[0]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[1]),
+                media_start: 0,
+                delay_movie: 600,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[2]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+        ];
+        copy_selection(
+            &base,
+            File::create_new(&src_delay).unwrap(),
+            &base_tracks,
+            &edits_b,
+            &[],
+        )
+        .unwrap();
+
+        let out_b = dir.join("clip_b.mp4");
+        export_mp4(&src_delay, 200, 1200, &out_b).unwrap();
+        let tracks_b = mp4::read_tracks(&out_b).unwrap();
+        let (mc_b, out_edits_b) = mp4::read_track_edits(&out_b).unwrap();
+        // Audio started at 600 ms on source clock; clip starts at 200 ms -> delay = 400 ms.
+        assert_eq!(out_edits_b[1].0, 0);
+        assert_eq!(
+            scale_round(out_edits_b[1].1, 1000, mc_b).unwrap(),
+            400,
+            "empty-edit delay must remain 400 ms relative to clip start"
+        );
+        // Audio only covers [600, 1200) = 600 ms (~29 samples at 21.33 ms/frame).
+        assert!(
+            (28..=30).contains(&tracks_b[1].sizes.len()),
+            "delayed audio covering [600, 1200) should have ~29 samples, got {}",
+            tracks_b[1].sizes.len()
+        );
+
+        // Case C: audio has BOTH media_start = 24_000 (500 ms) AND empty-edit delay = 400 ms.
+        let src_both = dir.join("both.mp4");
+        let edits_c = vec![
+            TrackEdit {
+                samples: all_samples(&base_tracks[0]),
+                media_start: 0,
+                delay_movie: 0,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[1]),
+                media_start: 24_000,
+                delay_movie: 400,
+            },
+            TrackEdit {
+                samples: all_samples(&base_tracks[2]),
+                media_start: 200,
+                delay_movie: 300,
+            },
+        ];
+        copy_selection(
+            &base,
+            File::create_new(&src_both).unwrap(),
+            &base_tracks,
+            &edits_c,
+            &[],
+        )
+        .unwrap();
+
+        let out_c = dir.join("clip_c.mp4");
+        export_mp4(&src_both, 200, 1200, &out_c).unwrap();
+        let tracks_c = mp4::read_tracks(&out_c).unwrap();
+        let (mc_c, out_edits_c) = mp4::read_track_edits(&out_c).unwrap();
+        // Source sample 23 starts at 23*1024 = 23_552 and covers 24_000 -> trim = 448 ticks.
+        // Visible start is 400 ms; clip start is 200 ms -> delay = 200 ms.
+        assert_eq!(out_edits_c[1].0, 448);
+        assert_eq!(scale_round(out_edits_c[1].1, 1000, mc_c).unwrap(), 200);
+        // Subtitle cue "First" was at media [500, 1500); with media_start=200 & delay=300,
+        // its movie interval is [300 + 300, 300 + 1300) = [600, 1600).
+        // Clipped to [200, 1200) -> plays at [400, 1000) on the clip clock!
+        let cues_c = read_tx3g_cues(&out_c, 2);
+        assert_eq!(cues_c, vec![(400, 1000, "First".to_string())]);
+        assert_eq!(tracks_c.len(), 3);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mp4_subtitle_cues_active_at_clip_start_are_preserved_and_trimmed() {
+        let dir = scratch("active-subs");
+        let source = dir.join("subtitled.mp4");
+        // 30 frames @ 10 fps = 3000 ms, keyframes every 5 frames (500 ms).
+        write_base_av_sub_mp4(
+            &source,
+            10,
+            30,
+            5,
+            150,
+            &[
+                (0, 500, "Before"),
+                (500, 1000, "ActiveAtStart"),
+                (1500, 700, "StraddlesEnd"),
+                (2200, 800, "After"),
+            ],
+        );
+
+        let clip = dir.join("clip.mp4");
+        let exported = export_mp4(&source, 1000, 2000, &clip).unwrap();
+        assert_eq!(exported.tracks, 3);
+        let cues = read_tx3g_cues(&clip, 2);
+        assert_eq!(
+            cues,
+            vec![
+                (0, 500, "ActiveAtStart".to_string()),
+                (500, 1000, "StraddlesEnd".to_string()),
+            ]
+        );
+
+        // A single cue spanning the entire clip (starts before, ends after) must survive.
+        let full_src = dir.join("spanning.mp4");
+        write_base_av_sub_mp4(&full_src, 10, 30, 5, 150, &[(200, 2600, "WholeClip")]);
+        let full_clip = dir.join("whole_clip.mp4");
+        export_mp4(&full_src, 1000, 2000, &full_clip).unwrap();
+        assert_eq!(
+            read_tx3g_cues(&full_clip, 2),
+            vec![(0, 1000, "WholeClip".to_string())]
+        );
+
+        // A cue that starts after the clip start must keep its offset inside the clip.
+        let delayed_src = dir.join("delayed_cue.mp4");
+        write_base_av_sub_mp4(&delayed_src, 10, 30, 5, 150, &[(1300, 500, "LaterCue")]);
+        let delayed_clip = dir.join("delayed_clip.mp4");
+        export_mp4(&delayed_src, 1000, 2000, &delayed_clip).unwrap();
+        assert_eq!(
+            read_tx3g_cues(&delayed_clip, 2),
+            vec![(300, 800, "LaterCue".to_string())]
+        );
         fs::remove_dir_all(&dir).ok();
     }
 }
