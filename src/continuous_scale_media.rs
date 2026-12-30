@@ -170,7 +170,8 @@ fn display_chunks(mut bytes: &[u8], out: &mut Vec<u8>) -> R<()> {
         let chunk = bytes.get(..n + 12).ok_or("Truncated PNG chunk")?;
         match &chunk[4..8] {
             b"IDAT" => break,
-            b"cICP" | b"cHRM" | b"gAMA" | b"sRGB" | b"iCCP" | b"pHYs" | b"mDCV" | b"cLLI" => {
+            b"cICP" | b"cHRM" | b"gAMA" | b"sRGB" | b"iCCP" | b"pHYs" | b"mDCV" | b"cLLI"
+            | b"mDCv" | b"cLLi" => {
                 out.try_reserve_exact(chunk.len())
                     .map_err(|e| e.to_string())?;
                 out.extend_from_slice(chunk);
@@ -629,9 +630,13 @@ fn movie(
     durations
         .try_reserve_exact(header.frame_count)
         .map_err(|e| e.to_string())?;
+    let mut delay_ticks = None;
     let (clock, delta, delay) = match kind {
         SourceKind::Mp4 => {
-            let index = mp4::read_tracks_budgeted(source, yolo)?;
+            let moov = mp4::top_level_box_budgeted(source, b"moov", yolo)?;
+            let index = mp4::tracks_from_header_budgeted(moov.as_slice(), yolo)?;
+            writer.retain_video_display(moov.as_slice())?;
+            drop(moov);
             let tracks = index.tracks();
             let video = tracks
                 .iter()
@@ -650,6 +655,9 @@ fn movie(
                     .push(u32::try_from(sample.duration).map_err(|_| "Picture duration overflow")?);
             }
             copy_tracks(source, tracks, &mut writer, policy, stop)?;
+            if video.start_delay_timescale == video.timescale {
+                delay_ticks = u32::try_from(video.start_delay_ticks).ok();
+            }
             (video.timescale, video.sample_delta, video.start_delay_ms)
         }
         SourceKind::Matroska => {
@@ -698,15 +706,20 @@ fn movie(
     if durations.len() != header.frame_count || durations.contains(&0) {
         return Err("Picture presentation intervals do not cover all frames".into());
     }
-    let (adjusted, _) = mp4::delayed_rate(clock, delta, delay)?;
+    writer.set_picture_rate(clock, delta)?;
+    let adjusted = if let Some(ticks) = delay_ticks {
+        writer.set_video_delay_ticks(ticks)?;
+        clock
+    } else {
+        writer.set_video_delay_ms(delay)?;
+        mp4::delayed_rate(clock, delta, delay)?.0
+    };
     let factor = adjusted / clock;
     for ticks in &mut durations {
         *ticks = ticks
             .checked_mul(factor)
             .ok_or("Delayed picture interval overflow")?;
     }
-    writer.set_picture_rate(clock, delta)?;
-    writer.set_video_delay_ms(delay)?;
     let mut packet = Vec::new();
     packet
         .try_reserve_exact(size as usize)
@@ -749,6 +762,8 @@ fn movie(
     let audio = tracks.iter().filter(|t| t.is_audio()).count();
     if audio != header.audio_tracks
         || out.sample_durations != durations
+        || out.start_delay_ms != delay
+        || delay_ticks.is_some_and(|t| u64::from(t) != out.start_delay_ticks)
         || out.timescale != adjusted
         || out.width != settings.width
         || out.height != settings.height

@@ -79,6 +79,16 @@ impl Axis {
         }
     }
 
+    fn max_taps(self) -> usize {
+        // A footprint crosses at most ceil(step) + 1 intervals. A point
+        // always fits in one interval, even on a heavily reduced axis.
+        self.source.min(if self.integrate {
+            self.step.ceil() as usize + 2
+        } else {
+            2
+        })
+    }
+
     // Right-hand value and both tangents. The quintic minus cubic residual
     // vanishes with its derivative at the endpoints. Sharing its correction
     // between the tangents makes it exactly zero on a linear ramp.
@@ -243,17 +253,17 @@ impl Plan {
         height.checked_mul(segments).ok_or("Output grid overflow")?;
         let x_axis = Axis::new(sw, settings.width, settings);
         let y = Axis::new(sh, settings.height, settings);
-        // A box crosses at most ceil(step) + 1 source intervals.
         let xtaps = width
-            .checked_mul(x_axis.step.ceil() as usize + 2)
+            .checked_mul(x_axis.max_taps())
             .ok_or("Horizontal footprint overflow")?;
-        let bytes = (xtaps as u128 + workers as u128 * (y.step.ceil() as u128 + 2))
-            * size_of::<Tap>() as u128
-            + (width as u128 + 1) * size_of::<usize>() as u128
-            + 65536 * size_of::<f64>() as u128
-            + (workers as u128 * width.div_ceil(segments) as u128 + width as u128)
-                * size_of::<Pixel>() as u128
-            + workers as u128 * size_of::<mpsc::Receiver<R<Vec<Pixel>>>>() as u128;
+        let bytes =
+            (xtaps as u128 + x_axis.max_taps() as u128 + workers as u128 * y.max_taps() as u128)
+                * size_of::<Tap>() as u128
+                + (width as u128 + 1) * size_of::<usize>() as u128
+                + 65536 * size_of::<f64>() as u128
+                + ((workers as u128 + 1) * width.div_ceil(segments) as u128 + width as u128)
+                    * size_of::<Pixel>() as u128
+                + workers as u128 * size_of::<mpsc::Receiver<R<Vec<Pixel>>>>() as u128;
         let _lease = memory_budget::reserve_dispatch(
             policy,
             u64::try_from(bytes).map_err(|_| "Reconstruction memory size overflow")?,
@@ -264,7 +274,7 @@ impl Plan {
         table.extend((0..=u16::MAX).map(|v| curve.decode(f64::from(v) / 65535.0)));
         let mut x = buffer(xtaps)?;
         let mut ranges = buffer(width + 1)?;
-        let mut taps = buffer(x_axis.step.ceil() as usize + 2)?;
+        let mut taps = buffer(x_axis.max_taps())?;
         for col in 0..width {
             check(cancel)?;
             ranges.push(x.len());
@@ -364,7 +374,7 @@ impl Plan {
                 thread::Builder::new()
                     .spawn_scoped(scope, move || {
                         let work = || -> R<()> {
-                            let mut rows = buffer(self.y.step.ceil() as usize + 2)?;
+                            let mut rows = buffer(self.y.max_taps())?;
                             for job in (worker..jobs).step_by(self.workers) {
                                 check(cancel)?;
                                 let segment = job % self.segments;
@@ -554,6 +564,34 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains(if cancel { "cancelled" } else { "write failed" }));
         }
+    }
+
+    #[test]
+    fn point_queries_only_admit_the_neighbouring_knots() {
+        let mut s = settings(1, 1);
+        s.antialiasing = false;
+        s.workers = 1;
+        let stop = AtomicBool::new(false);
+        let p = Plan::new(
+            (u32::MAX as usize, 1),
+            Some(8),
+            s,
+            &memory_budget::shared_system_policy(),
+            &stop,
+        )
+        .unwrap();
+        p.render(
+            |index| {
+                assert_eq!(index, (u32::MAX / 2) as usize);
+                [321, 654, 987, 65535]
+            },
+            &stop,
+            |_, row| {
+                assert_eq!(row, [[321, 654, 987, 65535]]);
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 
     #[test]

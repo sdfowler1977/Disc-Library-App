@@ -10998,14 +10998,20 @@ fn operation_result_lines(
             }
         }
         if kind == "continuous_scale_upscaling" {
+            let count = |key: &str, unit: &str| {
+                let n = &resp[key];
+                format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+            };
             let mut lines = vec![
                 format!("{} × {}  →  {} × {} pixels",
                     resp["source_width"], resp["source_height"], resp["width"], resp["height"]),
-                format!("{} frames   ·   {} bits   ·   {} audio tracks",
-                    resp["frames"], resp["bit_depth"], resp["audio_tracks"]),
-                format!("Detail {}   ·   Antialiasing {}   ·   {} workers",
+                format!("{}   ·   {} bits{}   ·   {}",
+                    count("frames", "frame"), resp["bit_depth"],
+                    if resp["alpha"] == true { " with alpha" } else { "" },
+                    count("audio_tracks", "audio track")),
+                format!("Detail {}   ·   Antialiasing {}   ·   {}",
                     resp["detail_strength"], if resp["antialiasing"] == true { "on" } else { "off" },
-                    resp["workers"]),
+                    count("workers", "worker")),
             ];
             push_wrapped(&mut lines, resp["output"].as_str().unwrap_or_default().to_owned());
             return Some((lines, "Scaled picture"));
@@ -17241,7 +17247,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "continuous_scale_upscaling")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -18827,7 +18833,14 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "continuous_scale_upscaling" {
+                    let caption = match key {
+                        "antialiasing" => "Antialiasing",
+                        "overwrite" => "Replace existing file",
+                        _ => key,
+                    };
+                    format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19459,6 +19472,23 @@ impl App {
                         "denominator" => "Rate denominator", "width" => "Width (pixels)", "height" => "Height (pixels)",
                         "fade_in_ms" => "Sound fade in (ms)", "fade_out_ms" => "Sound fade out (ms)", other => other,
                     }.to_owned()
+                } else if self.operation.kind == "continuous_scale_upscaling" {
+                    let label = match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "width" => "Width (pixels)",
+                        "height" => "Height (pixels)",
+                        "detail_strength" => "Detail strength",
+                        "workers" => "CPU workers",
+                        _ => key,
+                    };
+                    let path = std::path::Path::new(self.operation.field(key));
+                    match path.file_name().and_then(|s| s.to_str()) {
+                        Some(name) if matches!(key, "source" | "output") && path.components().count() > 1 => {
+                            format!("{label}   ·   {name}")
+                        }
+                        _ => label.to_owned(),
+                    }
                 } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
@@ -21384,9 +21414,14 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:continuous_scale_upscaling").unwrap();
         app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_SCALE_PANEL_SNAPSHOT") {
+            let defaults = std::path::Path::new(&path).with_file_name("scaling-defaults.png");
+            canvas.save_snapshot(defaults.to_str().unwrap(), "Continuous-scale upscaling");
+        }
         assert_eq!(app.operation.remap_defaults["height"], 77);
         assert!(!app.operation.effective_bool("antialiasing"));
-        for key in ["op:pick:source", "op:pick:output", "op:field:width", "op:field:height",
+        for key in ["op:pick:source", "op:pick:output", "op:field:source", "op:field:output",
+            "op:field:width", "op:field:height",
             "op:field:detail_strength", "op:field:workers", "op:toggle:antialiasing",
             "op:toggle:overwrite", "op:execute"] {
             assert!(app.hits.iter().any(|hit| hit.action == key), "Missing {key}");
@@ -21411,9 +21446,16 @@ mod operation_tests {
         assert_eq!(frame.green[0], 10019);
         let (lines, _) = operation_result_lines(app.operation.kind, Some(result), "").unwrap();
         assert!(lines[0].contains("81 × 57"));
+        assert!(lines[1].starts_with("1 frame   ·   16 bits"), "{lines:?}");
         if let Ok(path) = std::env::var("DISC_SCALE_PANEL_SNAPSHOT") {
             canvas.save_snapshot(&path, "Continuous-scale upscaling");
         }
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:field:output").unwrap();
+        app.input("x");
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.input("\u{8}");
         app.operation.fields.insert("width".into(), "4096".into());
         app.operation.height = "4096".into();
         app.action("op:toggle:overwrite").unwrap();

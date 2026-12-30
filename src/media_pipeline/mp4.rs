@@ -451,6 +451,8 @@ pub fn delayed_rate(numerator: u32, denominator: u32, delay_ms: u64) -> R<(u32, 
 
 struct VideoState {
     delay_ms: u32,
+    delay_ticks: Option<u32>,
+    matrix: [u8; 36],
     sizes: AccountedVec<u32>,
     keyframes: AccountedVec<u32>,
     /// The time each picture lasts, in the units of the media clock.
@@ -643,6 +645,8 @@ impl Mp4Writer {
             video_has_config: true,
             video: VideoState {
                 delay_ms: 0,
+                delay_ticks: None,
+                matrix: identity_matrix(),
                 sizes: AccountedVec::new("mp4_writer:video_sizes", false),
                 keyframes: AccountedVec::new("mp4_writer:video_keyframes", false),
                 durations: AccountedVec::new("mp4_writer:video_durations", false),
@@ -766,6 +770,54 @@ impl Mp4Writer {
     /// light of the picture from the file itself.
     pub fn set_hdr_boxes(&mut self, boxes: Vec<([u8; 4], Vec<u8>)>) {
         self.hdr_boxes = boxes;
+    }
+
+    /// Retain the display geometry of the first picture track when its
+    /// encoded dimensions change. Translation is in track pixels (16.16).
+    /// A quarter turn maps the original height to the displayed width.
+    pub fn retain_video_display(&mut self, moov: &[u8]) -> R<()> {
+        for (tag, (start, end)) in iter_boxes(moov) {
+            if &tag != b"trak" {
+                continue;
+            }
+            let track = &moov[start..end];
+            let Some(media) = find_box(track, b"mdia") else { continue };
+            if find_box(media, b"hdlr").and_then(|h| h.get(8..12)) != Some(b"vide") {
+                continue;
+            }
+            let entry = find_box(media, b"minf")
+                .and_then(|b| find_box(b, b"stbl"))
+                .and_then(|b| find_box(b, b"stsd"))
+                .and_then(|b| b.get(8..))
+                .and_then(|b| iter_boxes(b).next().map(|(_, (s, e))| &b[s..e]))
+                .filter(|b| b.len() >= 78)
+                .ok_or("Missing visual sample entry")?;
+            for tag in [b"pasp", b"fiel", b"st3d", b"sv3d"] {
+                if let Some(payload) = find_child_box(entry, 78, tag) {
+                    self.spherical_boxes.extend_from_slice(&box_wrap(tag, payload));
+                }
+            }
+            let Some(header) = find_box(track, b"tkhd") else { return Ok(()) };
+            let offset = if header.first() == Some(&1) { 52 } else { 40 };
+            let Some(bytes) = header.get(offset..offset + 36) else { return Ok(()) };
+            let mut matrix = [0; 36];
+            matrix.copy_from_slice(bytes);
+            let value = |i: usize| i32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+            let turned = value(0) == 0 && value(16) == 0;
+            for (axis, index) in [24usize, 28].into_iter().enumerate() {
+                let horizontal = (axis == 0) != turned;
+                let (pos, size) = if horizontal { (24, self.width) } else { (26, self.height) };
+                let original = u16::from_be_bytes([entry[pos], entry[pos + 1]]);
+                if original > 0 {
+                    let translated = i64::from(value(index)) * i64::from(size) / i64::from(original);
+                    let fixed = i32::try_from(translated).map_err(|_| "Track translation overflow")?;
+                    matrix[index..index + 4].copy_from_slice(&fixed.to_be_bytes());
+                }
+            }
+            self.video.matrix = matrix;
+            return Ok(());
+        }
+        Err("Missing video display information".into())
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -893,10 +945,21 @@ impl Mp4Writer {
     }
 
     pub fn set_video_delay_ms(&mut self, delay: u64) -> R<()> {
+        self.video.delay_ticks = None;
         if let Some((n, d)) = self.picture_rate {
             self.picture_rate = Some(delayed_rate(n, d, delay)?);
         }
         self.video.delay_ms = u32::try_from(delay).map_err(|_| "Video offset exceeds movie clock")?;
+        Ok(())
+    }
+
+    /// Keep a composition offset on the original picture clock, including
+    /// fractional milliseconds. Only the movie header uses milliseconds.
+    pub fn set_video_delay_ticks(&mut self, ticks: u32) -> R<()> {
+        let (scale, _) = self.picture_rate.ok_or("Missing video clock")?;
+        let ms = (u64::from(ticks) * 1000 + u64::from(scale) / 2) / u64::from(scale);
+        self.video.delay_ms = u32::try_from(ms).map_err(|_| "Video offset exceeds movie clock")?;
+        self.video.delay_ticks = Some(ticks);
         Ok(())
     }
 
@@ -1593,6 +1656,9 @@ impl Mp4Writer {
     // Delaying presentation instead of decode keeps the last sample's
     // entire interval on the media clock, even for a sub-frame start.
     fn video_delay_ticks(&self) -> Option<u32> {
+        if let Some(ticks) = self.video.delay_ticks {
+            return Some(ticks);
+        }
         let (scale, delta) = self.picture_rate.unwrap_or((self.fps.checked_mul(1000)?, VIDEO_SAMPLE_DELTA));
         let delay = u64::from(self.video.delay_ms) * u64::from(scale);
         if delay % 1000 != 0 { return None; }
@@ -1630,7 +1696,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-        tkhd_body.extend_from_slice(&identity_matrix());
+        tkhd_body.extend_from_slice(&self.video.matrix);
         tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
         tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
         let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);

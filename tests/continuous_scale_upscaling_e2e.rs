@@ -183,7 +183,12 @@ fn movie(path: &Path, alpha: bool) {
     let mut writer =
         Mp4Writer::create_exclusive(path, 32, 16, 25, &MediaTags::default(), &chapters).unwrap();
     writer.set_picture_rate(24000, 1001).unwrap();
-    writer.set_video_delay_ms(50).unwrap();
+    if alpha {
+        writer.set_video_delay_ticks(1201).unwrap();
+    } else {
+        writer.set_video_delay_ms(50).unwrap();
+    }
+    writer.set_spherical_boxes(b"\x00\x00\x00\x10pasp\x00\x00\x00\x04\x00\x00\x00\x03".to_vec());
     writer.set_color_info(1, 1, if alpha { 0 } else { 1 }, alpha);
     let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut cfg = H264EncoderConfig::new_rational(32, 16, 24000, 1001, 500);
@@ -206,6 +211,20 @@ fn movie(path: &Path, alpha: bool) {
         PcmDepth::Bits24,
     ));
     writer.set_audio_default(pcm, false);
+    let captions = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+        name: "Captions".into(),
+        language_iso639_2: *b"eng",
+        width: 32,
+        height: 16,
+        palette_yuv: [0; 64],
+        enabled: true,
+    });
+    writer
+        .write_subtitle_sample(captions, 0, 75, b"\0\x05First")
+        .unwrap();
+    writer
+        .write_subtitle_sample(captions, 100, 80, b"\0\x04Last")
+        .unwrap();
     for f in 0..5u16 {
         let data = if alpha {
             let mut bytes = vec![];
@@ -254,13 +273,46 @@ fn movie(path: &Path, alpha: bool) {
         writer.write_pcm_samples(pcm, &samples).unwrap();
     }
     writer.finish().unwrap();
+    // A quarter turn requires translating the picture by the source height.
+    let mut bytes = fs::read(path).unwrap();
+    let offset = track_matrix(&bytes).as_ptr() as usize - bytes.as_ptr() as usize;
+    bytes[offset..offset + 36].copy_from_slice(&rotation(16));
+    fs::write(path, bytes).unwrap();
+}
+
+fn rotation(height: i32) -> Vec<u8> {
+    [0, 1 << 16, 0, -(1 << 16), 0, 0, height << 16, 0, 1 << 30]
+        .into_iter()
+        .flat_map(i32::to_be_bytes)
+        .collect()
+}
+
+fn track_matrix(bytes: &[u8]) -> &[u8] {
+    let moov = mp4::find_box(bytes, b"moov").unwrap();
+    let track = mp4::find_box(moov, b"trak").unwrap();
+    &mp4::find_box(track, b"tkhd").unwrap()[40..76]
 }
 
 fn compare_movie(input: &Path, output: &Path, alpha: bool) {
     let src = mp4::read_tracks(input).unwrap();
     let dst = mp4::read_tracks(output).unwrap();
-    assert_eq!(src.len(), 3);
-    assert_eq!(dst.len(), 3);
+    assert_eq!(src.len(), 4);
+    assert_eq!(dst.len(), 4);
+    assert_eq!(track_matrix(&fs::read(output).unwrap()), rotation(23));
+    let captions = |path: &Path, tracks: &[mp4::Mp4Track]| {
+        let track = tracks.iter().find(|t| t.is_subtitle()).unwrap();
+        let mut file = File::open(path).unwrap();
+        let cues: Vec<_> = (0..track.sizes.len())
+            .map(|i| mp4::read_sample(&mut file, track, i).unwrap())
+            .collect();
+        (
+            track.language,
+            track.enabled,
+            track.sample_durations.clone(),
+            cues,
+        )
+    };
+    assert_eq!(captions(input, &src), captions(output, &dst));
     assert_eq!(
         mp4::read_chapters(input).unwrap(),
         mp4::read_chapters(output).unwrap()
@@ -268,6 +320,7 @@ fn compare_movie(input: &Path, output: &Path, alpha: bool) {
     let before = src.iter().find(|t| t.is_video()).unwrap();
     let after = dst.iter().find(|t| t.is_video()).unwrap();
     assert_eq!((after.width, after.height), (57, 23));
+    assert_eq!(before.start_delay_ticks, after.start_delay_ticks);
     assert_eq!(
         before.presentation_timeline().unwrap().samples,
         after.presentation_timeline().unwrap().samples
@@ -319,6 +372,7 @@ fn compare_movie(input: &Path, output: &Path, alpha: bool) {
     let mut levels = Vec::new();
     for index in 0..5 {
         let frame = read(output, index);
+        assert_eq!(frame.media.pixel_aspect, (4, 3));
         assert_eq!(
             (frame.width, frame.height, frame.media.frame_count),
             (57, 23, 5)
@@ -511,4 +565,76 @@ fn served_cancellation_discards_staged_rows_and_next_call_succeeds() {
         "width":13,"height":11,"overwrite":true}),
     );
     assert_eq!(read(&out, 0).width, 13);
+}
+
+#[test]
+fn hdr_image_preserves_display_metadata_and_integrates_light() {
+    let work = Work::new("hdr");
+    let source = work.0.join("ramp.png");
+    let output = work.0.join("hdr.png");
+    for (display, levels) in [(b"mDCV", b"cLLI"), (b"mDCv", b"cLLi")] {
+        let mut encoded = disc_library::snapshot_png::encode_rgba16(
+            2,
+            1,
+            &[0, 0, 0, 65535, 65535, 65535, 65535, 65535],
+        );
+        let mut metadata = Vec::new();
+        let mut chunk = |name: &[u8; 4], data: &[u8]| {
+            metadata.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = metadata.len();
+            metadata.extend_from_slice(name);
+            metadata.extend_from_slice(data);
+            let crc = disc_library::png_encoder::crc32(&metadata[start..]);
+            metadata.extend_from_slice(&crc.to_be_bytes());
+        };
+        chunk(b"cICP", &[9, 16, 0, 1]);
+        let mut volume = [0; 24];
+        volume[16..20].copy_from_slice(&10_000_000u32.to_be_bytes());
+        chunk(display, &volume);
+        chunk(
+            levels,
+            &[9_000_000u32.to_be_bytes(), 2_500_000u32.to_be_bytes()].concat(),
+        );
+        chunk(b"pHYs", &[0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        let end = 33 + metadata.len();
+        encoded.splice(33..33, metadata.iter().copied());
+        fs::write(&source, encoded).unwrap();
+        work.cli(json!({"source":source,"output":output,"width":3,"height":1,"overwrite":true,"workers":2}));
+        assert_eq!(&fs::read(&output).unwrap()[33..end], metadata);
+        let frame = read(&output, 0);
+        assert_eq!(frame.color.transfer, "pq");
+        assert_eq!(frame.color.mastering_max_nits, Some(1000.0));
+        assert_eq!(frame.color.max_cll, Some(900));
+        assert_eq!(frame.color.max_fall, Some(250));
+        // The symmetric footprint averages black and white to half of
+        // reference light (5000 nits), encoded near 0.92655 on the PQ curve.
+        assert!(frame.rgba16[4].abs_diff(60721) <= 2, "{}", frame.rgba16[4]);
+    }
+}
+
+#[test]
+fn automatic_and_explicit_workers_follow_the_active_budget() {
+    let work = Work::new("workers");
+    let source = work.image();
+    let output = work.0.join("workers.png");
+    let saved = work.run("--settings-set", "memory_budget.mode=yolo");
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let mut request =
+        json!({"source":source,"output":output,"width":41,"height":29,"overwrite":true});
+    let first = work.cli(request.clone());
+    assert_eq!(first["resource_mode"], "YOLO");
+    assert_eq!(
+        first["workers"],
+        std::thread::available_parallelism().unwrap().get()
+    );
+    let bytes = fs::read(&output).unwrap();
+    for count in [1, 73] {
+        request["workers"] = json!(count);
+        assert_eq!(work.cli(request.clone())["workers"], count);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+    }
 }

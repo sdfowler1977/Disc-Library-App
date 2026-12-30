@@ -4756,7 +4756,7 @@ pub fn read_png_buffer(path: &Path, resident: usize, data: LeasedBytes) -> Resul
                     color.target_transfer = "srgb".to_owned();
                 }
             }
-            b"mDCv" if clen == 24 => {
+            b"mDCV" | b"mDCv" if clen == 24 => {
                 let max_l = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
                 if max_l > 0 {
                     let nits = f64::from(max_l) / 10_000.0;
@@ -4766,7 +4766,7 @@ pub fn read_png_buffer(path: &Path, resident: usize, data: LeasedBytes) -> Resul
                     }
                 }
             }
-            b"cLLi" if clen == 8 => {
+            b"cLLI" | b"cLLi" if clen == 8 => {
                 let max_cll = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let max_fall = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 if max_cll > 0 {
