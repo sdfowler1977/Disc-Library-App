@@ -6,6 +6,7 @@ use disc_library::{
     media_pipeline::{
         compute::ComputeTopology,
         h264::{BaselineH264Decoder, RealH264Encoder},
+        mkv,
         mp4::{self, AudioTrackSpec, Mp4Writer},
         types::{MediaTags, MemoryPolicy},
     },
@@ -15,8 +16,11 @@ use serde_json::{json, Value};
 use std::{
     f64::consts::TAU,
     fs::{self, File},
+    io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 const NAME: &str = "audio_bandwidth_extension";
@@ -210,6 +214,10 @@ fn scoped_failures_and_overwrite_leave_the_previous_file_untouched() {
 /// A variable-rate picture and two real, independently decodable tracks. The
 /// delayed second track is the default. Languages must stay in physical order.
 fn movie(path: &Path) {
+    timed_movie(path, false);
+}
+
+fn timed_movie(path: &Path, reordered: bool) {
     let mut writer = Mp4Writer::create(path, 64, 32, 10, &MediaTags::default(), &[]).unwrap();
     let mut enc = RealH264Encoder::new(64, 32, 10, 1000);
     writer.set_video_config(enc.avcc_record());
@@ -228,9 +236,15 @@ fn movie(path: &Path) {
             .write_video_sample(&picture.avcc_sample, picture.keyframe)
             .unwrap();
     }
-    writer
-        .set_video_durations(&[8100, 9900, 7200, 10800])
-        .unwrap();
+    if reordered {
+        writer
+            .set_video_timestamps_ms(&[25, 225, 115, 305], &[90, 80, 110, 95])
+            .unwrap();
+    } else {
+        writer
+            .set_video_durations(&[8100, 9900, 7200, 10800])
+            .unwrap();
+    }
     for (i, (freq, lang, name)) in [(2500., *b"fra", "Dialogue"), (3000., *b"eng", "Commentary")]
         .into_iter()
         .enumerate()
@@ -347,5 +361,234 @@ fn served_movie_preserves_picture_timing_tracks_and_scoped_rpc_failure() {
         let pcm = alac::decode_alac_packets(&track.alac_cookie, &packets).unwrap();
         assert_eq!((pcm.sample_rate, pcm.channels), (96000, 2));
         assert!(level(&pcm, 0, if index == 1 { 10000. } else { 9000. }) > 0.01);
+    }
+}
+
+#[test]
+fn matroska_round_trip_retains_delayed_audio_and_variable_picture_timestamps() {
+    let session = Session::new("matroska");
+    let source = session.0.join("input.mp4");
+    movie(&source);
+    let first = session.0.join("picture.mkv");
+    let next = session.0.join("extended.mkv");
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let mut original = File::open(&source).unwrap();
+    for (input, output, rate) in [(&source, &first, 48000), (&first, &next, 96000)] {
+        let result = session
+            .render(json!({"source":input, "output":output, "sample_rate":rate, "workers":2}));
+        assert_eq!(result["video_preserved"], true);
+        assert_eq!(result["tracks"][1]["default"], true);
+        let media = mkv::read_mkv_media(output).unwrap();
+        assert_eq!(media.tracks.len(), 3);
+        for (i, track) in media.tracks.iter().enumerate() {
+            let blocks: Vec<_> = media
+                .blocks
+                .iter()
+                .filter(|b| b.track_number == track.track_number)
+                .collect();
+            if i == 0 {
+                assert_eq!((track.width, track.height), (64, 32));
+                assert_eq!(
+                    blocks.iter().map(|b| b.pts_ms).collect::<Vec<_>>(),
+                    [0, 90, 200, 280]
+                );
+                for (index, block) in blocks.iter().enumerate() {
+                    assert_eq!(
+                        block.data,
+                        mp4::read_sample(&mut original, &tracks[0], index).unwrap()
+                    );
+                }
+            } else {
+                assert_eq!(track.sample_rate, rate);
+                assert_eq!(track.language, tracks[i].language);
+                assert_eq!(blocks[0].pts_ms, tracks[i].start_delay_ms);
+                assert_eq!(track.name, tracks[i].name);
+            }
+        }
+    }
+    let back = session.0.join("copy.mov");
+    session.render(json!({"source":next, "output":back, "sample_rate":44100, "workers":2}));
+    let delivered = mp4::read_tracks(&back).unwrap();
+    assert_eq!(delivered[0].timescale, 1000);
+    assert_eq!(delivered[0].sample_durations, [90, 110, 80, 120]);
+    assert!(delivered[0].composition_offsets.iter().all(|&t| t == 0));
+    assert_eq!(delivered[2].start_delay_ms, 50);
+    assert_eq!(delivered[1].timescale, 44100);
+    assert_eq!(delivered[2].timescale, 44100);
+}
+
+#[test]
+fn picture_edits_and_signed_offsets_survive_container_changes() {
+    let session = Session::new("presentation");
+    let input = session.0.join("delayed.mp4");
+    timed_movie(&input, true);
+    let mkv_path = session.0.join("intermediate.mkv");
+    let mov = session.0.join("delivered.mov");
+    session.render(json!({"source":input, "output":mkv_path, "sample_rate":48000, "workers":2}));
+    let video = mkv::extract_mkv_video(&mkv_path).unwrap().unwrap();
+    assert_eq!(
+        video
+            .packets
+            .iter()
+            .map(|p| p.timestamp_ms)
+            .collect::<Vec<_>>(),
+        [25, 225, 115, 305]
+    );
+    session.render(json!({"source":mkv_path, "output":mov, "sample_rate":96000,"workers":2}));
+    let tracks = mp4::read_tracks(&mov).unwrap();
+    assert_eq!(tracks[0].sample_durations, [90, 110, 80, 95]);
+    assert_eq!(tracks[0].composition_offsets, [0, 110, -110, 0]);
+    assert_eq!(tracks[0].start_delay_ms, 25);
+    assert_eq!(tracks[2].start_delay_ms, 50);
+}
+
+#[test]
+fn served_cancellation_during_processing_preserves_output_and_allows_retry() {
+    let session = Session::new("cancellation");
+    enable_mcp_settings(&session.0);
+    let (_guard, port, key) = start_serve(&session.0);
+    let source = session.source();
+    let output = session.0.join("retained.wav");
+    fs::write(&output, b"previous delivery").unwrap();
+    let args = json!({"source":source,"output":output,"overwrite":true,
+        "sample_rate":96001,"workers":1,"sinc_radius":256});
+    let result = std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            rpc_call(
+                port,
+                &key,
+                "tools/call",
+                json!({"name":NAME,"arguments":args}),
+            )
+        });
+        // Repeat the notification if the request was still being registered.
+        while !call.is_finished() {
+            std::thread::sleep(Duration::from_millis(25));
+            let body = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}).to_string();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        }
+        call.join().unwrap()
+    });
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cancel"),
+        "{result}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"previous delivery");
+    let retry = tool_call(
+        port,
+        &key,
+        NAME,
+        json!({"source":source,"output":output,"overwrite":true,"workers":2}),
+    );
+    assert_eq!(retry["tracks"][0]["output_frames"], 96000);
+    assert_eq!(&fs::read(&output).unwrap()[..4], b"RIFF");
+}
+
+#[test]
+fn floating_point_bypass_preserves_precision_layout_and_worker_policy() {
+    let session = Session::new("precision");
+    let source = session.0.join("recording.wav");
+    let cpu = std::thread::available_parallelism().unwrap().get();
+    let frames = (cpu + 1).max(4096);
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((60 + frames as u32 * 16).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(40u32.to_le_bytes());
+    bytes.extend(0xfffeu16.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(44100u32.to_le_bytes());
+    bytes.extend((44100u32 * 16).to_le_bytes());
+    bytes.extend(16u16.to_le_bytes());
+    bytes.extend(64u16.to_le_bytes());
+    bytes.extend(22u16.to_le_bytes());
+    bytes.extend(64u16.to_le_bytes());
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend([3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+    bytes.extend(b"data");
+    bytes.extend((frames as u32 * 16).to_le_bytes());
+    for frame in 0..frames {
+        let level = 0.123456789012345 * (TAU * 1350.0 * frame as f64 / 44100.0).sin();
+        bytes.extend(level.to_le_bytes());
+        bytes.extend((-level).to_le_bytes());
+    }
+    fs::write(&source, &bytes).unwrap();
+    for (mode, requested) in [("standard", cpu + 1), ("yolo", 0), ("standard", 0)] {
+        let output = session.0.join(format!("{mode}-{requested}.wav"));
+        let result = session.render(json!({"source":source, "output":output,
+            "strength":0,"sample_rate":44100, "workers":requested,"resource_mode":mode}));
+        let workers = result["workers"].as_u64().unwrap() as usize;
+        if requested != 0 {
+            assert_eq!(workers, requested);
+        } else if mode == "yolo" {
+            assert_eq!(workers, cpu);
+        } else {
+            assert!(workers >= cpu.min(2));
+        }
+        assert_eq!(result["workers_used"], workers);
+        let actual = fs::read(&output).unwrap();
+        assert_eq!(actual.len(), bytes.len());
+        assert_eq!(
+            actual.iter().zip(&bytes).position(|(a, b)| a != b),
+            None,
+            "first changed byte"
+        );
+    }
+}
+
+#[test]
+fn raw_picture_cannot_be_silently_lost_when_exporting_a_soundtrack() {
+    let session = Session::new("picture");
+    let input = session.0.join("original.mov");
+    let mut writer = Mp4Writer::create(&input, 32, 16, 24, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(mp4::Mp4Brand::QuickTime);
+    writer.set_picture_rate(24000, 1001).unwrap();
+    writer.set_video_codec(*b"raw ", [0; 4], vec![]);
+    writer.set_color_info(1, 1, 1, true);
+    let (cookie, packets) = alac::encode_alac_packets(&tone(2710., 2002)).unwrap();
+    let track = writer.add_audio(AudioTrackSpec::alac("Sound", *b"eng", 16000, 2, cookie));
+    for index in 0..3 {
+        writer
+            .write_video_sample(&vec![index * 70; 32 * 16 * 3], true)
+            .unwrap();
+    }
+    for (packet, duration) in packets {
+        writer
+            .write_audio_sample_with_duration(track, &packet, duration)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let wave = session.0.join("existing.wav");
+    fs::write(&wave, b"keep").unwrap();
+    assert!(session
+        .cli(&[
+            FLAG,
+            &json!({"source":input,"output":wave,"overwrite":true}).to_string()
+        ])
+        .is_err());
+    assert_eq!(fs::read(&wave).unwrap(), b"keep");
+    let output = session.0.join("result.mov");
+    let result = session.render(json!({"source":input,"output":output,"sample_rate":48000}));
+    assert_eq!(result["video_preserved"], true);
+    assert_eq!(result["video_size"], json!([32, 16]));
+    let delivered = mp4::read_tracks(&output).unwrap();
+    let mut file = File::open(&output).unwrap();
+    assert_eq!(delivered[0].codec, "raw ");
+    assert_eq!(delivered[0].timescale, 24000);
+    assert_eq!(delivered[0].sample_durations, [1001, 1001, 1001]);
+    assert_eq!(delivered[1].duration_ticks, 6006);
+    for index in 0..3 {
+        let sample = mp4::read_sample(&mut file, &delivered[0], index).unwrap();
+        assert_eq!(sample, vec![index as u8 * 70; 32 * 16 * 3]);
     }
 }

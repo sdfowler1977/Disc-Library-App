@@ -191,12 +191,20 @@ fn header(data: &[u8], sound: Option<&Soundtrack>) -> R<Vec<u8>> {
     Ok(clean)
 }
 
-fn track_header(data: &[u8], table: &[u8], sound: Option<&Soundtrack>, clock: u32) -> R<Vec<u8>> {
+fn track_header(
+    parent: &[u8; 4],
+    data: &[u8],
+    table: &[u8],
+    sound: Option<&Soundtrack>,
+    clock: u32,
+) -> R<Vec<u8>> {
     let mut result = Vec::new();
     for (id, (start, end)) in boxes(data) {
         let body = &data[start..end];
         let bytes = match &id {
-            b"mdia" | b"minf" => track_header(body, table, sound, clock)?,
+            b"mdia" if parent == b"trak" => track_header(&id, body, table, sound, clock)?,
+            b"minf" if parent == b"mdia" => track_header(&id, body, table, sound, clock)?,
+            b"mdia" | b"minf" => return Err("Invalid movie track hierarchy".into()),
             b"tkhd" => header(body, None)?,
             b"mdhd" => header(body, sound)?,
             b"edts" if sound.is_some() => edits(body, clock, sound.unwrap().sample_rate)?,
@@ -246,7 +254,7 @@ pub fn write(
                         .ok_or("Missing sample table")?;
                     copy_table(source, &mut out, track, stbl, stop)?
                 };
-                track_header(body, &table, sound, track.timescale)?
+                track_header(&id, body, &table, sound, track.timescale)?
             }
             b"udta" => match find_box(body, b"chpl") {
                 Some(chapters) => box_wrap(b"chpl", chapters),
@@ -266,4 +274,15 @@ pub fn write(
     store(&mut out, &size.to_be_bytes())?;
     out.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     store(&mut out, &box_wrap(b"moov", &movie))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_bandwidth_rejects_invalid_nested_track_headers() {
+        let nested = box_wrap(b"mdia", &box_wrap(b"mdia", &[]));
+        assert!(track_header(b"trak", &nested, &[], None, 1000).is_err());
+    }
 }

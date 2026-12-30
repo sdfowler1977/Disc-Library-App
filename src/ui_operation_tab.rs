@@ -10864,8 +10864,9 @@ fn operation_result_lines(
                 resp["sample_rate"], resp["strength"].as_f64().unwrap_or_default(),
                 resp["workers"], resp["resource_mode"].as_str().unwrap_or("auto"))];
             for track in resp["tracks"].as_array().into_iter().flatten() {
-                lines.push(format!("Track {}  ·  {} channels  ·  {} Hz input  ·  {:.3} s",
-                    track["track"], track["channels"], track["input_sample_rate"],
+                let layout = if track["channels"] == 1 { "Mono".to_owned() } else { format!("{} channels", track["channels"]) };
+                lines.push(format!("Track {}  ·  {layout}  ·  {} Hz input  ·  {:.3} s",
+                    track["track"], track["input_sample_rate"],
                     track["duration_s"].as_f64().unwrap_or_default()));
                 lines.push(format!("Detected {:.1} Hz  ·  Crossover {:.1} Hz",
                     track["detected_bandwidth_hz"].as_f64().unwrap_or_default(),
@@ -10880,7 +10881,7 @@ fn operation_result_lines(
             if let Some(output) = resp["output"].as_str() {
                 push_wrapped(&mut lines, output.to_owned());
             }
-            return Some((lines, "Bandwidth"));
+            return Some((lines, "Out"));
         }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
@@ -17222,7 +17223,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_bandwidth_extension")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -18296,6 +18297,9 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("audio_bandwidth_extension", "analyze") => "Measure the upper frequency of every soundtrack without writing a file.",
+            ("audio_bandwidth_extension", "preview") => "Compare a passage in one WAV file. The original plays first, followed by the extended audio.",
+            ("audio_bandwidth_extension", _) => "Extend each soundtrack above its detected limit. Choose a rate in Hz and set strength to zero for resampling alone.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18410,6 +18414,9 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("audio_bandwidth_extension", "render") => "Render",
+                ("audio_bandwidth_extension", "analyze") => "Analyze",
+                ("audio_bandwidth_extension", "preview") => "Preview",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18810,6 +18817,8 @@ impl App {
                 let enabled = self.operation.effective_bool(key);
                 let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_bandwidth_extension" && key == "overwrite" {
+                    format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
                         "downmix" => "Downmix",
@@ -18897,16 +18906,6 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_bandwidth_extension", "sample_rate") => "Output rate (Hz)".into(),
-                        ("audio_bandwidth_extension", "strength") => "Strength (0–1)".into(),
-                        ("audio_bandwidth_extension", "crossover_hz") => "Crossover (Hz)".into(),
-                        ("audio_bandwidth_extension", "threshold_db") => "Detection threshold (dB)".into(),
-                        ("audio_bandwidth_extension", "fft_size") => "FFT size (power of 2)".into(),
-                        ("audio_bandwidth_extension", "sinc_radius") => "Sinc radius (samples)".into(),
-                        ("audio_bandwidth_extension", "preview_track") => "Preview track (from 0)".into(),
-                        ("audio_bandwidth_extension", "preview_start_s") => "Start (s)".into(),
-                        ("audio_bandwidth_extension", "preview_duration_s") => "Excerpt length (s)".into(),
-                        ("audio_bandwidth_extension", "overwrite") => "Replace this output".into(),
                         ("audio_bandwidth_extension" | "audio_reverb", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
@@ -19468,6 +19467,24 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "audio_bandwidth_extension" {
+                    match key {
+                        "source" => "Source recording",
+                        "output" if self.operation.action == "preview" => "Comparison WAV",
+                        "output" => "Output file",
+                        "sample_rate" => "Output rate (Hz)",
+                        "strength" => "Strength (0 to 1)",
+                        "crossover_hz" => "Crossover (Hz, 0 for auto)",
+                        "threshold_db" => "Detection threshold (dB)",
+                        "workers" => "CPU workers (0 for auto)",
+                        "fft_size" => "FFT size (power of 2)",
+                        "sinc_radius" => "Sinc radius (samples)",
+                        "harmonic_decay" => "Harmonic decay",
+                        "preview_track" => "Preview track (from 0)",
+                        "preview_start_s" => "Start (s)",
+                        "preview_duration_s" => "Excerpt length (s)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -19497,8 +19514,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let field_navigation = matches!(self.operation.kind, "target_quality_encoding" | "audio_bandwidth_extension");
+            if field_navigation {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19517,7 +19534,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if field_navigation { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19531,7 +19548,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if field_navigation { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19565,6 +19582,12 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "audio_bandwidth_extension" {
+                match self.operation.action {
+                    "analyze" => "Analyze tracks",
+                    "preview" => "Save preview",
+                    _ => "Render file",
+                }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -31122,6 +31145,9 @@ mod operation_tests {
             assert!(controls.contains(&format!("op:{prefix}:{spec}")), "{spec} {controls:?}");
         }
         assert!(controls.iter().any(|key| key.starts_with("op:choice:resource_mode:")));
+        for control in ["op:pick:source", "op:pick:output", "op:fields:0", "op:fields:1"] {
+            assert!(controls.contains(control), "unreachable {control}");
+        }
         app.action("op:fields:0").unwrap();
         for (field, value) in [("source", source.to_str().unwrap()), ("sample_rate", "48000"),
             ("strength", "0.75"), ("crossover_hz", "7000"), ("workers", "3")] {

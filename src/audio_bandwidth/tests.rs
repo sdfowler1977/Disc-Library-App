@@ -136,3 +136,45 @@ fn cancellation_is_local_and_cannot_replace_a_delivery() {
     assert_eq!(result["tracks"][0]["output_frames"], 9600);
     assert!(crate::audio_mastering::read_wave(&to).is_ok());
 }
+
+#[test]
+fn fractional_legacy_picture_rate_survives_the_soundtrack_path() {
+    let video = audio_io::DecodedVideo {
+        width: 32,
+        height: 16,
+        fps: (30000, 1001),
+        frames: vec![vec![128; 32 * 16 * 3]; 3],
+    };
+    let encoded = audio_io::encode_decoded_video(&video).unwrap();
+    assert_eq!(encoded.timescale, 30000);
+    assert_eq!(encoded.durations, [1001, 1001, 1001]);
+    assert_eq!(encoded.fps, video.fps);
+}
+
+#[test]
+fn detection_threshold_and_harmonic_decay_control_the_added_band() {
+    let mut source = tones(16000, 2000., 16000);
+    let quiet = tones(16000, 5125., 16000);
+    for (s, q) in source.samples.iter_mut().zip(quiet.samples) {
+        *s += q * 0.01;
+    }
+    let mut opts = options();
+    opts.sample_rate = 48000;
+    let stop = AtomicBool::new(false);
+    let schedule = ConversionSchedule::new(2, 65536);
+    let engine = Spectrum::new(&opts, &schedule, &stop);
+    assert!((engine.edge(&source).unwrap() - 5125.).abs() < 1.);
+    opts.threshold_db = -30.;
+    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let edge = engine.edge(&source).unwrap();
+    assert!((edge - 2000.).abs() < 1.);
+    let dry = engine.resample(&source).unwrap();
+    let high = engine.extend(&dry, 2, 7000., edge).unwrap();
+    opts.harmonic_decay += 1.;
+    let softer = Spectrum::new(&opts, &schedule, &stop)
+        .extend(&dry, 2, 7000., edge)
+        .unwrap();
+    let strength = amplitude(&high, 8000., 48000);
+    assert!(strength > 0.01);
+    assert!((strength / amplitude(&softer, 8000., 48000) - 4.).abs() < 0.01);
+}

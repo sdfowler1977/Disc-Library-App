@@ -656,13 +656,14 @@ pub(crate) fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo
     let mut keyframes = Vec::with_capacity(vid.frames.len());
     for (idx, rgb) in vid.frames.iter().enumerate() {
         let (y, u, v) = color::rgb24_to_yuv420p(rgb, vid.width, vid.height)?;
-        let time_us = (idx as u64).saturating_mul(1_000_000) / u64::from(fps_f.max(1));
+        let time_us = ((idx as u128 * 1_000_000 * u128::from(vid.fps.1.max(1)))
+            / u128::from(vid.fps.0.max(1))) as u64;
         let (encoded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_us, idx == 0);
         samples.push(encoded.avcc_sample);
         keyframes.push(encoded.keyframe);
     }
-    let timescale = fps_f.saturating_mul(1000);
-    let durations = vec![1000u32; samples.len()];
+    let timescale = vid.fps.0.max(1);
+    let durations = vec![vid.fps.1.max(1); samples.len()];
     let composition_offsets = vec![0i32; samples.len()];
     Ok(CompressedVideo {
         sample_fourcc: *b"avc1",
@@ -672,7 +673,7 @@ pub(crate) fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo
         width: vid.width as u32,
         height: vid.height as u32,
         timescale,
-        fps: (fps_f, 1),
+        fps: (timescale, vid.fps.1.max(1)),
         samples,
         durations,
         keyframes,
@@ -718,18 +719,15 @@ pub(crate) fn write_movie_tracks(
     if let Some(v) = video {
         writer.set_video_codec(v.sample_fourcc, v.config_fourcc, v.config_record.clone());
         let avg_delta = v.durations.first().copied().unwrap_or(1000).max(1);
-        let _ = writer.set_picture_rate(v.timescale.max(1), avg_delta);
-        if !audio_offsets_ms.is_empty() {
-            if let Some(&start) = v.pts_ms.as_ref().and_then(|pts| pts.iter().min()) {
-                writer.set_video_delay_ms(start)?;
-            }
-        }
+        writer.set_picture_rate(v.timescale.max(1), avg_delta)?;
         for (i, sample) in v.samples.iter().enumerate() {
             let kf = v.keyframes.get(i).copied().unwrap_or(i == 0);
             let cto = v.composition_offsets.get(i).copied().unwrap_or(0);
             writer.write_video_sample_at(sample, kf, cto)?;
         }
-        if !v.durations.is_empty() {
+        if let Some(pts) = v.pts_ms.as_ref().filter(|_| !audio_offsets_ms.is_empty()) {
+            writer.set_video_timestamps_ms(pts, &v.durations)?;
+        } else if !v.durations.is_empty() {
             writer.set_video_durations(&v.durations)?;
         }
     }

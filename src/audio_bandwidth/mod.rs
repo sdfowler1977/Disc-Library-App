@@ -163,16 +163,12 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
     job.schedule.run(|| {
         let (mut program, mut flags) = audio_io::read_media_container_order(source)?;
         check(stop)?;
-        let video_size = program
-            .video_compressed
-            .as_ref()
-            .map(|v| (v.width, v.height))
-            .or_else(|| {
-                program
-                    .video_decoded
-                    .as_ref()
-                    .map(|v| (v.width as u32, v.height as u32))
-            });
+        let video_size = delivery::picture(
+            source,
+            &program,
+            target.as_ref().filter(|_| !preview).map(|t| t.format),
+        )?;
+        let video = video_size.is_some() && !preview;
         if preview {
             if options.preview_track >= program.audio.len() {
                 return Err("preview_track does not exist".into());
@@ -192,7 +188,7 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             flags = vec![true];
         }
         if let Some(out) = &target {
-            out.validate(&program)?;
+            out.validate(&program, options.sample_rate, video)?;
             let mut cost = estimate;
             for track in &program.audio {
                 let frames =
@@ -246,14 +242,14 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             "harmonic_decay":options.harmonic_decay, "sinc_radius":options.sinc_radius
         });
         if let Some(out) = target {
-            receipt["video_preserved"] = json!(program.has_video());
+            receipt["video_preserved"] = json!(video);
             receipt["output"] = json!(out.path);
             receipt["format"] = json!(out.format.extension());
             if preview {
                 receipt["preview_start_s"] = json!(options.preview_start_s);
                 receipt["comparison_split_frame"] = json!(program.audio[0].frames() / 2);
             }
-            receipt["bytes"] = json!(out.publish(source, &program, &flags, stop)?);
+            receipt["bytes"] = json!(out.publish(source, &program, &flags, video, stop)?);
         } else {
             check(stop)?;
         }
@@ -284,7 +280,10 @@ fn mix(
             check(stop)?;
         }
         energy += added * added;
-        *original += added;
+        // Do not change a negative zero in unprocessed floating-point PCM.
+        if added != 0.0 {
+            *original += added;
+        }
         if !original.is_finite() {
             return Err("Nonfinite audio sample".into());
         }

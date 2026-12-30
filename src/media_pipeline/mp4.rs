@@ -451,6 +451,8 @@ pub fn delayed_rate(numerator: u32, denominator: u32, delay_ms: u64) -> R<(u32, 
 
 struct VideoState {
     delay_ms: u32,
+    /// An imported timeline can have sub-frame offsets in media ticks.
+    signed_ticks: bool,
     sizes: AccountedVec<u32>,
     keyframes: AccountedVec<u32>,
     /// The time each picture lasts, in the units of the media clock.
@@ -643,6 +645,7 @@ impl Mp4Writer {
             video_has_config: true,
             video: VideoState {
                 delay_ms: 0,
+                signed_ticks: false,
                 sizes: AccountedVec::new("mp4_writer:video_sizes", false),
                 keyframes: AccountedVec::new("mp4_writer:video_keyframes", false),
                 durations: AccountedVec::new("mp4_writer:video_durations", false),
@@ -1144,6 +1147,37 @@ impl Mp4Writer {
         self.set_video_durations_budgeted(durations, self.yolo)
     }
 
+    /// Finalize a Matroska picture track from its presentation timestamps
+    /// in packet order. BlockDuration is optional between successive PTS.
+    /// Keep the decode order and use signed tick offsets for reordered pictures.
+    pub fn set_video_timestamps_ms(&mut self, pts: &[u64], durations: &[u32]) -> R<()> {
+        if pts.is_empty() || pts.len() != self.video.sizes.len() || durations.len() != pts.len() {
+            return Err("The picture timestamps do not match the pictures".into());
+        }
+        let mut sorted: Vec<_> = (0..pts.len()).collect();
+        sorted.sort_unstable_by_key(|&i| (pts[i], i));
+        let start = pts[sorted[0]];
+        let mut decode = start;
+        let mut lengths = Vec::with_capacity(pts.len());
+        for (i, &frame) in sorted.iter().enumerate() {
+            let length = match sorted.get(i + 1) {
+                Some(&next) => u32::try_from(pts[next] - pts[frame])
+                    .map_err(|_| "Picture duration exceeds the movie clock")?,
+                None => durations[frame],
+            }.max(1);
+            self.video.composition_offsets.as_mut_slice()[i] =
+                i32::try_from(i128::from(pts[i]) - i128::from(decode))
+                    .map_err(|_| "Picture offset exceeds the movie clock")?;
+            lengths.push(length);
+            decode = decode.checked_add(u64::from(length)).ok_or("Picture time overflow")?;
+        }
+        self.set_picture_rate(1000, lengths[0])?;
+        self.set_video_delay_ms(start)?;
+        self.set_video_durations(&lengths)?;
+        self.video.signed_ticks = true;
+        Ok(())
+    }
+
     /// Set per-picture durations with explicit YOLO override for the writer's
     /// internal duration table allocation, accounting for actual live capacity
     /// and releasing the reservation when the writer drops or durations are
@@ -1555,17 +1589,21 @@ impl Mp4Writer {
         let earliest = offsets.iter().copied().min().unwrap_or(0);
         let origin = earliest.min(0);
         let delta = self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
-        let ctts_pos = begin_full_box_into(out, b"ctts", 0, 0)?;
+        let ctts_pos = begin_full_box_into(out, b"ctts", u8::from(self.video.signed_ticks), 0)?;
         let count_pos = out.len();
         out.extend_from_slice(&0u32.to_be_bytes())?;
         let mut run_count = 0u32;
         let mut cur_ticks: Option<u32> = None;
         let mut cur_len = 0u32;
         for &offset in offsets {
-            let ticks = offset.abs_diff(origin)
-                .checked_mul(delta)
-                .and_then(|ticks| ticks.checked_add(delay))
-                .ok_or("The picture composition offset exceeds the MP4 time field")?;
+            let ticks = if self.video.signed_ticks {
+                offset as u32
+            } else {
+                offset.abs_diff(origin)
+                    .checked_mul(delta)
+                    .and_then(|ticks| ticks.checked_add(delay))
+                    .ok_or("The picture composition offset exceeds the MP4 time field")?
+            };
             match cur_ticks {
                 Some(prev) if prev == ticks => cur_len += 1,
                 Some(prev) => {
@@ -1593,6 +1631,8 @@ impl Mp4Writer {
     // Delaying presentation instead of decode keeps the last sample's
     // entire interval on the media clock, even for a sub-frame start.
     fn video_delay_ticks(&self) -> Option<u32> {
+        // Imported signed offsets use an edit list for the initial delay.
+        if self.video.signed_ticks { return None; }
         let (scale, delta) = self.picture_rate.unwrap_or((self.fps.checked_mul(1000)?, VIDEO_SAMPLE_DELTA));
         let delay = u64::from(self.video.delay_ms) * u64::from(scale);
         if delay % 1000 != 0 { return None; }

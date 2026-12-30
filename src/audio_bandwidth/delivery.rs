@@ -29,6 +29,79 @@ fn matroska(path: &Path) -> R<bool> {
     Ok(magic == [0x1a, 0x45, 0xdf, 0xa3])
 }
 
+fn picture_times(track: &mp4::Mp4Track) -> R<Vec<u64>> {
+    if track.timescale == 0 {
+        return Err("Invalid picture timescale".into());
+    }
+    // Without an edit list the reader also reports the smallest positive
+    // composition offset as a start delay. That offset is already in ctts.
+    let delay = if track.edit_delay_ticks == 0 {
+        0
+    } else {
+        track.start_delay_ms
+    };
+    let mut ticks = 0i128;
+    let mut pts = Vec::with_capacity(track.sizes.len());
+    for i in 0..track.sizes.len() {
+        let time = ticks + i128::from(track.composition_offsets.get(i).copied().unwrap_or(0))
+            - i128::from(track.media_start);
+        let scale = i128::from(track.timescale);
+        let ms = (time.max(0) * 1000 + scale / 2) / scale + i128::from(delay);
+        pts.push(u64::try_from(ms).map_err(|_| "Picture timestamp overflow")?);
+        ticks += i128::from(
+            track
+                .sample_durations
+                .get(i)
+                .copied()
+                .unwrap_or(track.sample_delta),
+        );
+    }
+    Ok(pts)
+}
+
+/// The shared audio decoder exposes compressed AVC/HEVC for cross-container
+/// muxing. Same-container replacement can also copy other picture codecs.
+/// Never treat a missing AVC/HEVC plane as proof of an audio-only source.
+pub(super) fn picture(
+    source: &Path,
+    program: &MediaProgram,
+    destination: Option<AudioFormat>,
+) -> R<Option<(u32, u32)>> {
+    if let Some(v) = &program.video_decoded {
+        return Ok(Some((v.width as u32, v.height as u32)));
+    }
+    let (same_family, pictures): (bool, Vec<_>) = if soundtrack::is_movie(source)? {
+        (
+            matches!(destination, Some(AudioFormat::Mp4 | AudioFormat::Mov)),
+            mp4::read_tracks(source)?
+                .iter()
+                .filter(|t| t.is_video())
+                .map(|t| (t.width, t.height))
+                .collect(),
+        )
+    } else if matroska(source)? {
+        (
+            destination == Some(AudioFormat::Mkv),
+            mkv::read_mkv_metadata(source)?
+                .tracks
+                .iter()
+                .filter(|t| t.track_type == 1)
+                .map(|t| (t.width, t.height))
+                .collect(),
+        )
+    } else {
+        return Ok(None);
+    };
+    if !pictures.is_empty()
+        && destination.is_some()
+        && !same_family
+        && (pictures.len() > 1 || !program.has_video())
+    {
+        return Err("Keep the input container family to retain all picture tracks".into());
+    }
+    Ok(pictures.first().copied())
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -76,7 +149,9 @@ impl<'a> Target<'a> {
                 if !meta.is_file() || !self.overwrite {
                     return Err("Output already exists. Only a regular file may be replaced with overwrite enabled".into());
                 }
-                if source.canonicalize().map_err(|e| e.to_string())?
+                if source
+                    .canonicalize()
+                    .map_err(|e| format!("{}: {e}", source.display()))?
                     == self.path.canonicalize().map_err(|e| e.to_string())?
                 {
                     return Err("Choose an output separate from the source".into());
@@ -88,12 +163,22 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
-    pub fn validate(&self, program: &MediaProgram) -> R<()> {
-        if program.has_video() && !self.format.supports_video() {
+    pub fn validate(&self, program: &MediaProgram, rate: u32, video: bool) -> R<()> {
+        if video && !self.format.supports_video() {
             return Err("Use MP4, MOV or MKV to retain the picture".into());
         }
         if program.audio.len() > 1 && !self.format.supports_multi_track() {
             return Err("Choose a multi-track output to retain every soundtrack".into());
+        }
+        // Reject unrepresentable clocks before allocating resampled planes.
+        match self.format {
+            AudioFormat::Wav => {
+                wave_format(&program.audio[0], rate)?;
+            }
+            AudioFormat::Flac | AudioFormat::Mkv if rate > 0xF_FFFF => {
+                return Err("FLAC sample rate exceeds the 20-bit stream field".into());
+            }
+            _ => (),
         }
         Ok(())
     }
@@ -103,6 +188,7 @@ impl<'a> Target<'a> {
         source: &Path,
         program: &MediaProgram,
         flags: &[bool],
+        video: bool,
         stop: &AtomicBool,
     ) -> R<u64> {
         check(stop)?;
@@ -130,7 +216,7 @@ impl<'a> Target<'a> {
                     .map(audio_io::soundtrack_to_pcm)
                     .collect();
                 matroska_soundtrack::write(&bytes, path, &tracks, stop)?;
-                audio_io::verify_output_file(path, self.format, program.has_video(), tracks.len())?;
+                audio_io::verify_output_file(path, self.format, video, tracks.len())?;
             }
             AudioFormat::Mkv if soundtrack::is_movie(source)? => {
                 let tracks = mp4::read_tracks(source)?;
@@ -142,20 +228,7 @@ impl<'a> Target<'a> {
                 let mut picture = program.video_compressed.clone();
                 if let (Some(v), Some(t)) = (picture.as_mut(), tracks.iter().find(|t| t.is_video()))
                 {
-                    let mut ticks = 0i128;
-                    let mut pts = Vec::with_capacity(v.samples.len());
-                    for (i, &duration) in v.durations.iter().enumerate() {
-                        let time = ticks
-                            + i128::from(t.composition_offsets.get(i).copied().unwrap_or(0))
-                            - i128::from(t.media_start);
-                        pts.push(
-                            t.start_delay_ms.saturating_add(
-                                (time.max(0) * 1000 / i128::from(v.timescale)) as u64,
-                            ),
-                        );
-                        ticks += i128::from(duration);
-                    }
-                    v.pts_ms = Some(pts);
+                    v.pts_ms = Some(picture_times(t)?);
                 }
                 audio_io::write_matroska(
                     path,
@@ -164,12 +237,7 @@ impl<'a> Target<'a> {
                     Some(flags),
                     &offsets,
                 )?;
-                audio_io::verify_output_file(
-                    path,
-                    self.format,
-                    program.has_video(),
-                    program.audio.len(),
-                )?;
+                audio_io::verify_output_file(path, self.format, video, program.audio.len())?;
             }
             AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::M4a | AudioFormat::Alac => {
                 let brand = match self.format {
@@ -218,19 +286,14 @@ impl<'a> Target<'a> {
                         &offsets,
                     )?;
                 }
-                audio_io::verify_output_file(
-                    path,
-                    self.format,
-                    program.has_video(),
-                    program.audio.len(),
-                )?;
+                audio_io::verify_output_file(path, self.format, video, program.audio.len())?;
             }
             _ => {
                 audio_io::write_media_preserving_order(path, program, flags, None, 0)?;
             }
         }
         check(stop)?;
-        verify(path, program, flags)?;
+        verify(source, path, program, flags)?;
         let file = File::open(path).map_err(|e| e.to_string())?;
         file.sync_all()
             .map_err(|e| format!("Cannot flush output: {e}"))?;
@@ -247,7 +310,7 @@ impl<'a> Target<'a> {
     }
 }
 
-fn verify(path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
+fn verify(source: &Path, path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
     let (actual, defaults) = audio_io::read_media_container_order(path)?;
     if expected.audio.len() != actual.audio.len() || defaults != flags {
         return Err("Staged media changed the soundtrack count or default track".into());
@@ -257,6 +320,16 @@ fn verify(path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
             return Err(format!(
                 "Output track {i} changed the requested rate, channel count or frame count"
             ));
+        }
+        if let Some(precise) = &b.source_f64_samples {
+            if a.source_f64_samples.as_ref().is_none_or(|decoded| {
+                decoded
+                    .iter()
+                    .zip(precise)
+                    .any(|(x, y)| x.to_bits() != y.to_bits())
+            }) {
+                return Err(format!("Output track {i} changed double-precision samples"));
+            }
         }
         if a.samples
             .iter()
@@ -273,14 +346,45 @@ fn verify(path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
         if let Some(original) = &expected.video_compressed {
             if (v.width, v.height) != (original.width, original.height)
                 || v.samples != original.samples
+                || v.config_record != original.config_record
+                || v.sample_fourcc != original.sample_fourcc
             {
                 return Err("Output changed the picture samples or dimensions".into());
             }
-            if v.timescale == original.timescale
-                && (v.durations != original.durations
-                    || v.pts_ms != original.pts_ms
-                    || v.composition_offsets != original.composition_offsets)
-            {
+            let clock_matches = match (&original.pts_ms, &v.pts_ms) {
+                (Some(pts), None) | (None, Some(pts)) => {
+                    let to_matroska = v.pts_ms.is_some();
+                    let tracks = mp4::read_tracks(if to_matroska { source } else { path })?;
+                    let video = tracks
+                        .iter()
+                        .find(|t| t.is_video())
+                        .ok_or("Missing picture clock")?;
+                    let mut times = picture_times(video)?;
+                    if to_matroska {
+                        // The Matroska muxer rebases the earliest packet to zero.
+                        let origin = times
+                            .iter()
+                            .copied()
+                            .chain(
+                                tracks
+                                    .iter()
+                                    .filter(|t| t.is_audio())
+                                    .map(|t| t.start_delay_ms),
+                            )
+                            .min()
+                            .unwrap_or(0);
+                        times.iter_mut().for_each(|t| *t -= origin);
+                    }
+                    &times == pts
+                }
+                _ => {
+                    v.timescale == original.timescale
+                        && v.durations == original.durations
+                        && v.pts_ms == original.pts_ms
+                        && v.composition_offsets == original.composition_offsets
+                }
+            };
+            if !clock_matches {
                 return Err("Output changed picture timing".into());
             }
         } else if let Some(original) = &expected.video_decoded {
@@ -294,9 +398,7 @@ fn verify(path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
     Ok(())
 }
 
-/// IEEE float WAVE, retaining explicit speaker masks and double precision.
-/// RF64 promotes only the size fields when the RIFF clock runs out of bits.
-fn wave(path: &Path, track: &Soundtrack, stop: &AtomicBool) -> R<()> {
+fn wave_format(track: &Soundtrack, sample_rate: u32) -> R<(u16, u16, u16, u32)> {
     let bits = if track.source_f64_samples.is_some() {
         64u16
     } else {
@@ -306,10 +408,16 @@ fn wave(path: &Path, track: &Soundtrack, stop: &AtomicBool) -> R<()> {
     let align = channels
         .checked_mul(bits / 8)
         .ok_or("WAV block size overflow")?;
-    let rate = track
-        .sample_rate
+    let rate = sample_rate
         .checked_mul(u32::from(align))
         .ok_or("WAV byte rate overflow")?;
+    Ok((bits, channels, align, rate))
+}
+
+/// IEEE float WAVE, retaining explicit speaker masks and double precision.
+/// RF64 promotes only the size fields when the RIFF clock runs out of bits.
+fn wave(path: &Path, track: &Soundtrack, stop: &AtomicBool) -> R<()> {
+    let (bits, channels, align, rate) = wave_format(track, track.sample_rate)?;
     let bytes = track.frames() as u64 * u64::from(align);
     let extended = channels > 2 || track.channel_mask.is_some();
     let fmt = if extended { 40u32 } else { 16 };
