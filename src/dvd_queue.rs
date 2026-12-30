@@ -10,8 +10,6 @@ fn record(p: &Path) -> R<Record> {
 }
 fn dvd_child(cmd: &str, job: &Path, log: &str) -> R<Command> {
     let binary=std::env::current_exe().msg()?;
-    #[cfg(test)]
-    let binary=std::env::var_os("DISC_TEST_BINARY").map(PathBuf::from).unwrap_or(binary);
     let mut c = Command::new(binary);
     #[cfg(windows)]
     c.creation_flags(0x08000000);
@@ -860,6 +858,8 @@ pub fn resume_queen(id: &str, title: &str) -> R<String> {
         let _=job.persist();
     }
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result
 }
 fn resume_from_cache(job:&mut Job,cfg:&Config)->R<String>{
@@ -1065,7 +1065,11 @@ pub fn collect_queen(job: &Path, dest: &Path, title: &str) -> R<String> {
         thread::sleep(Duration::from_secs(3));
     }
     let (tx, _rx) = std::sync::mpsc::channel();
-    j.finish_queen(&tx, &cfg, &job)?;
+    let result = j.finish_queen(&tx, &cfg, &job);
+    use disc_library::job_notifications::{finished, Kind, Event};
+    let event = if result.is_ok() { Event::Success } else { Event::Failure };
+    finished(Kind::Disc, event, &j.title(), Some(&j.id), "collect");
+    result?;
     Ok(j.saved.display().to_string())
 }
 

@@ -685,6 +685,40 @@ pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The primary track follows the product's language preference. Explicit
+/// numbers always identify the one-based position in the container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FingerprintTrack {
+    Primary,
+    All,
+    Number(usize),
+}
+
+impl FingerprintTrack {
+    pub fn parse(raw: &Value) -> Result<Self, String> {
+        let number = match raw.as_str() {
+            Some("primary") => return Ok(Self::Primary),
+            Some("all") => return Ok(Self::All),
+            Some(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<usize>().ok()
+            }
+            Some(_) => None,
+            None => raw.as_u64().and_then(|n| usize::try_from(n).ok()),
+        };
+        number.filter(|n| *n > 0).map(Self::Number).ok_or_else(|| {
+            "audio_track must be primary, all or a track number starting at 1".to_owned()
+        })
+    }
+
+    pub fn to_json(self) -> Value {
+        match self {
+            Self::Primary => json!("primary"),
+            Self::All => json!("all"),
+            Self::Number(n) => json!(n),
+        }
+    }
+}
+
 /// Parse and validate `stream.whip_audio_tracks` (empty follows primary track `[1]`;
 /// otherwise comma-separated unique track indices in `1..=6`).
 pub fn parse_whip_audio_tracks(raw: &str) -> Result<Vec<u64>, String> {
@@ -1224,6 +1258,10 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A fraction strictly greater than zero and at most one.
+    PositiveFraction,
+    /// A non-empty comma-separated list of positive whole numbers.
+    PositiveIntList,
     /// A percentage between 0 and 100 inclusive.
     Percentage,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
@@ -1461,6 +1499,36 @@ impl Rule {
                     Err("the fraction must be between zero and one".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::PositiveFraction => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1.0 => {
+                    Err("the fraction must be greater than zero and at most one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveIntList => match value.as_text() {
+                Some(text) => {
+                    let mut count = 0usize;
+                    for token in text.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
+                        let trimmed = token.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = trimmed.parse::<i64>().map_err(|_| {
+                            format!("invalid whole number {trimmed:?} in positive integer list")
+                        })?;
+                        if parsed < 1 {
+                            return Err("every value in the list must be at least 1".to_owned());
+                        }
+                        count += 1;
+                    }
+                    if count == 0 {
+                        Err("the list must contain at least one positive whole number".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err("the value must be a comma-separated list of positive whole numbers".to_owned()),
             },
             Rule::Percentage => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 100.0 => {
@@ -2140,7 +2208,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(65535),
             protocol: "the transport's port range",
         },
-        Rule::Fraction => UpperBound::PhysicalMaximum {
+        Rule::Fraction | Rule::PositiveFraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
@@ -6245,6 +6313,46 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    match descriptor.key {
+        "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
+            disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
+        }
+        "job_notifications.bus_timeout_ms" if value.as_u64().is_none() => {
+            return Err("Desktop bus timeout must fit in an unsigned millisecond count".into());
+        }
+        "job_notifications" => {
+            let raw = value.as_text().ok_or("Expected notification settings")?;
+            let settings = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            disc_library::job_notifications::Preferences::parse(settings)?;
+        }
+        _ => {}
+    }
+    if descriptor.key == "audio_fingerprint.audio_track" {
+        FingerprintTrack::parse(&value.to_json())?;
+    }
+    if descriptor.key == "audio_tremolo" {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(value.as_text().ok_or("Expected tremolo preferences")?)
+                .map_err(|e| format!("Invalid tremolo preferences: {e}"))?;
+        for (key, v) in fields {
+            let valid = match key.as_str() {
+                "mode" => matches!(v.as_str(), Some("tremolo" | "auto_pan")),
+                "waveform" => matches!(v.as_str(), Some("sine" | "triangle" | "smoothed_square")),
+                "rate_hz" => v.as_f64().is_some_and(|x| x > 0.0),
+                "phase_deg" | "stereo_offset_deg" => v.as_f64().is_some_and(f64::is_finite),
+                "depth" | "mix" => v.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)),
+                "square_smoothing" => v.as_f64().is_some_and(|x| x > 0.0 && x <= 0.5),
+                "workers" | "buffer_frames" => v.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+                "bitrate_kbps" => v.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+                "format" => v.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)),
+                "resource_mode" => matches!(v.as_str(), Some("auto" | "standard" | "performance" | "yolo")),
+                _ => return Err(format!("Cannot save {key} as a tremolo preference")),
+            };
+            if !valid {
+                return Err(format!("Invalid tremolo preference {key}"));
+            }
+        }
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6578,6 +6686,11 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "combing_detection",
+        "Combing and blended fields in video. Analyze source with an optional JSON report, or preview to an annotated MP4 or MOV output. Region coordinates are in source pixels. Zero width or height extends to the picture edge. Sensitivity and motion threshold range from 0 to 1.",
+        r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -6631,6 +6744,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "halftone_print",
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "tilt_shift",
+        "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
         "{}",
     ),
     (
@@ -6704,6 +6827,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "job_notifications",
+        "Local job notifications and history (history, configure, clear with confirm_clear). Quiet hours use local HH:MM. Equal times mute the full day.",
         "{}",
     ),
     (
@@ -6789,7 +6917,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_catalog",
-        "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, source, destination, file_name, directory)",
+        "Local media catalog, portable movie collections and destination save journal (actions scan, report, save, recover, status, collections, create_collection, rename_collection, order_collections, order_items, delete_collection, assign_items, remove_items or auto_group_franchises; root, source, destination, file_name, directory, name, collection, new_name, names, items)",
         "{}",
     ),
     (
@@ -6876,6 +7004,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_tremolo",
+        "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
+        r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_phaser",
+        "Audio phaser for recordings and video soundtracks. Cascaded all-pass stages with a sinusoidal sweep. Select a zero-based track or leave it blank for all tracks. Output extension selects the container. (source, output, stages, rate_hz, depth, center_hz, feedback, stereo_phase_deg, mix, track, bitrate_kbps, workers, resource_mode, overwrite)",
+        r#"{"stages":4,"rate_hz":0.5,"depth":0.8,"center_hz":1000,"feedback":0.25,"stereo_phase_deg":90,"mix":0.5,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_reverb",
@@ -6996,6 +7134,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "spectral_audio_editor",
         "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, spectrogram_columns, spectrogram_rows, hardware, output, format, bitrate_kbps)",
         r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
+    ),
+    (
+        "audio_fingerprint",
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, audio_track (primary, all or a one-based track number), index_path, threshold_percent, min_match_seconds, analysis_sample_rate, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, min_freq_hz, max_freq_fraction, relative_floor, frame_dynamic_floor, peak_neighbours, floor_window_bins, pair_frame_distances, max_pair_frame_distance, frequency_bins_per_bucket, hash_dt_hz, offset_hz, workers, recursive, prune, reindex)",
+        r#"{"audio_track":"primary","threshold_percent":40.0,"min_match_seconds":3.0,"analysis_sample_rate":16000,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"min_freq_hz":70.0,"max_freq_fraction":0.92,"relative_floor":0.3,"frame_dynamic_floor":0.001,"peak_neighbours":2,"floor_window_bins":16,"pair_frame_distances":[1,2,4],"max_pair_frame_distance":4,"frequency_bins_per_bucket":32,"hash_dt_hz":16.0,"offset_hz":64.0,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -8160,6 +8303,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ));
+    let notices = disc_library::job_notifications::Preferences::default();
+    for (key, label, enabled) in [
+        ("job_notifications.success", "Notifications for successful jobs", notices.success),
+        ("job_notifications.failure", "Notifications for failed jobs", notices.failure),
+        ("job_notifications.desktop", "Local desktop notifications in addition to history", notices.desktop),
+        ("job_notifications.sound", "Request the desktop notification sound", notices.sound),
+        ("job_notifications.quiet_enabled", "Quiet hours for desktop notifications and sound", notices.quiet_enabled),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(enabled), Rule::Boolean, BOTH_MODES, 2));
+    }
+    for (key, label, value) in [
+        ("job_notifications.quiet_start", "Quiet hours start (local HH:MM, inclusive)", notices.quiet_start),
+        ("job_notifications.quiet_end", "Quiet hours end (local HH:MM, exclusive, equal for all day)", notices.quiet_end),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(value), Rule::Text, BOTH_MODES, 2));
+    }
+    entries.push(descriptor("job_notifications.bus_timeout_ms", "Local notification bus timeout in milliseconds (Linux)",
+        ValueType::Int, Unit::Milliseconds, SettingValue::Int(notices.bus_timeout_ms.into()), Rule::Positive, BOTH_MODES, 2));
+    for (key, label, unit, value) in [
+        ("job_notifications.shortcut_path_units", "Shortcut path initial UTF-16 units (0 for automatic growth)", Unit::Count, notices.shortcut_path_units),
+        ("job_notifications.shortcut_retries", "Shortcut write retries after the first attempt (0 for none)", Unit::Count, notices.shortcut_retries),
+        ("job_notifications.shortcut_retry_delay_ms", "Delay between shortcut write attempts (0 for immediate retry)", Unit::Milliseconds, notices.shortcut_retry_delay_ms),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value.into()), Rule::NonNegativeU64, BOTH_MODES, 2));
+    }
     entries.push(descriptor(
         "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
         SettingValue::Text("interval".into()),
@@ -10581,6 +10752,30 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
             SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
     }
+    for (key, label, value) in [
+        ("combing_detection.sensitivity", "Field artifact sensitivity", 0.6),
+        ("combing_detection.motion_threshold", "Minimum temporal luma change (zero includes stationary combs)", 0.0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Fraction,
+            SettingValue::Float(value), Rule::Fraction, BOTH_MODES, 1));
+    }
+    for (key, label, unit, default, minimum) in [
+        ("combing_detection.min_duration_ms", "Minimum continuous artifact duration", Unit::Milliseconds, 0, 0),
+        ("combing_detection.min_pixels", "Minimum connected artifact area", Unit::Pixels, 8, 1),
+        ("combing_detection.tracking_radius", "Region tracking distance between frames", Unit::Pixels, 4, 0),
+        ("combing_detection.region_x", "Left edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_y", "Top edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_width", "Region width (zero to right edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.region_height", "Region height (zero to bottom edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.outline_width", "Preview outline thickness", Unit::Pixels, 2, 1),
+        ("combing_detection.workers", "Analysis workers (zero for all cores)", Unit::Count, 0, 0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default),
+            Rule::MinInt { min: minimum }, BOTH_MODES, 1));
+    }
+    entries.push(descriptor("combing_detection.artifacts", "Field artifact types", ValueType::Text,
+        Unit::Choice, SettingValue::Text("both".into()),
+        Rule::Choice(&["both", "combing", "blended_fields"]), BOTH_MODES, 1));
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -10803,6 +10998,230 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(32),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // Acoustic fingerprint matching: the agreement and the overlap a match
+    // must reach, the index the fingerprints persist in, the transform
+    // geometry they run at, the workers batch work spreads across, and the
+    // folder depth a scan follows.
+    entries.push(descriptor(
+        "audio_fingerprint.audio_track",
+        "Audio track (primary, all or a number from 1)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("primary".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.threshold_percent",
+        "Agreement percentage a fingerprint match must reach",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(40.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_match_seconds",
+        "Overlap seconds a fingerprint match must keep",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(3.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.index_path",
+        "File the fingerprints persist in",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text("audio-fingerprint-index.jsonl".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.analysis_sample_rate",
+        "Sample rate in Hz audio is resampled to for fingerprint analysis",
+        ValueType::Int,
+        Unit::Hertz,
+        SettingValue::Int(16_000),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.fft_size",
+        "Fingerprint analysis window in samples (a power of two)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hop_samples",
+        "Fingerprint analysis hop in samples",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_peaks_per_frame",
+        "Maximum spectral peaks kept per frame, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_times_per_hash",
+        "Maximum anchor occurrences kept per hash during alignment, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.min_freq_hz",
+        "Lowest frequency in Hz the fingerprint peak picker considers",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(70.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_freq_fraction",
+        "Highest frequency the fingerprint peak picker considers as a fraction of the Nyquist rate",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.92),
+        Rule::PositiveFraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.relative_floor",
+        "Relative floor multiplier above the local average magnitude required for a spectral peak",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.30),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frame_dynamic_floor",
+        "Minimum peak magnitude as a fraction of each frame's strongest spectral bin",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.001),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.peak_neighbours",
+        "Half-width in spectral bins of the local-maximum peak neighbourhood",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.floor_window_bins",
+        "Half-width in spectral bins of the local average magnitude floor window",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.pair_frame_distances",
+        "Comma-separated positive frame lookahead distances used to pair spectral peaks",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("1,2,4".into()),
+        Rule::PositiveIntList,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_pair_frame_distance",
+        "Maximum frame distance ahead a peak is paired, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        "Spectral bins grouped into one normalized frequency bucket",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.hash_dt_hz",
+        "Time-distance quantization grid in Hz encoded inside each fingerprint hash",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(16.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.offset_hz",
+        "Time-offset histogram voting grid in Hz used during fingerprint alignment",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(64.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.workers",
+        "Worker threads fingerprinting and alignment run on, zero for automatic/all available cores",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.recursive",
+        "Folder scans follow subfolders",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ));
@@ -13767,6 +14186,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.push(descriptor(
+        "library.auto_group_franchises",
+        "Create or reconcile portable movie franchise collections during a library scan",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
         "library.search.default_sort",
         "Default sort field for library searches",
         ValueType::Text,
@@ -14175,6 +14604,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "combing_detection"
+        || key.starts_with("combing_detection.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
@@ -14220,6 +14651,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key == "autopilot"
+        || key == "job_notifications"
+        || key.starts_with("job_notifications.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"

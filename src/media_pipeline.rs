@@ -2789,9 +2789,14 @@ fn encode_movie(
     let mut audio_tracks: Vec<usize> = Vec::new();
     for track in &sounds {
         let mut mp2_aac_encoder: Option<aac::AacEncoder> = None;
+        let name = if track.name.trim().is_empty() {
+            "Stereo"
+        } else {
+            track.name.as_str()
+        };
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
-                "Stereo",
+                name,
                 track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
@@ -2809,10 +2814,10 @@ fn encode_movie(
             let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
             let asc = enc.audio_specific_config();
             mp2_aac_encoder = Some(enc);
-            AudioTrackSpec::aac("Stereo", track.language, out_rate, out_ch, asc)
+            AudioTrackSpec::aac(name, track.language, out_rate, out_ch, asc)
         } else {
             AudioTrackSpec::aac(
-                "Stereo",
+                name,
                 track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
@@ -2820,7 +2825,9 @@ fn encode_movie(
             )
         };
         mp2_aac_encoders.push(mp2_aac_encoder);
-        audio_tracks.push(writer.add_audio(spec));
+        let idx = writer.add_audio(spec);
+        writer.set_audio_default(idx, track.enabled);
+        audio_tracks.push(idx);
     }
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;

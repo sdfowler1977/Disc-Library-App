@@ -223,7 +223,7 @@ pub fn cli(a: &[String]) -> R<String> {
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
         }
-        if name == "tiff_sequence_export" || name == "tga_sequence_export" {
+        if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "combing_detection") {
             disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
@@ -990,7 +990,9 @@ pub fn cli(a: &[String]) -> R<String> {
      }
      if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
      if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(explicit_weights(arg(i+1)?)?);}
-     let report=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note))?;
+     let outcome=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note));
+     disc_library::job_notifications::conversion(&source,&outcome);
+     let report=outcome?;
      Ok(serde_json::json!({
          "output":output.display().to_string(),
          "profile":report.plan.profile.id(),
