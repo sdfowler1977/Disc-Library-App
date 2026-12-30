@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:095d5b3e006c2b5dfe8f70e6d9e957c950489b9dc8d38deca69b3ecef7d156f6",
+  "content_digest": "sha256:7ce5d594d5e99b76153e82e1a07e40e248199698463afbf93264d5c6b119f86d",
   "controls": {
     "eye_contact_correction": {
       "label": "Eye contact correction",
@@ -293,6 +293,25 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "tilt_shift": {
+      "label": "Tilt-shift miniature",
+      "fields": [
+        "source:path",
+        "output:path",
+        "position:float",
+        "angle:float",
+        "focus_width:float",
+        "transition_width:float",
+        "max_blur:float",
+        "saturation:float",
+        "contrast:float",
+        "preview_focus:bool",
+        "preview_frame:uint",
+        "keyframes:list:time_seconds.float|position.float|angle.float|focus_width.float|transition_width.float|max_blur.float|saturation.float|contrast.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -3784,6 +3803,12 @@
         "wav_format:choice:auto|wav|rf64",
         "label:text"
       ]
+    },
+    "audio_fingerprint": {
+      "label": "Acoustic fingerprint",
+      "description": "Fingerprint the primary track, a numbered track or all tracks. Match against every reference track.",
+      "actions": ["status", "fingerprint", "scan", "match", "index"],
+      "fields": ["source:path", "sources:text", "audio_track:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",
