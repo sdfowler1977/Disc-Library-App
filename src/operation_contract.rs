@@ -405,6 +405,24 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "cursor_follow_capture" => {
+            for key in ["width", "height"] {
+                // The visual sample entry carries an unsigned 16-bit dimension.
+                props[key] = json!({"type":"integer","minimum":2,"maximum":u16::MAX});
+            }
+            for key in ["fps", "cursor_size", "halo_radius", "click_radius", "click_thickness", "audio_bitrate_kbps"] {
+                props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            }
+            for key in ["duration_ms", "poll_ms", "click_ms"] {
+                props[key]["minimum"] = json!(1);
+            }
+            for key in ["halo_opacity", "click_opacity"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            props["smoothing_ms"]["minimum"] = json!(0);
+            props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+            props["pointer_track"]["description"] = json!("JSON file with optional displays and ordered samples of time_ms, x, y and buttons (left 1, middle 2, right 4)");
+        }
         "rolling_shutter" => {
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});

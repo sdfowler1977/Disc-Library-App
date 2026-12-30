@@ -10383,6 +10383,30 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "cursor_follow_capture" {
+            if let Some(displays) = resp["displays"].as_array() {
+                let lines = displays.iter().map(|d| format!(
+                    "{}   ·   {} × {} at {}, {}{}", d["id"].as_str().unwrap_or("Display"),
+                    d["width"], d["height"], d["x"], d["y"],
+                    if d["primary"] == true { "   ·   Primary" } else { "" }
+                )).collect();
+                return Some((lines, "Displays"));
+            }
+            let mut lines = vec![
+                format!("{} × {}   ·   {} frames   ·   {:.2} s   ·   {} audio tracks",
+                    resp["width"], resp["height"], resp["frames"],
+                    resp["duration_ms"].as_f64().unwrap_or_default() / 1000.0, resp["audio_tracks"]),
+                format!("{} moves   ·   {} display changes   ·   {} clicks   ·   {} workers",
+                    resp["moves"], resp["display_switches"], resp["clicks"], resp["threads_used"]),
+            ];
+            if resp["padded_frames"] != 0 {
+                lines.push(format!("{} frames padded to fit smaller displays", resp["padded_frames"]));
+            }
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved {path}"));
+            }
+            return Some((lines, "Recording"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11800,11 +11824,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    pointer_capture: Option<std::sync::Arc<crate::pointer_capture::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.pointer_capture {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11932,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            pointer_capture: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11941,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "cursor_follow_capture" {
+            fields.retain(|field| match field.split(':').next().unwrap_or_default() {
+                "source" | "pointer_track" => self.action == "replay",
+                "duration_ms" | "fps" | "poll_ms" | "desktop_audio" | "audio_device" | "audio_bitrate_kbps" => self.action == "record",
+                _ => self.action != "displays",
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13120,7 +13157,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "cursor_follow_capture") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13174,6 +13211,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "cursor_follow_capture"
                 | "rolling_shutter"
                 | "caption_burn_in"
                 | "spherical_video"
@@ -13346,7 +13384,7 @@ impl OperationPanel {
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
                 // In-place editing and dry runs must follow the visible switches,
                 // even if settings changed after the panel was opened.
-                ("library_export", _, "") if kind == "bool" => {
+                ("library_export" | "cursor_follow_capture", _, "") if kind == "bool" => {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
@@ -14643,6 +14681,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if matches!(key, "op:cancel-pointer" | "op:finish-pointer") {
+            if let Some(progress) = &self.operation.pointer_capture {
+                let flag = if key == "op:cancel-pointer" { &progress.cancel } else { &progress.finish };
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15024,7 +15069,12 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.action = if value == "cursor_follow_capture" {
+                self.operation.source.clear();
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                "record"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -15151,7 +15201,7 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "cursor_follow_capture") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -15166,6 +15216,12 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "cursor_follow_capture" {
+                for name in ["cursor", "halo", "click_highlights", "desktop_audio"] {
+                    let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(false);
+                    self.operation.bool_defaults.insert(name.into(), enabled);
+                }
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16304,6 +16360,11 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "cursor_follow_capture" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16631,7 +16692,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "cursor_follow_capture") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16649,7 +16710,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if self.operation.kind == "cursor_follow_capture" && movie {
+                    let codec = self.operation.field("codec");
+                    let png = codec == "png" || (codec.is_empty() && self.operation.remap_defaults["codec"] == "png");
+                    path.push(if png { "Recording.mov" } else { "Recording.mp4" });
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16794,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "cursor_follow_capture") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16803,17 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "cursor_follow_capture" {
+                let progress = std::sync::Arc::new(crate::pointer_capture::Progress::default());
+                self.operation.pointer_capture = Some(progress.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true).and_then(|input| {
+                        crate::engine_cli::sync_memory_budget_settings()?;
+                        crate::pointer_capture::operation(&input, Some(&progress.cancel), Some(&progress))
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17061,18 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "cursor_follow_capture" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Desktop movie".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "pointer_track" => "Pointer samples JSON".into(),
+                "workers" if default == 0 => "All available CPUs".into(),
+                "bitrate_kbps" if default == 0 => "Lossless (0)".into(),
+                "audio_device" if default.is_null() => "System output".into(),
+                _ => default.as_str().map(str::to_owned).unwrap_or_else(|| format!("Default   {default}")),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17405,6 +17492,16 @@ impl App {
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
+        if let Some(p) = &self.operation.pointer_capture {
+            use std::sync::atomic::Ordering::Acquire;
+            self.operation.result = if p.cancel.load(Acquire) {
+                "Cancelling recording…".into()
+            } else if p.finish.load(Acquire) {
+                "Saving recording…".into()
+            } else {
+                format!("Recording   ·   {} frames", p.frames.load(Acquire))
+            };
+        }
         if self.operation.kind == "ab_compare" && self.operation.ab_open {
             self.draw_ab_preview(c, w, h);
             return;
@@ -17439,6 +17536,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.pointer_capture = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -18555,6 +18653,16 @@ impl App {
             274
         };
         let col = (width - 64) / 3;
+        if self.operation.kind == "cursor_follow_capture" {
+            let hint = match (self.operation.action, self.operation.field_page) {
+                ("displays", _) => "Display positions use physical pixels on the desktop.",
+                ("record", 0) => "The region follows the pointer across displays. Set smoothing to 0 for instant movement.",
+                ("replay", 0) => "Pair a desktop movie with timed pointer samples. Replay keeps the original sound and timing.",
+                (_, 1) => "Use RGB colors such as #FFCC00. Opacity ranges from 0 to 1.",
+                _ => "Zero bitrate uses lossless encoding. PNG requires MOV.",
+            };
+            c.txt(x + 24, 237, width - 326, hint, 14, false, SOFT);
+        }
         if self.operation.kind == "photo_slideshow" {
             let hint = match (self.operation.field("controls"), self.operation.field_page) {
                 ("auto", _) => "Choose where to save your movie. Short soundtracks repeat to the end.",
@@ -18668,7 +18776,14 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "cursor_follow_capture" {
+                    let title = match key {
+                        "cursor" => "Show cursor", "halo" => "Pointer halo",
+                        "click_highlights" => "Click highlights", "desktop_audio" => "Desktop audio",
+                        "overwrite" => "Replace existing file", _ => key,
+                    };
+                    format!("{title}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19080,7 +19195,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "cursor_follow_capture")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19206,23 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "cursor_follow_capture" {
+                    match key {
+                        "source" => "Desktop movie", "pointer_track" => "Pointer track (JSON)",
+                        "output" => "Save recording to", "fps" => "Frames per second",
+                        "duration_ms" => "Recording time (ms)", "poll_ms" => "Pointer sample interval (ms)",
+                        "width" => "Region width (px)", "height" => "Region height (px)",
+                        "smoothing_ms" => "Smoothing (ms)", "cursor_size" => "Cursor height (px)",
+                        "halo_radius" => "Halo radius (px)", "halo_color" => "Halo color",
+                        "halo_opacity" => "Halo opacity", "click_color" => "Left click color",
+                        "middle_color" => "Middle click color", "right_color" => "Right click color",
+                        "click_radius" => "Click radius (px)", "click_thickness" => "Ring width (px)",
+                        "click_ms" => "Click fade (ms)", "click_opacity" => "Click opacity",
+                        "workers" => "CPU workers (0 for auto)", "audio_device" => "Audio output ID",
+                        "bitrate_kbps" => "Video bitrate (kbps)", "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19478,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "cursor_follow_capture");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19415,6 +19546,12 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "cursor_follow_capture" {
+                match self.operation.action {
+                    "record" => "Start recording",
+                    "replay" => "Save replay",
+                    _ => "List displays",
+                }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19601,12 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.pointer_capture.is_some() && self.operation.action != "displays" {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-pointer", "Cancel", 0);
+            if self.operation.action == "record" {
+                self.btn(c, x + 372, submit_y, 160, 40, "op:finish-pointer", "Stop and save", 0);
+            }
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -21401,6 +21543,97 @@ mod operation_tests {
                 .expect("the audio sample is written");
         }
         writer.finish().expect("the panel fixture is finished");
+    }
+
+    #[test]
+    fn cursor_follow_capture_gui_records_the_selected_region_and_protects_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pointer-panel");
+        let source = data.path.join("desktop.mp4");
+        let output = data.path.join("region.mp4");
+        let track = data.path.join("pointer.json");
+        write_adaptive_panel_movie(&source);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_POINTER_SNAPSHOTS") {
+                let path = std::path::PathBuf::from(dir).join(name);
+                canvas.save_snapshot(path.to_str().unwrap(), "Operations");
+            }
+        };
+        app.action(r#"cfg:set:cursor_follow_capture:{"workers":3,"width":64,"height":48,"halo":true,"smoothing_ms":160}"#).unwrap();
+        for invalid in [r#"{"pointer_track":"old.json"}"#, r#"{"overwrite":true}"#, r#"{"click_color":"red"}"#, r#"{"width":0}"#] {
+            assert!(app.action(&format!("cfg:set:cursor_follow_capture:{invalid}")).is_err());
+        }
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "cursor_follow_capture").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:kind:cursor_follow_capture"));
+        app.action("op:kind:cursor_follow_capture").unwrap();
+        assert_eq!(app.operation.action, "record");
+        assert!(app.operation.effective_bool("halo"));
+        assert!(app.operation.effective_bool("cursor"));
+        let mut seen = BTreeSet::new();
+        for action in ["record", "replay"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let fields = app.operation.visible_fields();
+            for (index, chunk) in fields.chunks(9).enumerate() {
+                app.action(&format!("op:fields:{index}")).unwrap();
+                app.draw(&mut canvas);
+                snapshot(&mut canvas, &format!("pointer-{action}-{}.png", chunk[0].split(':').next().unwrap()));
+                for spec in chunk {
+                    let mut parts = spec.split(':');
+                    let field = parts.next().unwrap();
+                    let target = match parts.next().unwrap() {
+                        "bool" => format!("op:toggle:{field}"),
+                        "choice" => format!("op:choice:{field}:"),
+                        _ => format!("op:field:{field}"),
+                    };
+                    assert!(app.hits.iter().any(|h| h.action.starts_with(&target)), "{target}");
+                    seen.insert(*spec);
+                }
+            }
+        }
+        assert_eq!(seen.len(), widget_list(app.operation.kind, "fields").len());
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        for (key, value) in [("output", &output), ("pointer_track", &track), ("source", &source)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value.to_str().unwrap());
+        }
+        app.action("op:field:width").unwrap();
+        app.input("48");
+        app.action("op:toggle:cursor").unwrap();
+        app.action("op:toggle:halo").unwrap();
+        app.action("op:choice:codec:h264").unwrap();
+        let values: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(values["cursor"], false);
+        assert_eq!(values["halo"], false);
+        assert_eq!(values["codec"], "h264");
+        assert!(values.get("duration_ms").is_none());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("pointer_track"), "{}", app.operation.result);
+        assert!(!output.exists());
+        fs::write(&track, r#"{"samples":[{"time_ms":0,"x":4,"y":4},{"time_ms":80,"x":108,"y":60,"buttons":1}]}"#).unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["workers"], 3);
+        assert_eq!(result["smoothing_ms"], 160.0);
+        assert_eq!(result["frames"], 10);
+        assert_eq!(result["audio_tracks"], 1);
+        assert_eq!(result["width"], 48);
+        assert_eq!(result["height"], 48);
+        assert_eq!(result["clicks"], 1);
+        snapshot(&mut canvas, "pointer-result.png");
+        let original = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-pointer").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(original, fs::read(&output).unwrap());
+        assert!(!app.operation.effective_bool("overwrite"));
     }
 
     #[test]

@@ -7131,6 +7131,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "cursor_follow_capture",
+        "Cursor follow capture. Record the screen around the pointer or replay an MP4 or MOV with a timed pointer_track JSON file. Choose output, region width and height, smoothing_ms, cursor, halo, click highlights, audio, recording clock, codec and workers. Zero workers uses available CPUs.",
+        r##"{"width":640,"height":360,"smoothing_ms":120,"cursor":true,"cursor_size":24,"halo":false,"halo_color":"#ffdf55","halo_radius":22,"halo_opacity":0.3,"click_highlights":true,"click_color":"#ffd044","right_color":"#48bcff","middle_color":"#ff8066","click_radius":32,"click_thickness":4,"click_opacity":0.9,"click_ms":420,"fps":30,"duration_ms":10000,"poll_ms":5,"desktop_audio":false,"audio_bitrate_kbps":256,"codec":"auto","bitrate_kbps":0,"workers":0}"##,
+    ),
+    (
         "rolling_shutter",
         "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
         r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,

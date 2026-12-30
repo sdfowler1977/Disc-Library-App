@@ -1892,12 +1892,18 @@ pub fn safe_XGetInputFocus(d: P, focus: *mut H, revert: *mut i32) -> i32 {
 
 /// Query the root-relative pointer position via X11 `QueryPointer` (opcode 38).
 pub fn safe_XQueryPointer(d: P, w: H) -> Option<(i32, i32)> {
+    query_pointer_state(d, w).map(|(x, y, _)| (x, y))
+}
+
+/// Position and held buttons in one reply. Core buttons 1, 2, 3 occupy
+/// bits 8..10 of the little-endian key/button state at offset 24.
+pub(crate) fn query_pointer_state(d: P, w: H) -> Option<(i32, i32, u8)> {
     let req = x11_wire::encode_simple_u32_req(38, 0, w as u32);
     with_conn(d, |c| {
         let (rep, _) = c.round_trip(&req).ok()?;
         let root_x = i32::from(i16::from_le_bytes([rep[16], rep[17]]));
         let root_y = i32::from(i16::from_le_bytes([rep[18], rep[19]]));
-        Some((root_x, root_y))
+        Some((root_x, root_y, rep[25] & 7))
     })
     .flatten()
 }

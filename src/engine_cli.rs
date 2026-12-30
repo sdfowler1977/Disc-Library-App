@@ -7522,6 +7522,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
+            | "cursor_follow_capture"
             | "game_capture"
             | "broadcast_capture"
             | "motion_tracking_masks"
@@ -8188,6 +8189,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "cursor_follow_capture" {
+        crate::pointer_capture::validate_defaults(&values)?;
+    }
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8509,6 +8513,11 @@ pub fn operation_cancellable(
         "watch_folder_auto_convert" => {
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
+        }
+        "cursor_follow_capture" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::pointer_capture::operation(&x, Some(cancel), None)
         }
         "tiff_sequence_export" => {
             sync_memory_budget_settings()?;
@@ -9067,6 +9076,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "cursor_follow_capture"
                 | "rolling_shutter"
                 | "caption_burn_in"
                 | "clip_color_match"
@@ -10536,6 +10546,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "cursor_follow_capture" => {
+            sync_memory_budget_settings()?;
+            crate::pointer_capture::operation(&x, None, None)
         }
         "rolling_shutter" => {
             sync_memory_budget_settings()?;

@@ -1465,6 +1465,10 @@ mod platform {
 
     /// Grab one virtual-screen region as top-down BGRA.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
+        capture_region(rect, false)
+    }
+
+    pub fn capture_region(rect: CaptureRect, exact: bool) -> super::R<(usize, usize, Vec<u8>)> {
         let _ = set_dpi_awareness();
         let rect = unsafe {
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -1473,7 +1477,12 @@ mod platform {
                 let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let virtual_screen = CaptureRect::new(vx, vy, vw as u32, vh as u32);
-                super::clamp_rect_to_screen(rect, virtual_screen).ok_or_else(|| {
+                let clipped = if exact {
+                    rect.intersection(&virtual_screen).filter(|r| *r == rect)
+                } else {
+                    super::clamp_rect_to_screen(rect, virtual_screen)
+                };
+                clipped.ok_or_else(|| {
                     format!(
                         "Capture region ({},{},{}x{}) lies outside the virtual desktop ({},{},{}x{})",
                         rect.x, rect.y, rect.width, rect.height, vx, vy, vw, vh
@@ -1483,8 +1492,9 @@ mod platform {
                 rect
             }
         };
-        let width = (rect.width as i32).max(2) & !1;
-        let height = (rect.height as i32).max(2) & !1;
+        let mask = if exact { -1 } else { !1 };
+        let width = (rect.width as i32).max(2) & mask;
+        let height = (rect.height as i32).max(2) & mask;
         let mut out = vec![0u8; width as usize * height as usize * 4];
         // SAFETY: every GDI handle is checked for zero and deterministically
         // released before returning; GetDIBits writes into the owned buffer.
@@ -1520,15 +1530,18 @@ mod platform {
                 clr_used: 0,
                 clr_important: 0,
             };
-            if blt != 0 {
-                GetDIBits(mem_dc, bmp, 0, height as u32, out.as_mut_ptr() as P, &mut bmi, 0);
-            }
             SelectObject(mem_dc, old);
+            let rows = if blt != 0 {
+                GetDIBits(mem_dc, bmp, 0, height as u32, out.as_mut_ptr() as P, &mut bmi, 0)
+            } else { 0 };
             DeleteObject(bmp);
             DeleteDC(mem_dc);
             ReleaseDC(0, screen_dc);
             if blt == 0 {
                 return Err("BitBlt failed".to_string());
+            }
+            if rows != height {
+                return Err("GetDIBits did not return the complete screen region".into());
             }
         }
         // GDI 32-bit BI_RGB writes 0 into the unused alpha byte (BGRX); force
@@ -1910,6 +1923,7 @@ mod platform {
         fn GetClassNameW(window: H, buffer: *mut u16, max: i32) -> i32;
         fn IsWindow(window: H) -> i32;
         fn GetCursorPos(point: *mut Point) -> i32;
+        fn GetAsyncKeyState(key: i32) -> i16;
     }
 
     use crate::win_dwm::DwmGetWindowAttribute;
@@ -2101,6 +2115,14 @@ mod platform {
             return Some((point.x, point.y));
         }
         None
+    }
+
+    pub fn pointer_state() -> Option<(i32, i32, u8)> {
+        let (x, y) = pointer_position()?;
+        // SAFETY: these are the documented left, middle and right button
+        // virtual key codes. Only the current down bit is consulted.
+        let down = |key| u8::from(unsafe { GetAsyncKeyState(key) } < 0);
+        Some((x, y, down(1) | (down(4) << 1) | (down(2) << 2)))
     }
 
     /// Combine what the in-house observer reported with a fresh read of the
@@ -2348,6 +2370,23 @@ mod platform {
 
         pub fn bounds(&self) -> CaptureRect {
             self.bounds
+        }
+
+        /// Use this session's root for both position and screen pixels.
+        pub fn pointer_state(&mut self) -> Option<(i32, i32, u8)> {
+            let (x, y, buttons) = x11::query_pointer_state(self.display, self.root)?;
+            Some((x.checked_add(self.bounds.x)?, y.checked_add(self.bounds.y)?, buttons))
+        }
+
+        /// Read a cursor-free rectangle without subsampling alignment.
+        pub fn exact_region(&mut self, rect: CaptureRect) -> super::R<Vec<u8>> {
+            if self.bounds.intersection(&rect) != Some(rect) {
+                return Err("Screen region falls outside the root framebuffer".into());
+            }
+            let x = rect.x.checked_sub(self.bounds.x).ok_or("Invalid screen x")?;
+            let y = rect.y.checked_sub(self.bounds.y).ok_or("Invalid screen y")?;
+            x11::safe_read_drawable_bgra(self.display, self.root, x, y, rect.width, rect.height)
+                .ok_or_else(|| "Cannot read the complete screen region".to_string())
         }
 
         pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
@@ -3404,6 +3443,17 @@ pub use platform::open_capture_device;
 /// Persistent screen capture session for multi-frame Linux X11 recordings.
 #[cfg(target_os = "linux")]
 pub use platform::X11CaptureSession;
+
+#[cfg(windows)]
+pub use platform::pointer_state;
+
+#[cfg(windows)]
+pub fn exact_region(rect: CaptureRect) -> R<Vec<u8>> {
+    if rect.width < 2 || rect.height < 2 || rect.area() > isize::MAX as u64 / 4 {
+        return Err("Invalid screen region".into());
+    }
+    platform::capture_region(rect, true).map(|(_, _, bytes)| bytes)
+}
 
 /// Unified Linux persistent display capture session: prefers pure-Rust Wayland
 /// capture (`zwlr_screencopy_manager_v1` / `xdg-desktop-portal` + PipeWire

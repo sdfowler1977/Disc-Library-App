@@ -72,6 +72,7 @@ mod library_search;
 pub use disc_library::library_export;
 mod per_app_audio;
 mod game_capture;
+mod pointer_capture;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod moved_media;
