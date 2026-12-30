@@ -2174,9 +2174,19 @@ fn shared_scheduler_max_workers_is_configurable_across_settings_cli_and_rpc() {
     );
     assert_eq!(yolo["result"]["isError"], false, "{yolo}");
     let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(
+        yolo_status["structuredContent"]["effective_limits"]["max_workers"], 3,
+        "an explicit worker count must stay in effect in YOLO mode: {yolo_status}"
+    );
+    let clear_w = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "0"}}),
+    );
+    assert_eq!(clear_w["result"]["isError"], false, "{clear_w}");
+    let yolo_auto = server.tool_call("web_page", json!({"action": "status"}));
     assert!(
-        yolo_status["structuredContent"]["effective_limits"]["max_workers"].is_null(),
-        "YOLO mode must lift max_workers cap: {yolo_status}"
+        yolo_auto["structuredContent"]["effective_limits"]["max_workers"].is_null(),
+        "YOLO mode without an explicit worker count must lift the max_workers cap: {yolo_auto}"
     );
     assert!(
         yolo_status["structuredContent"]["scheduler"]["completed_jobs"]
@@ -3342,20 +3352,14 @@ document.getElementById('panel').style.backgroundColor = 'rgb(255, 0, 0)';
 }
 
 #[test]
-fn standard_and_performance_worker_overrides_bound_to_host_cpu_topology_while_yolo_is_uncapped() {
-    let dir = scratch_dir("worker-topology-bound");
+fn explicit_worker_counts_are_honored_exactly_while_automatic_counts_follow_the_resource_mode() {
+    let dir = scratch_dir("worker-explicit-honored");
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
     let server = Server::start(&home, pick_port());
 
-    // Configure an oversized worker override (10000) in Standard mode.
-    let set_workers = server.rpc(
-        "tools/call",
-        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "10000"}}),
-    );
-    assert_eq!(set_workers["result"]["isError"], false, "{set_workers}");
-
+    // Automatic (zero) follows the measured resource mode.
     let std_status = server.tool_call("web_page", json!({"action": "status"}));
     assert_eq!(std_status["isError"], false, "{std_status}");
     let sc = &std_status["structuredContent"];
@@ -3363,16 +3367,28 @@ fn standard_and_performance_worker_overrides_bound_to_host_cpu_topology_while_yo
     let std_ceiling = sc["topology_worker_ceiling"]
         .as_u64()
         .expect("Standard topology_worker_ceiling");
-    let std_eff = sc["effective_limits"]["max_workers"]
-        .as_u64()
-        .expect("Standard effective max_workers");
     assert!(cores >= 1);
-    assert!(
-        std_eff <= std_ceiling && std_eff <= cores,
-        "Standard max_workers override must be bounded by host topology: eff={std_eff}, ceiling={std_ceiling}, cores={cores}"
+    assert_eq!(
+        sc["effective_limits"]["max_workers"].as_u64(),
+        Some(std_ceiling),
+        "an automatic worker count must follow the Standard topology ceiling: {std_status}"
     );
 
-    // Performance mode bounds override to host_cpu_cores.
+    // An explicit worker count is honored exactly and is never clamped to the
+    // Standard topology ceiling.
+    let set_workers = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "10000"}}),
+    );
+    assert_eq!(set_workers["result"]["isError"], false, "{set_workers}");
+    let std_explicit = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(
+        std_explicit["structuredContent"]["effective_limits"]["max_workers"].as_u64(),
+        Some(10000),
+        "an explicit Standard worker count must be honored exactly: {std_explicit}"
+    );
+
+    // Performance mode honors the explicit count too.
     let perf = server.rpc(
         "tools/call",
         json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "performance"}}),
@@ -3381,22 +3397,35 @@ fn standard_and_performance_worker_overrides_bound_to_host_cpu_topology_while_yo
     let perf_status = server.tool_call("web_page", json!({"action": "status"}));
     assert_eq!(
         perf_status["structuredContent"]["effective_limits"]["max_workers"].as_u64(),
-        Some(cores),
-        "Performance max_workers override must be bounded to host CPU cores: {perf_status}"
+        Some(10000),
+        "an explicit Performance worker count must be honored exactly: {perf_status}"
     );
 
-    // YOLO mode lifts the worker cap completely (null).
+    // YOLO mode honors the explicit count as well.
     let yolo = server.rpc(
         "tools/call",
         json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
     );
     assert_eq!(yolo["result"]["isError"], false, "{yolo}");
     let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
-    assert!(
-        yolo_status["structuredContent"]["effective_limits"]["max_workers"].is_null(),
-        "YOLO mode must lift max_workers cap: {yolo_status}"
+    assert_eq!(
+        yolo_status["structuredContent"]["effective_limits"]["max_workers"].as_u64(),
+        Some(10000),
+        "an explicit YOLO worker count must be honored exactly: {yolo_status}"
     );
-    assert!(yolo_status["structuredContent"]["topology_worker_ceiling"].is_null());
+
+    // Without an explicit count, YOLO mode lifts the worker cap completely.
+    let clear_workers = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "0"}}),
+    );
+    assert_eq!(clear_workers["result"]["isError"], false, "{clear_workers}");
+    let yolo_auto = server.tool_call("web_page", json!({"action": "status"}));
+    assert!(
+        yolo_auto["structuredContent"]["effective_limits"]["max_workers"].is_null(),
+        "YOLO mode without an explicit count must lift the max_workers cap: {yolo_auto}"
+    );
+    assert!(yolo_auto["structuredContent"]["topology_worker_ceiling"].is_null());
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);

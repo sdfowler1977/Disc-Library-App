@@ -831,6 +831,9 @@ impl Endpoint {
 
         let ephemeral = KeyPair::generate(&random_64()?)?;
         let public = ephemeral.public_bytes();
+        // The secret half answers the client's key exchange, so the server has
+        // to keep it until that message arrives.
+        self.ephemeral = Some(ephemeral);
         let mut parameters = Vec::with_capacity(70);
         parameters.push(3); // named_curve
         parameters.extend_from_slice(&NAMED_CURVE_SECP256R1.to_be_bytes());

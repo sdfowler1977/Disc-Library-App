@@ -5,7 +5,8 @@
 //! with many web-page layers never spawn an unbounded thread per source.
 //! Concurrency follows the active R16 resource mode (`Standard` proportional
 //! multicore baseline, `Performance` full usable host cores, `YOLO` uncapped)
-//! and honors runtime `web_page.max_workers` overrides in Standard/Performance.
+//! when no explicit count is configured. An explicit `web_page.max_workers`
+//! value is honored exactly in every mode and is never clamped.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -54,20 +55,19 @@ pub fn topology_worker_ceiling(policy: &BudgetPolicy) -> Option<usize> {
 /// Compute the effective worker concurrency ceiling for the active resource
 /// mode and runtime `web_page.max_workers` setting (`0` = automatic).
 ///
-/// Standard and Performance modes are always bounded against the measured
-/// usable host CPU topology so a large configured override cannot oversubscribe
-/// worker threads or queues. Only YOLO mode lifts all software thread caps
-/// (`None`).
+/// An explicit `web_page.max_workers` value is honored exactly and is never
+/// clamped to the host topology ceiling; only the automatic case (`0`) follows
+/// the measured resource mode. YOLO mode with no explicit count lifts the
+/// ceiling entirely (`None`), so it uses every available core.
 pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) -> Option<usize> {
-    let ceiling = topology_worker_ceiling(policy)?;
     if configured_workers > 0 {
-        let requested = usize::try_from(configured_workers)
-            .unwrap_or(usize::MAX)
-            .max(1);
-        Some(requested.min(ceiling))
-    } else {
-        Some(ceiling)
+        return Some(
+            usize::try_from(configured_workers)
+                .unwrap_or(usize::MAX)
+                .max(1),
+        );
     }
+    topology_worker_ceiling(policy)
 }
 
 struct ScheduledTask {

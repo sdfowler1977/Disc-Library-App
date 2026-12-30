@@ -369,7 +369,7 @@ fn n_from_bytes(bytes: &[u8; 32]) -> Fe {
     for i in 0..4 {
         let mut limb = [0u8; 8];
         limb.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-        wide[7 - i] = u64::from_be_bytes(limb);
+        wide[3 - i] = u64::from_be_bytes(limb);
     }
     reduce_generic(wide, &N)
 }

@@ -26,6 +26,12 @@ impl Default for ShaderLimits {
     }
 }
 
+/// The interpreter steps a compile-time validation pass may spend on its own.
+///
+/// The validation pass only has to type- and reference-check the shader, so it
+/// never spends the runtime step budget the page configured for execution.
+const VALIDATION_STEP_BUDGET: usize = 50_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WrapMode {
     ClampToEdge,
@@ -1349,6 +1355,19 @@ pub(super) fn parse_glsl(
 }
 
 fn validate_glsl(shader: &GlslShader) -> Result<(), String> {
+    // The dry run is the compiler's own safety net, not a shader execution the
+    // page asked for, so it keeps a step budget of its own instead of
+    // spending the configured runtime budget. The budget stays bounded so a
+    // shader that never terminates fails the compile instead of hanging it.
+    let mut validation = shader.clone();
+    validation.limits.max_steps = Some(
+        validation
+            .limits
+            .max_steps
+            .unwrap_or(0)
+            .max(VALIDATION_STEP_BUDGET),
+    );
+    let shader = &validation;
     let textures = BTreeMap::new();
     let uniforms = BTreeMap::new();
     if shader.is_vertex {
@@ -3581,6 +3600,8 @@ mod tests {
             [0.5, 0.5],
         )
         .unwrap();
-        assert_eq!(out, Some([200.0, 200.0, 200.0, 1.0]));
+        // `vec4(s)` splats the scalar across every component, so the loop
+        // count reaches all four channels.
+        assert_eq!(out, Some([200.0, 200.0, 200.0, 200.0]));
     }
 }

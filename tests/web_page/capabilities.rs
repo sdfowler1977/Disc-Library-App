@@ -1226,7 +1226,8 @@ fn webrtc_transport_authenticates_the_certificate_the_session_description_advert
     request.url = page.to_str().unwrap().to_string();
     request.width = 32;
     request.height = 32;
-    request.timeout_ms = 20_000;
+    request.ice_probe_timeout_ms = 20_000;
+    request.dtls_probe_timeout_ms = 20_000;
     let rendered = web_page::render(&request).expect("the page renders");
 
     // Both descriptions carry a full SHA-256 fingerprint, the transport
@@ -1279,7 +1280,8 @@ fn webrtc_unreachable_peer_never_reports_a_connected_transport() {
     request.url = page.to_str().unwrap().to_string();
     request.width = 32;
     request.height = 32;
-    request.timeout_ms = 20_000;
+    request.ice_probe_timeout_ms = 20_000;
+    request.dtls_probe_timeout_ms = 20_000;
     let rendered = web_page::render(&request).expect("the page renders");
 
     // The unreachable peer is refused, no transport is established, and the
@@ -1331,7 +1333,7 @@ fn shader_and_texture_limits_follow_the_runtime_configuration() {
     request.url = url.clone();
     request.width = 32;
     request.height = 32;
-    request.timeout_ms = 20_000;
+    request.js_timeout_ms = 20_000;
     request.max_shader_parse_depth = 64;
     request.max_texture_dimension = 16;
     let capped = web_page::render(&request).expect("the page renders");
@@ -1343,7 +1345,7 @@ fn shader_and_texture_limits_follow_the_runtime_configuration() {
     raised.url = url;
     raised.width = 32;
     raised.height = 32;
-    raised.timeout_ms = 20_000;
+    raised.js_timeout_ms = 20_000;
     raised.max_shader_parse_depth = 400;
     raised.max_texture_dimension = 4096;
     let roomy = web_page::render(&raised).expect("the page renders");

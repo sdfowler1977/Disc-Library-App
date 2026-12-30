@@ -335,7 +335,8 @@ pub struct EffectiveResourceLimits {
 /// JavaScript operation/timeout/string/iterable budgets against the active
 /// resource mode. Standard applies proportional defaults unless configured,
 /// Performance raises automatic limits to the usable host workspace and core
-/// count, and YOLO lifts all software caps (`None`).
+/// count, and YOLO lifts all software caps (`None`). An explicitly configured
+/// worker count is honored exactly in every mode and is never clamped.
 pub fn effective_resource_limits(
     request: &WebPageRequest,
     policy: &crate::memory_budget::BudgetPolicy,
@@ -350,7 +351,7 @@ pub fn effective_resource_limits(
             fetch_timeout: None,
             max_input_bytes: None,
             max_refreshes: None,
-            max_workers: None,
+            max_workers,
             max_js_ops: None,
             js_timeout: None,
             max_js_string_bytes: None,
@@ -7709,8 +7710,9 @@ mod tests {
         assert_eq!(yolo_limits.max_js_string_bytes, None);
         assert_eq!(yolo_limits.max_js_iterable_items, None);
 
-        // Verify max_workers scales Standard <= Performance, clamps huge overrides
-        // to the measured host CPU topology, and runs uncapped only in YOLO.
+        // Verify max_workers scales Standard <= Performance for the automatic
+        // case, and that an explicit worker count is honored exactly in every
+        // mode instead of being clamped to the host CPU topology.
         let host_cores = crate::memory_budget::host_cpu_cores().max(1);
         let std_ceiling = (host_cores / 2).max(2).min(host_cores).max(1);
         assert!(std_limits.max_workers.unwrap() >= 1);
@@ -7737,7 +7739,7 @@ mod tests {
                 &BudgetPolicy::new(ResourceMode::Standard, cap)
             )
             .max_workers,
-            Some(std_ceiling)
+            Some(100_000)
         );
         assert_eq!(
             effective_resource_limits(
@@ -7745,7 +7747,7 @@ mod tests {
                 &BudgetPolicy::new(ResourceMode::Performance, cap)
             )
             .max_workers,
-            Some(host_cores)
+            Some(100_000)
         );
         assert_eq!(
             effective_resource_limits(
@@ -7753,7 +7755,7 @@ mod tests {
                 &BudgetPolicy::new(ResourceMode::Yolo, cap)
             )
             .max_workers,
-            None
+            Some(100_000)
         );
     }
 
