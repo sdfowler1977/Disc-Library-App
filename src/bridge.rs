@@ -8256,6 +8256,10 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // Ensure baseline OS system environment variables (such as Windows
+        // SystemRoot for Winsock provider expansion) are present even when
+        // launched under a cleared environment.
+        disc_os_ffi::fs::ensure_system_env();
         // Individual widget operations own their input validation. Local
         // protocol listeners depend on configured endpoints, never on optional
         // design files on disk.
@@ -9101,13 +9105,18 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status"]},
+                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status", "collections", "create_collection", "rename_collection", "order_collections", "order_items", "delete_collection", "assign_items", "remove_items", "auto_group_franchises"]},
                     "root": {"type": "string"},
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"},
-                    "digest": {"type": ["boolean", "null"]}
+                    "digest": {"type": ["boolean", "null"]},
+                    "name": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}},
+                    "items": {"type": "array", "items": {"type": "string"}}
                 });
             } else if name == "library_search" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -9132,14 +9141,35 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "genre": {"type": "string"},
                     "collection": {"type": "string"},
                     "person": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "album_artist": {"type": "string"},
+                    "album": {"type": "string"},
+                    "composer": {"type": "string"},
+                    "track_number": {"type": "integer", "minimum": 0},
+                    "disc_number": {"type": "integer", "minimum": 0},
+                    "min_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "max_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "has_chapters": {"type": "boolean"},
+                    "has_cover_art": {"type": "boolean"},
                     "min_duration_seconds": {"type": "integer", "minimum": 0},
                     "max_duration_seconds": {"type": "integer", "minimum": 0},
                     "has_duplicate": {"type": "boolean"},
+                    "refresh": {"type": ["string", "boolean"]},
+                    "fields": {"type": "string"},
                     "sort": {"type": ["string", "array", "object"]},
                     "limit": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
                     "saved": {"type": "string"},
                     "name": {"type": "string"}
+                });
+            } else if name == "media_metadata" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string"},
+                    "root": {"type": "string"},
+                    "fields": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -9851,6 +9881,46 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
+            } else if name == "intro_credits_markers" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["analyze", "markers", "export"]},
+                    "action_value": {"type": "string", "enum": ["list", "add", "edit", "remove"]},
+                    "source": {"type": "string"},
+                    "sources": {"type": ["array", "string"], "items": {"type": "string", "minLength": 1}},
+                    "output": {"type": "string"},
+                    "sidecar": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "save": {"type": "boolean"},
+                    "marker": {"type": ["object", "null"]},
+                    "index": {"type": ["integer", "null"], "minimum": 0},
+                    "kind": {"type": "string", "enum": ["intro", "recap", "preview", "end_credits"]},
+                    "start_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "end_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "note": {"type": "string"},
+                    "formats": {"type": ["array", "string"], "items": {"type": "string", "enum": ["chapters", "sidecar"]}},
+                    "duration_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "sample_fps": {"type": "number", "minimum": 0.25, "maximum": 10.0},
+                    "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_min_ms": {"type": "integer", "minimum": 0, "maximum": 600000},
+                    "silence_threshold_db": {"type": "number", "minimum": -90.0, "maximum": 0.0},
+                    "silence_min_ms": {"type": "integer", "minimum": 0, "maximum": 600000},
+                    "audio_block_ms": {"type": "integer", "minimum": 50, "maximum": 2000},
+                    "match_threshold": {"type": "number", "minimum": 0.5, "maximum": 0.99},
+                    "match_min_ms": {"type": "integer", "minimum": 500, "maximum": 60000},
+                    "match_step_ms": {"type": "integer", "minimum": 100, "maximum": 10000},
+                    "repeat_search_seconds": {"type": "integer", "minimum": 10, "maximum": 1800},
+                    "intro_min_ms": {"type": "integer", "minimum": 0, "maximum": 300000},
+                    "credits_edge_density": {"type": "number", "minimum": 0.0, "maximum": 255.0},
+                    "credits_min_ms": {"type": "integer", "minimum": 500, "maximum": 120000},
+                    "credits_tail_share": {"type": "number", "minimum": 0.05, "maximum": 0.9},
+                    "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "max_frames": {"type": "integer", "minimum": 0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "auto_skip": {"type": "boolean"}
+                });
             } else if name == "beat_analysis" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -13809,6 +13879,7 @@ pub fn studio_remote(args: &[String]) -> R<()> {
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {
+    disc_os_ffi::fs::ensure_system_env();
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     let _ = crate::engine_cli::sync_memory_budget_settings();
@@ -17602,5 +17673,30 @@ audio_mute track=1 mute=false
         // Targeting the matching second_id reaps it cleanly (returning the worker's error).
         assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
         assert!(studio.lock().capture.is_none());
+    }
+
+    #[test]
+    fn start_headless_fills_served_banner_endpoint_address() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("headless-served-banner");
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
+        let (state, _rx) = State::start_headless(Some(0)).expect("headless MCP listener starts");
+        let addresses = state.addresses();
+        assert!(
+            !addresses.is_empty(),
+            "headless server must emit at least one served banner endpoint"
+        );
+        let mcp = addresses
+            .iter()
+            .find(|url| url.ends_with("/mcp"))
+            .expect("served banner includes the /mcp endpoint");
+        assert!(
+            mcp.starts_with("http://127.0.0.1:"),
+            "served banner endpoint must target loopback: {mcp}"
+        );
+        let port = state.bound_port().expect("listener reports bound port");
+        assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
     }
 }
