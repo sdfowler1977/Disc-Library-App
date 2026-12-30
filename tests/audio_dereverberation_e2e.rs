@@ -482,6 +482,20 @@ fn movie_preserves_picture_timing_colour_chapter_and_the_unselected_soundtrack()
         writer.set_color_info(1, 1, 1, false);
         writer.set_video_config(video.codec_private.clone());
         writer.set_picture_rate(1000, 100).unwrap();
+        let captions = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: "Dialogue captions".into(),
+            language_iso639_2: *b"eng",
+            width: 64,
+            height: 32,
+            palette_yuv: [0; 64],
+            enabled: true,
+        });
+        writer
+            .write_subtitle_sample(captions, 125, 300, b"\0\x05Hello")
+            .unwrap();
+        writer
+            .write_subtitle_sample(captions, 525, 375, b"\0\x05Again")
+            .unwrap();
         for (i, (name, language)) in [("Original", *b"fra"), ("Dialogue", *b"eng")]
             .into_iter()
             .enumerate()
@@ -514,7 +528,7 @@ fn movie_preserves_picture_timing_colour_chapter_and_the_unselected_soundtrack()
         assert_eq!(result["audio_tracks"], 2);
         let old = mp4::read_tracks(&source).unwrap();
         let new = mp4::read_tracks(&output).unwrap();
-        assert_eq!(new.len(), 3);
+        assert_eq!(new.len(), 4);
         assert_eq!(old.len(), new.len());
         assert_eq!(mp4::read_chapters(&output).unwrap()[0].label, "Dialogue");
         let mut audio_count = 0;
@@ -540,6 +554,11 @@ fn movie_preserves_picture_timing_colour_chapter_and_the_unselected_soundtrack()
                 for sample in &data {
                     decoder.decode_avcc_sample(sample).unwrap();
                 }
+            } else if a.is_subtitle() {
+                assert_eq!(b.codec, "tx3g");
+                assert_eq!(b.sample_durations, [125, 300, 100, 375]);
+                assert_eq!(a.sample_durations, b.sample_durations);
+                assert_eq!(packet_data(&source, a), data);
             } else if a.is_audio() {
                 audio_count += 1;
                 if audio_count == 1 {
