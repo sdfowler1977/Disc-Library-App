@@ -97,6 +97,22 @@ fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<
     Ok(())
 }
 
+fn validate_collection_text_list(value: Option<&Value>, field: &str) -> R<()> {
+    let values = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("The collection field {field:?} must be a list of text."))?;
+    if values.is_empty()
+        || values
+            .iter()
+            .any(|value| value.as_str().map(str::trim).is_none_or(str::is_empty))
+    {
+        return Err(format!(
+            "The collection field {field:?} must contain nonempty text values."
+        ));
+    }
+    Ok(())
+}
+
 /// The path one operation request names, when it names one.
 fn operation_path(input: &Value, key: &str) -> R<Option<PathBuf>> {
     match input.get(key) {
@@ -1814,9 +1830,283 @@ fn render_delay_result(
     );
     Ok(Value::Object(out))
 }
+
+/// Scroll a studio source's picture over time, in any direction.
+///
+/// The scroll is kept in the settings registry, so it is there again after a
+/// restart, and it is applied to the capture running in this process, so a
+/// change reaches the compositor while that capture runs.
+fn source_scroll_operation(x: &Value) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    use disc_library::source_scroll_filter::{self, ScrollAction, ScrollRequest, ScrollSpec};
+
+    let action = match x.get("action") {
+        None | Some(Value::Null) => ScrollAction::Status,
+        Some(Value::String(text)) => ScrollAction::parse(text)?,
+        Some(_) => return Err("The source scroll action must be text".into()),
+    };
+    let request = ScrollRequest::from_value(x)?;
+    let mut settings = runtime_settings()?;
+    let default = crate::settings_registry::source_scroll_spec(&settings)?;
+    let mut sources = crate::settings_registry::source_scroll_sources(&settings)?;
+    let live = source_scroll_filter::active_control();
+
+    // The whole scroll state goes into the settings registry in one breath,
+    // so a restart reads back exactly what the operation last wrote.
+    let persist = |settings: &mut crate::settings_registry::SettingsRegistry,
+                   default: &ScrollSpec,
+                   sources: &std::collections::BTreeMap<String, ScrollSpec>|
+     -> R<()> {
+        let bounds_text = if default.bounds.x.is_none() && default.bounds.y.is_none() {
+            String::new()
+        } else {
+            default.bounds.to_json().to_string()
+        };
+        settings
+            .set_user(
+                "source_scroll.sources",
+                SettingValue::Text(source_scroll_filter::sources_to_json(sources).to_string()),
+            )
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.enabled", SettingValue::Bool(default.enabled))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.speed_x", SettingValue::Float(default.speed_x))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.speed_y", SettingValue::Float(default.speed_y))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user(
+                "source_scroll.edge_mode",
+                SettingValue::Text(default.edge_mode.as_str().into()),
+            )
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.paused", SettingValue::Bool(default.paused))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.bounds", SettingValue::Text(bounds_text))
+            .map_err(|e| e.to_string())?;
+        save_studio_settings(settings)
+    };
+
+    match action {
+        ScrollAction::Set => {
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = request.spec(base)?;
+            // Setting a scroll turns it on unless the request says otherwise.
+            spec.enabled = request.enabled.unwrap_or(true);
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    persist(&mut settings, &default, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(Some(&source), spec);
+                    source_scroll_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+                None => {
+                    persist(&mut settings, &spec, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(None, spec);
+                    source_scroll_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+            }
+        }
+        ScrollAction::Clear => match request.source.clone() {
+            Some(source) => {
+                let removed = sources.remove(&source).is_some();
+                persist(&mut settings, &default, &sources)?;
+                source_scroll_filter::clear_in_active(Some(&source));
+                source_scroll_result(
+                    action,
+                    Some(&source),
+                    None,
+                    &default,
+                    &sources,
+                    live.is_some(),
+                )
+                .map(|mut result| {
+                    if let Some(map) = result.as_object_mut() {
+                        map.insert("removed".into(), json!(removed));
+                    }
+                    result
+                })
+            }
+            None => {
+                // Clearing without a source clears the default scroll and
+                // every source's own scroll with it.
+                let cleared = ScrollSpec::default();
+                let sources = std::collections::BTreeMap::new();
+                persist(&mut settings, &cleared, &sources)?;
+                source_scroll_filter::clear_in_active(None);
+                source_scroll_result(
+                    action,
+                    None,
+                    Some(&cleared),
+                    &cleared,
+                    &sources,
+                    live.is_some(),
+                )
+            }
+        },
+        ScrollAction::Pause | ScrollAction::Resume => {
+            let paused = action == ScrollAction::Pause;
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = base;
+            spec.paused = paused;
+            spec.validate()?;
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    persist(&mut settings, &default, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(Some(&source), spec);
+                    source_scroll_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+                None => {
+                    persist(&mut settings, &spec, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(None, spec);
+                    source_scroll_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+            }
+        }
+        ScrollAction::Reset => {
+            // A reset takes the picture back to its start; the scroll it
+            // carries is kept, so nothing is written to the registry.
+            let applied = match request.source.as_deref() {
+                Some(source) => source_scroll_filter::reset_in_active_source(source),
+                None => source_scroll_filter::reset_in_active(),
+            };
+            source_scroll_result(
+                action,
+                request.source.as_deref(),
+                None,
+                &default,
+                &sources,
+                live.is_some(),
+            )
+            .map(|mut result| {
+                if let Some(map) = result.as_object_mut() {
+                    map.insert("applied".into(), json!(applied));
+                }
+                result
+            })
+        }
+        ScrollAction::Status | ScrollAction::List => source_scroll_result(
+            action,
+            request.source.as_deref(),
+            None,
+            &default,
+            &sources,
+            live.is_some(),
+        ),
+    }
+}
+
+/// The result the source scroll operation answers with.
+fn source_scroll_result(
+    action: disc_library::source_scroll_filter::ScrollAction,
+    source: Option<&str>,
+    scroll: Option<&disc_library::source_scroll_filter::ScrollSpec>,
+    default: &disc_library::source_scroll_filter::ScrollSpec,
+    sources: &std::collections::BTreeMap<String, disc_library::source_scroll_filter::ScrollSpec>,
+    capture_running: bool,
+) -> R<Value> {
+    let mut out = serde_json::Map::new();
+    out.insert("action".into(), json!(action.as_str()));
+    out.insert("ok".into(), json!(true));
+    out.insert("capture_running".into(), json!(capture_running));
+    out.insert("default".into(), default.to_json());
+    if let Some(source) = source {
+        out.insert("source".into(), json!(source));
+    }
+    if let Some(scroll) = scroll {
+        out.insert("scroll".into(), scroll.to_json());
+    }
+    let listed: Vec<Value> = sources
+        .iter()
+        .map(|(id, spec)| {
+            let mut entry = spec.to_json();
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("source".into(), json!(id));
+            }
+            entry
+        })
+        .collect();
+    out.insert("sources".into(), Value::Array(listed));
+    // The running capture's own view of the scrolls, when a capture runs.
+    let live_reports: Vec<Value> = disc_library::source_scroll_filter::active_control()
+        .and_then(|control| control.lock().ok().map(|held| held.reports().to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.to_json())
+        .collect();
+    out.insert("capture_sources".into(), Value::Array(live_reports));
+    Ok(Value::Object(out))
+}
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
 /// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
-/// or `render_delay` request belongs to the chosen operation and action.
+/// `render_delay`, or `source_scroll` request belongs to the chosen operation
+/// and action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
@@ -1896,11 +2186,44 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "source_scroll" => {
+            use disc_library::source_scroll_filter::ScrollAction;
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => ScrollAction::Status,
+                Some(v) => ScrollAction::parse(
+                    v.as_str().ok_or("The source scroll action must be text")?,
+                )?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = disc_library::source_scroll_filter::allowed_fields_for_action(
+                action.as_str(),
+            );
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Field {key:?} is not valid for source_scroll action {}",
+                        action.as_str()
+                    ));
+                }
+            }
+        }
         "chroma_key" => {
             crate::chroma_key::validate_request_object(fields)?;
         }
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
+        }
+        "kaleidoscope" => {
+            crate::kaleidoscope::validate_request_object(fields)?;
+        }
+        "tilt_shift" => {
+            crate::tilt_shift::validate_request_object(fields)?;
+        }
+        "motion_blur" => {
+            crate::motion_blur::validate_request_object(fields)?;
         }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
@@ -2260,7 +2583,7 @@ fn validate_strict_operation_fields(
             let action = match fields.get("action") {
                 None | Some(Value::Null) => {
                     return Err(
-                        "The catalog operation needs an action: scan, report, save, recover or status."
+                        "The catalog operation needs an action: scan, report, save, recover, status or a collection action."
                             .into(),
                     );
                 }
@@ -2277,6 +2600,13 @@ fn validate_strict_operation_fields(
                 "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
+                "collections" | "auto_group_franchises" => &["action", "root"],
+                "create_collection" => &["action", "root", "name"],
+                "rename_collection" => &["action", "root", "collection", "new_name"],
+                "order_collections" => &["action", "root", "names"],
+                "order_items" => &["action", "root", "collection", "items"],
+                "delete_collection" => &["action", "root", "collection"],
+                "assign_items" | "remove_items" => &["action", "root", "collection", "items"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
             };
             reject_unknown_fields(
@@ -2288,6 +2618,15 @@ fn validate_strict_operation_fields(
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
+            }
+            if matches!(action.as_str(), "order_collections") {
+                validate_collection_text_list(fields.get("names"), "names")?;
+            }
+            if matches!(
+                action.as_str(),
+                "order_items" | "assign_items" | "remove_items"
+            ) {
+                validate_collection_text_list(fields.get("items"), "items")?;
             }
         }
         "library_search" => {
@@ -3489,6 +3828,20 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "audio_fingerprint" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio fingerprint action must be text")?,
+            };
+            let allowed = crate::audio_fingerprint::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.iter().any(|name| name == key) {
+                    return Err(format!("Unknown audio_fingerprint field {key:?}"));
+                }
+            }
+        }
         "radio_recorder" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -3710,6 +4063,16 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             for key in fields.keys() {
                 if !ALLOWED.contains(&key.as_str()) {
                     return Err(format!("Unknown spherical_video field {key:?}"));
+                }
+            }
+        }
+        "media_metadata" => {
+            // The module's own field set: the path or root to read, the
+            // field groups to read, and the worker count.
+            let allowed: &[&str] = &["path", "root", "fields", "workers"];
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown media_metadata field {key:?}"));
                 }
             }
         }
@@ -6079,6 +6442,12 @@ mod tests {
         for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
             let entry = crate::operation_contract::tool(operation, description, defaults);
             let fields = entry["inputSchema"]["properties"].as_object().unwrap();
+            // Some operations group encoding settings under an `overrides`
+            // object the panel fills, so a declared field is accepted there too.
+            let grouped = fields
+                .get("overrides")
+                .and_then(|o| o.get("properties"))
+                .and_then(|p| p.as_object());
             let control = controls
                 .get(operation)
                 .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
@@ -6107,7 +6476,9 @@ mod tests {
                         .and_then(Value::as_object)
                         .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire) || nested,
+                    fields.contains_key(wire)
+                        || grouped.is_some_and(|p| p.contains_key(wire))
+                        || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
@@ -7201,6 +7572,7 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7255,6 +7627,12 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
+--combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
+--silence-splitting analyze  '{"source":"recording.wav","threshold_db":-48,"min_silence_ms":500}'
+--silence-splitting split    '{"source":"concert.mp4","output":"tracks","keep_silence_ms":80,"min_segment_ms":1000,"audio_track":1,"workers":0}'
+--silence-splitting trim     '{"source":"recording.wav","output":"trimmed.wav","overwrite":false}'
+--silence-splitting chapters '{"source":"concert.mp4","output":"chapters.xml"}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7312,6 +7690,10 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
 --dvd-remote keymap     '{"keymap":"apply","alias":"ok","button":"enter"}'
+--job-notifications history '{"offset":0,"limit":0}'
+--job-notifications configure '{"desktop":true,"sound":false,"success":true,"failure":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+--job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+--job-notifications clear '{"confirm_clear":true}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 --disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
@@ -7348,6 +7730,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_phaser" {
+        return crate::audio_phaser::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -7469,6 +7854,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "job_notifications"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -7504,14 +7890,17 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "captions"
             | "timecode_slate"
             | "render_delay"
+            | "source_scroll"
             | "streaming_outputs"
             | "ad_breaks"
+            | "silence_splitting"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "combing_detection"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -7527,6 +7916,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
+            | "audio_fingerprint"
             | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
@@ -7817,6 +8207,37 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             remove_unified_overrides(&mut document);
             let persisted = persisted_encode_devices(&document);
             let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
+                .or_else(|error| {
+                    // A hand-edited notification preference must not prevent
+                    // the engine from loading its compute and media settings.
+                    // Retry only after isolating a damaged notification field.
+                    let known = SettingsRegistry::new();
+                    let mut damaged = false;
+                    for layer in ["profile", "overrides"] {
+                        if let Some(fields) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                            fields.retain(|key, value| {
+                                if key != "job_notifications" && !key.starts_with("job_notifications.") {
+                                    return true;
+                                }
+                                let valid = known.descriptor(key).is_some_and(|d| {
+                                    SettingValue::from_json(value, d.kind).is_ok_and(|v| {
+                                        crate::settings_registry::validate_descriptor_value(d, &v).is_ok()
+                                    })
+                                });
+                                damaged |= !valid;
+                                valid
+                            });
+                        }
+                    }
+                    if !damaged {
+                        return Err(error);
+                    }
+                    let devices = persisted_encode_devices(&document);
+                    let mut recovered = SettingsRegistry::from_json_value_with_devices(&document, devices)?;
+                    // Never expose an alert if a quiet period could not be read.
+                    recovered.set_user("job_notifications.desktop", SettingValue::Bool(false))?;
+                    Ok(recovered)
+                })
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             registry.clear_compute_devices();
             registry
@@ -7943,8 +8364,15 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "job_notifications" {
+        disc_library::job_notifications::Preferences::parse(Value::Object(values.clone()))?;
+        return Ok(values);
+    }
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
+    }
+    if name == "silence_splitting" && values.contains_key("overwrite") {
+        return Err("Set overwrite for each export".into());
     }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
@@ -8011,8 +8439,25 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_phaser" {
+        if values.is_empty() {
+            return Err("Provide at least one audio_phaser setting".into());
+        }
+        for key in ["track", "overwrite"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the operation, not as a saved default"));
+            }
+        }
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "audio_tremolo" {
+        for field in ["track", "overwrite"] {
+            if values.contains_key(field) {
+                return Err(format!("Provide {field} with the operation, not as a saved default"));
+            }
+        }
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
@@ -8065,6 +8510,9 @@ fn operation_defaults_inner(
     }
     if name == "spectral_audio_editor" {
         crate::spectral_audio_editor::validate_defaults(&values)?;
+    }
+    if name == "audio_fingerprint" {
+        crate::audio_fingerprint::validate_defaults(&values)?;
     }
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
@@ -8215,6 +8663,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "combing_detection" {
+        crate::combing_video::validate_defaults(&values)?;
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8229,6 +8680,18 @@ fn operation_defaults_inner(
     }
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "kaleidoscope" {
+        crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "tilt_shift" {
+        crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "motion_blur" {
+        crate::motion_blur::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "bloom_effect" {
+        bloom_media::settings(&Value::Object(values.clone()))?;
     }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
@@ -8289,6 +8752,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
         disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_fingerprint.") {
+        crate::audio_fingerprint::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
@@ -8504,6 +8970,28 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "combing_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::combing_video::operation(&x, cancel, None)
+        }
+        "audio_tremolo" => {
+            let x = operation_input(name, input, false)?;
+            crate::tremolo_media::operation(&x, cancel)
+        }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_phaser::operation(&x, cancel)
+        }
+        "bloom_effect" => {
+            let x = operation_input(name, input, false)?;
+            bloom_operation(&x, cancel)
+        }
+        "silence_splitting" => {
+            let x = operation_input(name, input, false)?;
+            crate::silence_splitting::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8583,13 +9071,14 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
+        "audio_fingerprint" => crate::audio_fingerprint::validate_policy(request),
         "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "spoken_language"
         | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
-        "library_search" => validate_strict_operation_fields(name, fields),
+        "library_search" | "media_metadata" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8653,6 +9142,12 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
 }
 
 pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
+    // Configuration is a patch. Keep absent fields absent so concurrent
+    // changes survive and saved preferences can never clear history.
+    if name == "job_notifications" {
+        crate::operation_contract::check(name, request, false)?;
+        return Ok(request.clone());
+    }
     merged_operation_fields(name, request, gui, false)
 }
 
@@ -8663,6 +9158,46 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn combing_panel_defaults() -> R<Value> {
+    merged_operation_fields("combing_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("combing_detection", input, true)?;
+    crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
+}
+
+pub(crate) fn tremolo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_tremolo", &json!({}), true, true)
+}
+
+pub(crate) fn phaser_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_phaser", &json!({}), true, true)
+}
+
+#[path = "bloom_media.rs"]
+mod bloom_media;
+
+pub(crate) fn bloom_operation(input: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    bloom_media::operation(input, Some(cancel))
+}
+
+pub(crate) fn bloom_panel_defaults() -> R<Value> {
+    merged_operation_fields("bloom_effect", &json!({}), true, true)
+}
+
+pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
+    sync_memory_budget_settings()?;
+    let request = merged_operation_fields("bloom_effect", input, true, true)?;
+    bloom_media::preview(&request)
+}
+
+pub(crate) fn silence_panel_defaults() -> R<Value> {
+    merged_operation_fields("silence_splitting", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -8772,6 +9307,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "captions"
             | "timecode_slate"
             | "render_delay"
+            | "source_scroll"
             | "streaming_outputs"
             | "stream_health"
             | "jpeg2000"
@@ -8801,7 +9337,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "audio_fingerprint"
             | "halftone_print"
+            | "kaleidoscope"
+            | "tilt_shift"
+            | "motion_blur"
             | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
@@ -9066,12 +9606,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
+                | "audio_tremolo"
+                | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "combing_detection"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9080,6 +9624,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
+                | "audio_fingerprint"
                 | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
@@ -9090,6 +9635,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
+                | "kaleidoscope"
+                | "motion_blur"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9167,6 +9714,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_reverb"
                 | "surround_upmix"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "cd_rip"
                 | "audials_autotag"
                 | "intro_credits_markers"
@@ -9195,6 +9743,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
+                "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
@@ -9228,6 +9777,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
+            }
+            if name == "audio_fingerprint" {
+                crate::audio_fingerprint::validate_defaults(&saved_map)?;
             }
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
@@ -9336,6 +9888,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
+        "silence_splitting" => Some("silence_splitting."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "audio_visualization" => Some("audio_visualization."),
@@ -9343,6 +9896,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "motion_blur" => Some("motion_blur."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
@@ -9368,6 +9922,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "intro_credits_markers" => Some("intro_credits_markers."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
+        "audio_fingerprint" => Some("audio_fingerprint."),
         "cd_rip" => Some("cd_rip."),
         "audials_autotag" => Some("audials_autotag."),
         "layout_scaling" => Some("layout."),
@@ -9386,6 +9941,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -9620,7 +10176,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if matches!(name, "premiere_ingest" | "png_sequence")
+                None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
@@ -10295,6 +10851,10 @@ fn run_operation_inner(
     caption_runtime: crate::caption_burn_in::LiveRuntimeMode,
 ) -> R<Value> {
     use crate::*;
+    // Local history and its settings don't require a media resource policy.
+    if name == "job_notifications" {
+        return notification_operation(&x);
+    }
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -10321,16 +10881,17 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
-        "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
@@ -10361,6 +10922,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
+        "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -10370,6 +10932,8 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
+        "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10407,9 +10971,18 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
         }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::audio_phaser::operation(&x, &stop)
+        }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_tremolo" => {
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::tremolo_media::operation(&x, &stop)
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;
@@ -10476,6 +11049,10 @@ fn run_operation_inner(
         "spectral_audio_editor" => {
             sync_memory_budget_settings()?;
             crate::spectral_audio_editor::operation(&x)
+        }
+        "audio_fingerprint" => {
+            sync_memory_budget_settings()?;
+            crate::audio_fingerprint::operation(&x)
         }
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
@@ -10586,6 +11163,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             render_delay_operation(&x)
         }
+        "source_scroll" => {
+            sync_memory_budget_settings()?;
+            source_scroll_operation(&x)
+        }
         "video_stabilizer" => {
             sync_memory_budget_settings()?;
             register_stabilizer_host();
@@ -10653,7 +11234,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
@@ -10685,6 +11266,32 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the kaleidoscope
+/// operation panel.
+pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = merged_operation_fields("kaleidoscope", input, true, true)?;
+    crate::kaleidoscope::preview(&request)
+}
+
+/// Render a photo or video frame for the live preview of the tilt-shift
+/// miniature operation panel, including optional focus-region overlay and
+/// keyframe evaluation.
+pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::tilt_shift::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the motion blur
+/// operation panel.
+pub(crate) fn motion_blur_preview(input: &Value) -> R<crate::motion_blur::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::motion_blur::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour
@@ -11228,6 +11835,11 @@ fn decode_color_scopes_video(
 /// writes to.
 pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     let settings = runtime_settings().unwrap_or_default();
+    let mut extensions = crate::library::configured_extensions();
+    // Include photos in the default catalog without widening custom scan lists.
+    if extensions == crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS {
+        extensions.extend(crate::media_metadata::IMAGE_EXTENSIONS.iter().map(|ext| ext.to_string()));
+    }
     let catalog_dir = settings
         .get_text("library.catalog_dir")
         .ok()
@@ -11238,11 +11850,14 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     crate::library_catalog::Config {
         catalog_dir,
         scan: crate::library_catalog::ScanOptions {
-            extensions: crate::library::configured_extensions(),
+            extensions,
             probe_content: crate::library::configured_probe_content(),
         },
         digest_content: settings
             .get_bool("library.digest_content")
+            .unwrap_or(true),
+        auto_group_franchises: settings
+            .get_bool("library.auto_group_franchises")
             .unwrap_or(true),
     }
 }
@@ -11385,6 +12000,71 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         persist_streaming_outputs_state_unlocked(&output.state, vcam_published)?;
     }
     Ok(output.response)
+}
+
+fn notification_operation(input: &Value) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    use disc_library::job_notifications::{self, Preferences};
+    let mut fields = input
+        .as_object()
+        .ok_or("Expected notification fields")?
+        .clone();
+    let action = fields.remove("action").unwrap_or_else(|| json!("history"));
+    let dir = crate::queue::home();
+    let mut report = match action.as_str() {
+        Some("configure") => {
+            Preferences::parse(Value::Object(fields.clone()))?;
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            for (field, value) in fields {
+                let key = format!("job_notifications.{field}");
+                let kind = settings
+                    .descriptor(&key)
+                    .ok_or("Unknown notification setting")?
+                    .kind;
+                let value = SettingValue::from_json(&value, kind).map_err(|e| e.to_string())?;
+                settings.set_user(&key, value).map_err(|e| e.to_string())?;
+            }
+            let effective = Preferences::resolve(&settings)?;
+            save_studio_settings_unlocked(&settings, &dir)?;
+            json!({"settings":effective})
+        }
+        Some("history") => {
+            let count = |key: &str| -> R<usize> {
+                fields.get(key).map_or(Ok(0), |v| {
+                    v.as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .ok_or_else(|| format!("Expected an unsigned count for {key}"))
+                })
+            };
+            if fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "offset" | "limit"))
+            {
+                return Err("History accepts only offset and limit".into());
+            }
+            let mut history = job_notifications::history(&dir, count("offset")?, count("limit")?)?;
+            // Already published results remain available even if the settings
+            // document becomes unreadable between jobs.
+            match Preferences::load(&dir) {
+                Ok(settings) => history["settings"] = json!(settings),
+                Err(_) => history["settings_unavailable"] = json!(true),
+            }
+            history
+        }
+        Some("clear")
+            if fields.len() == 1 && fields.get("confirm_clear") == Some(&Value::Bool(true)) =>
+        {
+            json!({"cleared":job_notifications::clear(&dir)?})
+        }
+        Some("clear") => {
+            return Err("Clearing notification history requires confirm_clear=true".into())
+        }
+        _ => return Err("Choose history, configure or clear".into()),
+    };
+    report["operation"] = json!("job_notifications");
+    report["action"] = action;
+    Ok(report)
 }
 
 fn lock_studio_settings() -> R<File> {

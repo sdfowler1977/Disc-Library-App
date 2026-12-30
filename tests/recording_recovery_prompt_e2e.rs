@@ -106,6 +106,28 @@ fn prompt_list(dir: &Path) -> Value {
     )
 }
 
+fn assert_audio_track_count(recording: &Value, expected: u64) {
+    assert_eq!(
+        recording["audio_tracks"].as_u64(),
+        Some(expected),
+        "{recording}"
+    );
+    let tracks = recording["tracks"]
+        .as_array()
+        .expect("recording listing includes its tracks");
+    let audio_tracks: Vec<_> = tracks
+        .iter()
+        .filter(|track| track["kind"].as_str() == Some("audio"))
+        .collect();
+    assert_eq!(audio_tracks.len() as u64, expected, "{recording}");
+    assert!(
+        audio_tracks
+            .iter()
+            .all(|track| track["samples"].as_u64().is_some_and(|samples| samples > 0)),
+        "every reported audio track carries samples: {recording}"
+    );
+}
+
 fn generate_source(dir: &Path, name: &str, frames: u32) -> PathBuf {
     let source = dir.join(name);
     fs::write(
@@ -611,7 +633,11 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 
     // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
     let mode_setting = cli(&dir, &["--settings-get", "capture.mode"]);
-    assert_eq!(mode_setting["value"].as_str(), Some("standard"), "{mode_setting}");
+    assert_eq!(
+        mode_setting["value"].as_str(),
+        Some("standard"),
+        "{mode_setting}"
+    );
     let container_setting = cli(&dir, &["--settings-get", "output.container"]);
     assert_eq!(
         container_setting["value"].as_str(),
@@ -632,7 +658,10 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
         "mp4"
     );
 
-    server.structured("scene_new", json!({"name": "BasicStage", "width": 64, "height": 64}));
+    server.structured(
+        "scene_new",
+        json!({"name": "BasicStage", "width": 64, "height": 64}),
+    );
     server.structured(
         "source_switch",
         json!({"kind": "media", "id": source, "scene": "BasicStage"}),
@@ -671,38 +700,63 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 
     // 1. Journal still records the interrupted default MP4 recording.
     let journal = read_json(&dir.join("recording-recovery").join("journal.json"));
-    let entries = journal["entries"].as_array().expect("journal entries array");
+    let entries = journal["entries"]
+        .as_array()
+        .expect("journal entries array");
     assert_eq!(entries.len(), 1, "{journal}");
     assert_eq!(entries[0]["path"].as_str(), Some(movie.to_str().unwrap()));
     assert_eq!(entries[0]["container"].as_str(), Some("mp4"));
-    assert!(entries[0]["session"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(entries[0]["session"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // 2. The interrupted file holds durable fragments carrying both video and audio samples.
     let interrupted_bytes = fs::read(&movie).unwrap();
     let interrupted_kinds = top_kinds(&interrupted_bytes, false);
     assert_eq!(interrupted_kinds[0], *b"ftyp");
-    assert!(interrupted_kinds.contains(&*b"moof"), "{interrupted_kinds:?}");
+    assert!(
+        interrupted_kinds.contains(&*b"moof"),
+        "{interrupted_kinds:?}"
+    );
     let frag_samples = extract_fragment_samples(&interrupted_bytes);
     let frag_video_count = frag_samples.get(&1).map_or(0, Vec::len) as u64;
     let frag_audio_count = frag_samples.get(&2).map_or(0, Vec::len) as u64;
-    assert!(frag_video_count >= 6, "expected retained video samples, got {frag_video_count}");
-    assert!(frag_audio_count > 0, "expected retained audio samples, got {frag_audio_count}");
+    assert!(
+        frag_video_count >= 6,
+        "expected retained video samples, got {frag_video_count}"
+    );
+    assert!(
+        frag_audio_count > 0,
+        "expected retained audio samples, got {frag_audio_count}"
+    );
 
-    // 3. CLI and MCP list both report the interrupted default MP4 with video and audio tracks.
+    // 3. CLI and MCP list both report primary and derived speech audio tracks.
     let listed = prompt_list(&dir);
     assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
     let rec_entry = &listed["recordings"][0];
-    assert_eq!(rec_entry["path"].as_str(), Some(movie.to_str().unwrap()), "{listed}");
+    assert_eq!(
+        rec_entry["path"].as_str(),
+        Some(movie.to_str().unwrap()),
+        "{listed}"
+    );
     assert_eq!(rec_entry["container"].as_str(), Some("mp4"), "{listed}");
     assert_eq!(rec_entry["state"].as_str(), Some("partial"), "{listed}");
     assert_eq!(rec_entry["orphan"].as_bool(), Some(false), "{listed}");
     assert_eq!(rec_entry["video_track"].as_bool(), Some(true), "{listed}");
-    assert_eq!(rec_entry["audio_tracks"].as_u64(), Some(1), "{listed}");
+    assert_audio_track_count(rec_entry, 2);
     let tracks_listed = rec_entry["tracks"].as_array().unwrap();
     let listed_video = tracks_listed.iter().find(|t| t["kind"] == "video").unwrap();
     let listed_audio = tracks_listed.iter().find(|t| t["kind"] == "audio").unwrap();
-    assert_eq!(listed_video["samples"].as_u64(), Some(frag_video_count), "{listed}");
-    assert_eq!(listed_audio["samples"].as_u64(), Some(frag_audio_count), "{listed}");
+    assert_eq!(
+        listed_video["samples"].as_u64(),
+        Some(frag_video_count),
+        "{listed}"
+    );
+    assert_eq!(
+        listed_audio["samples"].as_u64(),
+        Some(frag_audio_count),
+        "{listed}"
+    );
 
     let server = Serve::start(&dir);
     let rpc_listed = server.structured("recording_recovery_prompt", json!({"action": "list"}));
@@ -715,21 +769,39 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     );
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(
+        recovered["journal_cleared"].as_bool(),
+        Some(true),
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered["state"].as_str(),
+        Some("finalized"),
+        "{recovered}"
+    );
     assert_eq!(recovered["container"].as_str(), Some("mp4"), "{recovered}");
+    assert_audio_track_count(&recovered, 2);
 
     let final_bytes = fs::read(&movie).unwrap();
     let final_kinds = top_kinds(&final_bytes, true);
     assert_eq!(final_kinds[0], *b"ftyp");
-    assert!(!final_kinds.contains(&*b"moof"), "recovered MP4 must be standard non-fragmented MP4: {final_kinds:?}");
+    assert!(
+        !final_kinds.contains(&*b"moof"),
+        "recovered MP4 must be standard non-fragmented MP4: {final_kinds:?}"
+    );
     let moov_pos = final_kinds.iter().position(|k| k == b"moov").unwrap();
     let mdat_pos = final_kinds.iter().position(|k| k == b"mdat").unwrap();
     assert!(moov_pos < mdat_pos, "recovered MP4 must remain faststart");
 
     let parsed = mp4::read_tracks(&movie).expect("recovered Basic MP4 parses cleanly");
-    let v_track = parsed.iter().find(|t| t.is_video()).expect("recovered video track");
-    let a_track = parsed.iter().find(|t| t.is_audio()).expect("recovered audio track");
+    let v_track = parsed
+        .iter()
+        .find(|t| t.is_video())
+        .expect("recovered video track");
+    let a_track = parsed
+        .iter()
+        .find(|t| t.is_audio())
+        .expect("recovered audio track");
     assert_eq!(v_track.sizes.len() as u64, frag_video_count);
     assert_eq!(a_track.sizes.len() as u64, frag_audio_count);
 
@@ -752,7 +824,11 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 
     // Journal is now empty and list reports zero unfinished recordings.
     let journal_after = read_json(&dir.join("recording-recovery").join("journal.json"));
-    assert_eq!(journal_after["entries"].as_array().unwrap().len(), 0, "{journal_after}");
+    assert_eq!(
+        journal_after["entries"].as_array().unwrap().len(),
+        0,
+        "{journal_after}"
+    );
     assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
 
     // 5. Clean stop under the same Basic preset default mp4 produces standard faststart MP4 with no moof.
@@ -766,7 +842,10 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
         if status["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
             break;
         }
-        assert!(std::time::Instant::now() < clean_deadline, "clean Basic capture stalled: {status}");
+        assert!(
+            std::time::Instant::now() < clean_deadline,
+            "clean Basic capture stalled: {status}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     let stopped = server.structured("capture_stop", json!({}));
@@ -775,7 +854,10 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     let clean_bytes = fs::read(&clean_path).unwrap();
     let clean_kinds = top_kinds(&clean_bytes, true);
     assert_eq!(clean_kinds[0], *b"ftyp");
-    assert!(!clean_kinds.contains(&*b"moof"), "clean Basic MP4 must finalize without moof: {clean_kinds:?}");
+    assert!(
+        !clean_kinds.contains(&*b"moof"),
+        "clean Basic MP4 must finalize without moof: {clean_kinds:?}"
+    );
     assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
 }
 
@@ -872,7 +954,10 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
             &json!({"action": "recover", "path": dir.join("missing_scoped.mp4")}).to_string(),
         ],
     );
-    assert!(missing_refusal.contains("no recording at"), "{missing_refusal}");
+    assert!(
+        missing_refusal.contains("no recording at"),
+        "{missing_refusal}"
+    );
 
     let server = Serve::start(&dir);
     let scoped_mcp_err = server.call(
@@ -886,7 +971,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     assert_eq!(listed["count"].as_u64(), Some(1), "{listed}");
     assert_eq!(listed["recordings"][0]["state"].as_str(), Some("partial"));
     assert_eq!(listed["recordings"][0]["video_track"].as_bool(), Some(true));
-    assert_eq!(listed["recordings"][0]["audio_tracks"].as_u64(), Some(1));
+    assert_audio_track_count(&listed["recordings"][0], 2);
 
     let recovered = server.structured(
         "recording_recovery_prompt",
@@ -894,7 +979,12 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
+    assert_eq!(
+        recovered["journal_cleared"].as_bool(),
+        Some(true),
+        "{recovered}"
+    );
+    assert_audio_track_count(&recovered, 2);
 
     // Recovered MP4 is finalized, faststart, and decodable on both video and audio.
     let final_bytes = fs::read(&movie).unwrap();
@@ -919,11 +1009,12 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert!(decoded_video.is_file());
     let decoded_audio = dir.join("basic_sw_recovered_audio.wav");
+    // WAV has one audio stream, so select the recovered primary track explicitly.
     cli(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": &movie, "output": &decoded_audio}).to_string(),
+            &json!({"source": &movie, "output": &decoded_audio, "track": 1}).to_string(),
         ],
     );
     assert!(decoded_audio.is_file());
@@ -960,15 +1051,13 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
             "source_switch",
             json!({"kind": "media", "id": source, "scene": scene_name}),
         );
-        server.structured(
-            "capture_start",
-            json!({"name": name, "scene": scene_name}),
-        );
+        server.structured("capture_start", json!({"name": name, "scene": scene_name}));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let movie = loop {
             let status = server.structured("studio_status", json!({}));
             if status["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
-                let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+                let markers =
+                    server.structured("live_chapter_markers", json!({"action": "status"}));
                 let path = PathBuf::from(markers["output"].as_str().unwrap());
                 if let Ok(bytes) = fs::read(&path) {
                     let frags = extract_fragment_samples(&bytes);
@@ -1004,7 +1093,11 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
     let cli_file = &cli_rec["files"][0];
     assert_eq!(cli_file["recovered"].as_bool(), Some(true), "{cli_rec}");
     assert_eq!(cli_file["verified"].as_bool(), Some(true), "{cli_rec}");
-    assert_eq!(cli_file["journal_cleared"].as_bool(), Some(true), "{cli_rec}");
+    assert_eq!(
+        cli_file["journal_cleared"].as_bool(),
+        Some(true),
+        "{cli_rec}"
+    );
     let after_cli_list = prompt_list(&dir);
     assert_eq!(
         after_cli_list["count"].as_u64(),
@@ -1012,7 +1105,11 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
         "legacy crash_safe_recover must not leave a stale journal / uncertain_completion: {after_cli_list}"
     );
     let journal_cli = read_json(&dir.join("recording-recovery").join("journal.json"));
-    assert_eq!(journal_cli["entries"].as_array().unwrap().len(), 0, "{journal_cli}");
+    assert_eq!(
+        journal_cli["entries"].as_array().unwrap().len(),
+        0,
+        "{journal_cli}"
+    );
     assert!(!top_kinds(&fs::read(&movie_cli).unwrap(), true).contains(&*b"moof"));
 
     // 2. MCP `recover_recording` retains the journal when `recover=false` (inspect only),
@@ -1026,8 +1123,15 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
     );
     assert_eq!(inspected["recovered"].as_bool(), Some(false), "{inspected}");
     assert_eq!(inspected["verified"].as_bool(), Some(false), "{inspected}");
-    assert_eq!(inspected["journal_cleared"].as_bool(), Some(false), "{inspected}");
-    assert!(inspected["fragments"].as_u64().unwrap_or(0) >= 1, "{inspected}");
+    assert_eq!(
+        inspected["journal_cleared"].as_bool(),
+        Some(false),
+        "{inspected}"
+    );
+    assert!(
+        inspected["fragments"].as_u64().unwrap_or(0) >= 1,
+        "{inspected}"
+    );
     assert_eq!(
         server.structured("recording_recovery_prompt", json!({"action": "list"}))["count"].as_u64(),
         Some(1),
@@ -1040,7 +1144,11 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
     );
     assert_eq!(mcp_rec["recovered"].as_bool(), Some(true), "{mcp_rec}");
     assert_eq!(mcp_rec["verified"].as_bool(), Some(true), "{mcp_rec}");
-    assert_eq!(mcp_rec["journal_cleared"].as_bool(), Some(true), "{mcp_rec}");
+    assert_eq!(
+        mcp_rec["journal_cleared"].as_bool(),
+        Some(true),
+        "{mcp_rec}"
+    );
     let after_mcp_list = server.structured("recording_recovery_prompt", json!({"action": "list"}));
     assert_eq!(
         after_mcp_list["count"].as_u64(),
@@ -1048,7 +1156,11 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
         "MCP recover_recording must reconcile journal so file is not shown as uncertain_completion: {after_mcp_list}"
     );
     let journal_mcp = read_json(&dir.join("recording-recovery").join("journal.json"));
-    assert_eq!(journal_mcp["entries"].as_array().unwrap().len(), 0, "{journal_mcp}");
+    assert_eq!(
+        journal_mcp["entries"].as_array().unwrap().len(),
+        0,
+        "{journal_mcp}"
+    );
     assert!(!top_kinds(&fs::read(&movie_mcp).unwrap(), true).contains(&*b"moof"));
 
     // 3. Unverified / unrecoverable MP4 (ftyp + empty moov with zero fragments) must RETAIN
@@ -1086,21 +1198,28 @@ fn legacy_crash_safe_recover_and_mcp_recover_recording_reconcile_journal_and_ret
         &["--crash-safe-recover", &json!({"path": unrec}).to_string()],
     );
     assert_eq!(
-        read_json(&journal_path)["entries"].as_array().unwrap().len(),
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "failed legacy crash_safe_recover must retain journal"
     );
 
     // MCP recover_recording reports unrecovered/unverified and retains the journal.
-    let mcp_unrec = server.structured(
-        "recover_recording",
-        json!({"path": unrec, "recover": true}),
-    );
+    let mcp_unrec = server.structured("recover_recording", json!({"path": unrec, "recover": true}));
     assert_eq!(mcp_unrec["recovered"].as_bool(), Some(false), "{mcp_unrec}");
     assert_eq!(mcp_unrec["verified"].as_bool(), Some(false), "{mcp_unrec}");
-    assert_eq!(mcp_unrec["journal_cleared"].as_bool(), Some(false), "{mcp_unrec}");
     assert_eq!(
-        read_json(&journal_path)["entries"].as_array().unwrap().len(),
+        mcp_unrec["journal_cleared"].as_bool(),
+        Some(false),
+        "{mcp_unrec}"
+    );
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
         "unverified MCP recover_recording must retain journal"
     );
@@ -1218,18 +1337,29 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
         "{journal}"
     );
     assert_eq!(entries[0]["container"].as_str(), Some("mp4"), "{journal}");
-    assert!(entries[0]["session"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(entries[0]["session"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // 2. The killed file on disk contains durable fragments with BOTH video and audio samples.
     let interrupted_bytes = fs::read(&movie).unwrap();
     let interrupted_kinds = top_kinds(&interrupted_bytes, false);
     assert_eq!(interrupted_kinds[0], *b"ftyp");
-    assert!(interrupted_kinds.contains(&*b"moof"), "{interrupted_kinds:?}");
+    assert!(
+        interrupted_kinds.contains(&*b"moof"),
+        "{interrupted_kinds:?}"
+    );
     let frag_samples = extract_fragment_samples(&interrupted_bytes);
     let frag_video = frag_samples.get(&1).map_or(0, Vec::len) as u64;
     let frag_audio = frag_samples.get(&2).map_or(0, Vec::len) as u64;
-    assert!(frag_video >= 3, "expected retained video samples, got {frag_video}");
-    assert!(frag_audio > 0, "expected retained audio samples, got {frag_audio}");
+    assert!(
+        frag_video >= 3,
+        "expected retained video samples, got {frag_video}"
+    );
+    assert!(
+        frag_audio > 0,
+        "expected retained audio samples, got {frag_audio}"
+    );
 
     // 3. Recovery prompt lists the killed Basic engine recording as partial with video + audio.
     let listed = prompt_list(&dir);
@@ -1239,7 +1369,7 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     assert_eq!(rec["state"].as_str(), Some("partial"), "{listed}");
     assert_eq!(rec["orphan"].as_bool(), Some(false), "{listed}");
     assert_eq!(rec["video_track"].as_bool(), Some(true), "{listed}");
-    assert_eq!(rec["audio_tracks"].as_u64(), Some(1), "{listed}");
+    assert_audio_track_count(rec, 2);
 
     // 4. Recovery finalizes into a standard faststart MP4 and reconciles the journal.
     let recovered = cli(
@@ -1251,8 +1381,17 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     );
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["journal_cleared"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(
+        recovered["journal_cleared"].as_bool(),
+        Some(true),
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered["state"].as_str(),
+        Some("finalized"),
+        "{recovered}"
+    );
+    assert_audio_track_count(&recovered, 2);
 
     let final_bytes = fs::read(&movie).unwrap();
     let final_kinds = top_kinds(&final_bytes, true);
@@ -1263,12 +1402,24 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     assert!(moov_pos < mdat_pos, "recovered Basic MP4 must be faststart");
 
     let parsed = mp4::read_tracks(&movie).expect("recovered Basic engine MP4 parses cleanly");
-    let v_track = parsed.iter().find(|t| t.is_video()).expect("recovered video track");
-    let a_track = parsed.iter().find(|t| t.is_audio()).expect("recovered audio track");
+    let v_track = parsed
+        .iter()
+        .find(|t| t.is_video())
+        .expect("recovered video track");
+    let a_track = parsed
+        .iter()
+        .find(|t| t.is_audio())
+        .expect("recovered audio track");
     assert_eq!(v_track.sizes.len() as u64, frag_video);
     assert_eq!(a_track.sizes.len() as u64, frag_audio);
 
-    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
 }
 
@@ -1312,7 +1463,11 @@ fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
     );
     assert_eq!(cli_resp["recovered"].as_bool(), Some(false), "{cli_resp}");
     assert_eq!(cli_resp["verified"].as_bool(), Some(false), "{cli_resp}");
-    assert_eq!(cli_resp["journal_cleared"].as_bool(), Some(false), "{cli_resp}");
+    assert_eq!(
+        cli_resp["journal_cleared"].as_bool(),
+        Some(false),
+        "{cli_resp}"
+    );
     let journal = read_json(&state_dir.join("journal.json"));
     assert_eq!(
         journal["entries"].as_array().unwrap().len(),
@@ -1329,7 +1484,11 @@ fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
     );
     assert_eq!(rpc_resp["recovered"].as_bool(), Some(false), "{rpc_resp}");
     assert_eq!(rpc_resp["verified"].as_bool(), Some(false), "{rpc_resp}");
-    assert_eq!(rpc_resp["journal_cleared"].as_bool(), Some(false), "{rpc_resp}");
+    assert_eq!(
+        rpc_resp["journal_cleared"].as_bool(),
+        Some(false),
+        "{rpc_resp}"
+    );
     let journal_after_rpc = read_json(&state_dir.join("journal.json"));
     assert_eq!(
         journal_after_rpc["entries"].as_array().unwrap().len(),
@@ -1345,7 +1504,11 @@ fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
     assert_eq!(kept["kept"].as_bool(), Some(true), "{kept}");
     drop(server);
     let journal_final = read_json(&state_dir.join("journal.json"));
-    assert_eq!(journal_final["entries"].as_array().unwrap().len(), 0, "{journal_final}");
+    assert_eq!(
+        journal_final["entries"].as_array().unwrap().len(),
+        0,
+        "{journal_final}"
+    );
     assert_eq!(prompt_list(&dir)["count"].as_u64(), Some(0));
 }
 
@@ -1363,22 +1526,34 @@ fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
             cli(&dir, &["--settings-set", setting]);
         }
         let server = Serve::start(&dir);
-        server.structured("scene_new", json!({"name": "Stage", "width": 64, "height": 64}));
-        server.structured("source_switch", json!({"kind": "color", "id": "color", "layer": "Fill"}));
+        server.structured(
+            "scene_new",
+            json!({"name": "Stage", "width": 64, "height": 64}),
+        );
+        server.structured(
+            "source_switch",
+            json!({"kind": "color", "id": "color", "layer": "Fill"}),
+        );
         let start = server.structured("capture_start", json!({"name": mode}));
         let folder = Path::new(start["output_directory"].as_str().unwrap());
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let movie = loop {
             let status = server.structured("studio_status", json!({}));
             if status["capture"]["frames"].as_u64().unwrap_or(0) >= 3 {
-                let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+                let markers =
+                    server.structured("live_chapter_markers", json!({"action": "status"}));
                 let path = PathBuf::from(markers["output"].as_str().unwrap());
                 assert_eq!(path.parent(), Some(folder));
-                if disc_library::live_chapter_markers::media_duration_ms(&path).is_ok_and(|ms| ms > 0) {
+                if disc_library::live_chapter_markers::media_duration_ms(&path)
+                    .is_ok_and(|ms| ms > 0)
+                {
                     break path;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "{mode} did not flush live media: {status}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode} did not flush live media: {status}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         // Kill only this test's server, without capture_stop or writer finalization.
@@ -1386,10 +1561,19 @@ fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
         let interrupted = fs::read(&movie).unwrap();
         assert!(top_kinds(&interrupted, false).contains(b"moof"), "{mode}");
         let listed = prompt_list(&dir);
-        assert_eq!(listed["recordings"][0]["path"], movie.to_str().unwrap(), "{listed}");
-        let result = cli(&dir, &[
-            "--recording-recovery-prompt", "recover", &json!({"path": movie}).to_string(),
-        ]);
+        assert_eq!(
+            listed["recordings"][0]["path"],
+            movie.to_str().unwrap(),
+            "{listed}"
+        );
+        let result = cli(
+            &dir,
+            &[
+                "--recording-recovery-prompt",
+                "recover",
+                &json!({"path": movie}).to_string(),
+            ],
+        );
         assert_eq!(result["verified"], true, "{mode}: {result}");
         assert_eq!(result["journal_cleared"], true, "{mode}: {result}");
         let tracks = mp4::read_tracks(&movie).unwrap();
@@ -1740,12 +1924,26 @@ fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_orde
         .filter(|t| t["kind"].as_str() == Some("audio"))
         .collect();
     assert_eq!(audio_tracks_listed.len(), 2, "{listed}");
-    assert_eq!(audio_tracks_listed[0]["language"].as_str(), Some("eng"), "{listed}");
-    assert_eq!(audio_tracks_listed[1]["language"].as_str(), Some("fra"), "{listed}");
+    assert_eq!(
+        audio_tracks_listed[0]["language"].as_str(),
+        Some("eng"),
+        "{listed}"
+    );
+    assert_eq!(
+        audio_tracks_listed[1]["language"].as_str(),
+        Some("fra"),
+        "{listed}"
+    );
     let held_a1 = audio_tracks_listed[0]["samples"].as_u64().unwrap_or(0);
     let held_a2 = audio_tracks_listed[1]["samples"].as_u64().unwrap_or(0);
-    assert!(held_a1 > 20, "track 1 must hold real audio packets: {listed}");
-    assert!(held_a2 > 20, "track 2 must hold real audio packets: {listed}");
+    assert!(
+        held_a1 > 20,
+        "track 1 must hold real audio packets: {listed}"
+    );
+    assert!(
+        held_a2 > 20,
+        "track 2 must hold real audio packets: {listed}"
+    );
     assert!(
         audio_tracks_listed[0]["duration_ms"].as_u64().unwrap_or(0) >= 1_000,
         "{listed}"
@@ -1776,7 +1974,11 @@ fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_orde
     drop(server);
     assert_eq!(recovered["recovered"].as_bool(), Some(true), "{recovered}");
     assert_eq!(recovered["verified"].as_bool(), Some(true), "{recovered}");
-    assert_eq!(recovered["state"].as_str(), Some("finalized"), "{recovered}");
+    assert_eq!(
+        recovered["state"].as_str(),
+        Some("finalized"),
+        "{recovered}"
+    );
     assert_eq!(recovered["audio_tracks"].as_u64(), Some(2), "{recovered}");
 
     // Verify faststart layout, exact track order, exact per-sample durations,
@@ -1804,13 +2006,15 @@ fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_orde
         assert_eq!(track.sample_durations.len(), expected.len());
         for (idx, (exp_dur, exp_bytes)) in expected.iter().enumerate() {
             assert_eq!(
-                track.sample_durations[idx], *exp_dur,
+                track.sample_durations[idx],
+                *exp_dur,
                 "audio track {} duration mismatch at sample {idx}",
                 slot + 1
             );
             let actual = mp4::read_sample(&mut file, track, idx).unwrap();
             assert_eq!(
-                actual, *exp_bytes,
+                actual,
+                *exp_bytes,
                 "audio track {} packet mismatch at sample {idx}",
                 slot + 1
             );
@@ -1841,10 +2045,24 @@ fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_orde
         .as_array()
         .expect("audio_tracks array");
     assert_eq!(checked_tracks.len(), 2, "{audio_check}");
-    assert_eq!(checked_tracks[0]["language"].as_str(), Some("eng"), "{audio_check}");
-    assert_eq!(checked_tracks[1]["language"].as_str(), Some("fra"), "{audio_check}");
-    assert!(checked_tracks[0]["frames"].as_u64().unwrap_or(0) > 40_000, "{audio_check}");
-    assert!(checked_tracks[1]["frames"].as_u64().unwrap_or(0) > 40_000, "{audio_check}");
+    assert_eq!(
+        checked_tracks[0]["language"].as_str(),
+        Some("eng"),
+        "{audio_check}"
+    );
+    assert_eq!(
+        checked_tracks[1]["language"].as_str(),
+        Some("fra"),
+        "{audio_check}"
+    );
+    assert!(
+        checked_tracks[0]["frames"].as_u64().unwrap_or(0) > 40_000,
+        "{audio_check}"
+    );
+    assert!(
+        checked_tracks[1]["frames"].as_u64().unwrap_or(0) > 40_000,
+        "{audio_check}"
+    );
 
     // Public video decode also succeeds across every recovered video frame.
     let decoded = dir.join("decoded_multi.mp4");
@@ -1855,7 +2073,11 @@ fn multi_track_interrupted_recording_preserves_audio_packets_timestamps_and_orde
             &json!({"source": &rec, "output": &decoded}).to_string(),
         ],
     );
-    assert_eq!(filtered["frames"].as_u64(), Some(frag_video.len() as u64), "{filtered}");
+    assert_eq!(
+        filtered["frames"].as_u64(),
+        Some(frag_video.len() as u64),
+        "{filtered}"
+    );
 }
 
 /// An interrupted recording whose declared audio track received zero packets
@@ -2425,7 +2647,13 @@ fn mkv_recovery_rejects_unplayable_media_and_recovers_real_interrupted_mkv_via_c
     assert_eq!(cli_empty["journal_cleared"], false, "{cli_empty}");
     assert_eq!(cli_empty["state"], "partial", "{cli_empty}");
     assert_eq!(fs::read(&no_clusters).unwrap(), empty_bytes);
-    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // MCP recover on corrupt-payload MKV must NOT verify and must NOT clear the journal or mutate file.
     let server = Serve::start(&dir);
@@ -2438,7 +2666,13 @@ fn mkv_recovery_rejects_unplayable_media_and_recovers_real_interrupted_mkv_via_c
     assert_eq!(mcp_corrupt["journal_cleared"], false, "{mcp_corrupt}");
     assert_eq!(mcp_corrupt["state"], "partial", "{mcp_corrupt}");
     assert_eq!(fs::read(&corrupt_video).unwrap(), corrupt_bytes);
-    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // MCP recover on the real playable interrupted MKV succeeds, verifies real decode, and clears ONLY its journal entry.
     let mcp_real = server.structured(
@@ -2449,7 +2683,10 @@ fn mkv_recovery_rejects_unplayable_media_and_recovers_real_interrupted_mkv_via_c
     assert_eq!(mcp_real["verified"], true, "{mcp_real}");
     assert_eq!(mcp_real["journal_cleared"], true, "{mcp_real}");
     assert_eq!(mcp_real["state"], "finalized", "{mcp_real}");
-    let remaining_entries = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    let remaining_entries = read_json(&journal_path)["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(
         remaining_entries.len(),
         2,
@@ -2566,7 +2803,10 @@ fn invalid_journal_shape_is_preserved_across_cli_mcp_and_new_recordings() {
             &json!({"path": clip}).to_string(),
         ],
     );
-    assert!(keep_err.contains("invalid state document shape"), "{keep_err}");
+    assert!(
+        keep_err.contains("invalid state document shape"),
+        "{keep_err}"
+    );
     assert_eq!(fs::read_to_string(&reviewed_path).unwrap(), "{}");
     assert_eq!(fs::read_to_string(&journal_path).unwrap(), preserved_shape);
 
@@ -2580,7 +2820,10 @@ fn invalid_journal_shape_is_preserved_across_cli_mcp_and_new_recordings() {
             &json!({"path": clip}).to_string(),
         ],
     );
-    assert!(discard_err.contains("invalid state document shape"), "{discard_err}");
+    assert!(
+        discard_err.contains("invalid state document shape"),
+        "{discard_err}"
+    );
     assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
     assert_eq!(fs::read_to_string(&journal_path).unwrap(), preserved_shape);
     assert_eq!(fs::read(&clip).unwrap(), packets);
@@ -2627,9 +2870,7 @@ fn audio_only_mkv_recovery_streams_real_multi_mb_pcm_and_aac_under_tight_budget_
                 raw[off..off + 2].copy_from_slice(&l.to_le_bytes());
                 raw[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
             }
-            writer
-                .write_block(1, (b as u64) * 100, true, &raw)
-                .unwrap();
+            writer.write_block(1, (b as u64) * 100, true, &raw).unwrap();
         }
     }
     assert!(fs::metadata(&pcm_mkv).unwrap().len() > 2 * 1024 * 1024);
@@ -2783,7 +3024,10 @@ fn audio_only_mkv_recovery_streams_real_multi_mb_pcm_and_aac_under_tight_budget_
     drop(server);
 
     // Only the unplayable corrupt entry remains in the journal.
-    let remaining = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    let remaining = read_json(&journal_path)["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(remaining.len(), 1, "{remaining:?}");
     assert_eq!(remaining[0]["path"].as_str(), corrupt_audio.to_str());
 
@@ -2839,7 +3083,12 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     let missing_cfg = dir.join("missing_avcc.flv");
     let mut missing_cfg_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
     push_tag(&mut missing_cfg_bytes, 18, 0, metadata_zero);
-    push_tag(&mut missing_cfg_bytes, 9, 0x01020304, &[0x17, 1, 0, 0, 0, 1]);
+    push_tag(
+        &mut missing_cfg_bytes,
+        9,
+        0x01020304,
+        &[0x17, 1, 0, 0, 0, 1],
+    );
     fs::write(&missing_cfg, &missing_cfg_bytes).unwrap();
 
     // Build a real H.264 encoder for fixtures #2 and #3.
@@ -2859,7 +3108,9 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
         &mut corrupt_avc_bytes,
         9,
         120,
-        &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe],
+        &[
+            0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe,
+        ],
     );
     fs::write(&corrupt_avc, &corrupt_avc_bytes).unwrap();
 
@@ -2876,8 +3127,7 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     let v = vec![128u8; (w / 2) * (h / 2)];
     for idx in 0..6u64 {
         let pts_ms = idx * 40;
-        let (sample, _) =
-            encoder.encode_yuv420p(&topology, &y, &u, &v, pts_ms * 1_000, idx == 0);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_ms * 1_000, idx == 0);
         let mut video_tag = Vec::with_capacity(5 + sample.avcc_sample.len());
         video_tag.push(if sample.keyframe { 0x17 } else { 0x27 });
         video_tag.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
@@ -2946,7 +3196,13 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     assert_eq!(cli_missing["journal_cleared"], false, "{cli_missing}");
     assert_eq!(cli_missing["state"], "partial", "{cli_missing}");
     assert_eq!(fs::read(&missing_cfg).unwrap(), missing_cfg_bytes);
-    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // MCP recover on corrupt-payload FLV must NOT certify verified:true, must keep the file
     // unchanged, and must keep the MCP server healthy for subsequent calls.
@@ -2960,7 +3216,13 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     assert_eq!(mcp_corrupt["journal_cleared"], false, "{mcp_corrupt}");
     assert_eq!(mcp_corrupt["state"], "partial", "{mcp_corrupt}");
     assert_eq!(fs::read(&corrupt_avc).unwrap(), corrupt_avc_bytes);
-    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        read_json(&journal_path)["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // MCP recover on the real playable interrupted FLV succeeds, verifies real decode, and clears
     // ONLY its own journal entry.
@@ -2972,10 +3234,16 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     assert_eq!(mcp_real["verified"], true, "{mcp_real}");
     assert_eq!(mcp_real["journal_cleared"], true, "{mcp_real}");
     assert_eq!(mcp_real["state"], "finalized", "{mcp_real}");
-    assert!(mcp_real["duration_ms"].as_u64().unwrap_or(0) >= 200, "{mcp_real}");
+    assert!(
+        mcp_real["duration_ms"].as_u64().unwrap_or(0) >= 200,
+        "{mcp_real}"
+    );
     assert_eq!(mcp_real["video_track"], true, "{mcp_real}");
     assert_eq!(mcp_real["audio_tracks"], 1, "{mcp_real}");
-    let remaining_entries = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    let remaining_entries = read_json(&journal_path)["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(
         remaining_entries.len(),
         2,
@@ -3020,7 +3288,10 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
         "recovered FLV must decode through product CPU pipeline: {}",
         String::from_utf8_lossy(&pipeline_run.stderr)
     );
-    assert!(pipeline_out.is_file(), "CPU pipeline must emit output from recovered FLV");
+    assert!(
+        pipeline_out.is_file(),
+        "CPU pipeline must emit output from recovered FLV"
+    );
 
     // Artifact-free clean-state CLI recovery (no journal or closure artifacts in DISC_LIBRARY_DATA):
     // corrupt FLV must report verified:false, valid FLV must recover and report verified:true.
@@ -3035,9 +3306,18 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
             &json!({"path": clean_corrupt}).to_string(),
         ],
     );
-    assert_eq!(clean_corrupt_resp["recovered"], false, "{clean_corrupt_resp}");
-    assert_eq!(clean_corrupt_resp["verified"], false, "{clean_corrupt_resp}");
-    assert_eq!(clean_corrupt_resp["journal_cleared"], false, "{clean_corrupt_resp}");
+    assert_eq!(
+        clean_corrupt_resp["recovered"], false,
+        "{clean_corrupt_resp}"
+    );
+    assert_eq!(
+        clean_corrupt_resp["verified"], false,
+        "{clean_corrupt_resp}"
+    );
+    assert_eq!(
+        clean_corrupt_resp["journal_cleared"], false,
+        "{clean_corrupt_resp}"
+    );
     assert_eq!(fs::read(&clean_corrupt).unwrap(), missing_cfg_bytes);
 
     let clean_valid = clean_dir.join("clean_real_playable.flv");
@@ -3052,6 +3332,9 @@ fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_
     );
     assert_eq!(clean_valid_resp["recovered"], true, "{clean_valid_resp}");
     assert_eq!(clean_valid_resp["verified"], true, "{clean_valid_resp}");
-    assert_eq!(clean_valid_resp["journal_cleared"], false, "{clean_valid_resp}");
+    assert_eq!(
+        clean_valid_resp["journal_cleared"], false,
+        "{clean_valid_resp}"
+    );
     assert_eq!(clean_valid_resp["state"], "finalized", "{clean_valid_resp}");
 }

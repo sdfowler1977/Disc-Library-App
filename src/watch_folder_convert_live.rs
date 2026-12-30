@@ -1206,6 +1206,15 @@ fn drain_with(
                         guard.checkpoint()?;
                     }
                     drop(_lock);
+                    use disc_library::job_notifications::{finished, Kind, Event};
+                    if let Some(phase @ ("completed" | "failed")) = row["state"].as_str() {
+                        let kind = match job.kind {
+                            ConvertKind::DiscImage => Kind::Disc,
+                            _ => Kind::Conversion,
+                        };
+                        let event = if phase == "completed" { Event::Success } else { Event::Failure };
+                        finished(kind, event, &job.source.to_string_lossy(), Some(&job.id.to_string()), phase);
+                    }
                     on_job(row)?;
                 }
             }));
@@ -1391,7 +1400,7 @@ fn convert_audio(job: &ConvertJob, output: &Path) -> R<Value> {
     request.audio_channels = Some(layout.channels as u16);
     request.audio_sample_rate_hz = Some(layout.sample_rate_hz);
     let delivered =
-        crate::file_convert::convert_file(&request, |_fraction: f32| -> R<()> { Ok(()) })?;
+        crate::file_convert::convert_file_with_receipt(&request, |_fraction: f32| -> R<()> { Ok(()) })?.summary;
     // The converter's own return is a one-line receipt, not the path; the
     // job's output path is the delivery the row must carry.
     Ok(json!({

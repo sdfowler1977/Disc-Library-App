@@ -1392,6 +1392,10 @@ pub fn operation(x: &Value) -> R<Value> {
     }
 }
 
+#[cfg(all(windows, test))]
+#[path = "../tests/support/junction.rs"]
+mod junction;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,13 +1906,7 @@ mod tests {
         #[cfg(windows)]
         {
             if std::os::windows::fs::symlink_dir(target, link).is_err() {
-                let link_win = link.to_string_lossy().replace('/', "\\");
-                let target_win = target.to_string_lossy().replace('/', "\\");
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J", &link_win, &target_win])
-                    .status()
-                    .expect("invoke mklink /J");
-                assert!(status.success(), "mklink /J failed for {link_win}");
+                super::junction::create(link, target);
             }
         }
     }

@@ -330,12 +330,11 @@ fn apply_ime_sync(s: &mut WState, sync: disc_library::text_input::TextInputSync)
             TextInputOp::Enable => request(s.ime.p, 1, &mut []),
             TextInputOp::Disable => request(s.ime.p, 2, &mut []),
             TextInputOp::SetSurroundingText(surrounding) => {
-                let c_text = std::ffi::CString::new(surrounding.text.as_str()).unwrap_or_else(
-                    |_| {
+                let c_text =
+                    std::ffi::CString::new(surrounding.text.as_str()).unwrap_or_else(|_| {
                         std::ffi::CString::new(surrounding.text.replace('\0', " "))
                             .expect("sanitized surrounding text without NUL")
-                    },
-                );
+                    });
                 request(
                     s.ime.p,
                     3,
@@ -497,11 +496,7 @@ pub fn test_prepare_text_input_window(hwnd: H) {
 }
 
 #[doc(hidden)]
-pub fn test_dispatch_active_text_input_batch(
-    before: u32,
-    after: u32,
-    commit: &str,
-) -> Option<Msg> {
+pub fn test_dispatch_active_text_input_batch(before: u32, after: u32, commit: &str) -> Option<Msg> {
     let c_commit = std::ffi::CString::new(commit).expect("commit text without NUL");
     let p = null_mut();
     delete_text(p, p, before, after);
@@ -527,6 +522,68 @@ pub fn test_reset_text_input_window() {
 #[cfg(test)]
 mod wayland_input_tests {
     use super::*;
+
+    fn socket_test_path(path: &std::path::Path) -> (std::path::PathBuf, Option<std::fs::File>) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::SocketAddr;
+
+        if SocketAddr::from_pathname(path).is_ok() {
+            return (path.to_path_buf(), None);
+        }
+
+        let parent = path.parent().expect("socket path has a parent directory");
+        let directory = std::fs::File::open(parent).expect("open mock socket directory");
+        let name = path.file_name().expect("socket path has a file name");
+        let short_path = format!(
+            "/proc/self/fd/{}/{}",
+            directory.as_raw_fd(),
+            name.to_string_lossy()
+        )
+        .into();
+        (short_path, Some(directory))
+    }
+
+    struct TempDirectory(std::path::PathBuf);
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn wayland_socket_test_handles_deep_temp_directories() {
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+        let root = TempDirectory(std::env::temp_dir().join(format!(
+            "dlw-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        )));
+        let parent = root.0.join("a".repeat(70)).join("b".repeat(70));
+        std::fs::create_dir_all(&parent).expect("create deep mock socket directory");
+        let original_path = parent.join("input.sock");
+        assert!(SocketAddr::from_pathname(&original_path).is_err());
+
+        let (socket_path, directory_handle) = socket_test_path(&original_path);
+        assert!(
+            socket_path.to_string_lossy().starts_with("/proc/self/fd/"),
+            "deep paths use an open directory handle: {}",
+            socket_path.display()
+        );
+        assert!(SocketAddr::from_pathname(&socket_path).is_ok());
+
+        let listener = UnixListener::bind(&socket_path).expect("bind deep-path mock socket");
+        let client = UnixStream::connect(&socket_path).expect("connect to deep-path mock socket");
+        let (server, _) = listener.accept().expect("accept deep-path mock socket");
+        drop(server);
+        drop(client);
+        drop(listener);
+        drop(directory_handle);
+    }
+
     #[test]
     fn output_removal_keeps_other_surface_scale_and_logical_size() {
         let mut s = WState::new();
@@ -758,8 +815,7 @@ mod wayland_input_tests {
     fn wayland_wire_transmits_set_surrounding_text_and_applies_combined_delete_insert() {
         use disc_library::text_input::{apply_surrounding_text_edit, SurroundingText, TextInputOp};
         use std::io::{Read, Write};
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+        use std::os::unix::net::{UnixListener, UnixStream};
         use std::sync::{Arc, Mutex};
 
         fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -816,28 +872,32 @@ mod wayland_input_tests {
             s
         }
 
-        struct TempSockDir(std::path::PathBuf);
-        impl Drop for TempSockDir {
+        // Keep the unique mock socket name short and use an open directory
+        // handle when the temp root makes the full path too long.
+        struct TempSock(std::path::PathBuf);
+        impl Drop for TempSock {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_file(&self.0);
             }
         }
-        let dir = TempSockDir(std::env::temp_dir().join(format!(
+        let dir = TempDirectory(std::env::temp_dir().join(format!(
             "disc-library-wayland-wire-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
+                .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         )));
         std::fs::create_dir_all(&dir.0).expect("create mock wayland socket dir");
-        // Keep the socket in the test directory even when TMPDIR exceeds sun_path.
-        let mut sock_path = dir.0.join("input.sock");
-        let socket_dir;
-        if SocketAddr::from_pathname(&sock_path).is_err() {
-            socket_dir = std::fs::File::open(&dir.0).unwrap();
-            sock_path = format!("/proc/self/fd/{}/input.sock", socket_dir.as_raw_fd()).into();
-        }
+        let sock = TempSock(dir.0.join(format!(
+            "dlw{}{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() % 1_000_000)
+                .unwrap_or(0)
+        )));
+        let (sock_path, _socket_dir) = socket_test_path(&sock.0);
         let listener = UnixListener::bind(&sock_path).expect("bind mock wayland socket");
 
         let received: Arc<Mutex<Vec<TextInputOp>>> = Arc::new(Mutex::new(Vec::new()));
@@ -951,7 +1011,10 @@ mod wayland_input_tests {
         });
 
         let d = wl::connect(Some(sock_path.to_str().unwrap()));
-        assert!(!d.is_null(), "libwayland-client must connect to mock server");
+        assert!(
+            !d.is_null(),
+            "libwayland-client must connect to mock server"
+        );
         let reg = wl::display_get_registry(d);
         assert!(!reg.is_null());
         wl::add_listener(
