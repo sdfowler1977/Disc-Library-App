@@ -76,6 +76,7 @@ pub mod disc_filesystem;
 pub mod content_match;
 pub mod content_fingerprint;
 pub mod iso_archive;
+pub mod intro_credits_markers;
 pub mod hevc_av1;
 pub mod music_video_rip;
 pub mod hdr_color;
