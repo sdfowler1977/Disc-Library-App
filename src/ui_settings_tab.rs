@@ -1696,6 +1696,8 @@ impl App {
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern
+                    | crate::settings_registry::Rule::PlainFileName
+                    | crate::settings_registry::Rule::PreviewIndexName
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits

@@ -52,19 +52,104 @@ impl Drop for MidiListenSession {
     }
 }
 
+/// One cached decoded preview thumbnail in the player strip, paired with its
+/// live R16 host memory reservation and LRU access tick.
+struct CachedPreviewThumbnail {
+    image: crate::playback_preview_thumbnails::LeasedPreviewImage,
+    last_used: u64,
+}
+
 /// The chapter and scrub preview thumbnails the player shows along the
-/// timeline: the set that was generated for the source, the images decoded
-/// from it, and the entry the pointer is on.
+/// timeline: the set that was generated for the source, a budgeted LRU cache
+/// of decoded images backed by live R16 host memory leases, and the entry the
+/// pointer is on.
 struct PreviewThumbnailStrip {
     /// The set the player is showing.
     set: crate::playback_preview_thumbnails::PreviewSet,
-    /// The decoded preview images, by entry index.
-    images: BTreeMap<usize, (u32, u32, Vec<u32>)>,
+    /// Budgeted LRU cache of decoded preview images, by entry index.
+    images: BTreeMap<usize, CachedPreviewThumbnail>,
+    /// Total packed pixel bytes currently retained across `images`.
+    retained_bytes: usize,
+    /// Monotonic access tick for LRU eviction.
+    access_tick: u64,
+    /// Transient active thumbnail when a single thumbnail fits R16 headroom
+    /// but exceeds a small custom `cache_max_bytes` setting.
+    transient: Option<(usize, CachedPreviewThumbnail)>,
     /// The entry the pointer is on.
     hovered: Option<usize>,
     /// The visible page of chapter preview tiles when the set has more
     /// chapters than fit across one strip row.
     chapter_page: usize,
+}
+
+impl PreviewThumbnailStrip {
+    fn new(set: crate::playback_preview_thumbnails::PreviewSet) -> Self {
+        Self {
+            set,
+            images: BTreeMap::new(),
+            retained_bytes: 0,
+            access_tick: 0,
+            transient: None,
+            hovered: None,
+            chapter_page: 0,
+        }
+    }
+
+    /// Total packed pixel bytes currently retained across cached and transient thumbnails.
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes.saturating_add(
+            self.transient
+                .as_ref()
+                .map_or(0, |(_, entry)| entry.image.retained_bytes()),
+        )
+    }
+
+    /// Total host bytes currently reserved in the shared R16 ledger by this strip.
+    fn leased_bytes(&self) -> usize {
+        let cached = self.images.values().fold(0usize, |sum, entry| {
+            sum.saturating_add(entry.image.leased_bytes())
+        });
+        cached.saturating_add(
+            self.transient
+                .as_ref()
+                .map_or(0, |(_, entry)| entry.image.leased_bytes()),
+        )
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    /// Evicts the least-recently-used cached thumbnail, immediately releasing
+    /// its pixel buffer and R16 host memory lease.
+    fn pop_lru(&mut self) -> Option<(usize, CachedPreviewThumbnail)> {
+        let victim = self
+            .images
+            .iter()
+            .min_by_key(|(idx, entry)| (entry.last_used, **idx))
+            .map(|(idx, _)| *idx)?;
+        let removed = self.images.remove(&victim)?;
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(removed.image.retained_bytes());
+        Some((victim, removed))
+    }
+
+    /// Evicts least-recently-used cached thumbnails until `retained_bytes + incoming_bytes`
+    /// fits within `max_bytes`.
+    fn evict_to_fit(&mut self, max_bytes: Option<u64>, incoming_bytes: u64) {
+        let Some(limit) = max_bytes else {
+            return;
+        };
+        while !self.images.is_empty()
+            && (self.retained_bytes as u64).saturating_add(incoming_bytes) > limit
+        {
+            if self.pop_lru().is_none() {
+                break;
+            }
+        }
+    }
 }
 
 struct App {
@@ -2040,12 +2125,7 @@ impl App {
             Path::new(output_dir.trim()),
             &index_name,
         );
-        self.preview_thumbnails = set.map(|set| PreviewThumbnailStrip {
-            set,
-            images: BTreeMap::new(),
-            hovered: None,
-            chapter_page: 0,
-        });
+        self.preview_thumbnails = set.map(PreviewThumbnailStrip::new);
     }
 
     /// Computes how the player chapter thumbnail strip lays out `total_chapters`
@@ -2109,24 +2189,215 @@ impl App {
         chosen.or(Some(0))
     }
 
-    /// The decoded image of one preview entry, read the first time it is shown.
-    fn preview_thumbnail_image(&mut self, index: usize) -> Option<(u32, u32, Vec<u32>)> {
-        let strip = self.preview_thumbnails.as_ref()?;
-        if strip.images.contains_key(&index) {
-            return strip.images.get(&index).cloned();
+    /// Runtime-configured byte cap for the player preview thumbnail cache
+    /// (`0` selects automatic R16 memory headroom; lifted in YOLO mode).
+    fn preview_thumbnail_cache_max_bytes(&self) -> u64 {
+        if let Ok(Some((_, raw))) =
+            crate::overrides::studio_environment("playback_preview_thumbnails.cache_max_bytes")
+        {
+            if let Ok(v) = raw.trim().parse::<u64>() {
+                return v;
+            }
         }
-        let entry = strip.set.entries.get(index)?;
-        let format = strip.set.format;
-        let directory = strip.set.directory.clone();
-        let image = crate::playback_preview_thumbnails::read_preview_image(
-            &directory,
-            entry,
-            format,
-        )
-        .ok()?;
+        self.studio_settings
+            .get_u64("playback_preview_thumbnails.cache_max_bytes")
+            .unwrap_or(0)
+    }
+
+    /// Available R16 host memory headroom for the player preview thumbnail
+    /// cache, accounting for all resident modules and concurrent reservations
+    /// outside this thumbnail cache.
+    fn preview_thumbnail_available_headroom(&self, extra_leased_bytes: usize) -> u64 {
+        let status = crate::memory_budget::shared_status();
+        if status.mode.is_yolo()
+            || status.system_ceiling == crate::memory_budget::UNBOUNDED_CEILING
+        {
+            return crate::memory_budget::UNBOUNDED_CEILING;
+        }
+        let strip_leased = self
+            .preview_thumbnails
+            .as_ref()
+            .map_or(0u64, |strip| strip.leased_bytes() as u64)
+            .saturating_add(extra_leased_bytes as u64);
+        let total_reserved = crate::memory_budget::shared_reserved_host_bytes();
+        let other_reserved = total_reserved.saturating_sub(strip_leased);
+        let resident_modules = if status.unified {
+            status.resident_total
+        } else {
+            status.resident_system
+        };
+        status
+            .system_ceiling
+            .saturating_sub(resident_modules.saturating_add(other_reserved))
+    }
+
+    /// Effective byte limit for the player preview thumbnail cache under the
+    /// active R16 policy and `playback_preview_thumbnails.cache_max_bytes`.
+    /// Returns `None` in YOLO mode (software caps lifted while still holding
+    /// live leases and recovering from OS allocation failures).
+    fn preview_thumbnail_effective_limit(&self, extra_leased_bytes: usize) -> Option<u64> {
+        let policy = crate::memory_budget::shared_system_policy();
+        if policy.mode.is_yolo() {
+            return None;
+        }
+        let headroom = self.preview_thumbnail_available_headroom(extra_leased_bytes);
+        let r16_cap = if policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING {
+            None
+        } else {
+            Some(headroom)
+        };
+        let configured = self.preview_thumbnail_cache_max_bytes();
+        match (configured, r16_cap) {
+            (0, r16) => r16,
+            (cfg, Some(r16)) => Some(cfg.min(r16)),
+            (cfg, None) => Some(cfg),
+        }
+    }
+
+    /// Trims cached preview thumbnails when the active R16 policy or runtime
+    /// `cache_max_bytes` setting shrinks.
+    pub(crate) fn enforce_preview_thumbnail_cache_budget(&mut self) {
+        let limit = self.preview_thumbnail_effective_limit(0);
+        let headroom = self.preview_thumbnail_available_headroom(0);
+        let policy = crate::memory_budget::shared_system_policy();
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.evict_to_fit(limit, 0);
+            if let Some((_, ref transient)) = strip.transient {
+                let total = (strip.retained_bytes as u64)
+                    .saturating_add(transient.image.retained_bytes() as u64);
+                if !policy.mode.is_yolo()
+                    && policy.system_ceiling() != crate::memory_budget::UNBOUNDED_CEILING
+                    && total > headroom
+                {
+                    strip.transient = None;
+                }
+            }
+        }
+    }
+
+    /// The decoded, R16-leased image of one preview entry, decoded on demand
+    /// and retained inside a budgeted LRU cache without cloning on repaint.
+    pub(crate) fn preview_thumbnail_image(
+        &mut self,
+        index: usize,
+    ) -> Option<&crate::playback_preview_thumbnails::LeasedPreviewImage> {
+        let hit_in_cache = if let Some(strip) = self.preview_thumbnails.as_mut() {
+            if strip.images.contains_key(&index) {
+                let tick = strip.next_tick();
+                if let Some(entry) = strip.images.get_mut(&index) {
+                    entry.last_used = tick;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            return None;
+        };
+        if hit_in_cache {
+            self.enforce_preview_thumbnail_cache_budget();
+            if self
+                .preview_thumbnails
+                .as_ref()
+                .is_some_and(|strip| strip.images.contains_key(&index))
+            {
+                return self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.images.get(&index))
+                    .map(|entry| &entry.image);
+            }
+        }
+        if self
+            .preview_thumbnails
+            .as_ref()
+            .is_some_and(|strip| strip.transient.as_ref().is_some_and(|(idx, _)| *idx == index))
+        {
+            self.enforce_preview_thumbnail_cache_budget();
+            if self
+                .preview_thumbnails
+                .as_ref()
+                .is_some_and(|strip| strip.transient.as_ref().is_some_and(|(idx, _)| *idx == index))
+            {
+                return self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.transient.as_ref())
+                    .map(|(_, entry)| &entry.image);
+            }
+        }
+
+        let (entry, format, directory, estimated_bytes) = {
+            let strip = self.preview_thumbnails.as_mut()?;
+            strip.transient = None;
+            let entry = strip.set.entries.get(index)?.clone();
+            let est = u64::from(strip.set.width)
+                .saturating_mul(u64::from(strip.set.height))
+                .saturating_mul(std::mem::size_of::<u32>() as u64);
+            (entry, strip.set.format, strip.set.directory.clone(), est)
+        };
+
+        // Proactively evict LRU thumbnails to make room before decoding.
+        let pre_limit = self.preview_thumbnail_effective_limit(0);
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.evict_to_fit(pre_limit, estimated_bytes);
+        }
+
+        // Decode with live R16 reservation, evicting LRU thumbnails on budget
+        // pressure before giving up cleanly.
+        let decoded = loop {
+            match crate::playback_preview_thumbnails::read_preview_image_leased(
+                &directory,
+                &entry,
+                format,
+            ) {
+                Ok(image) => break image,
+                Err(error)
+                    if error.contains("memory budget")
+                        && self
+                            .preview_thumbnails
+                            .as_mut()
+                            .and_then(PreviewThumbnailStrip::pop_lru)
+                            .is_some() => {}
+                Err(_) => return None,
+            }
+        };
+
+        let incoming_bytes = decoded.retained_bytes() as u64;
+        let limit = self.preview_thumbnail_effective_limit(decoded.leased_bytes());
+        let headroom = self.preview_thumbnail_available_headroom(decoded.leased_bytes());
+        let policy = crate::memory_budget::shared_system_policy();
         let strip = self.preview_thumbnails.as_mut()?;
-        strip.images.insert(index, image.clone());
-        Some(image)
+        strip.evict_to_fit(limit, incoming_bytes);
+        let tick = strip.next_tick();
+        if limit.is_none_or(|cap| (strip.retained_bytes as u64).saturating_add(incoming_bytes) <= cap)
+        {
+            strip.retained_bytes = strip
+                .retained_bytes
+                .saturating_add(decoded.retained_bytes());
+            strip.images.insert(
+                index,
+                CachedPreviewThumbnail {
+                    image: decoded,
+                    last_used: tick,
+                },
+            );
+            strip.images.get(&index).map(|cached| &cached.image)
+        } else if policy.mode.is_yolo()
+            || policy.system_ceiling() == crate::memory_budget::UNBOUNDED_CEILING
+            || (strip.retained_bytes as u64).saturating_add(incoming_bytes) <= headroom
+        {
+            strip.transient = Some((
+                index,
+                CachedPreviewThumbnail {
+                    image: decoded,
+                    last_used: tick,
+                },
+            ));
+            strip.transient.as_ref().map(|(_, cached)| &cached.image)
+        } else {
+            None
+        }
     }
 
     /// Follow the pointer along the timeline and show the preview that stands
@@ -2307,6 +2578,7 @@ impl App {
                 self.preview_current = None;
             }
         }
+        self.enforce_preview_thumbnail_cache_budget();
     }
 
     fn push_preview_frame(&mut self, mut entry: crate::preview_viewport::CachedPreviewFrame) {
@@ -10877,6 +11149,173 @@ audio_mute track=3 mute=true
             app.preview_thumbnails.is_none(),
             "player must reject stale thumbnails after a same-size edit outside sampled windows"
         );
+    }
+
+    #[test]
+    fn playback_preview_player_thumbnail_cache_budgets_and_evicts_lru() {
+        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+        use disc_library::memory_budget::{
+            enter_local_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ppt-gui-cache-budget");
+        let source = data.path.join("long_episode.mov");
+        let out_dir = data.path.join("previews");
+
+        let chapter_count = 10usize;
+        let frames_per_chapter = 2usize;
+        let chapters: Vec<MarkerSpan> = (0..chapter_count)
+            .map(|i| MarkerSpan {
+                start_ms: (i as u64) * 100,
+                end_ms: ((i + 1) as u64) * 100,
+                kind: MarkerKind::Chapter,
+                label: format!("Chapter {}", i + 1),
+            })
+            .collect();
+        let mut writer =
+            Mp4Writer::create(&source, 64, 48, 20, &MediaTags::default(), &chapters).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..(chapter_count * frames_per_chapter) {
+            let r = 2_000 + (frame as u16) * 1_500;
+            let mut sample = Vec::with_capacity(64 * 48 * 8);
+            for _ in 0..(64 * 48) {
+                sample.extend_from_slice(&65_535u16.to_be_bytes());
+                sample.extend_from_slice(&r.to_be_bytes());
+                sample.extend_from_slice(&4_000u16.to_be_bytes());
+                sample.extend_from_slice(&8_000u16.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let thumb_w = 48u32;
+        let thumb_h = 32u32;
+        let thumb_bytes = (thumb_w as usize) * (thumb_h as usize) * std::mem::size_of::<u32>();
+        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": thumb_w,
+            "thumbnail_height": thumb_h,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        assert_eq!(generated["previews"], serde_json::json!(chapter_count));
+
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set(
+            "playback_preview_thumbnails.output_dir",
+            disc_library::settings_registry::SettingValue::Text(
+                out_dir.to_string_lossy().to_string(),
+            ),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        // Configure room for exactly 3 thumbnails in the player cache.
+        let three_thumb_cap = (thumb_bytes * 3) as i128;
+        reg.set(
+            "playback_preview_thumbnails.cache_max_bytes",
+            disc_library::settings_registry::SettingValue::Int(three_thumb_cap),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+
+        let baseline_reserved = shared_reserved_host_bytes();
+        let mut app = App::new(start(true));
+        app.load_preview_thumbnails(&source);
+        assert!(app.preview_thumbnails.is_some());
+
+        // Hover across all 10 entries in Standard mode: retained count and
+        // bytes stay strictly within the 3-thumbnail cap, and every cached
+        // image holds a live R16 HostMemoryLease.
+        for idx in 0..chapter_count {
+            let img = app
+                .preview_thumbnail_image(idx)
+                .expect("thumbnail decodes within cap");
+            assert_eq!((img.width, img.height), (thumb_w, thumb_h));
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            assert!(
+                strip.images.len() <= 3,
+                "cache must evict LRU entries beyond 3-thumbnail cap, got {}",
+                strip.images.len()
+            );
+            assert!(
+                strip.retained_bytes() <= thumb_bytes * 3,
+                "retained bytes {} exceeded cap {}",
+                strip.retained_bytes(),
+                thumb_bytes * 3
+            );
+            assert_eq!(strip.leased_bytes(), strip.retained_bytes());
+        }
+        // Only the 3 most recently accessed entries (7, 8, 9) remain cached.
+        {
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            let keys: Vec<usize> = strip.images.keys().copied().collect();
+            assert_eq!(keys, vec![7, 8, 9]);
+            assert!(
+                shared_reserved_host_bytes() >= baseline_reserved + strip.leased_bytes() as u64
+            );
+        }
+
+        // Touching entry 7 makes it MRU so loading entry 0 evicts entry 8 instead.
+        assert!(app.preview_thumbnail_image(7).is_some());
+        assert!(app.preview_thumbnail_image(0).is_some());
+        {
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            let keys: Vec<usize> = strip.images.keys().copied().collect();
+            assert_eq!(keys, vec![0, 7, 9]);
+        }
+
+        // Under a tight R16 Standard ceiling that can hold only 1 thumbnail
+        // (plus decode headroom), enforce_preview_thumbnail_cache_budget trims
+        // the cache and refuses to exceed the Standard ceiling.
+        {
+            let _std_guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes((thumb_bytes * 2) as u64),
+                reserve: Some(0),
+            });
+            app.enforce_preview_thumbnail_cache_budget();
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            assert!(
+                strip.retained_bytes() <= thumb_bytes * 2,
+                "Standard ceiling enforcement must trim cache, got {}",
+                strip.retained_bytes()
+            );
+        }
+
+        // In YOLO mode, the 3-thumbnail software byte cap is lifted so all 10
+        // thumbnails can be retained while still accounting for live leases.
+        {
+            let _yolo_guard = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
+            for idx in 0..chapter_count {
+                assert!(app.preview_thumbnail_image(idx).is_some());
+            }
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            assert_eq!(strip.images.len(), chapter_count);
+            assert_eq!(strip.retained_bytes(), thumb_bytes * chapter_count);
+            assert_eq!(strip.leased_bytes(), thumb_bytes * chapter_count);
+        }
+
+        // Returning to Standard mode and enforcing the budget immediately trims
+        // the cache back down to the 3-thumbnail limit and releases leases.
+        app.enforce_preview_thumbnail_cache_budget();
+        {
+            let strip = app.preview_thumbnails.as_ref().unwrap();
+            assert_eq!(strip.images.len(), 3);
+            assert_eq!(strip.retained_bytes(), thumb_bytes * 3);
+            assert_eq!(strip.leased_bytes(), thumb_bytes * 3);
+        }
+
+        // Dropping the strip releases every thumbnail HostMemoryLease cleanly.
+        app.preview_thumbnails = None;
+        assert_eq!(shared_reserved_host_bytes(), baseline_reserved);
     }
 
     #[test]

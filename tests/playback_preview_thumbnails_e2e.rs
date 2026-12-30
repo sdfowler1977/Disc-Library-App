@@ -2104,3 +2104,189 @@ fn same_size_edit_outside_sampled_windows_invalidates_previews_and_regenerates()
     assert_eq!(second_regen["regenerated"], json!(false));
     assert_eq!(second_regen["up_to_date"], json!(true));
 }
+
+#[test]
+fn index_paths_and_names_reject_escapes_and_collisions_across_cli_settings_and_rpc() {
+    let scratch = Scratch::new("index-boundary-and-collision");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    // 1. Direct generation with traversal index_name fails and writes nothing outside output_dir.
+    let mut escape_gen = base_request(&source, &out);
+    escape_gen["index_name"] = json!("../escaped-index.json");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &escape_gen.to_string()],
+    );
+    assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    assert!(err.contains("index_name"), "{err}");
+    assert!(
+        !root.join("escaped-index.json").exists(),
+        "refused traversal index_name must never write outside output_dir"
+    );
+    assert!(
+        !out.exists(),
+        "refused generation must not create the output folder"
+    );
+
+    // 2. Settings CLI rejects traversal and colliding index names.
+    let err = cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            "playback_preview_thumbnails.index_name=../escaped-index.json",
+        ],
+    );
+    assert!(err.contains("separator") || err.contains("index_name"), "{err}");
+
+    let err = cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            "playback_preview_thumbnails.sheet_index_name=preview_index.json",
+        ],
+    );
+    assert!(err.contains("differ from index_name"), "{err}");
+
+    // 3. Ordinary generation succeeds cleanly.
+    let generated = preview(&data, &base_request(&source, &out));
+    assert_eq!(generated["previews"], json!(4));
+    let original_index = fs::read(out.join("preview_index.json")).unwrap();
+
+    // 4. Export with sheet_index_name colliding with index_name (exact or case variant)
+    //    or escaping output_dir fails and preserves preview_index.json intact.
+    for bad_sheet_index in [
+        "preview_index.json",
+        "PREVIEW_INDEX.JSON",
+        "../escaped-sheet-index.json",
+        "sub/sheet-index.json",
+    ] {
+        let mut bad_export = base_request(&source, &out);
+        bad_export["action"] = json!("export");
+        bad_export["sheet_index_name"] = json!(bad_sheet_index);
+        let err = cli_fails(
+            &data,
+            &["--playback-preview-thumbnails", &bad_export.to_string()],
+        );
+        assert!(err.contains("playback_preview_thumbnails"), "{err}");
+    }
+    assert!(!root.join("escaped-sheet-index.json").exists());
+    assert_eq!(
+        fs::read(out.join("preview_index.json")).unwrap(),
+        original_index,
+        "refused colliding export must leave preview_index.json untouched"
+    );
+
+    // 5. Export with sheet_name_pattern colliding with preview_index.json fails cleanly.
+    let mut bad_pattern_export = base_request(&source, &out);
+    bad_pattern_export["action"] = json!("export");
+    bad_pattern_export["sheet_name_pattern"] = json!("preview_index.json");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &bad_pattern_export.to_string()],
+    );
+    assert!(err.contains("collides"), "{err}");
+    assert_eq!(
+        fs::read(out.join("preview_index.json")).unwrap(),
+        original_index
+    );
+
+    // 6. Lookup immediately afterward still succeeds against the intact preview index.
+    let mut lookup_req = base_request(&source, &out);
+    lookup_req["action"] = json!("lookup");
+    lookup_req["position_ms"] = json!(250);
+    let looked = preview(&data, &lookup_req);
+    assert_eq!(looked["preview"]["kind"], json!("chapter"));
+    assert_eq!(looked["preview"]["title"], json!("Closing"));
+
+    // 7. Served RPC also rejects path escape and index collision, then remains healthy.
+    let server = Server::start(&data);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", escape_gen);
+    assert!(is_error, "served traversal index_name must fail: {text}");
+    assert!(!root.join("escaped-index.json").exists());
+
+    let mut rpc_collide = base_request(&source, &out);
+    rpc_collide["action"] = json!("export");
+    rpc_collide["sheet_index_name"] = json!("preview_index.json");
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_collide);
+    assert!(is_error, "served colliding sheet_index_name must fail: {text}");
+    assert!(text.contains("must differ from index_name"), "{text}");
+
+    // Server still serves ordinary lookup and export after scoped refusals.
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", lookup_req);
+    assert!(!is_error, "served lookup after scoped failure must succeed: {text}");
+    let mut good_export = base_request(&source, &out);
+    good_export["action"] = json!("export");
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", good_export);
+    assert!(!is_error, "served export after scoped failure must succeed: {text}");
+    let exported: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(exported["sheets"], json!(1));
+}
+
+#[test]
+fn sheet_export_respects_memory_budget_and_recovers_cleanly_on_cli_and_rpc() {
+    let scratch = Scratch::new("export-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let generated = preview(&data, &base_request(&source, &out));
+    assert_eq!(generated["previews"], json!(4));
+    let original_index = fs::read(out.join("preview_index.json")).unwrap();
+
+    // Configure a tight Standard memory budget via CLI settings so an oversized
+    // valid sheet (e.g. 20x20 cells of 256x256 => 5120x5120 sheet ~ 104 MiB
+    // canvas + encode buffers) is refused cleanly before allocating or writing.
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4194304"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.reserve_bytes=0"]);
+
+    let mut huge_export = base_request(&source, &out);
+    huge_export["action"] = json!("export");
+    huge_export["sheet_rows"] = json!(20);
+    huge_export["sheet_columns"] = json!(20);
+    huge_export["sheet_cell_width"] = json!(256);
+    huge_export["sheet_cell_height"] = json!(256);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &huge_export.to_string()],
+    );
+    assert!(
+        err.contains("memory budget"),
+        "oversized sheet export must fail cleanly on memory budget: {err}"
+    );
+    assert!(
+        !out.join("preview_sheet_index.json").exists(),
+        "budget-refused export must not write a sheet index"
+    );
+    assert!(
+        !out.join("source_preview_sheet_01.png").exists(),
+        "budget-refused export must not write a partial sheet image"
+    );
+    assert_eq!(
+        fs::read(out.join("preview_index.json")).unwrap(),
+        original_index
+    );
+
+    // Served RPC also refuses the oversized sheet cleanly and stays available
+    // for a normal-sized export right after.
+    let server = Server::start(&data);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", huge_export);
+    assert!(is_error, "served oversized export must fail cleanly: {text}");
+    assert!(text.contains("memory budget"), "{text}");
+
+    let mut small_export = base_request(&source, &out);
+    small_export["action"] = json!("export");
+    small_export["sheet_rows"] = json!(2);
+    small_export["sheet_columns"] = json!(2);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", small_export);
+    assert!(!is_error, "served export within budget must succeed: {text}");
+    let exported: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(exported["sheets"], json!(1));
+    assert!(out.join("preview_sheet_index.json").is_file());
+}

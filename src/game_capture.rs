@@ -450,6 +450,11 @@ pub fn resolve(found: &[GameTarget], preferences: &Preferences) -> R<GameTarget>
             .cloned()
             .expect("a non-empty list has a first window"));
     }
+    // Zero is the sentinel for a missing window or process handle. Never
+    // let it select an unrelated title that happens to contain this digit.
+    if wanted == "0" {
+        return Err(format!("No window matches '{wanted}'"));
+    }
     let wanted_lower = wanted.to_lowercase();
     let named = |target: &GameTarget| -> bool {
         target.id == wanted
@@ -1102,7 +1107,7 @@ mod tests {
 
     #[test]
     fn missing_pid_serializes_as_null_and_never_matches_zero() {
-        let without_pid = sample_target("99", "Legacy X11 Client", None, false);
+        let without_pid = sample_target("99", "Capture at 1080p", None, false);
         let with_pid = sample_target("100", "Modern App", Some(4242), false);
 
         let desc = describe(&without_pid, &[CaptureMethod::Window]);

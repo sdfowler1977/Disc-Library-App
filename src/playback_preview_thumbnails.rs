@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use crate::contact_sheet::{
     chapter_at, encode_canvas, field_bool, field_choice, field_color, field_float, field_text,
     field_uint, fit_picture, format_timestamp, frame_at_time, frame_duration_ms, frame_time_ms,
-    pack, precision_picture, to8, Fit, Format, ScaleFilter,
+    pack, precision_picture, Fit, Format, ScaleFilter,
 };
 use crate::footage::{probe_precision_header, PrecisionHeader, PrecisionVideoReader};
 use disc_library::content_fingerprint::content_digest;
@@ -41,6 +41,9 @@ pub const OPERATION: &str = "playback_preview_thumbnails";
 
 /// The index file a preview set carries by default.
 pub const DEFAULT_INDEX_NAME: &str = "preview_index.json";
+
+/// The sheet index file an exported preview sheet carries by default.
+pub const DEFAULT_SHEET_INDEX_NAME: &str = "preview_sheet_index.json";
 
 /// The file a running generation announces itself with. A cancellation
 /// request from another process is told by this file that a generation is
@@ -160,8 +163,8 @@ impl PreviewEntry {
         )?;
         let file = value["file"]
             .as_str()
-            .ok_or_else(|| format!("{OPERATION}: a preview entry carries no file name"))?
-            .to_owned();
+            .ok_or_else(|| format!("{OPERATION}: a preview entry carries no file name"))?;
+        let file = validate_plain_file_name("preview entry file", file)?;
         Ok(Self {
             timestamp_ms,
             kind,
@@ -173,6 +176,7 @@ impl PreviewEntry {
 }
 
 /// Everything one run of the operation reads from its request.
+#[derive(Debug)]
 struct Options {
     source: PathBuf,
     output_dir: PathBuf,
@@ -234,6 +238,47 @@ fn field_u64(input: &Value, key: &str, default: u64) -> R<u64> {
     }
 }
 
+/// Validates an optional output directory path (empty or free of NUL bytes and
+/// `..` parent-directory traversal).
+fn validate_output_dir(raw: &str) -> R<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    if raw.contains('\0') {
+        return Err(format!(
+            "{OPERATION}: the output_dir must not contain NUL bytes"
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+        || trimmed.split(['/', '\\']).any(|segment| segment == "..")
+    {
+        return Err(format!(
+            "{OPERATION}: the output_dir must not contain '..' parent-directory traversal"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Validates a single-component plain file name staying strictly inside the
+/// preview output directory.
+fn validate_plain_file_name(field: &str, raw: &str) -> R<String> {
+    disc_library::settings_registry::validate_plain_file_name(raw)
+        .map_err(|reason| format!("{OPERATION}: invalid {field} '{raw}': {reason}"))?;
+    Ok(raw.trim().to_string())
+}
+
+/// Validates a preview or sheet index file name (`index_name` /
+/// `sheet_index_name`), rejecting path traversal, separators, drive prefixes,
+/// and reserved control/staging/image names.
+pub fn validate_index_name(field: &str, raw: &str) -> R<String> {
+    disc_library::settings_registry::validate_preview_index_name(raw)
+        .map_err(|reason| format!("{OPERATION}: invalid {field} '{raw}': {reason}"))?;
+    Ok(raw.trim().to_string())
+}
+
 fn parse_options(request: &Value) -> R<Options> {
     // The action is read first: a request that names no action at all is a
     // request for a generation, and a request that names a wrong one is
@@ -259,7 +304,7 @@ fn parse_options(request: &Value) -> R<Options> {
         (interval_seconds * 1000.0).round() as u64
     }
     .max(1);
-    let output_dir = PathBuf::from(field_text(request, "output_dir", "").trim());
+    let output_dir = validate_output_dir(&field_text(request, "output_dir", ""))?;
     let format = Format::parse(&field_choice(
         request,
         "format",
@@ -271,23 +316,34 @@ fn parse_options(request: &Value) -> R<Options> {
         if name.trim().is_empty() {
             DEFAULT_INDEX_NAME.to_string()
         } else {
-            name.trim().to_string()
+            validate_index_name("index_name", &name)?
         }
     };
+    let explicit_sheet_index = request
+        .get("sheet_index_name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let sheet_index_name = {
         let name = field_text(request, "sheet_index_name", "");
         if name.trim().is_empty() {
-            "preview_sheet_index.json".to_string()
+            DEFAULT_SHEET_INDEX_NAME.to_string()
         } else {
-            name.trim().to_string()
+            validate_index_name("sheet_index_name", &name)?
         }
     };
+    if (action == Action::Export || explicit_sheet_index)
+        && index_name.eq_ignore_ascii_case(&sheet_index_name)
+    {
+        return Err(format!(
+            "{OPERATION}: sheet_index_name ('{sheet_index_name}') must differ from index_name ('{index_name}') so exporting does not overwrite the preview index"
+        ));
+    }
     let sheet_name_pattern = {
         let pattern = field_text(request, "sheet_name_pattern", "");
         if pattern.trim().is_empty() {
             "{name}_preview_sheet_{page}".to_string()
         } else {
-            pattern.trim().to_string()
+            validate_plain_file_name("sheet_name_pattern", &pattern)?
         }
     };
     Ok(Options {
@@ -350,9 +406,17 @@ pub fn preview_directory(source: &Path, output_dir: &Path) -> PathBuf {
     }
 }
 
+/// The file the set's index is written to, validated to stay strictly inside
+/// `directory`.
+pub fn checked_index_path(directory: &Path, index_name: &str) -> R<PathBuf> {
+    let clean = validate_index_name("index_name", index_name)?;
+    Ok(directory.join(clean))
+}
+
 /// The file the set's index is written to.
 pub fn index_path(directory: &Path, index_name: &str) -> PathBuf {
-    directory.join(index_name)
+    checked_index_path(directory, index_name)
+        .unwrap_or_else(|_| directory.join(DEFAULT_INDEX_NAME))
 }
 
 /// The name a generation announces itself with while it runs.
@@ -459,9 +523,11 @@ impl Index {
     }
 }
 
-/// Reads the index a preview set carries.
+/// Reads the index a preview set carries. Refuses invalid index names that
+/// attempt to escape `directory`.
 pub fn read_index(directory: &Path, index_name: &str) -> Option<Index> {
-    let bytes = fs::read(index_path(directory, index_name)).ok()?;
+    let path = checked_index_path(directory, index_name).ok()?;
+    let bytes = fs::read(path).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     Index::from_json(&value).ok()
 }
@@ -473,6 +539,10 @@ pub struct PreviewSet {
     pub directory: PathBuf,
     /// The format the images are written in.
     pub format: Format,
+    /// Nominal thumbnail width recorded in the index.
+    pub width: u32,
+    /// Nominal thumbnail height recorded in the index.
+    pub height: u32,
     /// Every preview the set holds, in time order.
     pub entries: Vec<PreviewEntry>,
 }
@@ -553,6 +623,11 @@ fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> 
 /// Finds the preview set a source has, when it has one matching both the
 /// source path and current fingerprint.
 pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option<PreviewSet> {
+    if !output_dir.as_os_str().is_empty()
+        && validate_output_dir(&output_dir.to_string_lossy()).is_err()
+    {
+        return None;
+    }
     let directory = preview_directory(source, output_dir);
     let index = read_index(&directory, index_name)?;
     validate_index_for_source(&index, source, &directory).ok()?;
@@ -560,40 +635,131 @@ pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option
     Some(PreviewSet {
         directory,
         format,
+        width: index.width,
+        height: index.height,
         entries: index.entries,
     })
 }
 
+/// One decoded preview image paired with its live R16 host memory reservation.
+///
+/// `pixels` is declared before `lease` so the pixel buffer is always freed
+/// before its reservation is returned to the shared ledger.
+pub struct LeasedPreviewImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+    lease: HostMemoryLease,
+}
+
+impl LeasedPreviewImage {
+    /// Exact retained packed pixel bytes held by this image.
+    pub fn retained_bytes(&self) -> usize {
+        self.pixels.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this image.
+    pub fn leased_bytes(&self) -> usize {
+        self.lease.bytes() as usize
+    }
+}
+
+/// Reads one preview image back as a packed, R16-leased picture the player can
+/// draw without aborting on allocation failure or bypassing memory budgets.
+pub fn read_preview_image_leased(
+    directory: &Path,
+    entry: &PreviewEntry,
+    format: Format,
+) -> R<LeasedPreviewImage> {
+    let frame = read_preview_frame(directory, entry, format)?;
+    let width = frame.width;
+    let height = frame.height;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{OPERATION}: preview image dimensions overflow pixel count"))?;
+    let expected_rgb = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| format!("{OPERATION}: preview RGB buffer overflows"))?;
+    if frame.rgb.len() < expected_rgb {
+        return Err(format!(
+            "{OPERATION}: cannot decode the preview image: truncated RGB samples"
+        ));
+    }
+    let canvas_bytes = (pixel_count as u64)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: preview image size overflows byte accounting"))?;
+    let lease = reserve_host_memory(canvas_bytes, frame.unreserved_resident_bytes() as u64)
+        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    let mut canvas = Vec::new();
+    canvas
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("{OPERATION}: cannot allocate preview image ({width}x{height}): {e}"))?;
+    for sample in frame.rgb[..expected_rgb].chunks_exact(3) {
+        canvas.push(pack(
+            u32::from(sample[0]),
+            u32::from(sample[1]),
+            u32::from(sample[2]),
+        ));
+    }
+    drop(frame);
+    Ok(LeasedPreviewImage {
+        width,
+        height,
+        pixels: canvas,
+        lease,
+    })
+}
+
 /// Reads one preview image back as a packed picture the player can draw.
+#[allow(dead_code)]
 pub fn read_preview_image(
     directory: &Path,
     entry: &PreviewEntry,
     format: Format,
 ) -> R<(u32, u32, Vec<u32>)> {
-    let picture = read_preview_picture(directory, entry, format)?;
-    let width = picture.width();
-    let height = picture.height();
-    let mut canvas = Vec::with_capacity(width as usize * height as usize);
-    for colour in picture.pixels() {
-        canvas.push(pack(
-            to8(f64::from(colour.r)),
-            to8(f64::from(colour.g)),
-            to8(f64::from(colour.b)),
-        ));
-    }
-    Ok((width, height, canvas))
+    let leased = read_preview_image_leased(directory, entry, format)?;
+    Ok((leased.width, leased.height, leased.pixels))
 }
 
-/// Reads one preview image back as a picture the sheet and the player use.
+/// Decodes one preview image file through the R16-leased `preview_media_io`
+/// decoder after validating that `entry.file` stays strictly inside `directory`.
+fn read_preview_frame(
+    directory: &Path,
+    entry: &PreviewEntry,
+    format: Format,
+) -> R<disc_library::preview_media_io::FrameData> {
+    if !matches!(format, Format::Png | Format::Jpeg | Format::Webp) {
+        return Err(format!(
+            "{OPERATION}: the preview format {} has no decoder",
+            format.extension()
+        ));
+    }
+    let clean = validate_plain_file_name("preview entry file", &entry.file)?;
+    let path = directory.join(clean);
+    if !path.is_file() {
+        return Err(format!("{OPERATION}: cannot read {}: not a file", path.display()));
+    }
+    disc_library::preview_media_io::read_source_frame(
+        &path,
+        &disc_library::preview_media_io::FrameSelector::default(),
+        0,
+    )
+    .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))
+}
+
+/// Reads one preview image back as a picture the sheet composer uses.
 fn read_preview_picture(
     directory: &Path,
     entry: &PreviewEntry,
     format: Format,
 ) -> R<Picture> {
-    let path = directory.join(&entry.file);
-    let bytes =
-        fs::read(&path).map_err(|e| format!("{OPERATION}: cannot read {}: {e}", path.display()))?;
-    decode_preview_image(&bytes, format)
+    let frame = read_preview_frame(directory, entry, format)?;
+    picture_from_rgb24(
+        frame.width as usize,
+        frame.height as usize,
+        &frame.rgb,
+        frame.unreserved_resident_bytes() as u64,
+    )
 }
 
 /// Widens one eight bit sample into the sixteen bit value the product's own
@@ -605,56 +771,43 @@ fn widen(sample: u8) -> u16 {
     (u32::from(sample) * 257).saturating_sub(128) as u16
 }
 
-/// Builds a picture from eight bit samples, keeping every sample exact.
-fn picture_from_rgb24(width: usize, height: usize, rgb: &[u8]) -> R<Picture> {
-    let pixels: Vec<Colour> = rgb
-        .chunks_exact(3)
-        .map(|sample| {
-            Colour::new(
-                widen(sample[0]),
-                widen(sample[1]),
-                widen(sample[2]),
-            )
-        })
-        .collect();
+/// Builds a picture from eight bit samples, keeping every sample exact and
+/// accounting for host memory with fallible allocation.
+fn picture_from_rgb24(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+    unreserved_resident: u64,
+) -> R<Picture> {
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("{OPERATION}: preview image dimensions overflow"))?;
+    let expected_rgb = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| format!("{OPERATION}: preview RGB buffer overflows"))?;
+    if rgb.len() < expected_rgb {
+        return Err(format!(
+            "{OPERATION}: cannot decode the preview image: truncated RGB samples"
+        ));
+    }
+    let colour_bytes = (pixel_count as u64)
+        .checked_mul(std::mem::size_of::<Colour>() as u64)
+        .ok_or_else(|| format!("{OPERATION}: preview picture size overflows"))?;
+    let _lease = reserve_host_memory(colour_bytes, unreserved_resident)
+        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("{OPERATION}: cannot allocate preview picture ({width}x{height}): {e}"))?;
+    for sample in rgb[..expected_rgb].chunks_exact(3) {
+        pixels.push(Colour::new(
+            widen(sample[0]),
+            widen(sample[1]),
+            widen(sample[2]),
+        ));
+    }
     Picture::with_alpha(width as u32, height as u32, pixels, None)
         .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))
-}
-
-/// Decodes one preview image into a picture the product can draw.
-fn decode_preview_image(bytes: &[u8], format: Format) -> R<Picture> {
-    let (width, height, rgb) = match format {
-        Format::Png => {
-            let picture = disc_library::web_page::decode_png(bytes)
-                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
-            let mut rgb = Vec::with_capacity(picture.pixels.len() * 3);
-            for pixel in &picture.pixels {
-                rgb.push(pixel.r);
-                rgb.push(pixel.g);
-                rgb.push(pixel.b);
-            }
-            (picture.width, picture.height, rgb)
-        }
-        Format::Jpeg => {
-            let resident = bytes.len() * 4;
-            let frame = disc_library::preview_stills::decode_jpeg_bytes(bytes, resident)
-                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
-            (frame.width, frame.height, frame.rgb)
-        }
-        Format::Webp => {
-            let resident = bytes.len() * 4;
-            let frame = disc_library::preview_stills::decode_webp_bytes(bytes, resident)
-                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
-            (frame.width, frame.height, frame.rgb)
-        }
-        other => {
-            return Err(format!(
-                "{OPERATION}: the preview format {} has no decoder",
-                other.extension()
-            ))
-        }
-    };
-    picture_from_rgb24(width as usize, height as usize, &rgb)
 }
 
 /// Writes one file atomically through a staging sibling so partial bytes are
@@ -1293,7 +1446,7 @@ fn generate(
     let cell_w = options.thumbnail_width as usize;
     let duration_ms =
         frame_time_ms(header, (header.frame_count - 1) as u64) + frame_duration_ms(header);
-    let index_file = index_path(directory, &options.index_name);
+    let index_file = checked_index_path(directory, &options.index_name)?;
     let staging = create_staging_dir(directory)?;
     let built = build_set(
         options,
@@ -1495,9 +1648,47 @@ fn cancel_generation(options: &Options, directory: &Path) -> R<Value> {
     }))
 }
 
+/// Peak host memory required to compose and encode one preview sheet page:
+/// packed sheet canvas, encoder working/output buffers, and one active cell.
+fn export_sheet_peak_bytes(
+    format: Format,
+    sheet_pixels: u64,
+    cell_pixels: u64,
+    source_thumb_pixels: u64,
+) -> R<u64> {
+    let canvas_bytes = sheet_pixels
+        .checked_mul(4)
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet canvas size overflows"))?;
+    let encode_multiplier: u64 = match format {
+        Format::Png => 7,
+        Format::Jpeg => 5,
+        Format::Webp => 8,
+        Format::Bmp | Format::Qoi => 6,
+    };
+    let encode_bytes = sheet_pixels
+        .checked_mul(encode_multiplier)
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet encode buffer overflows"))?;
+    let cell_bytes = cell_pixels
+        .checked_mul(8)
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet cell size overflows"))?;
+    let decode_bytes = source_thumb_pixels.saturating_mul(16);
+    canvas_bytes
+        .checked_add(encode_bytes)
+        .and_then(|v| v.checked_add(cell_bytes))
+        .and_then(|v| v.checked_add(decode_bytes))
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet memory requirement overflows"))
+}
+
 /// Composes the preview set into a timestamped sheet and writes the index
 /// that names every cell.
 fn export(options: &Options, directory: &Path) -> R<Value> {
+    if options.sheet_index_name.eq_ignore_ascii_case(&options.index_name) {
+        return Err(format!(
+            "{OPERATION}: sheet_index_name ('{}') must differ from index_name ('{}') so exporting does not overwrite the preview index",
+            options.sheet_index_name, options.index_name
+        ));
+    }
+    let sheet_index_file = checked_index_path(directory, &options.sheet_index_name)?;
     let index = read_index(directory, &options.index_name).ok_or_else(|| {
         format!(
             "{OPERATION}: no preview set has been generated for {}; run generate first",
@@ -1511,45 +1702,135 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         ));
     }
-    fs::create_dir_all(directory)
-        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
     let format = Format::parse(&index.format).unwrap_or(options.format);
-    let cell_w = if options.sheet_cell_width > 0 {
-        options.sheet_cell_width as usize
+    let cell_w_u64 = if options.sheet_cell_width > 0 {
+        u64::from(options.sheet_cell_width)
     } else {
-        index.width.max(1) as usize
+        u64::from(index.width.max(1))
     };
-    let cell_h = if options.sheet_cell_height > 0 {
-        options.sheet_cell_height as usize
+    let cell_h_u64 = if options.sheet_cell_height > 0 {
+        u64::from(options.sheet_cell_height)
     } else {
-        index.height.max(1) as usize
+        u64::from(index.height.max(1))
     };
-    let per_page = options.sheet_rows as usize * options.sheet_columns as usize;
+    let cell_w = usize::try_from(cell_w_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet cell width is out of range"))?;
+    let cell_h = usize::try_from(cell_h_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet cell height is out of range"))?;
+    let per_page_u64 = u64::from(options.sheet_rows)
+        .checked_mul(u64::from(options.sheet_columns))
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet cell grid overflows"))?;
+    let per_page = usize::try_from(per_page_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet cell grid is out of range"))?;
     let pages = index.entries.len().div_ceil(per_page);
-    let sheet_w = (u64::from(options.sheet_margin) * 2
-        + u64::from(options.sheet_columns) * cell_w as u64
-        + u64::from(options.sheet_columns - 1) * u64::from(options.sheet_spacing))
-        as usize;
-    let sheet_h = (u64::from(options.sheet_margin) * 2
-        + u64::from(options.sheet_rows) * cell_h as u64
-        + u64::from(options.sheet_rows - 1) * u64::from(options.sheet_spacing))
-        as usize;
-    if sheet_w > u32::MAX as usize || sheet_h > u32::MAX as usize {
+    let sheet_w_u64 = u64::from(options.sheet_margin)
+        .checked_mul(2)
+        .and_then(|v| {
+            u64::from(options.sheet_columns)
+                .checked_mul(cell_w_u64)
+                .and_then(|cells| v.checked_add(cells))
+        })
+        .and_then(|v| {
+            u64::from(options.sheet_columns - 1)
+                .checked_mul(u64::from(options.sheet_spacing))
+                .and_then(|gaps| v.checked_add(gaps))
+        })
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet width overflows"))?;
+    let sheet_h_u64 = u64::from(options.sheet_margin)
+        .checked_mul(2)
+        .and_then(|v| {
+            u64::from(options.sheet_rows)
+                .checked_mul(cell_h_u64)
+                .and_then(|cells| v.checked_add(cells))
+        })
+        .and_then(|v| {
+            u64::from(options.sheet_rows - 1)
+                .checked_mul(u64::from(options.sheet_spacing))
+                .and_then(|gaps| v.checked_add(gaps))
+        })
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet height overflows"))?;
+    if sheet_w_u64 > u64::from(u32::MAX) || sheet_h_u64 > u64::from(u32::MAX) {
         return Err(format!(
             "{OPERATION}: the preview sheet is too large to encode"
         ));
     }
+    let sheet_w = usize::try_from(sheet_w_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet is too large to encode"))?;
+    let sheet_h = usize::try_from(sheet_h_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet is too large to encode"))?;
+    let sheet_pixels_u64 = sheet_w_u64
+        .checked_mul(sheet_h_u64)
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet pixel count overflows"))?;
+    let canvas_pixels = usize::try_from(sheet_pixels_u64)
+        .map_err(|_| format!("{OPERATION}: the preview sheet exceeds addressable memory"))?;
+    let cell_pixels_u64 = cell_w_u64
+        .checked_mul(cell_h_u64)
+        .ok_or_else(|| format!("{OPERATION}: the preview sheet cell pixel count overflows"))?;
+    let source_thumb_pixels = u64::from(index.width.max(1))
+        .saturating_mul(u64::from(index.height.max(1)));
+
+    // Pre-plan and validate every sheet output name before reserving memory or
+    // touching the filesystem so collisions with the primary preview index,
+    // sheet index, control files, or preview thumbnails are always refused.
     let stem = options
         .source
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_else(|| "source".to_string());
     let extension = format.extension();
-    let mut files = Vec::with_capacity(pages);
-    let mut cells = Vec::with_capacity(index.entries.len());
-    let mut bytes = 0u64;
+    let mut page_names = Vec::new();
+    page_names
+        .try_reserve_exact(pages)
+        .map_err(|e| format!("{OPERATION}: cannot allocate sheet file list: {e}"))?;
+    let mut reserved_lower: BTreeSet<String> = BTreeSet::new();
+    reserved_lower.insert(options.index_name.to_ascii_lowercase());
+    reserved_lower.insert(options.sheet_index_name.to_ascii_lowercase());
+    reserved_lower.insert(STATE_FILE_NAME.to_ascii_lowercase());
+    reserved_lower.insert(CANCEL_FILE_NAME.to_ascii_lowercase());
+    for entry in &index.entries {
+        reserved_lower.insert(entry.file.to_ascii_lowercase());
+    }
     for page in 0..pages {
-        let mut canvas = vec![options.background; sheet_w * sheet_h];
+        let name = sheet_name(&options.sheet_name_pattern, &stem, page + 1, pages, extension)?;
+        let clean = validate_plain_file_name("sheet_name_pattern", &name)?;
+        let lower = clean.to_ascii_lowercase();
+        if lower.starts_with(".preview-") || !reserved_lower.insert(lower) {
+            return Err(format!(
+                "{OPERATION}: exported sheet file name '{clean}' collides with an existing index, preview, control, or sheet file"
+            ));
+        }
+        page_names.push(clean);
+    }
+
+    // Reserve R16 host memory for one sheet page before creating directories
+    // or allocating the pixel canvas, and allocate fallibly so even in YOLO
+    // mode an OS allocation failure returns a clean error instead of aborting.
+    let page_peak_bytes =
+        export_sheet_peak_bytes(format, sheet_pixels_u64, cell_pixels_u64, source_thumb_pixels)?;
+    let _page_lease =
+        reserve_host_memory(page_peak_bytes, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    let mut canvas = Vec::new();
+    canvas.try_reserve_exact(canvas_pixels).map_err(|e| {
+        format!("{OPERATION}: cannot allocate preview sheet canvas ({sheet_w}x{sheet_h}): {e}")
+    })?;
+    canvas.resize(canvas_pixels, options.background);
+
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(pages)
+        .map_err(|e| format!("{OPERATION}: cannot allocate sheet output list: {e}"))?;
+    let mut cells = Vec::new();
+    cells
+        .try_reserve_exact(index.entries.len())
+        .map_err(|e| format!("{OPERATION}: cannot allocate sheet cell index: {e}"))?;
+
+    fs::create_dir_all(directory)
+        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+    let mut bytes = 0u64;
+    for (page, name) in page_names.into_iter().enumerate() {
+        if page > 0 {
+            canvas.fill(options.background);
+        }
         for slot in 0..per_page {
             let position = page * per_page + slot;
             let Some(entry) = index.entries.get(position) else {
@@ -1572,7 +1853,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 cell_h,
                 4,
                 label_y,
-                (cell_w - 8) as i32,
+                (cell_w as i32 - 8).max(0),
                 options.label_px as i32 + 8,
                 &text,
                 options.label_px as i32,
@@ -1601,7 +1882,6 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             }));
         }
         let encoded = encode_canvas(format, sheet_w, sheet_h, &canvas)?;
-        let name = sheet_name(&options.sheet_name_pattern, &stem, page + 1, pages, extension)?;
         publish(&directory.join(&name), &encoded)?;
         bytes += encoded.len() as u64;
         files.push(name);
@@ -1619,7 +1899,6 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
         "format": extension,
         "cells": cells,
     });
-    let sheet_index_file = directory.join(&options.sheet_index_name);
     let body = serde_json::to_vec_pretty(&sheet_index)
         .map_err(|e| format!("{OPERATION}: cannot write the sheet index: {e}"))?;
     publish(&sheet_index_file, &body)?;
@@ -2376,6 +2655,246 @@ mod tests {
         }))
         .unwrap_err();
         assert!(export_err.contains("fingerprint mismatch"), "{export_err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn index_names_and_paths_reject_traversal_reserved_names_and_collisions() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
+            .join(format!("ppt-unit-index-validate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("source.mov");
+        fs::write(&source, b"source-payload").unwrap();
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let bad_names = [
+            "../escaped-index.json",
+            "..\\escaped-index.json",
+            "sub/index.json",
+            "sub\\index.json",
+            "/abs-index.json",
+            "C:index.json",
+            "a:b.json",
+            ".",
+            "..",
+            "bad\0name.json",
+            "generation.state",
+            "GENERATION.STATE",
+            "cancel.request",
+            ".preview-tmp.json",
+            "chapter_000.png",
+            "preview_000000000150.webp",
+        ];
+        for bad in bad_names {
+            assert!(
+                validate_index_name("index_name", bad).is_err(),
+                "validate_index_name must reject {bad:?}"
+            );
+            assert!(
+                checked_index_path(&out_dir, bad).is_err(),
+                "checked_index_path must reject {bad:?}"
+            );
+            assert!(
+                parse_options(&json!({
+                    "source": source.to_string_lossy(),
+                    "output_dir": out_dir.to_string_lossy(),
+                    "index_name": bad,
+                }))
+                .is_err(),
+                "parse_options must reject index_name={bad:?}"
+            );
+            assert!(
+                parse_options(&json!({
+                    "action": "export",
+                    "source": source.to_string_lossy(),
+                    "output_dir": out_dir.to_string_lossy(),
+                    "sheet_index_name": bad,
+                }))
+                .is_err(),
+                "parse_options must reject sheet_index_name={bad:?}"
+            );
+        }
+
+        // output_dir rejects parent traversal and NUL bytes.
+        for bad_dir in ["../outside", "a/../b", "bad\0dir"] {
+            assert!(
+                parse_options(&json!({
+                    "source": source.to_string_lossy(),
+                    "output_dir": bad_dir,
+                }))
+                .is_err(),
+                "parse_options must reject output_dir={bad_dir:?}"
+            );
+            assert!(
+                preview_set(&source, Path::new(bad_dir), DEFAULT_INDEX_NAME).is_none(),
+                "preview_set must reject output_dir={bad_dir:?}"
+            );
+        }
+
+        // sheet_index_name colliding with index_name (exact or case-insensitive) is rejected.
+        for colliding in ["preview_index.json", "PREVIEW_INDEX.JSON"] {
+            let err = parse_options(&json!({
+                "action": "export",
+                "source": source.to_string_lossy(),
+                "output_dir": out_dir.to_string_lossy(),
+                "sheet_index_name": colliding,
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("must differ from index_name"),
+                "expected collision error for {colliding}, got: {err}"
+            );
+        }
+
+        // PreviewEntry::from_json rejects path traversal in entry file names.
+        for bad_file in ["../escape.png", "sub/chapter_000.png", "C:chapter_000.png", ".."] {
+            let bad_entry = json!({
+                "timestamp_ms": 0,
+                "kind": "chapter",
+                "chapter": 0,
+                "title": "Opening",
+                "file": bad_file,
+            });
+            assert!(
+                PreviewEntry::from_json(&bad_entry).is_err(),
+                "PreviewEntry::from_json must reject {bad_file:?}"
+            );
+        }
+
+        // read_index and preview_set refuse to read outside output_dir even if an escaped file exists.
+        let escaped_file = base.join("escaped-index.json");
+        fs::write(&escaped_file, b"{}").unwrap();
+        assert!(read_index(&out_dir, "../escaped-index.json").is_none());
+        assert!(preview_set(&source, &out_dir, "../escaped-index.json").is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_sheet_enforces_r16_memory_budget_and_overflow_guards() {
+        use disc_library::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
+            .join(format!("ppt-unit-export-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let source = base.join("source.mov");
+        fs::write(&source, b"source-payload-for-export-budget").unwrap();
+        let size = fs::metadata(&source).unwrap().len();
+        let fp = source_fingerprint(&source).unwrap();
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // Write one valid tiny PNG thumbnail and matching index.
+        let png = crate::snapshot_png::try_encode(16, 16, &vec![0x0011_2233u32; 16 * 16], &[])
+            .unwrap();
+        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
+        let index = Index {
+            source: source.clone(),
+            source_size: size,
+            source_fingerprint: fp,
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 16,
+            height: 16,
+            complete: true,
+            cancelled: false,
+            planned_previews: 1,
+            entries: vec![PreviewEntry {
+                timestamp_ms: 0,
+                kind: PreviewKind::Chapter,
+                chapter: Some(0),
+                title: Some("Opening".to_string()),
+                file: "chapter_000.png".to_string(),
+            }],
+        };
+        let index_bytes = serde_json::to_vec_pretty(&index.to_json()).unwrap();
+        fs::write(out_dir.join(DEFAULT_INDEX_NAME), &index_bytes).unwrap();
+
+        // 1. Standard mode tight ceiling (1 MiB) refuses a large valid sheet
+        //    (e.g. 10x10 cells of 256x256 = 2560x2560 canvas ~26 MiB) BEFORE allocating or writing.
+        {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(1 << 20),
+                reserve: Some(0),
+            });
+            let err = operation(&json!({
+                "action": "export",
+                "source": source.to_string_lossy(),
+                "output_dir": out_dir.to_string_lossy(),
+                "sheet_rows": 10,
+                "sheet_columns": 10,
+                "sheet_cell_width": 256,
+                "sheet_cell_height": 256,
+            }))
+            .unwrap_err();
+            assert!(
+                err.contains("memory budget"),
+                "Standard budget must refuse oversized sheet export cleanly: {err}"
+            );
+            assert!(!out_dir.join(DEFAULT_SHEET_INDEX_NAME).exists());
+            assert_eq!(fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(), index_bytes);
+
+            // A small sheet that fits the 1 MiB Standard budget succeeds cleanly.
+            let ok = operation(&json!({
+                "action": "export",
+                "source": source.to_string_lossy(),
+                "output_dir": out_dir.to_string_lossy(),
+                "sheet_rows": 1,
+                "sheet_columns": 1,
+                "sheet_cell_width": 16,
+                "sheet_cell_height": 16,
+            }))
+            .unwrap();
+            assert_eq!(ok["sheets"], json!(1));
+            assert!(out_dir.join(DEFAULT_SHEET_INDEX_NAME).is_file());
+        }
+
+        // 2. Dimension overflow is refused cleanly in every mode including YOLO (no panic/abort).
+        {
+            let _guard = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
+            let err = operation(&json!({
+                "action": "export",
+                "source": source.to_string_lossy(),
+                "output_dir": out_dir.to_string_lossy(),
+                "sheet_rows": u32::MAX,
+                "sheet_columns": u32::MAX,
+                "sheet_cell_width": 1024,
+                "sheet_cell_height": 1024,
+            }))
+            .unwrap_err();
+            assert!(err.contains(OPERATION), "{err}");
+        }
+
+        // 3. Sheet name pattern colliding with preview_index.json is refused before writing.
+        let err = operation(&json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "sheet_name_pattern": "preview_index.json",
+        }))
+        .unwrap_err();
+        assert!(err.contains("collides"), "{err}");
+        assert_eq!(fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(), index_bytes);
 
         let _ = fs::remove_dir_all(&base);
     }

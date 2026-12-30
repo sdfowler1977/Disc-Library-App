@@ -78,6 +78,93 @@ pub fn capture_timestamp() -> String {
     )
 }
 
+/// Encode top-down 0x00RRGGBB pixels as an RGB PNG with tEXt entries,
+/// returning a recoverable error instead of aborting if allocation fails.
+pub fn try_encode(
+    w: usize,
+    h: usize,
+    pixels: &[u32],
+    texts: &[(&str, String)],
+) -> Result<Vec<u8>, String> {
+    let expected = w
+        .checked_mul(h)
+        .ok_or_else(|| "PNG dimensions overflow pixel count".to_owned())?;
+    if pixels.len() < expected {
+        return Err("PNG pixel buffer is shorter than width * height".to_owned());
+    }
+    let row_bytes = w
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "PNG scanline size overflows".to_owned())?;
+    let raw_len = h
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "PNG raw image size overflows".to_owned())?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_len)
+        .map_err(|e| format!("cannot allocate PNG scanline buffer ({w}x{h}): {e}"))?;
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            let p = pixels[y * w + x];
+            raw.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        }
+    }
+    let blocks = raw.len().div_ceil(65535).max(1);
+    let z_len = raw
+        .len()
+        .checked_add(blocks.saturating_mul(5))
+        .and_then(|v| v.checked_add(6))
+        .ok_or_else(|| "PNG zlib stream size overflows".to_owned())?;
+    let mut z = Vec::new();
+    z.try_reserve_exact(z_len)
+        .map_err(|e| format!("cannot allocate PNG zlib buffer ({w}x{h}): {e}"))?;
+    z.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = raw.chunks(65535).peekable();
+    if raw.is_empty() {
+        z.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    drop(raw);
+
+    let out_cap = z
+        .len()
+        .checked_add(128)
+        .ok_or_else(|| "PNG output size overflows".to_owned())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_cap)
+        .map_err(|e| format!("cannot allocate PNG output buffer ({w}x{h}): {e}"))?;
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    for (k, v) in texts {
+        let mut t = text(k).into_bytes();
+        t.push(0);
+        t.extend(text(v).into_bytes());
+        chunk(&mut out, b"tEXt", &t);
+    }
+    // Stream the IDAT chunk directly into `out` without cloning `z`.
+    let idat_len = u32::try_from(z.len())
+        .map_err(|_| "PNG IDAT chunk exceeds 4 GiB PNG chunk limit".to_owned())?;
+    out.extend_from_slice(&idat_len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&z);
+    let idat_crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+    drop(z);
+    chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 /// Encode top-down 0x00RRGGBB pixels as an RGB PNG with tEXt entries.
 pub fn encode(w: usize, h: usize, pixels: &[u32], texts: &[(&str, String)]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (1 + w * 3));

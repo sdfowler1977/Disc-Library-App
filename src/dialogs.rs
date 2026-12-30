@@ -403,30 +403,32 @@ impl App {
                 let tile_w = ((tiles_w - gap * (count as i32 - 1)) / count as i32).clamp(24, 64);
                 for (slot, index) in visible.iter().enumerate() {
                     let tile_x = x + tiles_x_offset + slot as i32 * (tile_w + gap);
-                    let Some((iw, ih, pixels)) = self.preview_thumbnail_image(*index) else {
-                        continue;
-                    };
-                    c.panel(tile_x, strip_y, tile_w, tile_h, 4, PANEL, LINE);
-                    let placement = crate::preview_viewport::Placement {
-                        rect: crate::preview_viewport::Rect::new(
-                            tile_x + 1,
-                            strip_y + 1,
-                            tile_w - 2,
-                            tile_h - 2,
-                        ),
-                        device: crate::preview_viewport::Rect::new(
-                            c.px(tile_x + 1),
-                            c.px(strip_y + 1),
-                            c.px(tile_w - 2),
-                            c.px(tile_h - 2),
-                        ),
-                    };
-                    crate::preview_viewport::blit(
-                        c,
-                        &pixels,
-                        crate::preview_viewport::Size::new(iw, ih),
-                        &placement,
-                    );
+                    {
+                        let Some(image) = self.preview_thumbnail_image(*index) else {
+                            continue;
+                        };
+                        c.panel(tile_x, strip_y, tile_w, tile_h, 4, PANEL, LINE);
+                        let placement = crate::preview_viewport::Placement {
+                            rect: crate::preview_viewport::Rect::new(
+                                tile_x + 1,
+                                strip_y + 1,
+                                tile_w - 2,
+                                tile_h - 2,
+                            ),
+                            device: crate::preview_viewport::Rect::new(
+                                c.px(tile_x + 1),
+                                c.px(strip_y + 1),
+                                c.px(tile_w - 2),
+                                c.px(tile_h - 2),
+                            ),
+                        };
+                        crate::preview_viewport::blit(
+                            c,
+                            &image.pixels,
+                            crate::preview_viewport::Size::new(image.width, image.height),
+                            &placement,
+                        );
+                    }
                     self.hit(
                         c,
                         tile_x,
@@ -474,9 +476,12 @@ impl App {
                             entry.title.clone().unwrap_or_default(),
                         )
                     });
-                if let (Some((iw, ih, pixels)), Some((stamp, title))) =
+                let hover_x = self.hover.0;
+                if let (Some(image), Some((stamp, title))) =
                     (self.preview_thumbnail_image(index), label)
                 {
+                    let iw = image.width;
+                    let ih = image.height;
                     let bubble_w = 160;
                     let image_h = if iw == 0 {
                         90
@@ -484,7 +489,7 @@ impl App {
                         ((bubble_w as f64 * ih as f64 / iw as f64).round() as i32).clamp(60, 120)
                     };
                     let bubble_h = image_h + 18;
-                    let bubble_x = (self.hover.0 - bubble_w / 2).clamp(x, x + 640 - bubble_w);
+                    let bubble_x = (hover_x - bubble_w / 2).clamp(x, x + 640 - bubble_w);
                     let bubble_y = (row.back.y - bubble_h - 8).max(t + 84);
                     c.panel(bubble_x, bubble_y, bubble_w, bubble_h, 6, PANEL, LINE);
                     let placement = crate::preview_viewport::Placement {
@@ -503,7 +508,7 @@ impl App {
                     };
                     crate::preview_viewport::blit(
                         c,
-                        &pixels,
+                        &image.pixels,
                         crate::preview_viewport::Size::new(iw, ih),
                         &placement,
                     );

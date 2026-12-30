@@ -711,7 +711,13 @@ pub(crate) fn resample(
         return Err("a thumbnail carries no pixels".to_owned());
     }
     let pixels = picture.pixels();
-    let mut out = vec![0u32; dw * dh];
+    let count = dw
+        .checked_mul(dh)
+        .ok_or_else(|| "a thumbnail exceeds address space".to_owned())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|e| format!("cannot allocate thumbnail buffer ({dw}x{dh}): {e}"))?;
+    out.resize(count, 0u32);
     match filter {
         ScaleFilter::Nearest => {
             for row in 0..dh {
@@ -836,7 +842,14 @@ pub(crate) fn fit_picture(
             let dw = ((f64::from(sw as u32) * scale).round() as usize).clamp(1, cell_w);
             let dh = ((f64::from(sh as u32) * scale).round() as usize).clamp(1, cell_h);
             let small = resample(picture, dw, dh, filter)?;
-            let mut canvas = vec![background; cell_w * cell_h];
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
             let offset_x = (cell_w - dw) / 2;
             let offset_y = (cell_h - dh) / 2;
             for row in 0..dh {
@@ -853,7 +866,14 @@ pub(crate) fn fit_picture(
             let large = resample(picture, dw, dh, filter)?;
             let offset_x = (dw - cell_w) / 2;
             let offset_y = (dh - cell_h) / 2;
-            let mut canvas = vec![background; cell_w * cell_h];
+            let count = cell_w
+                .checked_mul(cell_h)
+                .ok_or_else(|| "a thumbnail cell exceeds address space".to_owned())?;
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(count)
+                .map_err(|e| format!("cannot allocate thumbnail cell ({cell_w}x{cell_h}): {e}"))?;
+            canvas.resize(count, background);
             for row in 0..cell_h {
                 let start = (offset_y + row) * cell_w;
                 let from = (offset_y + row) * dw + offset_x;
@@ -956,12 +976,23 @@ fn render_cell(
 // Encoders
 // ---------------------------------------------------------------------------
 
-pub(crate) fn rgb_bytes(sheet_w: usize, canvas: &[u32]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(sheet_w * canvas.len().div_ceil(sheet_w) * 3);
+pub(crate) fn try_rgb_bytes(sheet_w: usize, canvas: &[u32]) -> R<Vec<u8>> {
+    let rows = if sheet_w == 0 {
+        0
+    } else {
+        canvas.len().div_ceil(sheet_w)
+    };
+    let cap = sheet_w
+        .checked_mul(rows)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflows".to_owned())?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(cap)
+        .map_err(|e| format!("cannot allocate RGB buffer: {e}"))?;
     for &pixel in canvas {
         rgb.extend([(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
     }
-    rgb
+    Ok(rgb)
 }
 
 /// Encodes a composed picture through the in-house encoder the format names.
@@ -973,9 +1004,15 @@ pub(crate) fn encode_canvas(
     canvas: &[u32],
 ) -> R<Vec<u8>> {
     match format {
-        Format::Png => Ok(crate::snapshot_png::encode(width, height, canvas, &[])),
+        Format::Png => crate::snapshot_png::try_encode(width, height, canvas, &[]),
         Format::Jpeg => {
-            let mut bgra = Vec::with_capacity(width * height * 4);
+            let cap = width
+                .checked_mul(height)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| "JPEG buffer size overflows".to_owned())?;
+            let mut bgra = Vec::new();
+            bgra.try_reserve_exact(cap)
+                .map_err(|e| format!("cannot allocate JPEG buffer ({width}x{height}): {e}"))?;
             for &pixel in canvas {
                 bgra.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8, 255]);
             }
@@ -986,7 +1023,7 @@ pub(crate) fn encode_canvas(
             }))
         }
         Format::Bmp => {
-            let rgb = rgb_bytes(width, canvas);
+            let rgb = try_rgb_bytes(width, canvas)?;
             encode_bmp(
                 width as u32,
                 height as u32,
@@ -997,14 +1034,19 @@ pub(crate) fn encode_canvas(
             )
         }
         Format::Webp => {
-            let rgb = rgb_bytes(width, canvas);
+            let rgb = try_rgb_bytes(width, canvas)?;
             let argb = crate::webp::argb_pixels(&rgb, None)?;
             crate::webp::encode_lossless(&argb, width, height, false)
         }
         Format::Qoi => {
             let mut encoder =
                 QoiEncoder::new(width, height, ChannelMode::Rgb, ColorSpace::Srgb);
-            let mut row = Vec::with_capacity(width * 4);
+            let row_cap = width
+                .checked_mul(4)
+                .ok_or_else(|| "QOI row size overflows".to_owned())?;
+            let mut row = Vec::new();
+            row.try_reserve_exact(row_cap)
+                .map_err(|e| format!("cannot allocate QOI row buffer: {e}"))?;
             for scanline in canvas.chunks(width) {
                 row.clear();
                 for &pixel in scanline {

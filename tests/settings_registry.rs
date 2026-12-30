@@ -2807,6 +2807,122 @@ fn playback_preview_thumbnails_millisecond_settings_support_full_u64_range() {
 }
 
 #[test]
+fn playback_preview_thumbnails_index_path_and_cache_settings_are_validated() {
+    let mut registry = SettingsRegistry::new();
+
+    // Traversal, separators, drive prefixes, empty, NUL, and reserved control/image names are refused.
+    for key in [
+        "playback_preview_thumbnails.index_name",
+        "playback_preview_thumbnails.sheet_index_name",
+    ] {
+        for bad in [
+            "",
+            "   ",
+            "../escaped-index.json",
+            "..\\escaped-index.json",
+            "sub/index.json",
+            "sub\\index.json",
+            "/abs.json",
+            "C:index.json",
+            ".",
+            "..",
+            "bad\0name.json",
+            "generation.state",
+            "cancel.request",
+            ".preview-temp.json",
+            "chapter_000.png",
+            "preview_000000000000.webp",
+        ] {
+            assert!(
+                registry
+                    .set_user(key, SettingValue::Text(bad.to_owned()))
+                    .is_err(),
+                "{key} must refuse {bad:?}"
+            );
+        }
+    }
+
+    // Setting sheet_index_name to collide with index_name (or vice versa) is refused.
+    assert!(registry
+        .set_user(
+            "playback_preview_thumbnails.sheet_index_name",
+            SettingValue::Text("preview_index.json".into()),
+        )
+        .is_err());
+    assert!(registry
+        .set_user(
+            "playback_preview_thumbnails.sheet_index_name",
+            SettingValue::Text("PREVIEW_INDEX.JSON".into()),
+        )
+        .is_err());
+    assert!(registry
+        .set_user(
+            "playback_preview_thumbnails.index_name",
+            SettingValue::Text("preview_sheet_index.json".into()),
+        )
+        .is_err());
+
+    // Distinct valid plain filenames are accepted.
+    registry
+        .set_user(
+            "playback_preview_thumbnails.index_name",
+            SettingValue::Text("custom_preview_index.json".into()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "playback_preview_thumbnails.sheet_index_name",
+            SettingValue::Text("custom_sheet_index.json".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_text("playback_preview_thumbnails.index_name").unwrap(),
+        "custom_preview_index.json"
+    );
+    assert_eq!(
+        registry.get_text("playback_preview_thumbnails.sheet_index_name").unwrap(),
+        "custom_sheet_index.json"
+    );
+
+    // output_dir refuses traversal and NUL; sheet_name_pattern refuses separators/traversal.
+    for bad_dir in ["../outside", "dir/../escape", "bad\0dir"] {
+        assert!(
+            registry
+                .set_user(
+                    "playback_preview_thumbnails.output_dir",
+                    SettingValue::Text(bad_dir.to_owned()),
+                )
+                .is_err(),
+            "output_dir must refuse {bad_dir:?}"
+        );
+    }
+    for bad_pat in ["", "../sheet_{page}", "sub/sheet_{page}", "C:sheet_{page}", ".."] {
+        assert!(
+            registry
+                .set_user(
+                    "playback_preview_thumbnails.sheet_name_pattern",
+                    SettingValue::Text(bad_pat.to_owned()),
+                )
+                .is_err(),
+            "sheet_name_pattern must refuse {bad_pat:?}"
+        );
+    }
+
+    // cache_max_bytes accepts 0 (automatic R16 budget) through u64::MAX without artificial ceiling.
+    let cache_key = "playback_preview_thumbnails.cache_max_bytes";
+    assert_eq!(registry.get_u64(cache_key).unwrap(), 0);
+    for ok_val in [0u64, 65_536, 64 * 1024 * 1024, u64::MAX] {
+        registry
+            .set_user(cache_key, SettingValue::Int(i128::from(ok_val)))
+            .unwrap();
+        assert_eq!(registry.get_u64(cache_key).unwrap(), ok_val);
+    }
+    assert!(registry
+        .set_user(cache_key, SettingValue::Int(-1))
+        .is_err());
+}
+
+#[test]
 fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
     let mut settings = SettingsRegistry::new();
     for (key, value) in [
@@ -3587,6 +3703,33 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
 }
 
 #[test]
+fn audio_tremolo_preferences_survive_reload_without_request_fields() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_tremolo";
+    let mut prefs: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(prefs["mode"], "tremolo");
+    assert_eq!(prefs["workers"], 0);
+    prefs["mode"] = json!("auto_pan");
+    prefs["waveform"] = json!("smoothed_square");
+    prefs["phase_deg"] = json!(-450.5);
+    prefs["workers"] = json!(100_000);
+    prefs["resource_mode"] = json!("yolo");
+    let value = SettingValue::Text(prefs.to_string());
+    registry.set_user(key, value.clone()).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get(key).unwrap(), value);
+    for invalid in [
+        json!({"output":"previous.wav"}), json!({"overwrite":true}), json!({"track":1}),
+        json!({"workers":-1}), json!({"mix":2}), json!({"square_smoothing":0}),
+        json!({"rate_hz":"zero"}), json!({"waveform":"unknown"}), json!([]),
+    ] {
+        assert!(loaded.set_user(key, SettingValue::Text(invalid.to_string())).is_err());
+        assert_eq!(loaded.get(key).unwrap(), value);
+    }
+    assert!(loaded.audit().iter().all(|f| f.key != key));
+}
+
+#[test]
 fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
     let mut reg = SettingsRegistry::new();
     reg.set_user("memory_budget.mode", SettingValue::Text("standard".into()))
@@ -3665,4 +3808,39 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         .is_err(),
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
+}
+
+#[test]
+fn combing_detection_defaults_match_the_live_settings_and_preserve_worker_counts() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == "combing_detection")
+            .unwrap()
+            .2,
+    )
+    .unwrap();
+    let fields = defaults.as_object().unwrap();
+    for (field, value) in fields {
+        let key = format!("combing_detection.{field}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for (key, value) in [
+        ("sensitivity", SettingValue::Float(-0.001)),
+        ("motion_threshold", SettingValue::Float(1.001)),
+        ("min_duration_ms", SettingValue::Int(-1)),
+        ("min_pixels", SettingValue::Int(0)),
+        ("outline_width", SettingValue::Int(0)),
+        ("region_width", SettingValue::Int(-1)),
+        ("artifacts", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(registry
+            .set_user(&format!("combing_detection.{key}"), value)
+            .is_err());
+    }
+    registry
+        .set_user("combing_detection.workers", SettingValue::Int(513))
+        .unwrap();
+    assert_eq!(registry.get_int("combing_detection.workers").unwrap(), 513);
 }

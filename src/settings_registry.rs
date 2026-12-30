@@ -1325,6 +1325,10 @@ pub enum Rule {
     SgiSourcesJson,
     /// Single-file SGI output name pattern (no path separators or directory traversal).
     SgiNamePattern,
+    /// Single-component plain file name staying inside an output folder (no path separators, drive prefix, NUL, or `.`/`..`).
+    PlainFileName,
+    /// Single-component playback preview index file name (plain file name that cannot collide with control, staging, or preview image files).
+    PreviewIndexName,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
     /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
@@ -1724,6 +1728,14 @@ impl Rule {
                 Some(text) => validate_sgi_name_pattern(text),
                 None => Err("sgi_rgb_sequence.name_pattern must be text".to_owned()),
             },
+            Rule::PlainFileName => match value.as_text() {
+                Some(text) => validate_plain_file_name(text),
+                None => Err("the file name must be text".to_owned()),
+            },
+            Rule::PreviewIndexName => match value.as_text() {
+                Some(text) => validate_preview_index_name(text),
+                None => Err("the index file name must be text".to_owned()),
+            },
             Rule::AudioTrackLanguages => match value.as_text() {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
                 None => Err("output.audio_track_languages must be text".to_owned()),
@@ -1866,6 +1878,66 @@ fn validate_sgi_name_pattern(raw: &str) -> Result<(), String> {
     }
     if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
         return Err("sgi_rgb_sequence.name_pattern must not carry a drive prefix".into());
+    }
+    Ok(())
+}
+
+/// Validates a single-component plain file name staying strictly inside an
+/// output directory (no path separators, traversal, drive prefixes, or NUL).
+pub fn validate_plain_file_name(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("the file name must not be empty".into());
+    }
+    if raw.contains('\0') {
+        return Err("the file name must not contain NUL bytes".into());
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err("the file name must not contain path separators".into());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("the file name must not reference the current or parent directory".into());
+    }
+    if trimmed.contains(':') {
+        return Err("the file name must not contain a drive prefix or colon".into());
+    }
+    let mut components = std::path::Path::new(trimmed).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err("the file name must be a single plain file name".into());
+    }
+    Ok(())
+}
+
+/// Validates a playback preview index file name (`index_name` or
+/// `sheet_index_name`): must be a single plain file name and must not collide
+/// with reserved control/staging files or generated preview image names.
+pub fn validate_preview_index_name(raw: &str) -> Result<(), String> {
+    validate_plain_file_name(raw)?;
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "generation.state" || lower == "cancel.request" {
+        return Err(format!(
+            "the index file name '{trimmed}' conflicts with a reserved control file"
+        ));
+    }
+    if lower.starts_with(".preview-") {
+        return Err(format!(
+            "the index file name '{trimmed}' conflicts with a reserved staging file prefix"
+        ));
+    }
+    if let Some((stem, ext)) = lower.rsplit_once('.') {
+        if matches!(ext, "png" | "jpg" | "jpeg" | "webp") {
+            let digits = stem
+                .strip_prefix("chapter_")
+                .or_else(|| stem.strip_prefix("preview_"));
+            if digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+                return Err(format!(
+                    "the index file name '{trimmed}' conflicts with generated preview image names"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -5504,6 +5576,44 @@ impl SettingsRegistry {
             self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
             return Ok(());
         }
+        if key == "playback_preview_thumbnails.sheet_index_name" {
+            if let (Some(candidate), Ok(existing)) = (
+                value.as_text().map(str::trim),
+                self.get("playback_preview_thumbnails.index_name"),
+            ) {
+                if existing
+                    .as_text()
+                    .map(str::trim)
+                    .is_some_and(|other| other.eq_ignore_ascii_case(candidate))
+                {
+                    return Err(RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "sheet_index_name ('{candidate}') must differ from index_name so exporting does not overwrite the preview index"
+                        ),
+                    });
+                }
+            }
+        }
+        if key == "playback_preview_thumbnails.index_name" {
+            if let (Some(candidate), Ok(existing)) = (
+                value.as_text().map(str::trim),
+                self.get("playback_preview_thumbnails.sheet_index_name"),
+            ) {
+                if existing
+                    .as_text()
+                    .map(str::trim)
+                    .is_some_and(|other| other.eq_ignore_ascii_case(candidate))
+                {
+                    return Err(RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "index_name ('{candidate}') must differ from sheet_index_name so exporting does not overwrite the preview index"
+                        ),
+                    });
+                }
+            }
+        }
         self.write_layer(key, value, origin);
         Ok(())
     }
@@ -6298,6 +6408,29 @@ pub fn validate_descriptor_value(
     if descriptor.key == "audio_fingerprint.audio_track" {
         FingerprintTrack::parse(&value.to_json())?;
     }
+    if descriptor.key == "audio_tremolo" {
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(value.as_text().ok_or("Expected tremolo preferences")?)
+                .map_err(|e| format!("Invalid tremolo preferences: {e}"))?;
+        for (key, v) in fields {
+            let valid = match key.as_str() {
+                "mode" => matches!(v.as_str(), Some("tremolo" | "auto_pan")),
+                "waveform" => matches!(v.as_str(), Some("sine" | "triangle" | "smoothed_square")),
+                "rate_hz" => v.as_f64().is_some_and(|x| x > 0.0),
+                "phase_deg" | "stereo_offset_deg" => v.as_f64().is_some_and(f64::is_finite),
+                "depth" | "mix" => v.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)),
+                "square_smoothing" => v.as_f64().is_some_and(|x| x > 0.0 && x <= 0.5),
+                "workers" | "buffer_frames" => v.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+                "bitrate_kbps" => v.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+                "format" => v.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)),
+                "resource_mode" => matches!(v.as_str(), Some("auto" | "standard" | "performance" | "yolo")),
+                _ => return Err(format!("Cannot save {key} as a tremolo preference")),
+            };
+            if !valid {
+                return Err(format!("Invalid tremolo preference {key}"));
+            }
+        }
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6631,6 +6764,11 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "combing_detection",
+        "Combing and blended fields in video. Analyze source with an optional JSON report, or preview to an annotated MP4 or MOV output. Region coordinates are in source pixels. Zero width or height extends to the picture edge. Sensitivity and motion threshold range from 0 to 1.",
+        r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -6684,6 +6822,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "halftone_print",
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",
     ),
     (
@@ -6944,6 +7087,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_tremolo",
+        "Tremolo and automatic stereo panning for audio and video soundtracks. Set mode, waveform, rate_hz, depth and mix (0–1), phase_deg, stereo_offset_deg, and square_smoothing (fraction of a cycle per edge). Track is zero-based, omit it for all tracks. Active panning expands mono to stereo. Choose source, output, format, bitrate_kbps, overwrite, workers, buffer_frames and resource_mode.",
+        r#"{"mode":"tremolo","waveform":"sine","rate_hz":5,"depth":0.5,"phase_deg":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.05,"format":"auto","bitrate_kbps":0,"workers":0,"buffer_frames":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_reverb",
@@ -8444,19 +8592,23 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.sheet_name_pattern", "Playback preview sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
-        SettingValue::Text("{name}_preview_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+        SettingValue::Text("{name}_preview_sheet_{page}".into()), Rule::PlainFileName, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.output_dir", "Playback preview set folder (empty places it beside the source)", ValueType::Text, Unit::Folder,
-        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+        SettingValue::Text(String::new()), Rule::OutputFolder, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.index_name", "Playback preview index file name", ValueType::Text, Unit::None,
-        SettingValue::Text("preview_index.json".into()), Rule::Text, BOTH_MODES, 2,
+        SettingValue::Text("preview_index.json".into()), Rule::PreviewIndexName, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.sheet_index_name", "Playback preview sheet index file name", ValueType::Text, Unit::None,
-        SettingValue::Text("preview_sheet_index.json".into()), Rule::Text, BOTH_MODES, 2,
+        SettingValue::Text("preview_sheet_index.json".into()), Rule::PreviewIndexName, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.cache_max_bytes", "Maximum retained bytes for the player preview thumbnail cache (0 for automatic R16 memory budget)", ValueType::Int, Unit::Bytes,
+        SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "playback_preview_thumbnails.start_ms", "Playback preview range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
@@ -10791,6 +10943,30 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
             SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
     }
+    for (key, label, value) in [
+        ("combing_detection.sensitivity", "Field artifact sensitivity", 0.6),
+        ("combing_detection.motion_threshold", "Minimum temporal luma change (zero includes stationary combs)", 0.0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Fraction,
+            SettingValue::Float(value), Rule::Fraction, BOTH_MODES, 1));
+    }
+    for (key, label, unit, default, minimum) in [
+        ("combing_detection.min_duration_ms", "Minimum continuous artifact duration", Unit::Milliseconds, 0, 0),
+        ("combing_detection.min_pixels", "Minimum connected artifact area", Unit::Pixels, 8, 1),
+        ("combing_detection.tracking_radius", "Region tracking distance between frames", Unit::Pixels, 4, 0),
+        ("combing_detection.region_x", "Left edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_y", "Top edge of analysis region", Unit::Pixels, 0, 0),
+        ("combing_detection.region_width", "Region width (zero to right edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.region_height", "Region height (zero to bottom edge)", Unit::Pixels, 0, 0),
+        ("combing_detection.outline_width", "Preview outline thickness", Unit::Pixels, 2, 1),
+        ("combing_detection.workers", "Analysis workers (zero for all cores)", Unit::Count, 0, 0),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default),
+            Rule::MinInt { min: minimum }, BOTH_MODES, 1));
+    }
+    entries.push(descriptor("combing_detection.artifacts", "Field artifact types", ValueType::Text,
+        Unit::Choice, SettingValue::Text("both".into()),
+        Rule::Choice(&["both", "combing", "blended_fields"]), BOTH_MODES, 1));
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -14619,6 +14795,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "combing_detection"
+        || key.starts_with("combing_detection.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
