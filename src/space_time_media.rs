@@ -105,10 +105,34 @@ fn copy_tracks(
     source: &Path,
     tracks: &[Mp4Track],
     writer: &mut Mp4Writer,
+    yolo: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let mut file = File::open(source).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut largest = 0;
+    for t in tracks
+        .iter()
+        .filter(|t| t.is_audio() || (t.is_subtitle() && t.codec == "tx3g"))
+    {
+        if t.sizes.len() != t.offsets.len() || t.sizes.len() != t.sample_durations.len() {
+            return Err("Incomplete sound or caption sample table".into());
+        }
+        for (&size, &offset) in t.sizes.iter().zip(&t.offsets) {
+            if offset
+                .checked_add(u64::from(size))
+                .is_none_or(|end| end > length)
+            {
+                return Err("Sound or caption packet extends beyond the source movie".into());
+            }
+            largest = largest.max(size);
+        }
+    }
+    let _buffer = BudgetLease::reserve("restoration packet", u64::from(largest), yolo)?;
     let mut packet = Vec::new();
+    packet
+        .try_reserve_exact(largest as usize)
+        .map_err(|_| "Cannot allocate movie packet")?;
     for t in tracks.iter().filter(|t| t.is_audio()) {
         let id = writer.add_audio(packet_spec(t)?);
         writer.set_audio_default(id, t.enabled);
@@ -455,7 +479,7 @@ pub(crate) fn operation(
                 .cloned()
                 .collect(),
         );
-        copy_tracks(source, tracks, &mut writer, &cancelled)?;
+        copy_tracks(source, tracks, &mut writer, yolo, &cancelled)?;
     } else {
         decoded_audio(&mut reader, &mut writer, yolo, &cancelled)?;
     }
@@ -569,4 +593,19 @@ pub(crate) fn operation(
         .map_err(|e| format!("Cannot publish movie: {e}"))?;
     stage.0.clear();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn space_time_restoration_cancellation_token_is_scoped_to_one_dispatch() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let call = || operation(&json!({}), None, None).unwrap_err();
+        let stopped = crate::net::with_operation_token(&stop, call);
+        assert!(stopped.contains("cancelled"));
+        assert_eq!(call(), "Missing source");
+    }
 }

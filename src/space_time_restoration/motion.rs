@@ -85,11 +85,9 @@ impl Grid {
             for i in gx..=gx + 1 {
                 let candidate = self.get(side, i, j);
                 let v = candidate.vector;
-                let px = (x as f32 + v.x).round().clamp(0., (frame.width - 1) as f32) as usize;
-                let py = (y as f32 + v.y)
-                    .round()
-                    .clamp(0., (frame.height - 1) as f32) as usize;
-                let error = difference(pixel, other.pixels[py * frame.width + px]);
+                let px = (x as f32 + v.x).clamp(0., (frame.width - 1) as f32);
+                let py = (y as f32 + v.y).clamp(0., (frame.height - 1) as f32);
+                let error = matching_error(pixel, other, px, py);
                 let dist = (x.abs_diff(i * self.step) + y.abs_diff(j * self.step)) as f32
                     / self.step as f32;
                 let score = error + candidate.cost + dist * 0.005;
@@ -111,6 +109,28 @@ fn difference(a: [u16; 4], b: [u16; 4]) -> f32 {
     f32::from(diff) / 65535.
 }
 
+// Compare the same physical position. Rounding here would systematically
+// mark the complementary half-pixel samples on textured edges as occluded.
+fn matching_error(pixel: [u16; 4], frame: &Frame, x: f32, y: f32) -> f32 {
+    let (dx, dy) = (x.fract(), y.fract());
+    let (x, y) = (x as usize, y as usize);
+    let p = &frame.pixels;
+    let a = y * frame.width + x;
+    if dx == 0. && dy == 0. {
+        return difference(pixel, p[a]);
+    }
+    let b = a + usize::from(x + 1 < frame.width);
+    let stride = if y + 1 < frame.height { frame.width } else { 0 };
+    let mix = |u: u16, v: u16| f32::from(u) * (1. - dx) + f32::from(v) * dx;
+    let mut error = 0_f32;
+    for c in 0..4 {
+        let upper = mix(p[a][c], p[b][c]);
+        let lower = mix(p[a + stride][c], p[b + stride][c]);
+        error = error.max((f32::from(pixel[c]) - (upper * (1. - dy) + lower * dy)).abs());
+    }
+    error / 65535.
+}
+
 struct Patch<'a> {
     from: &'a Level,
     to: &'a Level,
@@ -121,6 +141,48 @@ struct Patch<'a> {
 }
 
 impl Patch<'_> {
+    // An integer-only search can lock onto a distant repetition when the
+    // camera moves a fraction of a pixel. Test the two phases on each axis
+    // around the stationary hypothesis with a six-tap half-sample filter.
+    fn half_cost(&self, horizontal: bool, positive: bool) -> f32 {
+        let (w, h) = (self.from.width, self.from.height);
+        let (cols, rows, stride) = if horizontal { (w, h, 1) } else { (h, w, w) };
+        let (u, v) = if horizontal {
+            (self.x, self.y)
+        } else {
+            (self.y, self.x)
+        };
+        let lo = u
+            .saturating_sub(self.block / 2)
+            .max(if positive { 2 } else { 3 });
+        let hi =
+            (u + self.block.div_ceil(2)).min(cols.saturating_sub(if positive { 3 } else { 2 }));
+        if lo >= hi {
+            return f32::INFINITY;
+        }
+        let start = v.saturating_sub(self.block / 2);
+        let end = (v + self.block.div_ceil(2)).min(rows);
+        let signal = &self.to.signal;
+        let mut sum = 0.;
+        for row in start..end {
+            for col in lo..hi {
+                let i = if horizontal {
+                    row * w + col
+                } else {
+                    col * w + row
+                };
+                let j = if positive { i } else { i - stride };
+                let half = (20. * (signal[j] + signal[j + stride])
+                    - 5. * (signal[j - stride] + signal[j + 2 * stride])
+                    + signal[j - 2 * stride]
+                    + signal[j + 3 * stride])
+                    / 32.;
+                sum += (self.from.signal[i] - half).abs();
+            }
+        }
+        sum / ((hi - lo) * (end - start)) as f32
+    }
+
     fn cost(&self, dx: i32, dy: i32) -> f32 {
         let w = self.from.width;
         let h = self.from.height;
@@ -154,7 +216,7 @@ impl Patch<'_> {
         sum / ((x1 - x0) * (y1 - y0)) as f32
     }
 
-    fn search(&self, seed: Option<Vector>) -> Match {
+    fn search(&self, seed: Option<Vector>, finest: bool) -> Match {
         let (mut dx, mut dy) = (0i32, 0i32);
         let mut cost = self.cost(0, 0);
         // Keep stationary flat patches fixed. The zero candidate is also a
@@ -183,13 +245,30 @@ impl Patch<'_> {
                 0.5 * (lo - hi) / curvature
             }
         };
-        Match {
+        let mut best = Match {
             vector: Vector {
                 x: dx as f32 + refine(self.cost(dx - 1, dy), self.cost(dx + 1, dy)),
                 y: dy as f32 + refine(self.cost(dx, dy - 1), self.cost(dx, dy + 1)),
             },
             cost,
+        };
+        if finest && cost > 0. && self.radius > 0 {
+            for horizontal in [true, false] {
+                for positive in [true, false] {
+                    let cost = self.half_cost(horizontal, positive);
+                    if cost < best.cost {
+                        let d = if positive { 0.5 } else { -0.5 };
+                        let vector = if horizontal {
+                            Vector { x: d, y: 0. }
+                        } else {
+                            Vector { x: 0., y: d }
+                        };
+                        best = Match { vector, cost };
+                    }
+                }
+            }
         }
+        best
     }
 }
 
@@ -236,7 +315,7 @@ impl Engine<'_> {
                     radius: r as i32,
                     block,
                 }
-                .search(seed)
+                .search(seed, w == a.width && h == a.height)
             })?;
             coarse = Some(Grid {
                 width,
@@ -286,7 +365,7 @@ impl Engine<'_> {
             }
             let j = y.round() as usize * a.width + x.round() as usize;
             let back = vectors[(1 - side) * n + j];
-            let error = difference(frames[side].pixels[i % n], frames[1 - side].pixels[j]);
+            let error = matching_error(frames[side].pixels[i % n], frames[1 - side], x, y);
             let cycle = (v.x + back.x).powi(2) + (v.y + back.y).powi(2);
             let tolerance =
                 0.5 + 0.01 * (v.x * v.x + v.y * v.y + back.x * back.x + back.y * back.y);

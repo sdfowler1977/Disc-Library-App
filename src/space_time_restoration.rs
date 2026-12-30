@@ -325,6 +325,12 @@ impl<'a> Engine<'a> {
         );
         self.measurements.workers_used = self.measurements.workers_used.max(receipt.threads);
         self.check()?;
+        if self.options.workers != 0 && receipt.threads < tasks {
+            return Err(format!(
+                "Only {} of {tasks} requested restoration workers could start",
+                receipt.threads
+            ));
+        }
         let mut result = Vec::new();
         result
             .try_reserve_exact(len)

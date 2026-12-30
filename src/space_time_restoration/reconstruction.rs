@@ -173,17 +173,15 @@ impl Engine<'_> {
             };
             let x = coord(i % width, a.width, width);
             let y = coord(i / width, a.height, height);
-            let mut sum = Accumulator::default();
-            let mut spatial = Accumulator::default();
             let x0 = (x as usize).saturating_sub(2);
             let y0 = (y as usize).saturating_sub(2);
-            for row in y0..=(y as usize + 2).min(a.height - 1) {
-                let ky = kernel(row as f32 - y, detail);
-                for col in x0..=(x as usize + 2).min(a.width - 1) {
-                    let index = row * a.width + col;
-                    let local = ky * kernel(col as f32 - x, detail);
-                    spatial.add(nearest.pixels[index], local);
-                    if let Some(grid) = &projected {
+            let x1 = (x as usize + 2).min(a.width - 1);
+            let y1 = (y as usize + 2).min(a.height - 1);
+            if let Some(grid) = &projected {
+                let mut sum = Accumulator::default();
+                for row in y0..=y1 {
+                    for col in x0..=x1 {
+                        let index = row * a.width + col;
                         let mut j = grid.heads[index];
                         while j != EMPTY {
                             let p = &grid.points[j];
@@ -199,13 +197,20 @@ impl Engine<'_> {
                         }
                     }
                 }
+                // Signed lobes by themselves do not constitute coverage.
+                if sum.weight > 0.125 {
+                    return sum.pixel();
+                }
             }
-            // Signed lobes by themselves do not constitute coverage.
-            if sum.weight > 0.125 {
-                sum.pixel()
-            } else {
-                spatial.pixel()
+            let mut spatial = Accumulator::default();
+            for row in y0..=y1 {
+                let ky = kernel(row as f32 - y, detail);
+                for col in x0..=x1 {
+                    let local = ky * kernel(col as f32 - x, detail);
+                    spatial.add(nearest.pixels[row * a.width + col], local);
+                }
             }
+            spatial.pixel()
         })?;
         Ok(Frame {
             width,

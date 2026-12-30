@@ -115,3 +115,36 @@ fn cancelled_work_stops_before_result_assembly_and_does_not_poison_a_retry() {
         assert!(retry.measurements.workers_used > 1);
     }
 }
+
+#[test]
+fn subpixel_observations_reduce_reconstruction_error_on_a_moving_grating() {
+    let signal = |x: f32| 32000. + (1.7 * x).sin() * 13000.;
+    let source = |offset| fixture(|x, _| [signal(x as f32 - offset) as u16; 3]);
+    let (a, b) = (source(0.), source(0.5));
+    let cpu = topology();
+    let mut opts = Options::parse(&Map::new()).unwrap();
+    opts.detail_strength = 1.;
+    opts.workers = 2;
+    let mut engine = Engine::new(&opts, &cpu, &|| false);
+    let pair = engine.interval(&a, &b).unwrap();
+    assert!(!pair.is_cut());
+    let row = &pair.tracks.as_ref().unwrap()[12 * 48 + 6..12 * 48 + 42];
+    let correct = row
+        .iter()
+        .filter(|p| p.confidence > 0. && (p.offset.x - 0.5).abs() < 0.1)
+        .count();
+    assert!(correct > row.len() / 2, "only {correct} half-pixel tracks");
+    let error = |frame: Frame| {
+        (12..84)
+            .map(|x| {
+                let expected = signal((x as f32 + 0.5) / 2. - 0.5);
+                (frame.pixels[24 * 96 + x][0] as f32 - expected).abs()
+            })
+            .sum::<f32>()
+            / 72.
+    };
+    let spatial = error(engine.still(&a).unwrap());
+    let joint = error(engine.render(&pair, 0.).unwrap());
+    eprintln!("mean absolute error in 16-bit levels: joint {joint}, single frame {spatial}");
+    assert!(joint < spatial, "joint {joint}, single frame {spatial}");
+}

@@ -196,7 +196,10 @@ impl Timeline {
         let fraction = if left + 2 == self.source.len() {
             0.0
         } else {
-            ((t - self.source[left]) as f64 / span as f64) as f32
+            // The integer clock still places this instant strictly before
+            // the next shot, even when rounding to f32 would produce 1.
+            let phase = ((t - self.source[left]) as f64 / span as f64) as f32;
+            phase.min(1.0_f32.next_down())
         };
         (left, fraction)
     }
@@ -216,6 +219,16 @@ mod tests {
         assert_eq!(tail.frames, 3);
         let ticks: u64 = (0..3).map(|i| u64::from(tail.duration(i).unwrap())).sum();
         assert!((ticks as f64 / tail.timescale as f64 - 0.08).abs() < 1e-8);
+    }
+
+    #[test]
+    fn an_instant_one_nanosecond_before_a_cut_stays_on_the_outgoing_side() {
+        let pts = [0, 100_000_001, 200_000_000];
+        let t = Timeline::new(Rate::Fixed(10, 1), (10, 1), 2, Some(&pts)).unwrap();
+        assert_eq!(t.start(1), 100_000_000);
+        let (left, phase) = t.sample(1);
+        assert_eq!(left, 0);
+        assert!(phase < 1.);
     }
 
     #[test]
