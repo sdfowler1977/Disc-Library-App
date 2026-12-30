@@ -1102,6 +1102,10 @@ fn concurrent_exports_over_served_rpc_never_clobber_each_other() {
     drop(server);
 }
 
+#[cfg(windows)]
+#[path = "support/junction.rs"]
+mod junction;
+
 fn create_dir_link(link: &Path, target: &Path) {
     #[cfg(unix)]
     {
@@ -1110,13 +1114,7 @@ fn create_dir_link(link: &Path, target: &Path) {
     #[cfg(windows)]
     {
         if std::os::windows::fs::symlink_dir(target, link).is_err() {
-            let link_win = link.to_string_lossy().replace('/', "\\");
-            let target_win = target.to_string_lossy().replace('/', "\\");
-            let status = Command::new("cmd")
-                .args(["/C", "mklink", "/J", &link_win, &target_win])
-                .status()
-                .expect("invoke mklink /J");
-            assert!(status.success(), "mklink /J failed for {link_win}");
+            junction::create(link, target);
         }
     }
 }

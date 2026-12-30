@@ -32,6 +32,26 @@ const CATALOG: &str = r#"{"matches":[
     {"id":"different","title":"Night","year":2024,"language":"fr","format":"srt","url":"different.srt"}
 ]}"#;
 
+#[test]
+fn subtitle_guide_references_only_published_standards() {
+    let guide = include_str!("../docs/subtitle-search.md");
+    let references = guide
+        .split_once("## Standards references\n")
+        .expect("subtitle guide lists its standards references")
+        .1;
+    let entries: Vec<_> = references
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert!(!entries.is_empty(), "the standards section is populated");
+    assert!(
+        entries
+            .iter()
+            .all(|line| line.starts_with("- The [ISO ") || line.starts_with("- [RFC ")),
+        "the guide references published standards rather than vendor how-to material: {entries:?}"
+    );
+}
+
 fn quoted(path: &Path) -> String {
     canonical_json(&Json::Str(path.to_str().unwrap().into()))
 }
@@ -481,14 +501,14 @@ fn served_rpc_download_and_scoped_failure_leave_library_ready() {
 }
 
 fn response(listener: &TcpListener, data: &str, extra: usize) -> String {
-    respond_after(listener, data, extra, || {})
+    respond_after(listener, data, extra, || false)
 }
 
 fn respond_after(
     listener: &TcpListener,
     data: &str,
     extra: usize,
-    received: impl FnOnce(),
+    received: impl FnOnce() -> bool,
 ) -> String {
     let until = Instant::now() + Duration::from_secs(40);
     let mut stream = loop {
@@ -512,13 +532,24 @@ fn respond_after(
             break;
         }
     }
-    received();
-    write!(
+    let disconnect_expected = received();
+    let write_result = write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",
         data.len() + extra
-    )
-    .unwrap();
+    );
+    if let Err(error) = write_result {
+        assert!(
+            disconnect_expected
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ),
+            "subtitle response write failed without an expected cancellation: {error}"
+        );
+    }
     first
 }
 
@@ -556,7 +587,10 @@ fn cancellation_during_download_preserves_an_existing_movie() {
     std::thread::scope(|scope| {
         let server = scope.spawn(|| {
             response(&listener, CATALOG, 0);
-            respond_after(&listener, SRT, 0, || cancel.store(true, Ordering::Release))
+            respond_after(&listener, SRT, 0, || {
+                cancel.store(true, Ordering::Release);
+                true
+            })
         });
         let error = run(&request, &cancel).unwrap_err();
         assert!(error.contains("cancelled"), "{error}");

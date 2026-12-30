@@ -89,8 +89,7 @@ Online search sends a GET with percent-encoded `title` and `language`, plus `yea
 
 Sidecars retain the supplied SRT, VTT, ASS, SSA or TTML bytes after validation. For non-fragmented MP4, M4V and MOV files, embedding adds a plain timed-text track with millisecond timing and clears gaps between cues. Original tracks and metadata remain in place in the new movie, including existing subtitles. Use a sidecar to keep format-specific styling or for other containers. A temporary file is written and synced before publication. Cancellation and failed writes leave the destination untouched.
 
-## Research references
+## Standards references
 
-- The [guide to subtitles for existing videos](https://audials.com/how-to/en/adding-subtitles-to-movies-and-tv-shows/) describes the library search, selection, language choice, replaceable SRT files and visibility control.
-- The [movie fingerprint specification](https://opensubtitles.github.io/oshash/) describes the two-window file identity. The small-clip fallback above is specific to this catalog.
-- [ISO language codes](https://www.loc.gov/standards/iso639-2/php/code_list.php) identify the primary language of the track. [RFC 4396](https://www.rfc-editor.org/rfc/rfc4396) describes timed-text samples and clearing displayed text.
+- The [ISO 639-2 language code list](https://www.loc.gov/standards/iso639-2/php/code_list.php) identifies the primary language of the track.
+- [RFC 4396](https://www.rfc-editor.org/rfc/rfc4396) describes timed-text samples and clearing displayed text.
