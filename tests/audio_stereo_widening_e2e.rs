@@ -881,6 +881,38 @@ fn matroska_checksums_follow_the_new_audio_and_bad_crc_cannot_replace_output() {
 }
 
 #[test]
+fn operations_widget_keeps_both_audio_operations_with_a_valid_digest() {
+    use sha2::{Digest, Sha256};
+    let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let raw = fs::read_to_string(&widget_path).expect("operations.dzv3 reads");
+    let widget: Value = serde_json::from_str(&raw).expect("operations.dzv3 parses");
+    let controls = widget["controls"]
+        .as_object()
+        .expect("operations.dzv3 has a controls object");
+    assert!(
+        controls.contains_key("audio_stereo_widening"),
+        "operations.dzv3 must keep audio_stereo_widening"
+    );
+    assert!(
+        controls.contains_key("audio_fingerprint"),
+        "operations.dzv3 must keep audio_fingerprint"
+    );
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("operations.dzv3 declares content_digest");
+    let mut body = widget.clone();
+    body.as_object_mut()
+        .expect("widget root is an object")
+        .remove("content_digest");
+    let canonical = serde_json::to_string(&body).expect("widget canonicalizes");
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let computed = format!("sha256:{:x}", hasher.finalize());
+    assert_eq!(declared, computed, "the merged widget digest must match");
+}
+
+#[test]
 fn served_cancel_during_output_keeps_the_old_file_and_the_server_available() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
