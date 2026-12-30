@@ -8014,6 +8014,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_declipping" {
+        crate::audio_declipping_media::validate_defaults(&values)?;
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8504,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_declipping" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_declipping_media::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9063,6 +9071,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "audio_declipping"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10394,6 +10403,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_declipping" => {
+            sync_memory_budget_settings()?;
+            crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;

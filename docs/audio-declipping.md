@@ -1,0 +1,86 @@
+# Audio declipping
+
+Open **Operations → Audio declipping**. Use **Analyze** to inspect the number
+of clipped runs of each polarity and the proposed attenuation. **Repair**
+writes a separate recording. Start with a threshold just below the measured
+flat tops. Raise sensitivity gradually if the tops are uneven. A lower
+threshold and wider tolerance can also select undamaged peaks.
+
+The same request works in the operations panel, through the served
+`audio_declipping` tool and from the command line.
+
+```sh
+disc-library --audio-declipping '{"action":"analyze","source":"capture.wav"}'
+disc-library --audio-declipping '{"source":"capture.wav","output":"repaired.wav","threshold":0.96,"negative_threshold":0.92,"sensitivity":0.15,"min_run":3,"headroom_db":2,"max_lift_db":9,"workers":4}'
+disc-library --audio-declipping '{"source":"session.mp4","output":"repaired.mp4","track":0,"resource_mode":"performance"}'
+disc-library --settings-set 'audio_declipping={"headroom_db":1.5,"min_run":3}'
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| action | render | `analyze` predicts the result without writing a file. |
+| source | required | Recording to read. |
+| output | required for render | Destination file, distinct from the source. |
+| track | all | Zero-based soundtrack in file order. Channels are always retained. |
+| threshold | 0.99 | Positive full-scale magnitude. 1 includes the highest integer code. |
+| negative_threshold | follows threshold | Magnitude for the negative side. Enter a positive number. |
+| sensitivity | 0 | 0 selects identical local maxima, 1 includes the full above-threshold excursion. |
+| min_run | 2 | Minimum consecutive samples in one channel. Set 1 to include isolated peaks. |
+| headroom_db | 1 | Nonnegative margin below full scale after reconstruction, measured at sample instants. |
+| max_lift_db | 12 | Positive soft limit on peak growth above the observed plateau. |
+| workers | 0 | Automatic uses available logical CPUs. A positive value requests that many workers. |
+| resource_mode | auto | Inherit the current budget or select standard, performance or yolo. |
+| overwrite | false | Permit atomic replacement of a regular destination file for this render only. |
+
+Save detector, headroom and resource preferences with `--settings-set`.
+Paths, track selection, action and overwrite consent belong to each invocation.
+Explicit values override saved preferences. The report includes per-track
+frame counts, sample rates, channels, run counts, gain, pre-quantization
+peaks and worker participation. In analysis mode the repair counts are
+estimates for a render with the same settings.
+
+## Signal and delivery
+
+Within a same-polarity excursion from threshold T to maximum magnitude P,
+the detector accepts consecutive magnitudes at least
+`T + (P - T) × (1 - sensitivity)`. A worker owning the first sample follows
+the excursion across partitions. The interpolation reads the original
+channel on both sides, estimates the inward slopes and evaluates a cubic
+Hermite curve between the neighboring samples. A parabolic lower envelope
+keeps abrupt steps above the observed magnitude. The excess is compressed
+smoothly toward the requested lift limit. File edges use a mirrored shoulder.
+An entirely saturated channel supplies no shoulder and is reported as
+unresolved. Long or severely damaged peaks are estimates and listening
+remains important.
+
+The gain for a changed track is the smaller of unity and
+`10^(-headroom_db / 20) / reconstructed_peak`. This preserves the relative
+levels of all channels and avoids clipping the reconstructed waveform at
+the old ceiling. A track with no repair receives unity gain. The measurement
+does not include intersample peaks.
+
+For WAV and RF64, use a WAV destination to keep the sample encoding, channel
+mask, cue points and other chunks. PCM AVI, MOV and Matroska recordings can
+retain their original sound packet layout. Preserve the source movie
+container. For compressed MP4 and MOV sound, changed tracks use lossless
+24-bit ALAC. The picture, other streams, track edits, picture timing and
+playback descriptors pass through the movie sample tables. Compressed
+Matroska sound is delivered as floating-point PCM. Standalone audio decoded
+by the shared readers can be delivered to WAV, FLAC, ALAC, AIFF, AIFC,
+MKA or MOV subject to that format's channel and track support. Use a
+lossless destination when the input was lossy.
+
+## Research references
+
+- [Clip Fix manual](https://manual.audacityteam.org/man/clip_fix.html)
+  describes interpolating clipped regions and reserving amplitude for the
+  restored peaks. This operation derives attenuation after reconstruction
+  and allows asymmetric thresholds.
+- [An Efficient Algorithm for Clipping Detection and Declipping Audio](https://musicinformatics.gatech.edu/wp-content_nondefault/uploads/2016/09/Laguna_Lerch_2016_An-Efficient-Algorithm-For-Clipping-Detection-And-Declipping-Audio.pdf)
+  distinguishes hard and soft clipping and discusses the tradeoff between
+  sample-level detection and false positives. The sensitivity and run-length
+  controls expose that tradeoff.
+- [A Constrained Matching Pursuit Approach to Audio Declipping](https://elad.cs.technion.ac.il/wp-content/uploads/2018/02/ICASSP_2011_Audio_Declipping.pdf)
+  motivates retaining polarity and the lower bound on magnitude while
+  preserving reliable samples. The implementation applies those constraints
+  to local time-domain interpolation.

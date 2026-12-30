@@ -10365,6 +10365,24 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_declipping" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type":"string","enum":["render","analyze"]},
+                    "source": {"type":"string","minLength":1},
+                    "output": {"type":"string","minLength":1},
+                    "track": {"type":"integer","minimum":0},
+                    "threshold": {"type":"number","exclusiveMinimum":0},
+                    "negative_threshold": {"type":"number","exclusiveMinimum":0},
+                    "sensitivity": {"type":"number","minimum":0,"maximum":1},
+                    "min_run": {"type":"integer","minimum":1},
+                    "max_lift_db": {"type":"number","exclusiveMinimum":0},
+                    "headroom_db": {"type":"number","minimum":0},
+                    "workers": {"type":"integer","minimum":0},
+                    "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
+                    "overwrite": {"type":"boolean"}
+                });
             } else if name == "audio_reverb" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -12027,6 +12045,11 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "audio_declipping" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::audio_declipping_media::operation(&merged, Some(cancel));
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));

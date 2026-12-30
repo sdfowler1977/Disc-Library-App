@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:e641d19d0e49a0401d0cdcb9f20676f6e6cf195186a9f2235fc09a33333a0552",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1592,6 +1592,24 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_declipping": {
+      "label": "Audio declipping",
+      "actions": ["render", "analyze"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "negative_threshold:float",
+        "sensitivity:float",
+        "min_run:uint",
+        "headroom_db:float",
+        "max_lift_db:float",
+        "track:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     },
     "audio_reverb": {

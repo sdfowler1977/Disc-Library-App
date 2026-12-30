@@ -57,6 +57,7 @@ pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod audio_declipping;
 pub mod live_voice_chain;
 pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;

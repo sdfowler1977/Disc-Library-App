@@ -21,6 +21,9 @@ use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 type R<T> = Result<T, String>;
 
+#[path = "mp4_soundtrack.rs"]
+pub mod soundtrack;
+
 /// Container brand written into the leading `ftyp` box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mp4Brand {

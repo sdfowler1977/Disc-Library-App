@@ -10815,6 +10815,30 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_declipping" {
+            let mut lines = Vec::new();
+            let analyzed = resp["action"] == "analyze";
+            let summary = if analyzed { "Analysis" } else { "Audio declipping" };
+            push_wrapped(&mut lines, format!(
+                "{summary}  ·  {} positive and {} negative runs  ·  {} clipped samples",
+                resp["positive_runs"], resp["negative_runs"], resp["clipped_samples"]
+            ));
+            for row in resp["tracks"].as_array().into_iter().flatten() {
+                let gain = 20.0 * row["gain"].as_f64().unwrap_or(1.0).log10();
+                push_wrapped(&mut lines, format!(
+                    "Track {}  ·  {} channels at {} Hz  ·  {} of {} samples {}  ·  gain {gain:.2} dB",
+                    row["track"], row["channels"], row["sample_rate"], row["repaired_samples"],
+                    row["clipped_samples"], if analyzed { "repairable" } else { "repaired" }
+                ));
+            }
+            if resp["unresolved_runs"].as_u64().unwrap_or(0) > 0 {
+                push_wrapped(&mut lines, format!("{} runs lacked usable neighboring samples", resp["unresolved_runs"]));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved  ·  {output}"));
+            }
+            return Some((lines, if analyzed { "Analysis" } else { "Delivery" }));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11221,6 +11245,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_declipping"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11800,11 +11825,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    declipping_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.declipping_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11933,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            declipping_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11942,9 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_declipping" && self.action == "analyze" {
+            fields.retain(|field| !matches!(*field, "output:path" | "overwrite:bool"));
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13082,6 +13115,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_declipping" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -13120,7 +13155,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_declipping") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13161,6 +13196,7 @@ impl OperationPanel {
                 | "audio_track_splitter"
                 | "music_video_rip"
                 | "audio_ducking"
+                | "audio_declipping"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -14643,6 +14679,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-declipping" {
+            if let Some(stop) = &self.operation.declipping_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling audio declipping…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15151,6 +15194,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "audio_declipping" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::operation_input(value, "{}", true)?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -16304,6 +16351,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "audio_declipping" {
+                self.operation.field_page = 0;
+                self.operation.last_response = None;
+                self.operation.result.clear();
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16728,7 +16781,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_declipping") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16790,16 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_declipping" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.declipping_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17047,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_declipping" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "New file in source format".into(),
+                "negative_threshold" if default.is_null() => "Same as positive".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "track" => "All soundtracks".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17512,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.declipping_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18334,6 +18407,8 @@ impl App {
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
                 ("audio_ducking", "duck") => "Duck",
+                ("audio_declipping", "render") => "Repair",
+                ("audio_declipping", "analyze") => "Analyze",
                 ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
@@ -18757,7 +18832,7 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_reverb" | "audio_declipping", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -18872,6 +18947,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "audio_declipping"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19027,6 +19103,11 @@ impl App {
                             "mix" => "Mix",
                             other => other,
                         }
+                    } else if self.operation.kind == "audio_declipping" && key == "resource_mode" {
+                        match *choice {
+                            "auto" => "Auto", "standard" => "Standard",
+                            "performance" => "Performance", "yolo" => "YOLO", other => other,
+                        }
                     } else if self.operation.kind == "photo_slideshow" {
                         match *choice {
                             "auto" => "Auto", "professional" => "Professional",
@@ -19091,7 +19172,19 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "audio_declipping" {
+                    match key {
+                        "source" => "Source recording", "output" => "Output file",
+                        "threshold" => "Positive threshold (1 = full scale)",
+                        "negative_threshold" => "Negative threshold (magnitude)",
+                        "sensitivity" => "Sensitivity (0 exact – 1 wide)",
+                        "min_run" => "Minimum run (samples)",
+                        "headroom_db" => "Headroom (dB)",
+                        "max_lift_db" => "Maximum peak lift (dB)",
+                        "track" => "Soundtrack (first is 0)",
+                        "workers" => "CPU workers (0 for auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19447,6 +19540,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "audio_declipping" {
+                if self.operation.action == "analyze" { "Analyze clipping" } else { "Repair audio" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19559,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.declipping_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-declipping", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31035,81 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_declipping_panel_edits_analyzes_renders_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-declipping");
+        let source = data.path.join("session.wav");
+        let output = data.path.join("repaired.wav");
+        let sound = crate::audio_mastering::Soundtrack::new(48_000, 1, (0..4800)
+            .map(|i| (1.2 * (i as f32 * std::f32::consts::TAU / 48.).sin()).clamp(-1., 1.))
+            .collect());
+        crate::audio_mastering::write_wave(&source, &sound, crate::audio_mastering::WaveFormat::Pcm24).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_DECLIPPING_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_declipping").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "declipping-panel.png");
+        for action in ["op:action:analyze", "op:action:render", "op:pick:source", "op:execute", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+        }
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("threshold", "0.97"), ("negative_threshold", "0.98"), ("sensitivity", "0.2"),
+            ("headroom_db", "3.5"), ("max_lift_db", "7"), ("min_run", "3"), ("track", "0"),
+        ] {
+            let hit = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+            app.action(&hit).unwrap();
+            app.input(value);
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:field:workers", "op:toggle:overwrite", "op:choice:resource_mode:performance"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "declipping-settings.png");
+        app.action("op:action:analyze").unwrap();
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(request.get("output").is_none() && request.get("overwrite").is_none());
+        execute(&mut app, &mut canvas);
+        assert!(!output.exists());
+        let analysis: OperationValue = serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(analysis["positive_runs"], 100);
+        app.action("op:action:render").unwrap();
+        let original = app.operation.source.clone();
+        app.operation.source = data.path.join("absent.wav").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("absent.wav"), "{}", app.operation.result);
+        assert!(!output.exists());
+        app.operation.source = original;
+        execute(&mut app, &mut canvas);
+        let report: OperationValue = serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["negative_runs"], 100);
+        for key in ["min_run","threshold","negative_threshold","workers","sensitivity","resource_mode","headroom_db","max_lift_db"] {
+            assert_eq!(report[key], request[key], "{key}");
+        }
+        assert_eq!(report["tracks"][0]["track"], 0);
+        let repaired = crate::audio_mastering::read_wave(&output).unwrap();
+        assert_eq!(repaired.frames(), sound.frames());
+        assert_ne!(repaired.samples, sound.samples);
+        let (lines, _) = operation_result_lines("audio_declipping", Some(&report), "").unwrap();
+        assert!(lines[0].contains("100 positive"));
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "declipping-delivery.png");
     }
 
     #[test]
