@@ -4,9 +4,9 @@
 mod movie_rpc;
 
 use disc_library::media_pipeline::{
-    aac_lc::encode_aac_lc_frame,
+    aac_lc::{encode_aac_lc_frame, AacLcStreamDecoder},
     compute::ComputeTopology,
-    h264::RealH264Encoder,
+    h264::{BaselineH264Decoder, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
     types::{MediaTags, MemoryPolicy},
 };
@@ -206,12 +206,16 @@ fn verify_movie(source: &Path, output: &Path) {
             assert_eq!(a.sizes.len(), 8);
             let mut input = File::open(source).unwrap();
             let mut out = File::open(output).unwrap();
+            let mut decoder = AacLcStreamDecoder::new(1, 48000).unwrap();
+            let mut pcm = Vec::new();
             for i in 0..a.sizes.len() {
-                assert_eq!(
-                    mp4::read_sample(&mut input, a, i).unwrap(),
-                    mp4::read_sample(&mut out, b, i).unwrap()
-                );
+                let packet = mp4::read_sample(&mut out, b, i).unwrap();
+                assert_eq!(mp4::read_sample(&mut input, a, i).unwrap(), packet);
+                decoder.decode_frame(&packet, &mut pcm).unwrap();
             }
+            assert_eq!(pcm.len(), 8 * 1024);
+            assert!(pcm.iter().all(|s| s.is_finite()));
+            assert!(pcm.iter().any(|s| s.abs() > 0.01));
         }
     }
     assert!(fs::read(output)
@@ -398,9 +402,35 @@ fn cli_avc_variable_timing_audio_and_metadata_survive_lossless_export() {
     assert_eq!(report["frames"], 5);
     assert!(report["propagated_pixels"].as_u64().unwrap() > 0);
     verify_movie(&source, &output);
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut avc = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    let mut input = File::open(&source).unwrap();
     for i in 0..5 {
+        let packet = mp4::read_sample(&mut input, video, i).unwrap();
+        let original = avc.decode_avcc_sample(&packet).unwrap();
         let decoded = job.video_frame(&output, i);
         assert!(decoded.rgb.chunks_exact(3).any(|p| p[0].abs_diff(p[2]) > 5));
+        assert_eq!(original.y.len(), decoded.rgb.len() / 3);
+        for (&sample, pixel) in original.y.iter().zip(decoded.rgba16.chunks_exact(4)) {
+            let expected = if avc.vui_full_range() == Some(true) {
+                f64::from(sample)
+            } else {
+                ((f64::from(sample) - 16.0) * 255.0 / 219.0).clamp(0.0, 255.0)
+            };
+            let actual = match avc.vui_matrix_coefficients() {
+                Some(5 | 6) => {
+                    0.299 * f64::from(pixel[0])
+                        + 0.587 * f64::from(pixel[1])
+                        + 0.114 * f64::from(pixel[2])
+                }
+                _ => luma(pixel),
+            } / 257.0;
+            assert!(
+                (expected - actual).abs() <= 0.51,
+                "frame {i}: {expected} vs {actual}"
+            );
+        }
     }
 }
 
