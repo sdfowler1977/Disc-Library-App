@@ -77,6 +77,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -112,6 +113,24 @@ fn paint_frame_for_canvas(
         height,
         rgba,
         _preview_lease: Some(lease),
+    })
+}
+fn tilt_shift_frame_for_canvas(
+    preview: crate::tilt_shift::Preview,
+) -> Result<TiltShiftFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
     })
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
@@ -3868,6 +3887,273 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
     lines
 }
 
+fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let seconds = |value: f64| format!("{value:.2} s");
+    let track = |value: &OperationValue| match value {
+        OperationValue::Number(n) => format!("Track {n}"),
+        _ if value == "all" => "All tracks".to_owned(),
+        _ => "Primary track".to_owned(),
+    };
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            let incompatible = response["incompatible_records"].as_u64().unwrap_or(0);
+            let limit_text = |value: u64| {
+                if value == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    value.to_string()
+                }
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fingerprint index: {}  ·  {} record(s){}{}",
+                    response["index_path"].as_str().unwrap_or(""),
+                    response["records"].as_u64().unwrap_or(0),
+                    if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if incompatible > 0 {
+                        format!("  ·  {incompatible} incompatible (reindex required)")
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  Threshold {}  ·  minimum overlap {}  ·  rate {} Hz  ·  window {} / hop {} samples  ·  peaks/frame {}  ·  times/hash {}  ·  workers {}  ·  subfolders {}",
+                    track(&response["audio_track"]),
+                    format!("{:.1}%", response["threshold_percent"].as_f64().unwrap_or(0.0)),
+                    seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
+                    response["analysis_sample_rate"].as_u64().unwrap_or(crate::audio_fingerprint::ANALYSIS_SAMPLE_RATE as u64),
+                    response["fft_size"].as_u64().unwrap_or(0),
+                    response["hop_samples"].as_u64().unwrap_or(0),
+                    limit_text(response["max_peaks_per_frame"].as_u64().unwrap_or(0)),
+                    limit_text(response["max_times_per_hash"].as_u64().unwrap_or(0)),
+                    response["workers"].as_u64().unwrap_or(0),
+                    if response["recursive"].as_bool().unwrap_or(true) { "on" } else { "off" },
+                ),
+            );
+            let pair_distances = response["pair_frame_distances"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::audio_fingerprint::DEFAULT_PAIR_FRAME_DISTANCES_TEXT.to_owned());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Band {:.1} Hz..{:.2}xNyquist  ·  floors rel {:.2} / dyn {:.4}  ·  neighbours {} / window {} bins  ·  pairs [{}] (max {})  ·  bucket {} bins  ·  dt {:.1} Hz / offset {:.1} Hz",
+                    response["min_freq_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_MIN_FREQ_HZ),
+                    response["max_freq_fraction"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_MAX_FREQ_FRACTION),
+                    response["relative_floor"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_RELATIVE_FLOOR),
+                    response["frame_dynamic_floor"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_FRAME_DYNAMIC_FLOOR),
+                    response["peak_neighbours"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_PEAK_NEIGHBOURS as u64),
+                    response["floor_window_bins"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_FLOOR_WINDOW_BINS as u64),
+                    pair_distances,
+                    limit_text(response["max_pair_frame_distance"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_MAX_PAIR_FRAME_DISTANCE as u64)),
+                    response["frequency_bins_per_bucket"].as_u64().unwrap_or(crate::audio_fingerprint::DEFAULT_FREQUENCY_BINS_PER_BUCKET as u64),
+                    response["hash_dt_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_HASH_DT_HZ),
+                    response["offset_hz"].as_f64().unwrap_or(crate::audio_fingerprint::DEFAULT_OFFSET_HZ),
+                ),
+            );
+        }
+        "fingerprint" => {
+            push_wrapped(&mut lines, format!("Fingerprinted {}", response["source"].as_str().unwrap_or("")));
+            for row in response["tracks"].as_array().into_iter().flatten() {
+                let label = track(&row["audio_track"]);
+                if let Some(error) = row["error"].as_str() {
+                    push_wrapped(&mut lines, format!("{label}  ·  {error}"));
+                } else {
+                    push_wrapped(&mut lines, format!(
+                        "{label}  ·  {} Hz  ·  {}  ·  {} peak(s)  ·  {} hash(es)",
+                        row["sample_rate"].as_u64().unwrap_or(0),
+                        seconds(row["duration_seconds"].as_f64().unwrap_or(0.0)),
+                        row["peak_count"].as_u64().unwrap_or(0),
+                        row["hash_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+            }
+        }
+        "scan" => {
+            let reindexed = response["reindexed"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Scan: {} file(s)  ·  {} track(s) indexed{}  ·  {} failed  ·  {} record(s) in {}",
+                    response["scanned"].as_u64().unwrap_or(0),
+                    response["indexed"].as_u64().unwrap_or(0),
+                    if reindexed > 0 {
+                        format!("  ·  {reindexed} reindexed")
+                    } else {
+                        String::new()
+                    },
+                    response["failed"].as_u64().unwrap_or(0),
+                    response["records"].as_u64().unwrap_or(0),
+                    response["index_path"].as_str().unwrap_or(""),
+                ),
+            );
+            if let Some(results) = response["results"].as_array() {
+                for result in results.iter().take(24) {
+                    let source = result["source"].as_str().unwrap_or("");
+                    match result["error"].as_str() {
+                        Some(error) => push_wrapped(&mut lines, format!("  {source}: {error}")),
+                        None => push_wrapped(
+                            &mut lines,
+                            format!(
+                                "  {}  ·  {source}: {} @ {} Hz, {} hash(es)",
+                                track(&result["audio_track"]),
+                                seconds(result["duration_seconds"].as_f64().unwrap_or(0.0)),
+                                result["sample_rate"].as_u64().unwrap_or(0),
+                                result["hash_count"].as_u64().unwrap_or(0),
+                            ),
+                        ),
+                    }
+                }
+                if results.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", results.len() - 24),
+                    );
+                }
+            }
+        }
+        "match" => {
+            let failed = response["failed"].as_u64().unwrap_or(0);
+            let skipped = response["skipped_records"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Match against {}: {} candidate(s)  ·  {} match(es){}{} at {}% and {} overlap",
+                    response["source"].as_str().unwrap_or(""),
+                    response["candidates"].as_u64().unwrap_or(0),
+                    response["matched"].as_u64().unwrap_or(0),
+                    if failed > 0 {
+                        format!("  ·  {failed} failed")
+                    } else {
+                        String::new()
+                    },
+                    if skipped > 0 {
+                        format!("  ·  {skipped} skipped")
+                    } else {
+                        String::new()
+                    },
+                    format!("{:.1}", response["threshold_percent"].as_f64().unwrap_or(0.0)),
+                    seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
+                ),
+            );
+            if let Some(matches) = response["matches"].as_array() {
+                for entry in matches.iter().take(24) {
+                    let record = entry["record"].as_str().unwrap_or("");
+                    let verdict = if entry["matched"] == true { "match" } else { "below" };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  [{verdict}] Query {}  →  {}  ·  {record}: offset {}, overlap {}, {}% agreement",
+                            track(&entry["query_audio_track"]),
+                            track(&entry["audio_track"]),
+                            seconds(entry["offset_seconds"].as_f64().unwrap_or(0.0)),
+                            seconds(entry["overlap_seconds"].as_f64().unwrap_or(0.0)),
+                            format!("{:.1}", entry["confidence_percent"].as_f64().unwrap_or(0.0)),
+                        ),
+                    );
+                }
+                if matches.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", matches.len() - 24),
+                    );
+                }
+            }
+            if let Some(errors) = response["errors"].as_array() {
+                for entry in errors.iter().take(24) {
+                    let source = entry["source"].as_str().unwrap_or("");
+                    let error = entry["error"].as_str().unwrap_or("unreadable candidate");
+                    push_wrapped(&mut lines, format!("  [error] {source}: {error}"));
+                }
+                if errors.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more error(s)", errors.len() - 24),
+                    );
+                }
+            }
+        }
+        "index" => {
+            let incompatible = response["incompatible_records"].as_u64().unwrap_or(0);
+            let reindexed = response["reindexed"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Index {}: {} record(s){}{}{}{}",
+                    response["index_path"].as_str().unwrap_or(""),
+                    response["records"].as_array().map_or(0, |rows| rows.len()),
+                    if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if incompatible > 0 {
+                        format!("  ·  {incompatible} incompatible")
+                    } else {
+                        String::new()
+                    },
+                    if response["removed"].as_u64().unwrap_or(0) > 0 {
+                        format!("  ·  {} pruned", response["removed"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if reindexed > 0 {
+                        format!("  ·  {reindexed} reindexed")
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+            if let Some(records) = response["records"].as_array() {
+                for record in records.iter().take(24) {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {}  ·  {}: {} @ {} Hz, {} hash(es)",
+                            track(&record["audio_track"]),
+                            record["path"].as_str().unwrap_or(""),
+                            seconds(record["duration_seconds"].as_f64().unwrap_or(0.0)),
+                            record["sample_rate"].as_u64().unwrap_or(0),
+                            record["hash_count"].as_u64().unwrap_or(0),
+                        ),
+                    );
+                }
+                if records.len() > 24 {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  … and {} more", records.len() - 24),
+                    );
+                }
+            }
+        }
+        other => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Acoustic fingerprint response  ·  action: {other}"
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -7101,6 +7387,69 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(bit_depth) = response["bit_depth"].as_u64() {
         push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+/// Human-readable summary lines for a completed `tilt_shift` operation.
+fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("tilt_shift") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let pos = report["position"].as_f64().unwrap_or(0.5);
+    let angle = report["angle"].as_f64().unwrap_or(0.0);
+    let focus_w = report["focus_width"].as_f64().unwrap_or(0.2);
+    let trans_w = report["transition_width"].as_f64().unwrap_or(0.2);
+    let max_blur = report["max_blur"].as_f64().unwrap_or(12.0);
+    let sat = report["saturation"].as_f64().unwrap_or(1.25);
+    let contrast = report["contrast"].as_f64().unwrap_or(1.1);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Tilt-shift miniature  ·  position {pos:.2}  ·  angle {angle:.1}°  ·  focus {focus_w:.2}  ·  transition {trans_w:.2}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Optics  ·  max blur {max_blur:.1} px  ·  saturation {sat:.2}  ·  contrast {contrast:.2}"
+        ),
+    );
+    let in_focus = report["in_focus_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let trans = report["transition_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let blurred = report["max_blur_share"].as_f64().unwrap_or(0.0) * 100.0;
+    let frames = report["frames"].as_u64().unwrap_or(1);
+    let kf_count = report["keyframes"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Regions  ·  {in_focus:.1}% sharp  ·  {trans:.1}% transition  ·  {blurred:.1}% max blur  ·  {frames} frame(s)"
+        ),
+    );
+    if kf_count > 0 {
+        push_wrapped(&mut lines, format!("Keyframes  ·  {kf_count} configured"));
+    }
+    if report["preview_focus"].as_bool().unwrap_or(false) {
+        push_wrapped(&mut lines, "Focus region overlay  ·  enabled".to_owned());
+    }
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        let alpha = response["alpha"].as_bool().unwrap_or(false);
+        let audio = response["audio_preserved"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Output format  ·  {bit_depth}-bit  ·  alpha {}  ·  audio {}",
+                if alpha { "preserved" } else { "none" },
+                if audio { "preserved" } else { "none" }
+            ),
+        );
     }
     if let Some(output) = response["output"].as_str() {
         push_wrapped(&mut lines, format!("Output: {output}"));
@@ -11026,6 +11375,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_fingerprint" {
+            let lines = format_audio_fingerprint_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "spectral_audio_editor" {
             let lines = format_spectral_audio_editor_lines(resp);
             if !lines.is_empty() {
@@ -11108,6 +11463,12 @@ fn operation_result_lines(
             let lines = format_halftone_print_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Screen"));
+            }
+        }
+        if kind == "tilt_shift" {
+            let lines = format_tilt_shift_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Tilt-shift"));
             }
         }
         if kind == "watercolor_effect" {
@@ -11438,12 +11799,14 @@ fn operation_result_lines(
                 | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "disc_mastering"
                 | "dlna"
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "tilt_shift"
                 | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
@@ -12003,6 +12366,12 @@ struct OperationPanel {
     paint_preview_key: String,
     paint_preview_pending: String,
     paint_preview_error: String,
+    tilt_shift_frame: Option<TiltShiftFrame>,
+    tilt_shift_view: bool,
+    tilt_shift_preview_rx: Option<Receiver<Result<TiltShiftFrame, String>>>,
+    tilt_shift_preview_key: String,
+    tilt_shift_preview_pending: String,
+    tilt_shift_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -12112,6 +12481,12 @@ impl Default for OperationPanel {
             paint_preview_key: String::new(),
             paint_preview_pending: String::new(),
             paint_preview_error: String::new(),
+            tilt_shift_frame: None,
+            tilt_shift_view: false,
+            tilt_shift_preview_rx: None,
+            tilt_shift_preview_key: String::new(),
+            tilt_shift_preview_pending: String::new(),
+            tilt_shift_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -12612,6 +12987,14 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "audio_fingerprint" {
+            if let Ok(allowed) = crate::audio_fingerprint::allowed_fields_for_action(&self.action) {
+                fields.retain(|field| {
+                    let key = field.split(':').next().unwrap_or("");
+                    allowed.iter().any(|name| name == key)
+                        && !(self.action == "index" && key == "audio_track")
+                });
+            }
         } else if self.kind == "premiere_ingest" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -13445,6 +13828,7 @@ impl OperationPanel {
                 | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
@@ -13636,6 +14020,11 @@ impl OperationPanel {
                 (_, _, raw) => raw,
             };
             if raw.is_empty() {
+                if self.kind == "audio_fingerprint" && key == "audio_track"
+                    && self.dynamic_editing == key
+                {
+                    return Err("Enter a track number starting at 1, or choose Primary or All.".into());
+                }
                 continue;
             }
             let value = match kind {
@@ -13652,6 +14041,32 @@ impl OperationPanel {
                         return Err("Enter station IDs separated by commas.".into());
                     }
                     OperationValue::Array(ids)
+                }
+                "text" if self.kind == "audio_fingerprint" && key == "audio_track" => {
+                    crate::settings_registry::FingerprintTrack::parse(&OperationValue::from(raw))?.to_json()
+                }
+                "text" if self.kind == "audio_fingerprint" && key == "sources" => {
+                    let inputs: Vec<_> = raw
+                        .split([',', ';', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| OperationValue::String(s.to_owned()))
+                        .collect();
+                    if inputs.is_empty() {
+                        return Err("Enter file or folder paths separated by commas.".into());
+                    }
+                    OperationValue::Array(inputs)
+                }
+                "text" if self.kind == "audio_fingerprint" && key == "pair_frame_distances" => {
+                    let parsed = crate::audio_fingerprint::parse_pair_frame_distances(
+                        &OperationValue::String(raw.to_owned()),
+                    )?;
+                    OperationValue::Array(
+                        parsed
+                            .into_iter()
+                            .map(|d| OperationValue::from(d as u64))
+                            .collect(),
+                    )
                 }
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
@@ -14862,6 +15277,11 @@ impl App {
                 key == "op:paint-view" && self.operation.paint_frame.is_some();
             return Ok(());
         }
+        if key == "op:tilt-shift-close" || key == "op:tilt-shift-view" {
+            self.operation.tilt_shift_view =
+                key == "op:tilt-shift-view" && self.operation.tilt_shift_frame.is_some();
+            return Ok(());
+        }
         if key == "op:spectral-close" || key == "op:spectral-view" {
             self.operation.spectral_open =
                 key == "op:spectral-view" && self.operation.spectral_view.is_some();
@@ -15302,6 +15722,12 @@ impl App {
             self.operation.spectral_view = None;
             self.operation.spectral_open = false;
             self.operation.spectral_rx = None;
+            self.operation.tilt_shift_frame = None;
+            self.operation.tilt_shift_view = false;
+            self.operation.tilt_shift_preview_rx = None;
+            self.operation.tilt_shift_preview_key.clear();
+            self.operation.tilt_shift_preview_pending.clear();
+            self.operation.tilt_shift_preview_error.clear();
             self.spectral_dragging = false;
             let operations = operation_names();
             let (index, selected) = operations
@@ -15366,6 +15792,7 @@ impl App {
                 || value == "radio_podcast"
                 || value == "stream_health"
                 || value == "jpeg2000"
+                || value == "audio_fingerprint"
                 || value == "sdi_input"
             {
                 "status"
@@ -15486,6 +15913,13 @@ impl App {
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
                     self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
+            }
+            if value == "audio_fingerprint" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [("recursive", true), ("prune", false), ("reindex", false)] {
+                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                }
+                self.operation.remap_defaults = defaults;
             }
             if value == "spherical_video" {
                 self.operation.workers.clear();
@@ -16541,6 +16975,15 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "audio_fingerprint" && field == "audio_track" {
+                if !matches!(choice, "primary" | "all") {
+                    return Err("Unknown track choice".into());
+                }
+                self.operation.fields.insert(field.into(), choice.into());
+                self.operation.dynamic_editing.clear();
+                self.operation.editing = "";
+                return Ok(());
+            }
             if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
                 if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
                     return Err("Unknown choice".into());
@@ -16923,6 +17366,11 @@ impl App {
         }
         if let Some(value) = key.strip_prefix("op:field:") {
             self.operation.dynamic_editing.clear();
+            if self.operation.kind == "audio_fingerprint" && value == "audio_track"
+                && matches!(self.operation.field(value), "primary" | "all")
+            {
+                self.operation.fields.remove(value);
+            }
             self.operation.editing = match value {
                 "source" => "source",
                 "output" => "output",
@@ -17766,6 +18214,68 @@ impl App {
             self.operation.paint_frame = None;
             self.operation.paint_view = false;
         }
+        if let Some(rx) = &self.operation.tilt_shift_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.tilt_shift_preview_rx = None;
+                if self.operation.tilt_shift_preview_key == self.operation.tilt_shift_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.tilt_shift_frame = Some(frame);
+                            self.operation.tilt_shift_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.tilt_shift_frame = None;
+                            self.operation.tilt_shift_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.tilt_shift_preview_key.clear();
+                }
+            }
+        }
+        let tilt_request = (self.operation.kind == "tilt_shift")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = tilt_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.tilt_shift_preview_pending {
+                self.operation.tilt_shift_frame = None;
+                self.operation.tilt_shift_preview_error.clear();
+                self.operation.tilt_shift_preview_pending = key.clone();
+            }
+            if self.operation.tilt_shift_preview_rx.is_none()
+                && key != self.operation.tilt_shift_preview_key
+            {
+                self.operation.tilt_shift_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::tilt_shift_preview(&value)
+                        .and_then(tilt_shift_frame_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.tilt_shift_preview_rx = Some(rx),
+                    Err(e) => self.operation.tilt_shift_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.tilt_shift_preview_pending.clear();
+            self.operation.tilt_shift_preview_key.clear();
+            self.operation.tilt_shift_preview_error.clear();
+            self.operation.tilt_shift_frame = None;
+            self.operation.tilt_shift_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -18205,6 +18715,26 @@ impl App {
                 return;
             }
         }
+        if self.operation.tilt_shift_view && self.operation.kind == "tilt_shift" {
+            if let Some(frame) = &self.operation.tilt_shift_frame {
+                let focus_on = self.operation.effective_bool("preview_focus");
+                let focus_label = if focus_on { "Focus region: On" } else { "Focus region: Off" };
+                c.txt(x + 24, 107, width - 380, "Tilt-shift miniature preview", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(
+                    c,
+                    x + width - 332,
+                    102,
+                    180,
+                    38,
+                    "op:toggle:preview_focus",
+                    focus_label,
+                    if focus_on { 2 } else { 0 },
+                );
+                self.btn(c, x + width - 140, 102, 116, 38, "op:tilt-shift-close", "Back", 0);
+                return;
+            }
+        }
         if self.operation.menu_open {
             if let Some(frame) = &self.operation.menu_frame {
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
@@ -18627,6 +19157,10 @@ impl App {
                 let usable = (width - 48).max(560);
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 38, bw + gap, 46)
+            } else if self.operation.kind == "audio_fingerprint" {
+                // Leave room for the field page number and its two buttons.
+                let bw = ((width - 368) / 5).clamp(105, 140);
+                (5, bw, 36, bw + 7, 44)
             } else if compact_actions {
                 let usable = (width - 48).max(560);
                 let cols = ((usable + 6) / 110).clamp(5, 10) as usize;
@@ -18673,6 +19207,10 @@ impl App {
                 ("desktop_audio_loopback", "select") => "Select",
                 ("desktop_audio_loopback", "start") => "Start",
                 ("desktop_audio_loopback", "stop") => "Stop",
+                ("audio_fingerprint", "fingerprint") => "Fingerprint",
+                ("audio_fingerprint", "scan") => "Scan",
+                ("audio_fingerprint", "match") => "Match",
+                ("audio_fingerprint", "index") => "Index",
                 ("per_app_audio", "list_sessions") => "Sessions",
                 ("per_app_audio", "start") => "Start",
                 ("per_app_audio", "stop") => "Stop",
@@ -19002,6 +19540,34 @@ impl App {
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
             let fy = top + (i / 3) as i32 * 70;
+            if self.operation.kind == "audio_fingerprint" && key == "audio_track" {
+                let label = if self.operation.action == "match" {
+                    "Query track (from 1)"
+                } else {
+                    "Audio track (from 1)"
+                };
+                c.txt(fx, fy, col, label, 14, true, SOFT);
+                let editing = self.operation.dynamic_editing == key;
+                let raw = self.operation.field(key);
+                let default = &self.operation.remap_defaults[key];
+                let selected = if raw.is_empty() && !editing {
+                    default.as_str().map(str::to_owned).unwrap_or_else(|| default.to_string())
+                } else {
+                    raw.to_owned()
+                };
+                let numeric = !matches!(selected.as_str(), "primary" | "all");
+                let number = if numeric && !selected.is_empty() {
+                    format!("No. {selected}")
+                } else {
+                    "Number".to_owned()
+                };
+                self.seg_row(c, fx, fy + 22, col, 35, &[
+                    ("op:choice:audio_track:primary", "Primary", selected == "primary"),
+                    ("op:choice:audio_track:all", "All", selected == "all"),
+                    ("op:field:audio_track", &number, numeric),
+                ]);
+                continue;
+            }
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
                 let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
@@ -19093,6 +19659,18 @@ impl App {
                         match key {
                             "enabled" => "Studio audio".to_owned(),
                             "native_format" => "Use source format".to_owned(),
+                            _ => key.replace('_', " "),
+                        },
+                        if enabled { "On" } else { "Off" },
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
+                } else if self.operation.kind == "audio_fingerprint" {
+                    format!(
+                        "{}: {}{}",
+                        match key {
+                            "recursive" => "Include subfolders".to_owned(),
+                            "prune" => "Drop missing records".to_owned(),
+                            "reindex" => "Reindex incompatible".to_owned(),
                             _ => key.replace('_', " "),
                         },
                         if enabled { "On" } else { "Off" },
@@ -19777,6 +20355,32 @@ impl App {
                         "label" => "Session label",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "audio_fingerprint" {
+                    match key {
+                        "source" => "Source audio or media file",
+                        "sources" => "Sources (comma-separated paths)",
+                        "index_path" => "Index file (.jsonl)",
+                        "threshold_percent" => "Match threshold (%)",
+                        "min_match_seconds" => "Minimum overlap (s)",
+                        "analysis_sample_rate" => "Analysis rate (Hz)",
+                        "fft_size" => "FFT window (samples)",
+                        "hop_samples" => "Frame hop (samples)",
+                        "max_peaks_per_frame" => "Max peaks/frame (0 for unlimited)",
+                        "max_times_per_hash" => "Max times/hash (0 for unlimited)",
+                        "min_freq_hz" => "Min frequency (Hz)",
+                        "max_freq_fraction" => "Max Nyquist fraction",
+                        "relative_floor" => "Relative peak floor",
+                        "frame_dynamic_floor" => "Frame dynamic floor",
+                        "peak_neighbours" => "Peak neighbours (bins)",
+                        "floor_window_bins" => "Floor window (bins)",
+                        "pair_frame_distances" => "Pair distances (comma-separated)",
+                        "max_pair_frame_distance" => "Max pair distance (0 for unlimited)",
+                        "frequency_bins_per_bucket" => "Frequency bins/bucket",
+                        "hash_dt_hz" => "Hash dt grid (Hz)",
+                        "offset_hz" => "Offset vote grid (Hz)",
+                        "workers" => "Workers (0 for all cores)",
+                        _ => key,
+                    }.replace('_', " ")
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -19790,7 +20394,8 @@ impl App {
             self.btn(c, x + width - 178, top - 42, 148, 32, action, label, 0);
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
-            let numbered_pages = matches!(self.operation.kind, "target_quality_encoding" | "video_outpainting");
+            let numbered_pages = matches!(self.operation.kind,
+                "target_quality_encoding" | "audio_fingerprint" | "video_outpainting");
             if numbered_pages {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19938,6 +20543,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "tilt_shift" {
+            let label = if self.operation.tilt_shift_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.tilt_shift_frame.is_some() { "View focus preview" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 176, 40,
+                if self.operation.tilt_shift_frame.is_some() { "op:tilt-shift-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -20217,6 +20828,9 @@ impl App {
                 && !self.operation.paint_preview_error.is_empty()
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "tilt_shift" && !self.operation.tilt_shift_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.tilt_shift_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -33056,6 +33670,179 @@ mod operation_tests {
     }
 
     #[test]
+    fn tilt_shift_ui_controls_focus_preview_keyframes_and_execution() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tilt-shift-ui");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("miniature.ppm");
+        let (w, h) = (24usize, 24usize);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let hi = ((x / 2) + (y / 2)) % 2 == 0;
+                if hi {
+                    ppm.extend_from_slice(&[225, 70, 50]);
+                } else {
+                    ppm.extend_from_slice(&[35, 110, 215]);
+                }
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:tilt_shift").unwrap();
+        app.draw(&mut canvas);
+        let mut controls = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:position",
+            "op:field:angle",
+            "op:field:focus_width",
+            "op:field:transition_width",
+            "op:field:max_blur",
+            "op:field:saturation",
+            "op:field:contrast",
+            "op:toggle:preview_focus",
+            "op:field:preview_frame",
+            "op:list:keyframes",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| hit == action),
+                "tilt_shift operations panel must expose {action}"
+            );
+        }
+
+        // Add a keyframe row via the native list editor popup and verify payload serialization.
+        app.action("op:list:keyframes").unwrap();
+        app.action("op:cell:time_seconds").unwrap();
+        app.input("0.0");
+        app.action("op:cell:position").unwrap();
+        app.input("0.5");
+        app.action("op:cell:max_blur").unwrap();
+        app.input("8.0");
+        app.action("op:cell:easing").unwrap();
+        app.input("linear");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        // Setting source triggers the live preview before execution.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.tilt_shift_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let plain_rgba = {
+            let frame = app
+                .operation
+                .tilt_shift_frame
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "tilt-shift preview failed: {}",
+                        app.operation.tilt_shift_preview_error
+                    )
+                });
+            assert_eq!((frame.width, frame.height), (w, h));
+            frame.rgba.clone()
+        };
+
+        // Opening the preview exposes the focus-region overlay toggle and Back button.
+        app.action("op:tilt-shift-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:preview_focus"));
+        assert!(app.hits.iter().any(|h| h.action == "op:tilt-shift-close"));
+
+        // Toggling preview_focus updates the live preview with the focus-region overlay.
+        app.action("op:toggle:preview_focus").unwrap();
+        assert!(
+            app.operation.effective_bool("preview_focus"),
+            "preview_focus toggle should turn on"
+        );
+        app.draw(&mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while (app.operation.tilt_shift_frame.is_none()
+            || app.operation.tilt_shift_preview_rx.is_some())
+            && app.operation.tilt_shift_preview_error.is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let overlay_rgba = app
+            .operation
+            .tilt_shift_frame
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "focus overlay preview failed: err={:?} payload={:?} pending={:?} key={:?} rx={} view={}",
+                    app.operation.tilt_shift_preview_error,
+                    app.operation.payload(),
+                    app.operation.tilt_shift_preview_pending,
+                    app.operation.tilt_shift_preview_key,
+                    app.operation.tilt_shift_preview_rx.is_some(),
+                    app.operation.tilt_shift_view,
+                )
+            })
+            .rgba
+            .clone();
+        assert_ne!(
+            plain_rgba, overlay_rgba,
+            "focus-region overlay preview must differ visibly from plain preview"
+        );
+
+        // Turn focus overlay back off, close preview, and execute the operation.
+        app.action("op:toggle:preview_focus").unwrap();
+        app.action("op:tilt-shift-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.tilt_shift_view);
+
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "tilt-shift operation did not finish");
+        assert!(output.is_file(), "tilt-shift operation wrote no output");
+        let written = fs::read(&output).unwrap();
+        let header = format!("P6\n{w} {h}\n255\n");
+        let pixels = written.strip_prefix(header.as_bytes()).unwrap();
+        for (preview_px, written_px) in plain_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview_px[..3], written_px);
+        }
+
+        // Receipt renders human-readable lines rather than raw JSON.
+        let (lines, _) = operation_result_lines(
+            "tilt_shift",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tilt-shift receipt formats readable lines");
+        assert!(lines[0].starts_with("Tilt-shift miniature"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Optics")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn the_watercolour_panel_previews_the_painting_and_reads_the_receipt() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("watercolour-panel");
@@ -38295,6 +39082,645 @@ mod operation_tests {
         assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
         assert!(output_path.is_file());
     }
+
+    #[test]
+    fn audio_fingerprint_panel_reports_index_and_candidate_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-fingerprint-gui");
+
+        // Formatter surfaces failed candidates, skipped index records, and per-candidate errors.
+        let sample = serde_json::json!({
+            "action": "match",
+            "source": "query.wav",
+            "candidates": 1,
+            "matched": 1,
+            "failed": 1,
+            "skipped_records": 2,
+            "threshold_percent": 40.0,
+            "min_match_seconds": 3.0,
+            "matches": [{
+                "record": "copy.wav",
+                "offset_seconds": 0.0,
+                "overlap_seconds": 10.0,
+                "confidence_percent": 92.5,
+                "matched": true,
+            }],
+            "errors": [{
+                "source": "malformed.wav",
+                "error": "corrupt wav header",
+            }],
+        });
+        let lines = format_audio_fingerprint_lines(&sample);
+        assert!(
+            lines.iter().any(|l| l.contains("1 failed") && l.contains("2 skipped")),
+            "summary line reports failed and skipped counts: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("malformed.wav") && l.contains("corrupt wav header")),
+            "error line reports malformed candidate: {lines:?}"
+        );
+
+        let (err_lines, heading) =
+            operation_result_lines("audio_fingerprint", None, "Error: index unreadable")
+                .expect("error rendering");
+        assert_eq!(heading, "Details");
+        assert!(err_lines.iter().any(|l| l.contains("Error: index unreadable")));
+
+        // GUI op:execute surfaces a directory index_path failure and recovers on valid status.
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+        assert_eq!(app.operation.action, "status");
+
+        app.operation
+            .fields
+            .insert("index_path".into(), data.path.to_string_lossy().into_owned());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "directory index_path must fail in GUI, got {:?}",
+            app.operation.result
+        );
+
+        app.operation.fields.remove("index_path");
+        execute(&mut app, &mut canvas);
+        let status_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI status recovers after scoped failure");
+        assert_eq!(status_out["action"], serde_json::json!("status"));
+        assert_eq!(status_out["records"], serde_json::json!(0));
+
+        // GUI scan and match surface folder enumeration errors instead of
+        // silently dropping failing directory entries, then recover cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(std::path::PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let folder = data.path.join("enum-folder");
+            let locked = folder.join("locked-dir");
+            fs::create_dir_all(&locked).unwrap();
+
+            // Write a short real PCM WAV query so `match` decodes the query and
+            // reaches candidate folder expansion.
+            let query_wav = data.path.join("query.wav");
+            let sample_rate = 16_000u32;
+            let frames = sample_rate as usize * 4;
+            let data_len = (frames * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + frames * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f64 / sample_rate as f64;
+                let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5
+                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25) as f32;
+                let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+            fs::write(&query_wav, &wav).unwrap();
+            fs::write(folder.join("top.wav"), &wav).unwrap();
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreMode(locked.clone());
+
+            app.action("op:action:scan").unwrap();
+            app.operation.fields.clear();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("locked-dir"),
+                "GUI scan must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            app.action("op:action:match").unwrap();
+            app.operation.fields.clear();
+            app.operation.source = query_wav.to_string_lossy().into_owned();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("locked-dir"),
+                "GUI match must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            // Recovery after folder enumeration failures.
+            app.action("op:action:status").unwrap();
+            app.operation.source.clear();
+            app.operation.fields.clear();
+            execute(&mut app, &mut canvas);
+            let recovered = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect("GUI recovers after folder enumeration errors");
+            assert_eq!(recovered["action"], serde_json::json!("status"));
+        }
+
+        #[cfg(windows)]
+        {
+            let folder = data.path.join("enum-folder-win");
+            let doomed_target = data.path.join("enum-doomed-target");
+            fs::create_dir_all(&folder).unwrap();
+            fs::create_dir_all(&doomed_target).unwrap();
+
+            let query_wav = data.path.join("query-win.wav");
+            let sample_rate = 16_000u32;
+            let frames = sample_rate as usize * 4;
+            let data_len = (frames * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + frames * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f64 / sample_rate as f64;
+                let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5
+                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25) as f32;
+                let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+            fs::write(&query_wav, &wav).unwrap();
+            fs::write(folder.join("top.wav"), &wav).unwrap();
+
+            let broken_junction = folder.join("broken-junction");
+            crate::audio_fingerprint::create_windows_junction(&broken_junction, &doomed_target)
+                .expect("create native NTFS directory junction");
+            fs::remove_dir(&doomed_target).unwrap();
+
+            struct CleanupJunction(std::path::PathBuf);
+            impl Drop for CleanupJunction {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir(&self.0);
+                }
+            }
+            let _cleanup = CleanupJunction(broken_junction);
+
+            app.action("op:action:scan").unwrap();
+            app.operation.fields.clear();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("broken-junction"),
+                "Windows GUI scan must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            app.action("op:action:match").unwrap();
+            app.operation.fields.clear();
+            app.operation.source = query_wav.to_string_lossy().into_owned();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("broken-junction"),
+                "Windows GUI match must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            app.action("op:action:status").unwrap();
+            app.operation.source.clear();
+            app.operation.fields.clear();
+            execute(&mut app, &mut canvas);
+            let recovered = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect("Windows GUI recovers after folder enumeration errors");
+            assert_eq!(recovered["action"], serde_json::json!("status"));
+        }
+    }
+
+    #[test]
+    fn audio_fingerprint_panel_selects_and_reports_container_tracks() {
+        use crate::media_pipeline::{
+            mp4::{AudioTrackSpec, Mp4Writer, PcmDepth},
+            types::MediaTags,
+        };
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("fingerprint-panel-tracks");
+        let movie = data.path.join("program.mov");
+        let mut writer = Mp4Writer::create(&movie, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+        for (rate, hz) in [(16_000, 440.0), (24_000, 880.0)] {
+            let track = writer.add_audio(AudioTrackSpec::pcm("", *b"eng", rate, 1, PcmDepth::Float32));
+            let samples: Vec<_> = (0..rate * 4)
+                .map(|i| (i as f32 * std::f32::consts::TAU * hz / rate as f32).sin() * 0.5)
+                .collect();
+            writer.write_pcm_samples(track, &samples).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.apply_studio_json_setting("audio_fingerprint", r#"{"audio_track":1}"#).unwrap();
+        app.apply_studio_json_setting("audio_fingerprint.audio_track", "all").unwrap();
+        assert!(app.apply_studio_json_setting("audio_fingerprint.audio_track", "0").is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+        app.action("op:action:fingerprint").unwrap();
+        app.operation.source = movie.to_string_lossy().into_owned();
+        app.draw(&mut canvas);
+        for key in ["op:choice:audio_track:primary", "op:choice:audio_track:all", "op:field:audio_track"] {
+            assert!(app.hits.iter().any(|hit| hit.action == key), "{key}");
+        }
+        execute(&mut app, &mut canvas);
+        let both = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(both["tracks"].as_array().unwrap().len(), 2);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(both), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("Track 1") && line.contains("16000 Hz")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Track 2") && line.contains("24000 Hz")), "{lines:?}");
+        app.action("op:choice:audio_track:primary").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["sample_rate"], 16_000);
+        app.action("op:field:audio_track").unwrap();
+        assert!(app.operation.payload().is_err());
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let second = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(second["audio_track"], 2);
+        assert_eq!(second["sample_rate"], 24_000);
+        app.action("op:field:audio_track").unwrap();
+        app.input("\u{8}3");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("track 3"), "{}", app.operation.result);
+        app.action("op:choice:audio_track:all").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["tracks"].as_array().unwrap().len(), 2);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_FINGERPRINT_PANEL_PNG") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:scan").unwrap();
+        let index = data.path.join("tracks.jsonl");
+        app.operation.fields.insert("index_path".into(), index.to_string_lossy().into_owned());
+        execute(&mut app, &mut canvas);
+        let scan = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(scan["indexed"], 2);
+        app.action("op:action:match").unwrap();
+        let copy = data.path.join("copy.mov");
+        fs::copy(&movie, &copy).unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.action("op:field:audio_track").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let matched = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(matched["matches"][0]["query_audio_track"], 2);
+        assert_eq!(matched["matches"][0]["audio_track"], 2);
+        assert_eq!(matched["matches"][0]["matched"], true);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(matched), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("Query Track 2") && line.matches("Track 2").count() == 2), "{lines:?}");
+        app.action("op:action:index").unwrap();
+        assert!(!app.operation.visible_fields().contains(&"audio_track:text"));
+        execute(&mut app, &mut canvas);
+        let records = &app.operation.last_response.as_ref().expect(&app.operation.result)["records"];
+        assert_eq!(records[0]["audio_track"], 1);
+        assert_eq!(records[1]["audio_track"], 2);
+    }
+
+    #[test]
+    fn audio_fingerprint_panel_exposes_limits_and_index_compatibility() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-fingerprint-gui-limits");
+
+        // Verify operations widget declaration digest and audio_fingerprint fields.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        let af_fields = widget_doc["controls"]["audio_fingerprint"]["fields"]
+            .as_array()
+            .expect("audio_fingerprint fields");
+        for expected in [
+            "audio_track:text",
+            "analysis_sample_rate:uint",
+            "max_peaks_per_frame:uint",
+            "max_times_per_hash:uint",
+            "min_freq_hz:float",
+            "max_freq_fraction:float",
+            "relative_floor:float",
+            "frame_dynamic_floor:float",
+            "peak_neighbours:uint",
+            "floor_window_bins:uint",
+            "pair_frame_distances:text",
+            "max_pair_frame_distance:uint",
+            "frequency_bins_per_bucket:uint",
+            "hash_dt_hz:float",
+            "offset_hz:float",
+            "reindex:bool",
+        ] {
+            assert!(
+                af_fields.iter().any(|f| f.as_str() == Some(expected)),
+                "widget declaration must expose {expected}: {af_fields:?}"
+            );
+        }
+
+        // Formatter surfaces unlimited limits, analysis_sample_rate, incompatibility notice, and reindex count.
+        let status_lines = format_audio_fingerprint_lines(&serde_json::json!({
+            "action": "status",
+            "index_path": "idx.jsonl",
+            "records": 2,
+            "skipped_records": 0,
+            "incompatible_records": 2,
+            "threshold_percent": 40.0,
+            "min_match_seconds": 3.0,
+            "analysis_sample_rate": 22050,
+            "fft_size": 4096,
+            "hop_samples": 4096,
+            "max_peaks_per_frame": 0,
+            "max_times_per_hash": 0,
+            "workers": 0,
+            "recursive": true,
+        }));
+        assert!(
+            status_lines.iter().any(|l| l.contains("2 incompatible (reindex required)")),
+            "status formatter reports incompatible records: {status_lines:?}"
+        );
+        let status_joined = status_lines.join(" ");
+        assert!(
+            status_joined.contains("rate 22050 Hz")
+                && status_joined.contains("peaks/frame unlimited")
+                && status_joined.contains("times/hash unlimited"),
+            "status formatter reports analysis rate and unlimited limits: {status_lines:?}"
+        );
+
+        // Write two real PCM WAV files (rich harmonic tone + gain-scaled copy).
+        let write_rich_wav = |path: &std::path::Path, gain: f32| {
+            let sample_rate = 16_000u32;
+            let frames = sample_rate as usize * 6;
+            let data_len = (frames * 2) as u32;
+            let freqs = [
+                240.0, 440.0, 680.0, 960.0, 1280.0, 1650.0, 2060.0,
+                2520.0, 3030.0, 3590.0, 4210.0, 4890.0,
+            ];
+            let mut wav = Vec::with_capacity(44 + frames * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f64 / sample_rate as f64;
+                let mut s = 0.0f64;
+                for (k, &hz) in freqs.iter().enumerate() {
+                    s += (std::f64::consts::TAU * hz * t).sin() * (0.04 + 0.004 * (freqs.len() - k) as f64);
+                }
+                let q = ((s as f32 * gain).clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+            fs::write(path, &wav).unwrap();
+        };
+        let orig = data.path.join("orig.wav");
+        let copy = data.path.join("copy.wav");
+        let index_path = data.path.join("gui-index.jsonl");
+        write_rich_wav(&orig, 1.0);
+        write_rich_wav(&copy, 0.35);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+
+        // 1. Fingerprint in GUI with max_peaks_per_frame=2 vs 0 (unlimited).
+        app.action("op:action:fingerprint").unwrap();
+        app.operation.source = orig.to_string_lossy().into_owned();
+        app.operation.fields.insert("max_peaks_per_frame".into(), "2".into());
+        execute(&mut app, &mut canvas);
+        let fp_2 = app.operation.last_response.clone().expect("GUI fingerprint at cap 2");
+        app.operation.fields.insert("max_peaks_per_frame".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let fp_all = app.operation.last_response.clone().expect("GUI fingerprint unlimited");
+        assert!(
+            fp_all["peak_count"].as_u64().unwrap() > fp_2["peak_count"].as_u64().unwrap(),
+            "GUI max_peaks_per_frame=0 retains more peaks than 2: {fp_2} vs {fp_all}"
+        );
+
+        // 2. Scan at hop_samples=1024, then match at hop_samples=4096 -> incompatibility error.
+        app.action("op:action:scan").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("sources".into(), orig.to_string_lossy().into_owned());
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "1024".into());
+        execute(&mut app, &mut canvas);
+        let scan_resp = app.operation.last_response.clone().expect("GUI scan succeeds");
+        assert_eq!(scan_resp["indexed"], serde_json::json!(1));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("incompatible"),
+            "GUI match with mismatched hop_samples must report incompatibility, got {:?}",
+            app.operation.result
+        );
+
+        // 3. Reindex via GUI index action with reindex toggle, then match succeeds.
+        app.action("op:action:index").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.action("op:toggle:reindex").unwrap();
+        execute(&mut app, &mut canvas);
+        let idx_resp = app.operation.last_response.clone().expect("GUI reindex succeeds");
+        assert_eq!(idx_resp["reindexed"], serde_json::json!(1));
+        assert_eq!(idx_resp["compatible"], serde_json::json!(true));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("max_times_per_hash".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let match_resp = app.operation.last_response.clone().expect("GUI match succeeds after reindex");
+        assert_eq!(match_resp["matched"], serde_json::json!(1));
+        assert_eq!(match_resp["max_times_per_hash"], serde_json::json!(0));
+
+        // 4. Changing analysis_sample_rate in GUI reports incompatibility, reindexes, and matches.
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("analysis_sample_rate=16000"),
+            "GUI match with mismatched analysis_sample_rate must report incompatibility, got {:?}",
+            app.operation.result
+        );
+
+        app.action("op:action:index").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.action("op:toggle:reindex").unwrap();
+        execute(&mut app, &mut canvas);
+        let rate_reindex = app.operation.last_response.clone().expect("GUI reindex at 8000 Hz succeeds");
+        assert_eq!(rate_reindex["reindexed"], serde_json::json!(1));
+        assert_eq!(rate_reindex["compatible"], serde_json::json!(true));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        execute(&mut app, &mut canvas);
+        let rate_match = app.operation.last_response.clone().expect("GUI match at 8000 Hz succeeds");
+        assert_eq!(rate_match["matched"], serde_json::json!(1));
+        assert_eq!(rate_match["analysis"]["analysis_sample_rate"], serde_json::json!(8000));
+
+        // 5. All 11 newly exposed fingerprint parameters flow through the GUI panel
+        //    (including comma-separated pair_frame_distances), trigger index
+        //    incompatibility when analysis parameters change, reindex, and match.
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert("offset_hz".into(), "32".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("incompatible"),
+            "GUI match with changed analysis parameters must report incompatibility, got {:?}",
+            app.operation.result
+        );
+
+        app.action("op:action:index").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.action("op:toggle:reindex").unwrap();
+        execute(&mut app, &mut canvas);
+        let custom_reindex = app.operation.last_response.clone().expect("GUI reindex with custom params succeeds");
+        assert_eq!(custom_reindex["reindexed"], serde_json::json!(1));
+        assert_eq!(custom_reindex["compatible"], serde_json::json!(true));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert("min_freq_hz".into(), "100".into());
+        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
+        app.operation.fields.insert("relative_floor".into(), "0.25".into());
+        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation.fields.insert("peak_neighbours".into(), "3".into());
+        app.operation.fields.insert("floor_window_bins".into(), "12".into());
+        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
+        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert("offset_hz".into(), "32".into());
+        execute(&mut app, &mut canvas);
+        let custom_match = app.operation.last_response.clone().expect("GUI match with all 11 custom params succeeds");
+        assert_eq!(custom_match["matched"], serde_json::json!(1));
+        assert_eq!(custom_match["offset_hz"], serde_json::json!(32.0));
+        assert_eq!(custom_match["analysis"]["min_freq_hz"], serde_json::json!(100.0));
+        assert_eq!(custom_match["analysis"]["max_freq_fraction"], serde_json::json!(0.85));
+        assert_eq!(custom_match["analysis"]["pair_frame_distances"], serde_json::json!([1, 3]));
+        assert_eq!(custom_match["analysis"]["frequency_bins_per_bucket"], serde_json::json!(16));
+        assert_eq!(custom_match["analysis"]["hash_dt_hz"], serde_json::json!(32.0));
+    }
+
     #[test]
     fn dds_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_textures() {
         let _lock = crate::overrides::test_env_lock();
