@@ -76,10 +76,19 @@ require a continuous movie sample table or a PCM soundtrack respectively.
 
 ## Research references
 
-[Audials One Stereo Enhancer](https://audials.com/how-to/en/how-to-improve-music-quality-with-ai-enhancer/)
-describes widening the stereo image. The [audio effects guide](https://audials.com/how-to/en/add-audio-effects-to-your-music-with-audials/)
-describes adjusting effect strength, previewing and saving. The reference
-does not specify a filter design. The independent mid/side design above also
-uses the per-band width and phase correlation concepts described in the
-[stereo imaging guide](https://downloads.izotope.com/docs/ozone8/imager/index.html).
-Matroska checksum handling follows [RFC 8794, section 11.3.1](https://www.rfc-editor.org/rfc/rfc8794.html#section-11.3.1).
+The widening design is written from scratch against published algorithms and
+standards:
+
+- The mid/side matrix technique encodes a stereo pair as a sum channel and a
+  difference channel. Only the difference channel carries the widening gain,
+  so the sum channel stays untouched.
+- Second-order magnitude-response sections (the Butterworth design, in the
+  trapezoidal state-variable form used by the product) split the difference
+  channel into low, mid and high bands. Each section runs forward and then
+  reverse over the same block, which squares the magnitude response and
+  cancels the phase shift, so the bands recombine at equal unit gain.
+- Per-band width gains and the phase-correlation measurement follow the
+  published stereo-imaging literature on monophonic compatibility: widening
+  must reduce the difference channel without disturbing the sum channel.
+- Matroska checksum handling follows
+  [RFC 8794, section 11.3.1](https://www.rfc-editor.org/rfc/rfc8794.html#section-11.3.1).

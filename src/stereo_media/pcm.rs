@@ -257,15 +257,15 @@ impl Layout {
         } else {
             Vec::new()
         };
-        let mut cursor = 0;
+        let mut index = 0;
         self.visit(&mut file, cancel, true, |chunk| {
             for raw in chunk.chunks_exact_mut(self.stride()) {
-                self.store(raw, frames[cursor]);
-                frames[cursor] = self.decode(raw);
-                cursor += 1;
+                self.store(raw, frames[index]);
+                frames[index] = self.decode(raw);
+                index += 1;
             }
         })?;
-        if cursor != frames.len() {
+        if index != frames.len() {
             return Err("Incomplete PCM edit".into());
         }
         for check in checks {
