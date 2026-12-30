@@ -647,11 +647,26 @@ mod tests {
                 let high = schema["exclusiveMaximum"].as_f64().unwrap();
                 json!((low + high) / 2.0)
             }
+            Some("number") if schema["exclusiveMaximum"].is_number() => {
+                let high = schema["exclusiveMaximum"].as_f64().unwrap();
+                json!(schema["minimum"].as_f64().unwrap_or(high - 1.0))
+            }
             Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
             Some("string") => json!("test"),
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),
         }
+    }
+
+    #[test]
+    fn audio_bandwidth_threshold_examples_are_below_the_peak() {
+        let (_, description, defaults) = crate::settings_registry::OPERATIONS.iter()
+            .find(|op| op.0 == "audio_bandwidth_extension").unwrap();
+        let entry = tool("audio_bandwidth_extension", description, defaults);
+        let threshold = &entry["inputSchema"]["properties"]["threshold_db"];
+        let value = example(threshold, threshold);
+        validate(threshold, &value, "threshold_db").unwrap();
+        assert!(validate(threshold, &json!(0), "threshold_db").is_err());
     }
 
     #[test]
