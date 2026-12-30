@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:fe07c57635f258f87b984fc547b921fb3aba48866ad561305f94d90e56686d52",
+  "content_digest": "sha256:6782392bf482faa67a2c03d4aa304062480672f73fcc0db6563295e78d975531",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -584,7 +584,17 @@
         "bit_depth:choice:8|10|12|16",
         "endianness:choice:big|little",
         "descriptor:choice:auto|luma|rgb|rgba|abgr",
-        "transfer:choice:linear|bt709",
+        "version:choice:v1|v2",
+        "sample_format:choice:integer|bit1|float16|float32|float64",
+        "transfer:choice:inherit|linear|bt709|pq|hlg",
+        "colorimetric:choice:inherit|bt709|bt2020",
+        "hdr_metadata:choice:preserve|replace",
+        "mastering_primaries:text",
+        "mastering_white_point:text",
+        "mastering_min_luminance:float",
+        "mastering_luminance:float",
+        "max_content_light_level:uint",
+        "max_frame_average_light_level:uint",
         "name_template:text",
         "name_start:int",
         "resource_mode:choice:auto|standard|performance|yolo",
@@ -961,6 +971,40 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "library_playlists": {
+      "label": "Library playlists",
+      "actions": [
+        "status",
+        "create",
+        "rename",
+        "delete",
+        "duplicate",
+        "move_playlist",
+        "add_item",
+        "remove_item",
+        "move_item",
+        "import",
+        "export",
+        "play",
+        "next",
+        "previous",
+        "stop",
+        "set_mode"
+      ],
+      "fields": [
+        "name:text",
+        "new_name:text",
+        "path:text",
+        "items:list:path.path",
+        "index:uint",
+        "from:uint",
+        "to:uint",
+        "file:path",
+        "output:path",
+        "mode:choice:sequential|shuffle|repeat_one|repeat_all",
+        "seed:uint"
       ]
     },
     "farbfeld_sequence": {
@@ -1769,6 +1813,28 @@
         "mix:float",
         "track:uint",
         "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "audio_vibrato": {
+      "label": "Audio vibrato",
+      "fields": [
+        "source:path",
+        "output:path",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth_cents:float",
+        "mix:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "fade_in_ms:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "buffer_frames:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
@@ -3317,6 +3383,26 @@
         "split_format:choice:pcm16|float32",
         "write_bpm_tag:bool",
         "workers:uint"
+      ]
+    },
+    "silence_splitting": {
+      "label": "Silence splitting",
+      "actions": [
+        "analyze",
+        "split",
+        "trim",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold_db:float",
+        "min_silence_ms:uint",
+        "keep_silence_ms:uint",
+        "min_segment_ms:uint",
+        "audio_track:uint",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "scene_cut": {
