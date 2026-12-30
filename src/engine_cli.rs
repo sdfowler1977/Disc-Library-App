@@ -7269,6 +7269,7 @@ pub fn help() -> String {
 --transport-rist send   '{"profile":"main","peer":"127.0.0.1:1968","source":"source.ts","encryption":"aes256","passphrase":"secret"}'
 --transport-rist inspect '{"url":"rist://127.0.0.1:1968?profile=main&buffer=200&encryption=aes256"}'
 --time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
+--space-time-restoration '{"source":"movie.mp4","output":"restored.mp4","output_width":1920,"output_height":1080,"target_fps":"60000/1001","detail_strength":0.65}'
 --time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
 Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_sync_max_offset_ms, time_remap.audio_resync_horizon_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
@@ -8023,6 +8024,9 @@ fn operation_defaults_inner(
     if name == "frame_interpolation" {
         crate::frame_interpolation::validate_defaults(&values)?;
     }
+    if name == "space_time_restoration" {
+        disc_library::space_time_restoration::Options::parse(&values)?;
+    }
     if name == "spherical_video" {
         crate::spherical_video::validate_defaults(&values)?;
     }
@@ -8320,6 +8324,11 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("frame_interpolation.") {
         crate::frame_interpolation::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("space_time_restoration.") {
+        disc_library::space_time_restoration::Options::parse(
+            &serde_json::Map::from_iter([(field.to_owned(), value.to_json())]),
+        )?;
+    }
     if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
@@ -8510,6 +8519,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
+        "space_time_restoration" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::space_time_media::operation(&x, Some(cancel), None)
+        }
         "tiff_sequence_export" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8641,6 +8655,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             }
         }
         "frame_interpolation" => crate::frame_interpolation::validate_request(request),
+        "space_time_restoration" => disc_library::space_time_restoration::Options::parse(fields).map(|_| ()),
         _ => Ok(()),
     };
     match detail {
@@ -8817,7 +8832,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
-        | "spherical_video" | "frame_interpolation")
+        | "spherical_video" | "frame_interpolation" | "space_time_restoration")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -9082,6 +9097,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "video_stabilizer"
                 | "time_remap"
                 | "frame_interpolation"
+                | "space_time_restoration"
                 | "interchange_atoms"
                 | "nested_sequences"
                 | "autopilot"
@@ -9334,6 +9350,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "space_time_restoration" => Some("space_time_restoration."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
@@ -10355,6 +10372,7 @@ fn run_operation_inner(
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" | "speech_boost" | "spoken_language" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
         "frame_interpolation" => sound::operation(name, &x),
+        "space_time_restoration" => space_time_media::operation(&x, None, None),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),

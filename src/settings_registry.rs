@@ -6183,6 +6183,20 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if let Some(key) = descriptor.key.strip_prefix("space_time_restoration.") {
+        disc_library::space_time_restoration::Options::parse(
+            &serde_json::Map::from_iter([(key.to_owned(), value.to_json())]),
+        )?;
+    }
+    if descriptor.key == "space_time_restoration" {
+        let fields: serde_json::Map<String, Value> = serde_json::from_str(
+            value.as_text().ok_or("Expected space-time restoration settings")?
+        ).map_err(|e| e.to_string())?;
+        if fields.keys().any(|k| matches!(k.as_str(), "source" | "source_path" | "output")) {
+            return Err("Supply restoration paths with the operation".into());
+        }
+        disc_library::space_time_restoration::Options::parse(&fields)?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6608,6 +6622,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
         r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
+    ),
+    (
+        "space_time_restoration",
+        "Space-time restoration of video with shared motion (source or source_path, output, output_width, output_height, target_fps, detail_strength, scene_cut_threshold, occlusion_threshold, search_radius, block_size, workers, video_codec, bitrate_kbps, keyframe_interval)",
+        r#"{"output_width":0,"output_height":0,"target_fps":"double","detail_strength":0.65,"scene_cut_threshold":0.2,"occlusion_threshold":0.12,"search_radius":0,"block_size":8,"workers":0,"video_codec":"auto","bitrate_kbps":0,"keyframe_interval":0}"#,
     ),
     (
         "ab_compare",
@@ -7537,6 +7556,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    for (key, label, default, rule) in [
+        ("space_time_restoration.output_width", "Output width in pixels (0 for automatic)", 0, Rule::NonNegativeU32),
+        ("space_time_restoration.output_height", "Output height in pixels (0 for automatic)", 0, Rule::NonNegativeU32),
+        ("space_time_restoration.block_size", "Motion block size in pixels", 8, Rule::PositiveU32),
+        ("space_time_restoration.search_radius", "Motion search in pixels (0 for automatic)", 0, Rule::NonNegativeU32),
+        ("space_time_restoration.workers", "CPU workers (0 for automatic)", 0, Rule::NonNegative),
+        ("space_time_restoration.bitrate_kbps", "H.264 bitrate in kbps (0 for automatic)", 0, Rule::NonNegativeU32),
+        ("space_time_restoration.keyframe_interval", "H.264 keyframe interval (0 for automatic)", 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count, SettingValue::Int(default), rule, BOTH_MODES, 2));
+    }
+    for (key, label, default) in [
+        ("space_time_restoration.detail_strength", "Detail reconstruction strength", 0.65),
+        ("space_time_restoration.scene_cut_threshold", "Scene change threshold", 0.2),
+        ("space_time_restoration.occlusion_threshold", "Occlusion colour difference", 0.12),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Ratio, SettingValue::Float(default), Rule::Fraction, BOTH_MODES, 2));
+    }
+    entries.push(descriptor(
+        "space_time_restoration.target_fps", "Output rate (double, source, decimal or fraction)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text("double".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "space_time_restoration.video_codec", "Output video codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()), Rule::Choice(&["auto","h264","yuv16","rgba16"]), BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
@@ -13805,6 +13850,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "space_time_restoration"
+        || key.starts_with("space_time_restoration.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"

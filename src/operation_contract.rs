@@ -16,6 +16,14 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "space_time_restoration" => {
+            props["source_path"] = json!({"type":"string","minLength":1});
+            props["target_fps"] = json!({"type":["string","number"],"minimum":0});
+            for key in ["detail_strength","scene_cut_threshold","occlusion_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            props["block_size"]["minimum"] = json!(1);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});

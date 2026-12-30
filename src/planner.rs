@@ -1930,6 +1930,7 @@ pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
     "rolling_shutter",
     "frame_interpolation",
+    "space_time_restoration",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
     "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
     "nested_sequences",
@@ -1969,6 +1970,10 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         if name == "frame_interpolation" {
             crate::frame_interpolation::validate_defaults(&options)
                 .map_err(|e| format!("Frame interpolation in step {}: {e}", i + 1))?;
+        }
+        if name == "space_time_restoration" {
+            disc_library::space_time_restoration::Options::parse(&options)
+                .map_err(|e| format!("Space-time restoration in step {}: {e}", i + 1))?;
         }
         plan.push((name, options));
     }

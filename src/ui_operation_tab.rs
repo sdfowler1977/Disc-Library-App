@@ -10461,6 +10461,9 @@ fn operation_result_lines(
             }
             return Some((lines, "Details"));
         }
+        if kind == "space_time_restoration" {
+            return Some((restoration_lines(resp), "Details"));
+        }
         if kind == "frame_interpolation" {
             let mut lines = Vec::new();
             if let Some(frames) = resp["video_frames"].as_u64() {
@@ -11260,6 +11263,17 @@ fn operation_result_lines(
     None
 }
 
+fn restoration_lines(resp: &OperationValue) -> Vec<String> {
+    vec![
+        format!("{} × {} pixels   ·   {}/{} fps   ·   {} frames",
+            resp["width"], resp["height"], resp["target_fps_num"], resp["target_fps_den"], resp["video_frames"]),
+        format!("{} source frames   ·   {} scene cuts   ·   {} occluded samples",
+            resp["source_frames"], resp["scene_cuts"], resp["occluded_samples"]),
+        format!("{} audio tracks   ·   {} CPU workers", resp["audio_tracks"], resp["workers"]),
+        resp["output"].as_str().unwrap_or_default().to_owned(),
+    ]
+}
+
 fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(status) = resp["status"].as_str() {
@@ -11800,11 +11814,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    restoration: Option<std::sync::Arc<crate::space_time_media::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.restoration {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11922,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            restoration: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -14194,6 +14213,9 @@ impl OperationPanel {
         if self.kind == "frame_interpolation" {
             crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
         }
+        if self.kind == "space_time_restoration" {
+            disc_library::space_time_restoration::Options::parse(&values)?;
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -14642,6 +14664,12 @@ impl App {
             self.operation.running = false;
             self.operation.refreshing = false;
             self.operation.last_response = None;
+        }
+        if key == "op:cancel-restoration" {
+            if let Some(progress) = &self.operation.restoration {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
         }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
@@ -15151,6 +15179,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "space_time_restoration" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::operation_input(value, "{}", true)?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -16631,7 +16664,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "space_time_restoration") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16654,6 +16687,10 @@ impl App {
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
                     self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "space_time_restoration" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-restoration.mp4"));
                 } else if self.operation.kind == "video_stabilizer" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
@@ -16742,6 +16779,17 @@ impl App {
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_target_quality(&payload, &progress));
+                });
+            } else if name == "space_time_restoration" {
+                let progress = std::sync::Arc::new(crate::space_time_media::Progress::default());
+                self.operation.restoration = Some(progress.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|fields| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::space_time_media::operation(&fields, Some(&progress.cancel), Some(&progress))
+                        });
+                    let _ = tx.send(result);
                 });
             } else if name == "photo_slideshow" {
                 let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
@@ -17010,6 +17058,17 @@ impl App {
                 "view_fov" => "90 degrees".into(),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "space_time_restoration" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "target_fps" if saved == "double" => "Double · e.g. 60000/1001".into(),
+                "output_width" | "output_height" if saved == 0 => "Auto · 2× or match aspect".into(),
+                _ if saved == 0 => "Automatic (0)".into(),
+                _ if saved.is_string() => saved.as_str().unwrap_or_default().to_owned(),
+                _ => format!("Default   {saved}"),
+            }
         } else if self.operation.kind == "video_stabilizer" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -17083,7 +17142,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "space_time_restoration")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17405,6 +17464,9 @@ impl App {
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
+        if let Some(progress) = &self.operation.restoration {
+            self.operation.result = progress.status();
+        }
         if self.operation.kind == "ab_compare" && self.operation.ab_open {
             self.draw_ab_preview(c, w, h);
             return;
@@ -17439,6 +17501,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.restoration = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -17487,6 +17550,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "space_time_restoration" {
+                            restoration_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18731,6 +18796,7 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("space_time_restoration", "video_codec") => "Video codec".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -18945,7 +19011,11 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "space_time_restoration" {
+                        match *choice {
+                            "auto" => "Auto", "h264" => "H.264", "yuv16" => "YUV 16", "rgba16" => "RGBA 16", other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19080,7 +19150,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "space_time_restoration")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19161,18 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "space_time_restoration" {
+                    match key {
+                        "source" => "Source video", "output" => "Output movie",
+                        "output_width" => "Output width (px)", "output_height" => "Output height (px)",
+                        "target_fps" => "Frame rate (fps)", "detail_strength" => "Detail strength (0–1)",
+                        "scene_cut_threshold" => "Scene cut threshold (0–1)",
+                        "occlusion_threshold" => "Occlusion threshold (0–1)",
+                        "search_radius" => "Motion search radius (px)", "block_size" => "Motion block size (px)",
+                        "workers" => "CPU workers", "bitrate_kbps" => "H.264 bitrate (kbps)",
+                        "keyframe_interval" => "H.264 keyframe interval (frames)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19428,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "space_time_restoration");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19449,6 +19530,8 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == "space_time_restoration" {
+                "Restore video"
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -19464,7 +19547,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.restoration.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-restoration", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -24378,6 +24463,95 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn space_time_restoration_panel_cancels_retries_and_previews_the_saved_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("restoration-panel");
+        let source = data.path.join("walk.mp4");
+        let output = data.path.join("result.mp4");
+        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        for shift in 0..5 {
+            let mut pixels = Vec::new();
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = if (10+shift..30+shift).contains(&x) && (10..30).contains(&y) { 200 } else { 30 };
+                    pixels.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            movie.push_bgra(&pixels).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |c: &mut Canvas, label: &str| {
+            if let Some(dir) = std::env::var_os("DISC_LIBRARY_RESTORATION_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{label}.png"));
+                c.save_snapshot(path.to_str().unwrap(), label);
+            }
+        };
+        app.action("cfg:set:space_time_restoration.target_fps:60").unwrap();
+        app.action("cfg:set:space_time_restoration.workers:2").unwrap();
+        assert!(app.action("cfg:set:space_time_restoration.detail_strength:1.01").is_err());
+        assert!(app.action("cfg:set:space_time_restoration.target_fps:24/0").is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "space_time_restoration").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:space_time_restoration"));
+        app.action("op:kind:space_time_restoration").unwrap();
+        assert_eq!(app.operation.remap_defaults["target_fps"], "60");
+        let mut controls = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|h| h.action.clone()));
+            snapshot(&mut canvas, if page == 0 { "restoration" } else { "encoding" });
+        }
+        for spec in widget_list("space_time_restoration", "fields") {
+            let key = spec.split(':').next().unwrap();
+            if key == "video_codec" {
+                for choice in ["auto", "h264", "yuv16", "rgba16"] {
+                    assert!(controls.contains(&format!("op:choice:video_codec:{choice}")));
+                }
+            } else {
+                assert!(controls.contains(&format!("op:field:{key}")), "{key}");
+            }
+        }
+        assert!(controls.contains("op:pick:output") && controls.contains("op:step"));
+        app.action("op:choice:video_codec:h264").unwrap();
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("output_width", "96"), ("output_height", "72"), ("target_fps", "50/1"),
+            ("detail_strength", "0.8"), ("scene_cut_threshold", "0.3"),
+            ("occlusion_threshold", "0.1"), ("search_radius", "6"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:execute").unwrap();
+        assert!(app.operation.restoration.is_some(), "{}", app.operation.result);
+        app.action("op:cancel-restoration").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(!output.exists());
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["settings"]["detail_strength"], 0.8);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["video_frames"], 10);
+        assert_eq!(app.operation.preview.as_ref(), Some(&output));
+        let decoded = crate::footage::read(&output).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.frames.len()), (96,72,10));
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "result");
+        let before = fs::read(&output).unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("already exists"), "{}", app.operation.result);
+        assert_eq!(before, fs::read(output).unwrap());
     }
 
     #[test]

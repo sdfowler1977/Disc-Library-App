@@ -3412,3 +3412,37 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn space_time_restoration_defaults_and_typed_overrides_are_validated_before_saving() {
+    let mut registry = SettingsRegistry::new();
+    let prefix = "space_time_restoration";
+    let key = |field: &str| format!("{prefix}.{field}");
+    assert_eq!(registry.get_text(&key("target_fps")).unwrap(), "double");
+    assert_eq!(registry.get_float(&key("detail_strength")).unwrap(), 0.65);
+    for (field, value) in [
+        ("block_size", 12), ("search_radius", 27), ("workers", 257),
+        ("output_width", 3840), ("output_height", 2160), ("bitrate_kbps", 14000),
+        ("keyframe_interval", 42),
+    ] {
+        registry.set_user(&key(field), SettingValue::Int(value)).unwrap();
+        assert_eq!(registry.get_int(&key(field)).unwrap(), value as i64);
+        assert!(registry.set_user(&key(field), SettingValue::Int(-1)).is_err());
+    }
+    assert!(registry.set_user(&key("block_size"), SettingValue::Int(0)).is_err());
+    for field in ["detail_strength", "scene_cut_threshold", "occlusion_threshold"] {
+        registry.set_user(&key(field), SettingValue::Float(0.75)).unwrap();
+        assert!(registry.set_user(&key(field), SettingValue::Float(1.01)).is_err());
+        assert_eq!(registry.get_float(&key(field)).unwrap(), 0.75);
+    }
+    registry.set_user(&key("video_codec"), SettingValue::Text("rgba16".into())).unwrap();
+    registry.set_user(&key("target_fps"), SettingValue::Text("60000/1001".into())).unwrap();
+    assert!(registry.set_user(&key("target_fps"), SettingValue::Text("29/0".into())).is_err());
+    assert_eq!(registry.get_text(&key("target_fps")).unwrap(), "60000/1001");
+    for raw in [r#"{"source":"input.mov"}"#, r#"{"target_fps":"zero"}"#,
+        r#"{"detail_strength":-0.5}"#, r#"{"block_size":0}"#, r#"{"mystery":1}"#] {
+        assert!(registry.set_user(prefix, SettingValue::Text(raw.into())).is_err(), "{raw}");
+    }
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get_int(&key("workers")).unwrap(), 257);
+}

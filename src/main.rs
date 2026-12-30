@@ -168,6 +168,7 @@ mod midi_control_operation;
 mod edit;
 mod sound;
 mod frame_interpolation;
+mod space_time_media;
 mod spectral_audio_editor;
 mod picture;
 mod render;

@@ -1,0 +1,410 @@
+//! Exercise the shipped command and a live loopback server. Both the source
+//! and the playback checks use the same in-process codecs as the application.
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+
+use disc_library::media_pipeline::{
+    aac::AacEncoder,
+    aac_lc,
+    compute::ComputeTopology,
+    h264::{BaselineH264Decoder, EncoderPreference, H264EncoderConfig, RealH264Encoder},
+    mp4::{self, AudioTrackSpec, Mp4Track, Mp4Writer, PcmDepth},
+    types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
+};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const OP: &str = "space_time_restoration";
+const CLI: &str = "--space-time-restoration";
+const W: usize = 80;
+const H: usize = 48;
+
+struct Work(PathBuf);
+impl Work {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("restoration-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+    fn call(&self, args: &[&str]) -> Result<Value, String> {
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(&self.0)
+            .env("DISC_LIBRARY_DATA", &self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+        }
+        Ok(serde_json::from_slice(&result.stdout).unwrap())
+    }
+    fn run(&self, fields: Value) -> Result<Value, String> {
+        self.call(&[CLI, &fields.to_string()])
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn packets(path: &Path, t: &Mp4Track) -> Vec<Vec<u8>> {
+    let mut file = File::open(path).unwrap();
+    (0..t.sizes.len())
+        .map(|i| mp4::read_sample(&mut file, t, i).unwrap())
+        .collect()
+}
+
+fn pictures(path: &Path) -> Vec<Vec<u8>> {
+    let tracks = mp4::read_tracks(path).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&v.avcc_record).unwrap();
+    packets(path, v)
+        .iter()
+        .map(|sample| {
+            let frame = decoder.decode_avcc_sample(sample).unwrap();
+            assert_eq!(
+                (frame.width, frame.height),
+                (v.width as usize, v.height as usize)
+            );
+            frame.y
+        })
+        .collect()
+}
+
+// Eight pictures at 25 fps and fifteen stereo AAC access units both run for
+// exactly 320 ms. The first shot pans a textured card. The second is white.
+fn movie(work: &Work) -> PathBuf {
+    let path = work.file("card.mp4");
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(W, H, 25, 1200);
+    cfg.encoder_preference = EncoderPreference::ForceSoftware;
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let markers = [MarkerSpan {
+        start_ms: 160,
+        end_ms: 320,
+        kind: MarkerKind::Chapter,
+        label: "White".into(),
+    }];
+    let mut writer = Mp4Writer::create(
+        &path,
+        W as u32,
+        H as u32,
+        25,
+        &MediaTags::default(),
+        &markers,
+    )
+    .unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_color_info(1, 1, 1, false);
+    writer.set_picture_rate(25, 1).unwrap();
+    let audio = AacEncoder::new(48000, 2, 160);
+    let sound = writer.add_audio(AudioTrackSpec::aac(
+        "Stereo tone",
+        *b"fra",
+        48000,
+        2,
+        audio.audio_specific_config(),
+    ));
+    let chroma = vec![128; W * H / 4];
+    for i in 0..8 {
+        let luma = (0..W * H)
+            .map(|j| {
+                let (x, y) = (j % W, j / W);
+                if i >= 4 {
+                    232
+                } else if (12 + i * 4..32 + i * 4).contains(&x) && (10..36).contains(&y) {
+                    166 + ((x - i * 4 + y) % 4) as u8 * 12
+                } else {
+                    26
+                }
+            })
+            .collect::<Vec<_>>();
+        let (sample, _) = encoder
+            .encode_yuv420p_checked(&cpu, &luma, &chroma, &chroma, i as u64 * 40000, true)
+            .unwrap();
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    let pcm: Vec<i16> = (0..15360)
+        .flat_map(|i| {
+            let v = ((i as f64 * 0.06).sin() * 8000.) as i16;
+            [v, -v]
+        })
+        .collect();
+    for sample in audio.encode_pcm(&pcm, 0) {
+        writer
+            .write_audio_sample_with_duration(sound, &sample.data, 1024)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(pictures(&path).len(), 8);
+    path
+}
+
+fn check_sound(source: &Path, output: &Path) {
+    let track = |path: &Path| {
+        mp4::read_tracks(path)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.is_audio())
+            .unwrap()
+    };
+    let (a, b) = (track(source), track(output));
+    assert_eq!(
+        (b.language, b.enabled, b.channels, b.sample_rate),
+        (a.language, a.enabled, 2, 48000)
+    );
+    assert_eq!(a.name, b.name);
+    assert_eq!(a.sample_durations, b.sample_durations);
+    assert_eq!(a.duration_ticks, 15360);
+    let data = packets(output, &b);
+    assert_eq!(packets(source, &a), data);
+    let pcm = aac_lc::decode_audio(&data, 2).unwrap();
+    assert!(pcm.iter().any(|s| s.abs() > 0.01));
+}
+
+#[test]
+fn cli_restores_motion_and_detail_without_cut_bleed_or_audio_drift() {
+    let work = Work::new();
+    let source = movie(&work);
+    let output = work.file("larger.mp4");
+    let req = json!({"source":source,"output":output,"output_width":160,"output_height":96,
+        "target_fps":"50/1","detail_strength":0.9,"scene_cut_threshold":0.25,
+        "occlusion_threshold":0.1,"block_size":8,"search_radius":6,"workers":3,
+        "video_codec":"h264","bitrate_kbps":2000,"keyframe_interval":12});
+    let receipt = work.run(req.clone()).unwrap();
+    assert_eq!(receipt["motion_pairs"], 7);
+    assert_eq!(receipt["workers"], 3);
+    assert_eq!(receipt["scene_cuts"], 1, "{receipt}");
+    assert!(receipt["occluded_samples"].as_u64().unwrap() > 0);
+    assert_eq!(receipt["duration_ns"], 320_000_000);
+    assert_eq!(receipt["audio_passthrough"], true);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(
+        (v.width, v.height, v.timescale, v.sample_delta),
+        (160, 96, 50, 1)
+    );
+    assert_eq!(v.color_nclx, Some((1, 1, 1, false)));
+    let images = pictures(&output);
+    assert_eq!(images.len(), 16);
+    let centre = |i: usize| {
+        let row = &images[i][48 * 160..49 * 160];
+        let card: Vec<usize> = row
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v > 100)
+            .map(|(x, _)| x)
+            .collect();
+        card.iter().sum::<usize>() as f64 / card.len() as f64
+    };
+    assert!(
+        centre(0) < centre(1) && centre(1) < centre(2),
+        "{:?}",
+        (centre(0), centre(1), centre(2))
+    );
+    for i in [6, 7] {
+        assert!(images[i][0] < 50, "cut blended at {i}");
+    }
+    assert!(images[8].iter().all(|&v| v > 205));
+    assert_eq!(
+        mp4::read_chapters(&source).unwrap(),
+        mp4::read_chapters(&output).unwrap()
+    );
+    check_sound(&source, &output);
+    let bytes = fs::read(&output).unwrap();
+    assert!(work.run(req).unwrap_err().contains("already exists"));
+    assert_eq!(fs::read(output).unwrap(), bytes);
+}
+
+#[test]
+fn served_failure_is_local_and_the_same_server_restores_playable_media() {
+    let work = Work::new();
+    let source = movie(&work);
+    movie_rpc::enable_mcp_settings(&work.0);
+    let (_server, port, key) = movie_rpc::start_serve(&work.0);
+    let catalog = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
+    let entry = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == OP)
+        .unwrap();
+    let schema = &entry["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    for field in [
+        "output_width",
+        "output_height",
+        "target_fps",
+        "detail_strength",
+        "workers",
+        "occlusion_threshold",
+    ] {
+        assert!(schema["properties"][field].is_object(), "{field}");
+    }
+    let output = work.file("served.mp4");
+    let failure = movie_rpc::rpc_call(
+        port,
+        &key,
+        "tools/call",
+        json!({"name":OP,"arguments":{
+        "source":work.file("missing.mp4"),"output":output}}),
+    );
+    assert_eq!(failure["isError"], true, "{failure}");
+    assert!(failure["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("missing.mp4"));
+    assert!(!output.exists());
+    let reply = movie_rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"input":{"source_path":source,
+        "output":output,"target_fps":50,"output_width":120,"workers":2}}),
+    );
+    assert_eq!(reply["height"], 72);
+    assert_eq!(reply["video_frames"], 16);
+    assert_eq!(pictures(&output).len(), 16);
+    check_sound(&source, &output);
+    let next = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
+    assert_eq!(
+        catalog["tools"].as_array().unwrap().len(),
+        next["tools"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn settings_precedence_worker_override_and_unbounded_automatic_mode() {
+    let work = Work::new();
+    let source = movie(&work);
+    for s in [
+        "space_time_restoration.target_fps=60",
+        "space_time_restoration.detail_strength=0.2",
+        "space_time_restoration.output_height=72",
+    ] {
+        work.call(&["--settings-set", s]).unwrap();
+    }
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let output = work.file("custom.mp4");
+    let response = work
+        .run(json!({"source":source,"output":output,"workers":cores+1,"detail_strength":0.8}))
+        .unwrap();
+    assert_eq!(response["workers"], cores + 1);
+    assert_eq!(response["target_fps_num"], 60);
+    assert_eq!(response["settings"]["detail_strength"], 0.8);
+    assert_eq!(response["width"], 120);
+    assert_eq!(pictures(&output).len(), 20);
+    let auto = work
+        .call(&[
+            "--memory-budget-mode",
+            "yolo",
+            CLI,
+            &json!({"source":source,"output":work.file("auto.mp4")}).to_string(),
+        ])
+        .unwrap();
+    assert_eq!(auto["execution"]["resource_mode"], "yolo", "{auto}");
+    assert_eq!(auto["workers"], cores);
+    assert_eq!(auto["settings"]["detail_strength"], 0.2);
+}
+
+#[test]
+fn alpha_precision_and_variable_timing_survive_joint_reconstruction() {
+    let work = Work::new();
+    let source = work.file("precision.mov");
+    let output = work.file("double.mov");
+    let mut writer = Mp4Writer::create(&source, 32, 24, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], vec![]);
+    writer.set_picture_rate(1000, 40).unwrap();
+    writer.set_color_info(9, 16, 9, true);
+    let audio = writer.add_audio(AudioTrackSpec::pcm(
+        "Cues",
+        *b"eng",
+        48000,
+        1,
+        PcmDepth::Bits24,
+    ));
+    writer.set_audio_lead_ms(audio, 10);
+    writer.write_pcm_samples(audio, &vec![0.25; 5280]).unwrap();
+    let mut first = vec![];
+    for p in [43210u16, 12345, 32100, 54321] {
+        first.extend_from_slice(&p.to_be_bytes());
+    }
+    for _ in 0..3 {
+        writer
+            .write_video_sample(&first.repeat(32 * 24), true)
+            .unwrap();
+    }
+    writer.set_video_durations(&[20, 40, 60]).unwrap();
+    writer.finish().unwrap();
+    let receipt = work.run(json!({"source":source,"output":output})).unwrap();
+    assert_eq!(receipt["video_frames"], 6);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!((v.width, v.height, v.codec.as_str()), (64, 48, "b64a"));
+    assert_eq!(v.color_nclx, Some((9, 16, 9, true)));
+    let lengths: Vec<u64> = v
+        .sample_durations
+        .iter()
+        .map(|&d| u64::from(d) * 1000 / u64::from(v.timescale))
+        .collect();
+    assert_eq!(lengths, [10, 10, 20, 20, 30, 30]);
+    for sample in packets(&output, v) {
+        assert_eq!(sample, first.repeat(64 * 48));
+    }
+    let a = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(a.start_delay_ms, 10);
+    assert_eq!(a.pcm.unwrap().depth, PcmDepth::Bits24);
+    assert_eq!(
+        a.read_pcm_samples(&mut File::open(output).unwrap())
+            .unwrap(),
+        vec![0.25; 5280]
+    );
+}
+
+#[test]
+fn invalid_fields_and_damaged_video_never_leave_a_partial_destination() {
+    let work = Work::new();
+    let source = movie(&work);
+    let output = work.file("refused.mp4");
+    for (key, value) in [
+        ("target_fps", json!("24/0")),
+        ("workers", json!(-2)),
+        ("detail_strength", json!(1.1)),
+        ("extra_field", json!(1)),
+        ("block_size", json!(0)),
+    ] {
+        let err = work
+            .run(json!({"source":source,"output":output,(key):value}))
+            .unwrap_err();
+        assert!(err.contains(key), "{err}");
+        assert!(!output.exists());
+    }
+    let mut data = fs::read(&source).unwrap();
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    let at = v.offsets[5] as usize;
+    data[at..at + v.sizes[5] as usize].fill(0);
+    fs::write(&source, data).unwrap();
+    assert!(work.run(json!({"source":source,"output":output})).is_err());
+    assert!(!output.exists());
+    assert!(!fs::read_dir(&work.0)
+        .unwrap()
+        .flatten()
+        .any(|f| f.file_name().to_string_lossy().contains(".tmp-")));
+}

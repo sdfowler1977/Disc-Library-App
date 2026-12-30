@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:3188bb1593e248013f2935c8e296010c05c3ff9cfc19db4c25adde3aedbd36a6",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -433,6 +433,25 @@
         "preserve_alpha:bool",
         "audio_bitrate_kbps:uint",
         "audio_bit_depth:choice:auto|0|16|24"
+      ]
+    },
+    "space_time_restoration": {
+      "label": "Space-time restoration",
+      "fields": [
+        "source:path",
+        "output:path",
+        "output_width:uint",
+        "output_height:uint",
+        "target_fps:text",
+        "detail_strength:float",
+        "scene_cut_threshold:float",
+        "occlusion_threshold:float",
+        "search_radius:uint",
+        "block_size:uint",
+        "workers:uint",
+        "video_codec:choice:auto|h264|yuv16|rgba16",
+        "bitrate_kbps:uint",
+        "keyframe_interval:uint"
       ]
     },
     "ab_compare": {
