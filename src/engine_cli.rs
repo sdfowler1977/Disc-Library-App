@@ -1921,6 +1921,9 @@ fn validate_strict_operation_fields(
         "kaleidoscope" => {
             crate::kaleidoscope::validate_request_object(fields)?;
         }
+        "tilt_shift" => {
+            crate::tilt_shift::validate_request_object(fields)?;
+        }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
@@ -3521,6 +3524,20 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown spectral_audio_editor field {key:?}"));
+                }
+            }
+        }
+        "audio_fingerprint" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio fingerprint action must be text")?,
+            };
+            let allowed = crate::audio_fingerprint::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.iter().any(|name| name == key) {
+                    return Err(format!("Unknown audio_fingerprint field {key:?}"));
                 }
             }
         }
@@ -6124,6 +6141,12 @@ mod tests {
         for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
             let entry = crate::operation_contract::tool(operation, description, defaults);
             let fields = entry["inputSchema"]["properties"].as_object().unwrap();
+            // Some operations group encoding settings under an `overrides`
+            // object the panel fills, so a declared field is accepted there too.
+            let grouped = fields
+                .get("overrides")
+                .and_then(|o| o.get("properties"))
+                .and_then(|p| p.as_object());
             let control = controls
                 .get(operation)
                 .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
@@ -6152,7 +6175,9 @@ mod tests {
                         .and_then(Value::as_object)
                         .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire) || nested,
+                    fields.contains_key(wire)
+                        || grouped.is_some_and(|p| p.contains_key(wire))
+                        || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
@@ -7577,6 +7602,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
+            | "audio_fingerprint"
             | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
@@ -8151,6 +8177,9 @@ fn operation_defaults_inner(
     if name == "spectral_audio_editor" {
         crate::spectral_audio_editor::validate_defaults(&values)?;
     }
+    if name == "audio_fingerprint" {
+        crate::audio_fingerprint::validate_defaults(&values)?;
+    }
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
     }
@@ -8318,6 +8347,9 @@ fn operation_defaults_inner(
     if name == "kaleidoscope" {
         crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "tilt_shift" {
+        crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8377,6 +8409,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
         disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_fingerprint.") {
+        crate::audio_fingerprint::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
@@ -8671,6 +8706,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
+        "audio_fingerprint" => crate::audio_fingerprint::validate_policy(request),
         "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "spoken_language"
         | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
@@ -8895,8 +8931,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "audio_fingerprint"
             | "halftone_print"
             | "kaleidoscope"
+            | "tilt_shift"
             | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
@@ -9175,6 +9213,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
+                | "audio_fingerprint"
                 | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
@@ -9263,6 +9302,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_reverb"
                 | "surround_upmix"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "cd_rip"
                 | "audials_autotag"
                 | "intro_credits_markers"
@@ -9291,6 +9331,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
+                "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
@@ -9324,6 +9365,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
+            }
+            if name == "audio_fingerprint" {
+                crate::audio_fingerprint::validate_defaults(&saved_map)?;
             }
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
@@ -9464,6 +9508,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "intro_credits_markers" => Some("intro_credits_markers."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
+        "audio_fingerprint" => Some("audio_fingerprint."),
         "cd_rip" => Some("cd_rip."),
         "audials_autotag" => Some("audials_autotag."),
         "layout_scaling" => Some("layout."),
@@ -10421,7 +10466,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "kaleidoscope" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10577,6 +10622,10 @@ fn run_operation_inner(
         "spectral_audio_editor" => {
             sync_memory_budget_settings()?;
             crate::spectral_audio_editor::operation(&x)
+        }
+        "audio_fingerprint" => {
+            sync_memory_budget_settings()?;
+            crate::audio_fingerprint::operation(&x)
         }
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
@@ -10795,6 +10844,15 @@ pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Prev
     register_scope_codecs();
     let request = merged_operation_fields("kaleidoscope", input, true, true)?;
     crate::kaleidoscope::preview(&request)
+}
+
+/// Render a photo or video frame for the live preview of the tilt-shift
+/// miniature operation panel, including optional focus-region overlay and
+/// keyframe evaluation.
+pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::tilt_shift::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour
