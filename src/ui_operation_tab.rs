@@ -10491,14 +10491,6 @@ fn speaker_lines(report: &OperationValue) -> Vec<String> {
         count(report["channels"].as_u64().unwrap_or_default(), "channel"),
         count(report["workers_used"].as_u64().unwrap_or_default(), "worker")
     )];
-    for key in ["output", "report"] {
-        if let Some(path) = report[key].as_str() {
-            push_wrapped(&mut lines, format!("{}   {path}", if key == "output" { "Subtitles" } else { "Report" }));
-        }
-    }
-    for track in list("tracks") {
-        push_wrapped(&mut lines, format!("Speaker {}   {}", track["speaker"], track["path"].as_str().unwrap_or_default()));
-    }
     let clock = |ms: &OperationValue| {
         let ms = ms.as_u64().unwrap_or_default();
         format!("{}.{:03}", format_duration_ms(ms), ms % 1000)
@@ -10506,6 +10498,14 @@ fn speaker_lines(report: &OperationValue) -> Vec<String> {
     for segment in list("segments") {
         lines.push(format!("{}   –   {}      Speaker {}", clock(&segment["start_ms"]),
             clock(&segment["end_ms"]), segment["speaker"]));
+    }
+    for key in ["output", "report"] {
+        if let Some(path) = report[key].as_str() {
+            push_wrapped(&mut lines, format!("{}   {path}", if key == "output" { "Subtitles" } else { "Report" }));
+        }
+    }
+    for track in list("tracks") {
+        push_wrapped(&mut lines, format!("Speaker {}   {}", track["speaker"], track["path"].as_str().unwrap_or_default()));
     }
     if report["settings"]["subtitles"].is_string() {
         for cue in list("cues") {
@@ -20296,7 +20296,19 @@ impl App {
                         .operation
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
-                    if lines.len() > per_page {
+                    if lines.len() > per_page && self.operation.kind == "speaker_diarization" {
+                        let pages = lines.len().div_ceil(per_page);
+                        c.txt(x + width - 336, result_y + 8, 144,
+                            &format!("{label} {} of {pages}", page + 1), 14, false, SOFT);
+                        for (offset, text, next, enabled) in [
+                            (178, "Back", page.saturating_sub(1), page > 0),
+                            (100, "Next", page + 1, page + 1 < pages),
+                        ] {
+                            let action = if enabled { format!("op:jobs:{next}") } else { String::new() };
+                            self.btn(c, x + width - offset, result_y, 70, 32,
+                                &action, text, if enabled { 0 } else { 3 });
+                        }
+                    } else if lines.len() > per_page {
                         self.btn(
                             c,
                             x + width - 178,
@@ -21558,7 +21570,10 @@ mod operation_tests {
         app.action("op:field:workers").unwrap();
         app.input("2");
         app.action("op:fields:0").unwrap();
+        let report = data.path.join("turns.json");
+        let tracks = data.path.join("tracks");
         for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),
+                             ("report",report.to_str().unwrap()),("tracks_dir",tracks.to_str().unwrap()),
                              ("speakers","1"),("speaker_count","1"),("sensitivity","0.75")] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
@@ -21569,10 +21584,18 @@ mod operation_tests {
         assert_eq!(response["resource_mode"], "yolo");
         assert_eq!(response["settings"]["sensitivity"], 0.75);
         assert_eq!(response["selected_speakers"], json!([1]));
-        assert!(app.operation.result.contains("Speaker 1"), "{}", app.operation.result);
+        assert!(speaker_lines(response)[1].contains("Speaker 1"), "{}", app.operation.result);
         let original = fs::read_to_string(&output).unwrap();
+        let old_report = fs::read(&report).unwrap();
+        let track = tracks.join("speaker-1.wav");
+        let old_track = fs::read(&track).unwrap();
         assert!(original.contains("[Speaker 1]"));
         audio_panel_snapshot(&mut canvas, "speaker-turns");
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        app.action("op:jobs:0").unwrap();
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:execute").unwrap();
         app.action("op:cancel-speakers").unwrap();
@@ -21584,6 +21607,8 @@ mod operation_tests {
         assert!(app.operation.result.contains("missing.mp4"), "{}", app.operation.result);
         assert!(app.operation.last_response.is_none());
         assert_eq!(fs::read_to_string(&output).unwrap(), original);
+        assert_eq!(fs::read(report).unwrap(), old_report);
+        assert_eq!(fs::read(track).unwrap(), old_track);
     }
 
     #[test]
