@@ -18778,7 +18778,6 @@ impl App {
                 ("audio_dereverberation", "render") => "File",
                 ("audio_dereverberation", "live") => "Studio",
                 ("audio_dereverberation", "disable") => "Disable",
-                ("audio_dereverberation", "status") => "Status",
                 _ => *a,
             };
             self.btn(
@@ -31663,6 +31662,9 @@ mod operation_tests {
                     fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
                 }
             }
+        }
+        for action in ["render", "live", "disable", "status"] {
+            assert!(reached.contains(&format!("op:action:{action}")), "{action}");
         }
         for spec in widget_list("audio_dereverberation","fields") {
             let key = spec.split(':').next().unwrap();
