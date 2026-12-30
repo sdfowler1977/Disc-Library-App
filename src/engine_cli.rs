@@ -7406,10 +7406,13 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --broadcast-capture podcast_subscribe '{"feed_url":"https://example.org/podcast.xml"}'
 --broadcast-capture podcast_sync '{"output_dir":"podcasts","max_episodes":5}'
 --broadcast-capture schedule_add '{"name":"Evening Jazz","station_id":"rad-1","schedule_kind":"weekly","weekdays":["mon","fri"],"time_of_day":"20:00","duration_seconds":1800}'
---video-colorization SOURCE OUTPUT [--reference PATH --reference-frame INDEX] [--references JSON]
+--video-colorization SOURCE OUTPUT [--action colorize|propose|critique|refine] [--reference PATH --reference-frame INDEX] [--references JSON]
   [--reference-selection blend|nearest|previous] [--reference-strength SHARE] [--propagation SHARE]
-  [--saturation GAIN] [--search-radius PX] [--patch-radius PX] [--tolerance LEVEL] [--scene-threshold SHARE] [--workers N]
-  Leave references empty for automatic color. Use PNG or PPM for images and lossless MOV for video.
+  [--saturation GAIN] [--search-radius PX] [--patch-radius PX] [--tolerance LEVEL] [--scene-threshold SHARE]
+  [--semantic-strength GAIN] [--color-temperature SHIFT] [--refinement-passes N] [--semantic-anchors JSON]
+  [--accelerator auto|gpu|npu|simd|cpu] [--video-codec CODEC] [--bitrate-kbps N] [--ai-assist] [--feedback TEXT] [--workers N]
+  Leave references empty for semantic automatic color. Still formats: PNG, PPM, JPEG, BMP, TIFF, WebP, TGA, QOI.
+  Video formats: MOV (lossless PNG or ProRes/DNxHR/H.264/HEVC/AV1/FFV1), MP4, M4V, MKV, WebM, TS, M2TS, FLV.
   Reference rows use zero-based source and reference frames, e.g. [{"at":24,"path":"guide.mov","frame":6}].
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
@@ -8356,7 +8359,15 @@ fn operation_defaults_inner(
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "video_colorization" {
-        for key in ["reference", "reference_frame", "references"] {
+        for key in [
+            "action",
+            "reference",
+            "reference_frame",
+            "references",
+            "semantic_anchors",
+            "candidate",
+            "feedback",
+        ] {
             if values.contains_key(key) {
                 return Err(format!("Provide {key} with the current colorization job"));
             }

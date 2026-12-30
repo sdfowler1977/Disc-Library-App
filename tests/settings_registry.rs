@@ -3613,12 +3613,21 @@ fn video_colorization_defaults_and_user_controls_round_trip() {
     let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
     assert_eq!(defaults["workers"], 0);
     assert_eq!(defaults["saturation"], 1.0);
+    assert_eq!(defaults["accelerator"], "auto");
+    assert_eq!(defaults["video_codec"], "auto");
+    assert_eq!(defaults["bitrate_kbps"], 8000);
+    assert_eq!(defaults["semantic_strength"], 1.0);
+    assert_eq!(defaults["color_temperature"], 0.0);
+    assert_eq!(defaults["refinement_passes"], 2);
+    assert_eq!(defaults["ai_assist"], false);
     assert!(defaults["propagation"].as_f64().unwrap() > 0.0);
     assert!(defaults.get("reference").is_none());
     let preferences = json!({
         "propagation":0.4, "saturation":1.3, "reference_selection":"nearest",
         "reference_strength":0.65, "workers":257, "search_radius":19, "patch_radius":4,
-        "tolerance":0.12, "scene_threshold":0.38
+        "tolerance":0.12, "scene_threshold":0.38, "accelerator":"simd",
+        "video_codec":"h264", "bitrate_kbps":12000, "semantic_strength":1.25,
+        "color_temperature":-0.15, "refinement_passes":3, "ai_assist":true
     });
     registry.set_user(key, SettingValue::Text(preferences.to_string())).unwrap();
     let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();

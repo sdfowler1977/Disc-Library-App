@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bdfecc0c19320772c79e75c70c27cb929170772fbc6eb337dc5fb2390ff32f18",
+  "content_digest": "sha256:6e5efcd11fadd20b9c9580d94ee5b7a0ee1dbbbaef47d2ecdf6d47c7e56def14",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -302,7 +302,7 @@
     },
     "video_colorization": {
       "label": "Video colorization",
-      "description": "Leave references blank for automatic color. Use PNG or PPM for images and MOV for video. Frames start at 0.",
+      "description": "Leave references blank for semantic automatic color, or choose Propose, Critique, or Refine. Supports PNG/PPM/JPEG/BMP/TIFF/WebP/TGA/QOI stills and MOV/MP4/MKV/WebM/TS/FLV video. Frames start at 0.",
       "fields": [
         "source:path",
         "output:path",
@@ -313,6 +313,15 @@
         "reference_strength:float",
         "reference_selection:choice:blend|nearest|previous",
         "references:list:at.uint|path.path|frame.uint",
+        "action:choice:colorize|propose|critique|refine",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "video_codec:choice:auto|png|h264|hevc|av1|ffv1|prores|vp8",
+        "bitrate_kbps:uint",
+        "semantic_strength:float",
+        "color_temperature:float",
+        "refinement_passes:uint",
+        "ai_assist:bool",
+        "feedback:text",
         "search_radius:uint",
         "patch_radius:uint",
         "tolerance:float",

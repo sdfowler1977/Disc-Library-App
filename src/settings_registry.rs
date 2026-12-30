@@ -6698,8 +6698,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "video_colorization",
-        "Grayscale image and video colorization (source, output, reference, reference_frame, references, reference_selection, reference_strength, propagation, saturation, search_radius, patch_radius, tolerance, scene_threshold, workers)",
-        r#"{"reference_selection":"blend","reference_strength":1.0,"propagation":0.75,"saturation":1.0,"search_radius":12,"patch_radius":2,"tolerance":0.08,"scene_threshold":0.26,"workers":0}"#,
+        "Grayscale image and video colorization (action, source, output, reference, reference_frame, references, reference_selection, reference_strength, propagation, saturation, search_radius, patch_radius, tolerance, scene_threshold, semantic_strength, color_temperature, refinement_passes, semantic_anchors, accelerator, video_codec, bitrate_kbps, ai_assist, feedback, candidate, workers)",
+        r#"{"reference_selection":"blend","reference_strength":1.0,"propagation":0.75,"saturation":1.0,"search_radius":12,"patch_radius":2,"tolerance":0.08,"scene_threshold":0.26,"semantic_strength":1.0,"color_temperature":0.0,"refinement_passes":2,"accelerator":"auto","video_codec":"auto","bitrate_kbps":8000,"ai_assist":false,"workers":0}"#,
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),

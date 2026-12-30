@@ -5352,6 +5352,580 @@ pub fn halftone_screen_span_rgba16(
     (stats, backend)
 }
 
+/// Active CPU vector backend name for colorization luma extraction and chroma
+/// synthesis kernels.
+pub fn colorization_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "cpu_avx2_fma";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return "cpu_sse41";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return "cpu_neon";
+    }
+    "cpu_scalar"
+}
+
+#[inline]
+fn colorize_luma_scalar(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    let inv = 1.0f32 / 65535.0f32;
+    let (wr, wg, wb) = (weights[0] * inv, weights[1] * inv, weights[2] * inv);
+    for i in 0..out.len() {
+        out[i] = wr * f32::from(red[i]) + wg * f32::from(green[i]) + wb * f32::from(blue[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn colorize_luma_avx2_fma(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let inv = 1.0f32 / 65535.0f32;
+    let wr = _mm256_set1_ps(weights[0] * inv);
+    let wg = _mm256_set1_ps(weights[1] * inv);
+    let wb = _mm256_set1_ps(weights[2] * inv);
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let r16 = _mm_loadu_si128(red.as_ptr().add(i) as *const __m128i);
+        let g16 = _mm_loadu_si128(green.as_ptr().add(i) as *const __m128i);
+        let b16 = _mm_loadu_si128(blue.as_ptr().add(i) as *const __m128i);
+        let rf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(r16));
+        let gf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(g16));
+        let bf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(b16));
+        let acc = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(wr, rf), _mm256_mul_ps(wg, gf)),
+            _mm256_mul_ps(wb, bf),
+        );
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 8;
+    }
+    if i < n {
+        colorize_luma_scalar(&red[i..n], &green[i..n], &blue[i..n], weights, &mut out[i..n]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn colorize_luma_sse41(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let inv = 1.0f32 / 65535.0f32;
+    let wr = _mm_set1_ps(weights[0] * inv);
+    let wg = _mm_set1_ps(weights[1] * inv);
+    let wb = _mm_set1_ps(weights[2] * inv);
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let r16 = _mm_loadl_epi64(red.as_ptr().add(i) as *const __m128i);
+        let g16 = _mm_loadl_epi64(green.as_ptr().add(i) as *const __m128i);
+        let b16 = _mm_loadl_epi64(blue.as_ptr().add(i) as *const __m128i);
+        let rf = _mm_cvtepi32_ps(_mm_cvtepu16_epi32(r16));
+        let gf = _mm_cvtepi32_ps(_mm_cvtepu16_epi32(g16));
+        let bf = _mm_cvtepi32_ps(_mm_cvtepu16_epi32(b16));
+        let acc = _mm_add_ps(
+            _mm_mul_ps(wr, rf),
+            _mm_add_ps(_mm_mul_ps(wg, gf), _mm_mul_ps(wb, bf)),
+        );
+        _mm_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 4;
+    }
+    if i < n {
+        colorize_luma_scalar(&red[i..n], &green[i..n], &blue[i..n], weights, &mut out[i..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn colorize_luma_neon(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let inv = 1.0f32 / 65535.0f32;
+    let wr = vdupq_n_f32(weights[0] * inv);
+    let wg = vdupq_n_f32(weights[1] * inv);
+    let wb = vdupq_n_f32(weights[2] * inv);
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let r16 = vld1_u16(red.as_ptr().add(i));
+        let g16 = vld1_u16(green.as_ptr().add(i));
+        let b16 = vld1_u16(blue.as_ptr().add(i));
+        let rf = vcvtq_f32_u32(vmovl_u16(r16));
+        let gf = vcvtq_f32_u32(vmovl_u16(g16));
+        let bf = vcvtq_f32_u32(vmovl_u16(b16));
+        let acc = vfmaq_f32(vfmaq_f32(vmulq_f32(wb, bf), wg, gf), wr, rf);
+        vst1q_f32(out.as_mut_ptr().add(i), acc);
+        i += 4;
+    }
+    if i < n {
+        colorize_luma_scalar(&red[i..n], &green[i..n], &blue[i..n], weights, &mut out[i..n]);
+    }
+}
+
+/// Extract normalized luminance `Y' = (wr*R + wg*G + wb*B) / 65535.0` from planar
+/// 16-bit RGB using runtime-dispatched CPU vector SIMD or deterministic scalar fallback.
+pub fn colorize_luma_plane_f32(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let n = out.len().min(red.len()).min(green.len()).min(blue.len());
+    let (r, g, b, dst) = (&red[..n], &green[..n], &blue[..n], &mut out[..n]);
+    if allow_simd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                unsafe { colorize_luma_avx2_fma(r, g, b, weights, dst) };
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                unsafe { colorize_luma_sse41(r, g, b, weights, dst) };
+                return "cpu_sse41";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { colorize_luma_neon(r, g, b, weights, dst) };
+            return "cpu_neon";
+        }
+    }
+    colorize_luma_scalar(r, g, b, weights, dst);
+    "cpu_scalar"
+}
+
+#[inline]
+fn colorize_synthesize_one_scalar(
+    y: f64,
+    r: f64,
+    b: f64,
+    w: [f64; 3],
+    saturation: f64,
+    deep: bool,
+) -> [u16; 3] {
+    let d = [r, -(w[0] * r + w[2] * b) / w[1], b];
+    let mut gain = saturation;
+    for delta in d {
+        if delta > 0.0 {
+            gain = gain.min((1.0 - y) / delta);
+        } else if delta < 0.0 {
+            gain = gain.min(-y / delta);
+        }
+    }
+    let peak = if deep { 65535.0 } else { 255.0 };
+    let mut codes = d.map(|delta| ((y + gain * delta) * peak).round().clamp(0.0, peak));
+    codes[1] = ((y * peak - w[0] * codes[0] - w[2] * codes[2]) / w[1])
+        .round()
+        .clamp(0.0, peak);
+    let scale = if deep { 1u16 } else { 257u16 };
+    [
+        codes[0] as u16 * scale,
+        codes[1] as u16 * scale,
+        codes[2] as u16 * scale,
+    ]
+}
+
+fn colorize_synthesize_scalar(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    for i in 0..luma.len() {
+        let rgb = colorize_synthesize_one_scalar(
+            luma[i],
+            f64::from(chroma_r[i]),
+            f64::from(chroma_b[i]),
+            weights,
+            saturation,
+            deep,
+        );
+        out_r[i] = rgb[0];
+        out_g[i] = rgb[1];
+        out_b[i] = rgb[2];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn colorize_synthesize_avx2_fma(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    use std::arch::x86_64::*;
+    let n = luma.len();
+    let v_zero = _mm256_setzero_pd();
+    let v_one = _mm256_set1_pd(1.0);
+    let v_w0 = _mm256_set1_pd(weights[0]);
+    let v_w1 = _mm256_set1_pd(weights[1]);
+    let v_w2 = _mm256_set1_pd(weights[2]);
+    let v_inv_w1 = _mm256_set1_pd(1.0 / weights[1]);
+    let v_sat = _mm256_set1_pd(saturation);
+    let peak = if deep { 65535.0 } else { 255.0 };
+    let v_peak = _mm256_set1_pd(peak);
+    let scale = if deep { 1u16 } else { 257u16 };
+    let mut i = 0usize;
+    let mut r_arr = [0.0f64; 4];
+    let mut g_arr = [0.0f64; 4];
+    let mut b_arr = [0.0f64; 4];
+    while i + 4 <= n {
+        let vy = _mm256_loadu_pd(luma.as_ptr().add(i));
+        let vr = _mm256_cvtps_pd(_mm_loadu_ps(chroma_r.as_ptr().add(i)));
+        let vb = _mm256_cvtps_pd(_mm_loadu_ps(chroma_b.as_ptr().add(i)));
+        let vg = _mm256_div_pd(
+            _mm256_sub_pd(
+                v_zero,
+                _mm256_add_pd(_mm256_mul_pd(v_w0, vr), _mm256_mul_pd(v_w2, vb)),
+            ),
+            v_w1,
+        );
+        let v_one_minus_y = _mm256_sub_pd(v_one, vy);
+        let v_neg_y = _mm256_sub_pd(v_zero, vy);
+        let mut gain = v_sat;
+        for delta in [vr, vg, vb] {
+            let pos = _mm256_cmp_pd(delta, v_zero, _CMP_GT_OQ);
+            let neg = _mm256_cmp_pd(delta, v_zero, _CMP_LT_OQ);
+            let safe_d = _mm256_blendv_pd(v_one, delta, _mm256_or_pd(pos, neg));
+            let lim_pos = _mm256_div_pd(v_one_minus_y, safe_d);
+            let lim_neg = _mm256_div_pd(v_neg_y, safe_d);
+            let lim = _mm256_blendv_pd(_mm256_blendv_pd(v_sat, lim_neg, neg), lim_pos, pos);
+            gain = _mm256_min_pd(gain, lim);
+        }
+        let cr_raw = _mm256_mul_pd(_mm256_add_pd(vy, _mm256_mul_pd(gain, vr)), v_peak);
+        let cb_raw = _mm256_mul_pd(_mm256_add_pd(vy, _mm256_mul_pd(gain, vb)), v_peak);
+        _mm256_storeu_pd(r_arr.as_mut_ptr(), cr_raw);
+        _mm256_storeu_pd(b_arr.as_mut_ptr(), cb_raw);
+        for lane in 0..4 {
+            r_arr[lane] = r_arr[lane].round().clamp(0.0, peak);
+            b_arr[lane] = b_arr[lane].round().clamp(0.0, peak);
+        }
+        let cr_q = _mm256_loadu_pd(r_arr.as_ptr());
+        let cb_q = _mm256_loadu_pd(b_arr.as_ptr());
+        let cg_raw = _mm256_div_pd(
+            _mm256_sub_pd(
+                _mm256_sub_pd(_mm256_mul_pd(vy, v_peak), _mm256_mul_pd(v_w0, cr_q)),
+                _mm256_mul_pd(v_w2, cb_q),
+            ),
+            v_w1,
+        );
+        _mm256_storeu_pd(g_arr.as_mut_ptr(), cg_raw);
+        for lane in 0..4 {
+            let gq = g_arr[lane].round().clamp(0.0, peak);
+            out_r[i + lane] = r_arr[lane] as u16 * scale;
+            out_g[i + lane] = gq as u16 * scale;
+            out_b[i + lane] = b_arr[lane] as u16 * scale;
+        }
+        i += 4;
+    }
+    if i < n {
+        colorize_synthesize_scalar(
+            &luma[i..n],
+            &chroma_r[i..n],
+            &chroma_b[i..n],
+            weights,
+            saturation,
+            deep,
+            &mut out_r[i..n],
+            &mut out_g[i..n],
+            &mut out_b[i..n],
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn colorize_synthesize_sse41(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    use std::arch::x86_64::*;
+    let n = luma.len();
+    let v_zero = _mm_setzero_pd();
+    let v_one = _mm_set1_pd(1.0);
+    let v_w0 = _mm_set1_pd(weights[0]);
+    let v_w1 = _mm_set1_pd(weights[1]);
+    let v_w2 = _mm_set1_pd(weights[2]);
+    let v_inv_w1 = _mm_set1_pd(1.0 / weights[1]);
+    let v_sat = _mm_set1_pd(saturation);
+    let peak = if deep { 65535.0 } else { 255.0 };
+    let v_peak = _mm_set1_pd(peak);
+    let scale = if deep { 1u16 } else { 257u16 };
+    let mut i = 0usize;
+    let mut r_arr = [0.0f64; 2];
+    let mut g_arr = [0.0f64; 2];
+    let mut b_arr = [0.0f64; 2];
+    while i + 2 <= n {
+        let vy = _mm_loadu_pd(luma.as_ptr().add(i));
+        let vr = _mm_set_pd(f64::from(chroma_r[i + 1]), f64::from(chroma_r[i]));
+        let vb = _mm_set_pd(f64::from(chroma_b[i + 1]), f64::from(chroma_b[i]));
+        let vg = _mm_mul_pd(
+            _mm_sub_pd(
+                v_zero,
+                _mm_add_pd(_mm_mul_pd(v_w0, vr), _mm_mul_pd(v_w2, vb)),
+            ),
+            v_inv_w1,
+        );
+        let v_one_minus_y = _mm_sub_pd(v_one, vy);
+        let v_neg_y = _mm_sub_pd(v_zero, vy);
+        let mut gain = v_sat;
+        for delta in [vr, vg, vb] {
+            let pos = _mm_cmpgt_pd(delta, v_zero);
+            let neg = _mm_cmplt_pd(delta, v_zero);
+            let safe_d = _mm_blendv_pd(v_one, delta, _mm_or_pd(pos, neg));
+            let lim_pos = _mm_div_pd(v_one_minus_y, safe_d);
+            let lim_neg = _mm_div_pd(v_neg_y, safe_d);
+            let lim = _mm_blendv_pd(_mm_blendv_pd(v_sat, lim_neg, neg), lim_pos, pos);
+            gain = _mm_min_pd(gain, lim);
+        }
+        let cr_raw = _mm_mul_pd(_mm_add_pd(vy, _mm_mul_pd(gain, vr)), v_peak);
+        let cb_raw = _mm_mul_pd(_mm_add_pd(vy, _mm_mul_pd(gain, vb)), v_peak);
+        _mm_storeu_pd(r_arr.as_mut_ptr(), cr_raw);
+        _mm_storeu_pd(b_arr.as_mut_ptr(), cb_raw);
+        for lane in 0..2 {
+            r_arr[lane] = r_arr[lane].round().clamp(0.0, peak);
+            b_arr[lane] = b_arr[lane].round().clamp(0.0, peak);
+        }
+        let cr_q = _mm_loadu_pd(r_arr.as_ptr());
+        let cb_q = _mm_loadu_pd(b_arr.as_ptr());
+        let cg_raw = _mm_div_pd(
+            _mm_sub_pd(
+                _mm_sub_pd(_mm_mul_pd(vy, v_peak), _mm_mul_pd(v_w0, cr_q)),
+                _mm_mul_pd(v_w2, cb_q),
+            ),
+            v_w1,
+        );
+        _mm_storeu_pd(g_arr.as_mut_ptr(), cg_raw);
+        for lane in 0..2 {
+            let gq = g_arr[lane].round().clamp(0.0, peak);
+            out_r[i + lane] = r_arr[lane] as u16 * scale;
+            out_g[i + lane] = gq as u16 * scale;
+            out_b[i + lane] = b_arr[lane] as u16 * scale;
+        }
+        i += 2;
+    }
+    if i < n {
+        colorize_synthesize_scalar(
+            &luma[i..n],
+            &chroma_r[i..n],
+            &chroma_b[i..n],
+            weights,
+            saturation,
+            deep,
+            &mut out_r[i..n],
+            &mut out_g[i..n],
+            &mut out_b[i..n],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn colorize_synthesize_neon(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    use std::arch::aarch64::*;
+    let n = luma.len();
+    let v_zero = vdupq_n_f64(0.0);
+    let v_one = vdupq_n_f64(1.0);
+    let v_w0 = vdupq_n_f64(weights[0]);
+    let v_w1 = vdupq_n_f64(weights[1]);
+    let v_w2 = vdupq_n_f64(weights[2]);
+    let v_inv_w1 = vdupq_n_f64(1.0 / weights[1]);
+    let v_sat = vdupq_n_f64(saturation);
+    let peak = if deep { 65535.0 } else { 255.0 };
+    let v_peak = vdupq_n_f64(peak);
+    let scale = if deep { 1u16 } else { 257u16 };
+    let mut i = 0usize;
+    let mut r_arr = [0.0f64; 2];
+    let mut g_arr = [0.0f64; 2];
+    let mut b_arr = [0.0f64; 2];
+    while i + 2 <= n {
+        let vy = vld1q_f64(luma.as_ptr().add(i));
+        let vr = vcombine_f64(
+            vdup_n_f64(f64::from(chroma_r[i])),
+            vdup_n_f64(f64::from(chroma_r[i + 1])),
+        );
+        let vb = vcombine_f64(
+            vdup_n_f64(f64::from(chroma_b[i])),
+            vdup_n_f64(f64::from(chroma_b[i + 1])),
+        );
+        let vg = vmulq_f64(
+            vnegq_f64(vfmaq_f64(vmulq_f64(v_w2, vb), v_w0, vr)),
+            v_inv_w1,
+        );
+        let v_one_minus_y = vsubq_f64(v_one, vy);
+        let v_neg_y = vnegq_f64(vy);
+        let mut gain = v_sat;
+        for delta in [vr, vg, vb] {
+            let pos = vcgtq_f64(delta, v_zero);
+            let neg = vcltq_f64(delta, v_zero);
+            let safe_d = vbslq_f64(vorrq_u64(pos, neg), delta, v_one);
+            let lim_pos = vdivq_f64(v_one_minus_y, safe_d);
+            let lim_neg = vdivq_f64(v_neg_y, safe_d);
+            let lim = vbslq_f64(pos, lim_pos, vbslq_f64(neg, lim_neg, v_sat));
+            gain = vminq_f64(gain, lim);
+        }
+        let cr_raw = vmulq_f64(vfmaq_f64(vy, gain, vr), v_peak);
+        let cb_raw = vmulq_f64(vfmaq_f64(vy, gain, vb), v_peak);
+        vst1q_f64(r_arr.as_mut_ptr(), cr_raw);
+        vst1q_f64(b_arr.as_mut_ptr(), cb_raw);
+        for lane in 0..2 {
+            r_arr[lane] = r_arr[lane].round().clamp(0.0, peak);
+            b_arr[lane] = b_arr[lane].round().clamp(0.0, peak);
+        }
+        let cr_q = vld1q_f64(r_arr.as_ptr());
+        let cb_q = vld1q_f64(b_arr.as_ptr());
+        let cg_raw = vdivq_f64(
+            vsubq_f64(
+                vsubq_f64(vmulq_f64(vy, v_peak), vmulq_f64(v_w0, cr_q)),
+                vmulq_f64(v_w2, cb_q),
+            ),
+            v_w1,
+        );
+        vst1q_f64(g_arr.as_mut_ptr(), cg_raw);
+        for lane in 0..2 {
+            let gq = g_arr[lane].round().clamp(0.0, peak);
+            out_r[i + lane] = r_arr[lane] as u16 * scale;
+            out_g[i + lane] = gq as u16 * scale;
+            out_b[i + lane] = b_arr[lane] as u16 * scale;
+        }
+        i += 2;
+    }
+    if i < n {
+        colorize_synthesize_scalar(
+            &luma[i..n],
+            &chroma_r[i..n],
+            &chroma_b[i..n],
+            weights,
+            saturation,
+            deep,
+            &mut out_r[i..n],
+            &mut out_g[i..n],
+            &mut out_b[i..n],
+        );
+    }
+}
+
+/// Synthesize gamut-clamped, luma-preserving 16-bit RGB spans from normalized
+/// luma and `(R'-Y', B'-Y')` chroma planes using runtime-dispatched CPU SIMD
+/// or deterministic scalar fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn colorize_synthesize_rgb16_span(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+    allow_simd: bool,
+) -> &'static str {
+    let n = luma
+        .len()
+        .min(chroma_r.len())
+        .min(chroma_b.len())
+        .min(out_r.len())
+        .min(out_g.len())
+        .min(out_b.len());
+    if n == 0 {
+        return colorization_vector_backend(allow_simd);
+    }
+    let (ly, cr, cb) = (&luma[..n], &chroma_r[..n], &chroma_b[..n]);
+    let (or, og, ob) = (&mut out_r[..n], &mut out_g[..n], &mut out_b[..n]);
+    if allow_simd {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                unsafe {
+                    colorize_synthesize_avx2_fma(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                unsafe {
+                    colorize_synthesize_sse41(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_sse41";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe {
+                colorize_synthesize_neon(ly, cr, cb, weights, saturation, deep, or, og, ob);
+            }
+            return "cpu_neon";
+        }
+    }
+    colorize_synthesize_scalar(ly, cr, cb, weights, saturation, deep, or, og, ob);
+    "cpu_scalar"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6014,6 +6588,74 @@ mod tests {
         resample_vertical_rgba_f32(&rows, &vw, &mut v_scalar, false);
         for (x, y) in v_simd.iter().zip(v_scalar.iter()) {
             assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn colorization_simd_kernels_match_scalar_reference() {
+        assert_eq!(colorization_vector_backend(false), "cpu_scalar");
+        assert!(!colorization_vector_backend(true).is_empty());
+
+        let n = 45usize;
+        let red: Vec<u16> = (0..n).map(|i| ((i * 1511) % 65_536) as u16).collect();
+        let green: Vec<u16> = (0..n).map(|i| ((i * 3001 + 19) % 65_536) as u16).collect();
+        let blue: Vec<u16> = (0..n).map(|i| ((i * 4217 + 101) % 65_536) as u16).collect();
+        let mut luma_simd = vec![0.0f32; n];
+        let mut luma_scalar = vec![0.0f32; n];
+        let weights = [0.2126f32, 0.7152, 0.0722];
+        let b_simd = colorize_luma_plane_f32(&red, &green, &blue, weights, &mut luma_simd, true);
+        let b_scalar =
+            colorize_luma_plane_f32(&red, &green, &blue, weights, &mut luma_scalar, false);
+        assert_eq!(b_scalar, "cpu_scalar");
+        assert!(!b_simd.is_empty());
+        for (a, b) in luma_simd.iter().zip(luma_scalar.iter()) {
+            assert!((a - b).abs() < 1e-6, "luma mismatch {a} vs {b}");
+        }
+
+        let luma: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+        let cr: Vec<f32> = (0..n)
+            .map(|i| ((i as f32 / n as f32) - 0.5) * 0.6)
+            .collect();
+        let cb: Vec<f32> = (0..n)
+            .map(|i| (0.5 - ((i * 3) % n) as f32 / n as f32) * 0.6)
+            .collect();
+        for w in [
+            [0.2126, 0.7152, 0.0722],
+            [0.299, 0.587, 0.114],
+            [0.2627, 0.6780, 0.0593],
+        ] {
+            for deep in [false, true] {
+                for sat in [0.0, 0.75, 1.5, f64::MAX] {
+                    let (mut sr, mut sg, mut sb) = (vec![0u16; n], vec![0u16; n], vec![0u16; n]);
+                    let (mut rr, mut rg, mut rb) = (vec![0u16; n], vec![0u16; n], vec![0u16; n]);
+                    colorize_synthesize_rgb16_span(
+                        &luma, &cr, &cb, w, sat, deep, &mut sr, &mut sg, &mut sb, true,
+                    );
+                    colorize_synthesize_rgb16_span(
+                        &luma, &cr, &cb, w, sat, deep, &mut rr, &mut rg, &mut rb, false,
+                    );
+                    for i in 0..n {
+                        assert!(
+                            sr[i].abs_diff(rr[i]) <= if deep { 1 } else { 257 },
+                            "R mismatch at {i}: {} vs {} (deep={deep}, sat={sat})",
+                            sr[i],
+                            rr[i]
+                        );
+                        assert!(
+                            sg[i].abs_diff(rg[i]) <= if deep { 1 } else { 257 },
+                            "G mismatch at {i}: {} vs {} (deep={deep}, sat={sat})",
+                            sg[i],
+                            rg[i]
+                        );
+                        assert!(
+                            sb[i].abs_diff(rb[i]) <= if deep { 1 } else { 257 },
+                            "B mismatch at {i}: {} vs {} (deep={deep}, sat={sat})",
+                            sb[i],
+                            rb[i]
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -241,14 +241,33 @@ fn properties(name: &str, props: &mut Value) {
             }
         }
         "video_colorization" => {
-            for key in ["source", "output", "reference"] {
+            props["action"] = json!({
+                "type": "string",
+                "enum": ["colorize", "propose", "critique", "refine"],
+                "description": "Operation mode: deterministic colorize, or AI/deterministic propose, critique, or refine"
+            });
+            for key in ["source", "output", "reference", "candidate"] {
                 props[key] = json!({"type":"string","minLength":1});
             }
+            props["feedback"] = json!({"type":"string"});
             for key in ["reference_strength", "propagation", "scene_threshold"] {
                 props[key] = json!({"type":"number","minimum":0,"maximum":1});
             }
             props["saturation"] = json!({"type":"number","minimum":0});
             props["tolerance"] = json!({"type":"number","exclusiveMinimum":0});
+            props["semantic_strength"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["color_temperature"] = json!({"type":"number","minimum":-1,"maximum":1});
+            props["refinement_passes"] = json!({"type":"integer","minimum":0});
+            props["accelerator"] = json!({
+                "type": "string",
+                "enum": ["auto", "gpu", "npu", "simd", "cpu"]
+            });
+            props["video_codec"] = json!({
+                "type": "string",
+                "description": "Video codec for container export (auto, png, h264, h264_intra, avc_intra, hevc, av1, vp8, ffv1, prores, prores_hq, prores_4444, dnxhr_hq, mjpeg)"
+            });
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["ai_assist"] = json!({"type":"boolean"});
             props["reference_frame"]["description"] = json!("Zero-based presentation index in the colored reference");
             props["references"] = json!({"type":"array","minItems":1,"items":{
                 "type":"object","required":["at","path"],"additionalProperties":false,
@@ -256,6 +275,19 @@ fn properties(name: &str, props: &mut Value) {
                     "at":{"type":"integer","minimum":0,"description":"Source presentation frame"},
                     "path":{"type":"string","minLength":1},
                     "frame":{"type":"integer","minimum":0,"description":"Presentation frame in the reference"}
+                }
+            }});
+            props["semantic_anchors"] = json!({"type":"array","items":{
+                "type":"object","required":["x","y","red","green","blue"],"additionalProperties":false,
+                "properties":{
+                    "x":{"type":"number","minimum":0,"maximum":1},
+                    "y":{"type":"number","minimum":0,"maximum":1},
+                    "radius":{"type":"number","exclusiveMinimum":0,"maximum":2},
+                    "red":{"type":"number","minimum":0,"maximum":1},
+                    "green":{"type":"number","minimum":0,"maximum":1},
+                    "blue":{"type":"number","minimum":0,"maximum":1},
+                    "weight":{"type":"number","minimum":0,"maximum":1},
+                    "label":{"type":"string"}
                 }
             }});
         }
@@ -549,8 +581,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if matches!(name, "target_quality_encoding" | "video_colorization") {
+    if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    } else if name == "video_colorization" {
+        schema["required"] = json!(["source"]);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");

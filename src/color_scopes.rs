@@ -3862,21 +3862,32 @@ impl Staged {
         key: &str,
         write: impl FnOnce(&mut std::fs::File) -> R<()>,
     ) -> R<Self> {
+        Self::new_with_path(path, key, |_, file| write(file))
+    }
+
+    pub(crate) fn new_with_path(
+        path: &Path,
+        key: &str,
+        write: impl FnOnce(&Path, &mut std::fs::File) -> R<()>,
+    ) -> R<Self> {
         refuse_existing_destination(path, key)?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
         let temporary =
             path.with_file_name(format!(".scope-{:032x}.part", u128::from_ne_bytes(nonce)));
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&temporary)
             .map_err(|e| format!("Cannot stage {key} at {}: {e}", path.display()))?;
+        let temp_path = temporary.clone();
         let stage = Self {
             temporary,
             destination: path.to_owned(),
         };
-        write(&mut file).map_err(|e| format!("Cannot write {key} at {}: {e}", path.display()))?;
+        write(&temp_path, &mut file)
+            .map_err(|e| format!("Cannot write {key} at {}: {e}", path.display()))?;
         file.sync_all()
             .map_err(|e| format!("Cannot sync {key} at {}: {e}", path.display()))?;
         drop(file);

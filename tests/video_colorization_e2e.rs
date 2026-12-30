@@ -513,6 +513,22 @@ fn served_rpc_missing_input_does_not_affect_other_tools_or_subsequent_movie() {
     );
     assert_eq!(props["propagation"]["maximum"], 1);
     assert!(props["workers"].get("maximum").is_none());
+    assert_eq!(
+        props["action"]["enum"],
+        json!(["colorize", "propose", "critique", "refine"])
+    );
+    assert_eq!(
+        props["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"])
+    );
+    let rpc_proposal = tool_call(
+        port,
+        &key,
+        OP,
+        json!({"action":"propose","source":job.gray(),"ai_assist":true,"workers":2}),
+    );
+    assert_eq!(rpc_proposal["status"], "pending_acceptance");
+    assert_eq!(rpc_proposal["ai_status"], "provider_not_configured");
     let bad = rpc_reply(
         port,
         &key,
@@ -632,4 +648,408 @@ fn deep_pgm_scales_its_declared_peak_and_yolo_honors_explicit_workers() {
     let error = job.refuse(&[FLAG, &json!({"source":source,"output":output}).to_string()]);
     assert!(error.contains("peak"), "{error}");
     assert!(!output.exists());
+}
+
+#[test]
+fn still_exports_support_all_image_formats_and_alpha_contracts() {
+    let job = Job::new();
+    let source = job.gray();
+    for (name, expected_fmt, magic) in [
+        ("out.png", "png", b"\x89PNG\r\n\x1a\n".as_slice()),
+        ("out.ppm", "ppm", b"P6\n".as_slice()),
+        ("out.jpg", "jpeg", b"\xff\xd8\xff".as_slice()),
+        ("out.bmp", "bmp", b"BM".as_slice()),
+        ("out.tiff", "tiff", b"II*\0".as_slice()),
+        ("out.webp", "webp", b"RIFF".as_slice()),
+        ("out.tga", "tga", b"\0\0\x02".as_slice()),
+        ("out.qoi", "qoi", b"qoif".as_slice()),
+    ] {
+        let output = job.path(name);
+        let report = job.execute(json!({"source": source, "output": output, "workers": 2}));
+        assert_eq!(report["format"], expected_fmt, "{name}: {report}");
+        assert_eq!(report["frames"], 1);
+        let bytes = fs::read(&output).unwrap();
+        assert!(
+            bytes.starts_with(magic),
+            "{name} missing expected header magic"
+        );
+        if name == "out.webp" {
+            assert_eq!(&bytes[8..12], b"WEBP");
+        }
+        if name == "out.tiff" {
+            let decoded = disc_library::tiff::decode(&bytes).unwrap();
+            assert_eq!((decoded.width, decoded.height), (256, 2));
+        }
+    }
+
+    // Alpha-bearing source succeeds on alpha-capable formats (PNG, TIFF, BMP, WebP, TGA, QOI)
+    // and refuses alpha-incapable formats (PPM, JPEG).
+    let alpha_src = job.path("alpha.png");
+    let rgba = [
+        10000u16, 10000, 10000, 0,
+        32000, 32000, 32000, 32768,
+        52000, 52000, 52000, 65535,
+        24000, 24000, 24000, 65535,
+    ];
+    fs::write(
+        &alpha_src,
+        disc_library::snapshot_png::encode_rgba16(4, 1, &rgba),
+    )
+    .unwrap();
+    for name in ["a.png", "a.tiff", "a.bmp", "a.webp", "a.tga", "a.qoi"] {
+        let out = job.path(name);
+        let rep = job.execute(json!({"source": alpha_src, "output": out, "workers": 2}));
+        assert_eq!(rep["alpha"], true, "{name}");
+        assert!(out.is_file(), "{name}");
+    }
+    for name in ["a.ppm", "a.jpg"] {
+        let out = job.path(name);
+        let err = job.refuse(&[FLAG, &json!({"source": alpha_src, "output": out}).to_string()]);
+        assert!(err.to_lowercase().contains("alpha"), "{name}: {err}");
+        assert!(!out.exists());
+    }
+    job.assert_clean();
+}
+
+#[test]
+fn video_exports_support_mp4_mkv_webm_and_explicit_mov_codecs_with_audio() {
+    let job = Job::new();
+    let source = job.path("archive.mp4");
+    sound_movie(&source);
+
+    // MP4 with H.264
+    let mp4_out = job.path("color.mp4");
+    let mp4_rep = job.execute(json!({
+        "source": source,
+        "output": mp4_out,
+        "video_codec": "h264",
+        "bitrate_kbps": 3000,
+        "workers": 2
+    }));
+    assert_eq!(mp4_rep["format"], "mp4");
+    assert_eq!(mp4_rep["video_codec"], "h264");
+    assert_eq!(mp4_rep["frames"], 5);
+    let mp4_tracks = mp4::read_tracks(&mp4_out).unwrap();
+    assert!(mp4_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 5));
+    assert!(mp4_tracks.iter().any(|t| t.is_audio()));
+
+    // MKV with lossless FFV1
+    let mkv_out = job.path("color.mkv");
+    let mkv_rep = job.execute(json!({
+        "source": source,
+        "output": mkv_out,
+        "video_codec": "ffv1",
+        "workers": 2
+    }));
+    assert_eq!(mkv_rep["format"], "mkv");
+    assert_eq!(mkv_rep["video_codec"], "ffv1");
+    assert_eq!(mkv_rep["frames"], 5);
+    let mkv_bytes = fs::read(&mkv_out).unwrap();
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(mkv_bytes.windows(8).any(|w| w == b"matroska"));
+
+    // WebM with VP8
+    let webm_out = job.path("color.webm");
+    let webm_rep = job.execute(json!({
+        "source": source,
+        "output": webm_out,
+        "video_codec": "vp8",
+        "bitrate_kbps": 2000,
+        "workers": 2
+    }));
+    assert_eq!(webm_rep["format"], "webm");
+    assert_eq!(webm_rep["video_codec"], "vp8");
+    assert_eq!(webm_rep["frames"], 5);
+    let webm_bytes = fs::read(&webm_out).unwrap();
+    assert_eq!(&webm_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(webm_bytes.windows(4).any(|w| w == b"webm"));
+
+    // MOV with explicit H.264 codec
+    let mov_h264 = job.path("color-h264.mov");
+    let mov_rep = job.execute(json!({
+        "source": source,
+        "output": mov_h264,
+        "video_codec": "h264",
+        "workers": 2
+    }));
+    assert_eq!(mov_rep["format"], "mov");
+    assert_eq!(mov_rep["video_codec"], "h264");
+    assert_eq!(mov_rep["frames"], 5);
+    let mov_tracks = mp4::read_tracks(&mov_h264).unwrap();
+    assert!(mov_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 5));
+
+    // Incompatible codec/container pair is refused cleanly without creating output.
+    let bad_webm = job.path("bad.webm");
+    let err = job.refuse(&[
+        FLAG,
+        &json!({"source": source, "output": bad_webm, "video_codec": "h264"}).to_string(),
+    ]);
+    assert!(err.to_lowercase().contains("webm"), "{err}");
+    assert!(!bad_webm.exists());
+    job.assert_clean();
+}
+
+#[test]
+fn ai_proposer_critic_refiner_and_parameter_diff_work_offline_and_with_provider() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let job = Job::new();
+    // Create a structured landscape PGM with bright sky and ambiguous lower subject.
+    let source = job.path("scene.pgm");
+    let (w, h) = (64usize, 48usize);
+    let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            let v = if y < 20 {
+                215u8
+            } else if (20..44).contains(&x) && (26..42).contains(&y) {
+                142u8
+            } else if (x + y) % 2 == 0 {
+                82u8
+            } else {
+                112u8
+            };
+            pgm.push(v);
+        }
+    }
+    fs::write(&source, pgm).unwrap();
+
+    // 1. Offline / unconfigured AI provider: never gates or fails; returns deterministic
+    // proposal + parameter_diff + pending_acceptance + truthful ai_status.
+    let offline_prop = job.execute(json!({
+        "action": "propose",
+        "source": source,
+        "ai_assist": true,
+        "workers": 2
+    }));
+    assert_eq!(offline_prop["action"], "propose");
+    assert_eq!(offline_prop["status"], "pending_acceptance");
+    assert_eq!(offline_prop["ai_status"], "provider_not_configured");
+    assert_eq!(offline_prop["decision_source"], "deterministic");
+    assert!(offline_prop["scene_analysis"]["estimated_horizon"].as_f64().is_some());
+    assert!(offline_prop["parameter_diff"].is_array());
+
+    let offline_crit = job.execute(json!({
+        "action": "critique",
+        "source": source,
+        "ai_assist": false,
+        "workers": 2
+    }));
+    assert_eq!(offline_crit["action"], "critique");
+    assert_eq!(offline_crit["ai_status"], "disabled");
+    assert!(offline_crit["metrics"]["quality_score"].as_f64().unwrap() > 0.0);
+
+    let offline_ref = job.execute(json!({
+        "action": "refine",
+        "source": source,
+        "feedback": "warmer and sharper",
+        "workers": 2
+    }));
+    assert_eq!(offline_ref["action"], "refine");
+    assert_eq!(offline_ref["status"], "pending_acceptance");
+    assert!(offline_ref["after_metrics"]["quality_score"].as_f64().is_some());
+    assert!(offline_ref["parameter_diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["field"] == "color_temperature"));
+
+    // 2. Configure a local pluggable chat-completions HTTP provider in providers.json
+    // and verify AI Proposer, Critic, Refiner, parameter_diff, and deterministic execution!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if raw.len() >= total {
+                        break;
+                    }
+                }
+            }
+            let ai_json = json!({
+                "saturation": 1.35,
+                "color_temperature": 0.12,
+                "semantic_strength": 1.25,
+                "refinement_passes": 3,
+                "semantic_anchors": [
+                    {
+                        "x": 0.5,
+                        "y": 0.7,
+                        "radius": 0.25,
+                        "red": 0.92,
+                        "green": 0.16,
+                        "blue": 0.14,
+                        "weight": 0.95,
+                        "label": "crimson_subject"
+                    }
+                ],
+                "reasons": {
+                    "saturation": "Rich natural daylight chroma",
+                    "semantic_anchors": "Locked crimson hue for ambiguous foreground subject"
+                },
+                "critic_notes": ["Foreground subject hue disambiguated via crimson anchor"],
+                "rationale": "Proposed daylight balance with localized crimson subject anchor"
+            });
+            let body = json!({
+                "choices": [{
+                    "message": { "content": ai_json.to_string() }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+    });
+
+    let providers = json!({
+        "enabled": true,
+        "providers": [{
+            "id": "local-advisor",
+            "kind": "chat",
+            "url": format!("http://{addr}"),
+            "path": "/v1/chat/completions",
+            "model": "advisor-test",
+            "capabilities": ["vision", "plan", "text"],
+            "auth": "none",
+            "enabled": true
+        }]
+    });
+    fs::write(job.path("providers.json"), providers.to_string()).unwrap();
+
+    let ai_prop = job.execute(json!({
+        "action": "propose",
+        "source": source,
+        "ai_assist": true,
+        "workers": 2
+    }));
+    assert_eq!(ai_prop["ai_status"], "refined", "{ai_prop}");
+    assert_eq!(ai_prop["decision_source"], "ai_refined");
+    assert_eq!(ai_prop["provider_id"], "local-advisor");
+    assert_eq!(ai_prop["status"], "pending_acceptance");
+    assert_eq!(ai_prop["proposed_settings"]["saturation"], 1.35);
+    assert!(ai_prop["parameter_diff"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["field"] == "semantic_anchors"));
+
+    let ai_crit = job.execute(json!({
+        "action": "critique",
+        "source": source,
+        "ai_assist": true,
+        "workers": 2
+    }));
+    assert_eq!(ai_crit["ai_status"], "refined", "{ai_crit}");
+    assert!(!ai_crit["critic_notes"].as_array().unwrap().is_empty());
+
+    let ai_ref = job.execute(json!({
+        "action": "refine",
+        "source": source,
+        "ai_assist": true,
+        "feedback": "lock red subject",
+        "workers": 2
+    }));
+    assert_eq!(ai_ref["ai_status"], "refined", "{ai_ref}");
+    assert!(ai_ref["after_metrics"]["quality_score"].as_f64().is_some());
+    server.join().unwrap();
+
+    // 3. Accept the AI proposal and execute deterministically!
+    let output = job.path("accepted.png");
+    let proposed = &ai_prop["proposed_settings"];
+    let exec_rep = job.execute(json!({
+        "source": source,
+        "output": output,
+        "saturation": proposed["saturation"],
+        "color_temperature": proposed["color_temperature"],
+        "semantic_strength": proposed["semantic_strength"],
+        "refinement_passes": proposed["refinement_passes"],
+        "semantic_anchors": proposed["semantic_anchors"],
+        "workers": 2
+    }));
+    assert_eq!(exec_rep["frames"], 1);
+    let pic = decode(&output);
+    let sky_off = (6 * w + 32) * 3;
+    let obj_off = (34 * w + 32) * 3;
+    assert!(pic.rgb[sky_off + 2] > pic.rgb[sky_off], "sky must stay blue");
+    assert!(
+        pic.rgb[obj_off] > pic.rgb[obj_off + 2] + 30,
+        "accepted anchor must paint foreground object red"
+    );
+    job.assert_clean();
+}
+
+#[test]
+fn accelerator_dispatch_modes_report_measured_receipts_and_truthful_fallback() {
+    let job = Job::new();
+    let source = job.gray();
+    let mut outputs = Vec::new();
+    for mode in ["auto", "simd", "cpu", "gpu", "npu"] {
+        let out = job.path(&format!("accel-{mode}.png"));
+        let rep = job.execute(json!({
+            "source": source,
+            "output": out,
+            "accelerator": mode,
+            "workers": 2
+        }));
+        assert_eq!(rep["accelerator"], mode);
+        let exec = &rep["execution"];
+        assert_eq!(exec["requested"], mode);
+        assert!(exec["selected"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(exec["device_name"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(exec["cpu_isa"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(exec["workers"], 2);
+        assert!(exec["resident_bytes"].as_u64().unwrap() > 0);
+        if mode == "cpu" {
+            assert_eq!(exec["selected"], "cpu_scalar");
+            assert_eq!(exec["device_class"], "cpu");
+        }
+        if matches!(mode, "gpu" | "npu")
+            && std::env::var_os("CUDA_VISIBLE_DEVICES")
+                .is_some_and(|v| v.is_empty() || v == "-1")
+        {
+            assert!(
+                exec["fallback"].is_object(),
+                "masked GPU/NPU must record truthful fallback: {exec}"
+            );
+        }
+        outputs.push((mode, decode(&out)));
+    }
+    // SIMD and scalar CPU outputs must be numerically equivalent.
+    let simd_px = &outputs.iter().find(|(m, _)| *m == "simd").unwrap().1.rgb;
+    let cpu_px = &outputs.iter().find(|(m, _)| *m == "cpu").unwrap().1.rgb;
+    for (a, b) in simd_px.iter().zip(cpu_px.iter()) {
+        assert!(a.abs_diff(*b) <= 1, "SIMD vs CPU pixel diff: {a} vs {b}");
+    }
+    job.assert_clean();
 }

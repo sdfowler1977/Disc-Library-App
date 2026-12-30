@@ -11460,12 +11460,48 @@ fn operation_result_lines(
             }
         }
         if kind == "video_colorization" {
+            let action = resp["action"].as_str().unwrap_or("colorize");
+            if action != "colorize" {
+                let mut lines = vec![
+                    format!(
+                        "{}  ·  {}  ·  AI: {}",
+                        action,
+                        resp["status"].as_str().unwrap_or("pending_acceptance"),
+                        resp["ai_status"].as_str().unwrap_or("disabled")
+                    ),
+                    format!(
+                        "Scene: {}  ·  {} parameter diff entries",
+                        resp["scene_analysis"]["scene_class"]
+                            .as_str()
+                            .unwrap_or("unknown"),
+                        resp["parameter_diff"].as_array().map_or(0, Vec::len)
+                    ),
+                ];
+                if let Some(score) = resp["metrics"]["quality_score"].as_f64() {
+                    lines.push(format!("Measured quality score: {score:.1} / 100"));
+                }
+                if let Some(rationale) = resp["rationale"].as_str() {
+                    push_wrapped(&mut lines, rationale.to_owned());
+                }
+                return Some((lines, "Colorization"));
+            }
+            let backend = resp["execution"]["selected"]
+                .as_str()
+                .unwrap_or("cpu");
             let mut lines = vec![
-                format!("{} color  ·  {} × {}  ·  {} frames  ·  {} bit",
+                format!(
+                    "{} color  ·  {} × {}  ·  {} frames  ·  {} bit  ·  {}",
                     if resp["mode"] == "automatic" { "Automatic" } else { "Reference" },
-                    resp["width"], resp["height"], resp["frames"], resp["bit_depth"]),
-                format!("Saturation {}  ·  Propagation {}  ·  {} scene cuts  ·  {} workers",
-                    resp["saturation"], resp["propagation"], resp["scene_cuts"], resp["workers"]),
+                    resp["width"],
+                    resp["height"],
+                    resp["frames"],
+                    resp["bit_depth"],
+                    resp["format"].as_str().unwrap_or_default()
+                ),
+                format!(
+                    "Saturation {}  ·  Propagation {}  ·  {} scene cuts  ·  {} workers ({backend})",
+                    resp["saturation"], resp["propagation"], resp["scene_cuts"], resp["workers"]
+                ),
             ];
             if resp["mode"] == "reference" {
                 lines.push(format!("{} reference frames  ·  {} selection",
@@ -13721,7 +13757,11 @@ impl OperationPanel {
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "video_colorization" {
-            self.remap_defaults[key].as_str().unwrap_or("")
+            if key == "action" {
+                "colorize"
+            } else {
+                self.remap_defaults[key].as_str().unwrap_or("")
+            }
         } else {
             raw
         }
@@ -15897,6 +15937,17 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
             }
+            if value == "video_colorization" {
+                let ai_assist = self
+                    .operation
+                    .remap_defaults
+                    .get("ai_assist")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(false);
+                self.operation
+                    .bool_defaults
+                    .insert("ai_assist".into(), ai_assist);
+            }
             if value == "audio_fingerprint" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("recursive", true), ("prune", false), ("reindex", false)] {
@@ -17766,9 +17817,10 @@ impl App {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Grayscale image or video".into(),
-                "output" => "New PNG, PPM or MOV".into(),
+                "output" => "New image or video path".into(),
                 "reference" => "Optional image or clip".into(),
                 "reference_frame" => "First frame (0)".into(),
+                "feedback" => "Optional refinement guidance".into(),
                 "workers" if default == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {default}"),
             }
@@ -19807,6 +19859,9 @@ impl App {
                         ("video_stabilizer", "border") => "Border".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         ("video_colorization", "reference_selection") => "Between references".into(),
+                        ("video_colorization", "action") => "Workflow action".into(),
+                        ("video_colorization", "accelerator") => "Compute accelerator".into(),
+                        ("video_colorization", "video_codec") => "Video codec".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -19846,7 +19901,8 @@ impl App {
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
                     || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
-                    || (self.operation.kind == "preview_viewport" && key == "fit");
+                    || (self.operation.kind == "preview_viewport" && key == "fit")
+                    || (self.operation.kind == "video_colorization" && matches!(key, "action" | "accelerator"));
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -33545,12 +33601,17 @@ mod operation_tests {
             actions.extend(app.hits.iter().map(|h| h.action.clone()));
         }
         for key in ["source","output","reference","reference_frame","saturation","propagation",
-            "reference_strength","workers","search_radius","patch_radius","tolerance","scene_threshold"] {
+            "reference_strength","workers","search_radius","patch_radius","tolerance","scene_threshold",
+            "bitrate_kbps","semantic_strength","color_temperature","refinement_passes","feedback"] {
             assert!(actions.contains(&format!("op:field:{key}")), "{key}");
         }
         for key in ["op:choice:reference_selection:blend", "op:choice:reference_selection:nearest",
             "op:choice:reference_selection:previous", "op:list:references", "op:pick:source",
-            "op:pick:reference", "op:pick:output", "op:fields:0", "op:fields:1"] {
+            "op:pick:reference", "op:pick:output", "op:fields:0", "op:fields:1", "op:fields:2",
+            "op:choice:action:colorize", "op:choice:action:propose", "op:choice:action:critique",
+            "op:choice:action:refine", "op:choice:accelerator:auto", "op:choice:accelerator:gpu",
+            "op:choice:accelerator:npu", "op:choice:accelerator:simd", "op:choice:accelerator:cpu",
+            "op:choice:video_codec:png", "op:toggle:ai_assist"] {
             assert!(actions.contains(key), "{key}");
         }
         app.action("op:fields:0").unwrap();
