@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f085b2be41adf3edd3ffd7c5ed3c375c93592b7a38833e0bbc87b88e524c6e59",
+  "content_digest": "sha256:227dcd0357bb1095106de82857ce210ce69781e99623e9ccbd301192992e6b3f",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -3157,7 +3157,8 @@
         "bitrate_kbps:uint",
         "max_concurrent:uint",
         "poll_interval_ms:uint",
-        "id:uint",
+        "id:text",
+        "legacy_store:bool",
         "start_epoch_secs:uint",
         "now_epoch_secs:uint",
         "repeat:choice:once|daily|weekly",
