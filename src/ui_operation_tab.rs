@@ -11226,6 +11226,28 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "silence_splitting" {
+            let mut lines = vec![format!(
+                "{} quiet intervals   ·   {} segments   ·   {} Hz   ·   {} workers",
+                resp["silences"].as_array().map_or(0, Vec::len), resp["segment_count"],
+                resp["sample_rate"], resp["workers"]
+            )];
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved to {path}"));
+            } else if resp["segment_count"] == 0 {
+                lines.push("No audible segment meets the minimum length.".into());
+            } else {
+                lines.push("Preview of source times. Choose Split or Chapters to export.".into());
+            }
+            for s in resp["segments"].as_array().into_iter().flatten() {
+                lines.push(format!("{}    {} – {} ms    ·    {} ms",
+                    s["index"], s["start_ms"], s["end_ms"], s["duration_ms"]));
+            }
+            for gap in resp["silences"].as_array().into_iter().flatten() {
+                lines.push(format!("Quiet    {} – {} ms", gap["start_ms"], gap["end_ms"]));
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "media_metadata" {
             let mut lines = vec![format!(
                 "Read {}   ·   Failed {}   ·   Workers {}",
@@ -12921,6 +12943,7 @@ struct OperationPanel {
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -12934,6 +12957,9 @@ impl Drop for OperationPanel {
         }
         if let Some(cancel) = &self.bloom_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.silence_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -13060,6 +13086,7 @@ impl Default for OperationPanel {
             quality: None,
             combing: None,
             tremolo_stop: None,
+            silence_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13092,6 +13119,9 @@ impl OperationPanel {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == "combing_detection" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "outline_width:uint"));
+        }
+        if self.kind == "silence_splitting" && self.action == "analyze" {
+            fields.retain(|f| !matches!(*f, "output:path" | "overwrite:bool"));
         }
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
@@ -14408,6 +14438,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "rolling_shutter"
                 | "combing_detection"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -16113,6 +16144,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-silence" {
+            if let Some(stop) = &self.operation.silence_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16621,7 +16659,7 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if matches!(value, "scene_cut" | "combing_detection") {
+            } else if matches!(value, "scene_cut" | "combing_detection" | "silence_splitting") {
                 "analyze"
             } else if value == "job_notifications" {
                 "history"
@@ -16660,6 +16698,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::bloom_panel_defaults()?
+            } else if value == "silence_splitting" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::silence_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -17829,6 +17871,10 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "silence_splitting" && self.operation.action != value {
+                self.operation.output.clear();
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "job_notifications" {
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -18181,7 +18227,8 @@ impl App {
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
             let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
-            let folder = color_report || timecode_report || analysis_report || movie || phaser_output || tremolo || matches!(
+            let silence_output = self.operation.kind == "silence_splitting" && field == "output";
+            let folder = silence_output || color_report || timecode_report || analysis_report || movie || phaser_output || tremolo || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -18190,7 +18237,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if phaser_output {
+            let title = if silence_output {
+                "Choose the output folder".into()
+            } else if phaser_output {
                 "Choose the output folder".into()
             } else if tremolo {
                 "Choose the output folder".into()
@@ -18202,7 +18251,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if phaser_output {
+                if silence_output {
+                    path = crate::silence_splitting::suggested_output(
+                        std::path::Path::new(&self.operation.source), path, &self.operation.action,
+                    );
+                    self.operation.fields.remove("overwrite");
+                } else if phaser_output {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let ext = disc_library::audio_codecs::AudioFormat::from_path(source)
@@ -18306,7 +18360,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -18315,7 +18369,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "audio_phaser" {
+            if name == "silence_splitting" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.silence_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|fields| crate::silence_splitting::operation(&fields, Some(&stop)));
+                    let _ = tx.send(result);
+                });
+            } else if name == "audio_phaser" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.phaser_stop = Some(stop.clone());
                 thread::spawn(move || {
@@ -18595,7 +18657,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "bloom_effect" {
+        let hint = if self.operation.kind == "silence_splitting" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" if self.operation.action == "split" => "Track folder".into(),
+                "output" if self.operation.action == "chapters" => "Chapters.xml or .json".into(),
+                "output" => "WAVE or source movie format".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Photo or video path".into(),
@@ -18739,7 +18811,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19312,6 +19384,7 @@ impl App {
                 self.operation.quality = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
+                self.operation.silence_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -20083,6 +20156,10 @@ impl App {
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
             ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
+            ("silence_splitting", "analyze") => "Preview quiet intervals and track boundaries before export. Short sections stay with their neighbours.",
+            ("silence_splitting", "split") => "Save a file for each segment. Adjacent tracks share short pauses without repeating audio.",
+            ("silence_splitting", "trim") => "Trim only the quiet beginning and end. Keep every pause between them.",
+            ("silence_splitting", "chapters") => "Save chapter start and end times on the original recording timeline.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
             ("ad_breaks", _) => "Save chapter markers for the full recording, including any manual markers.",
@@ -20197,6 +20274,10 @@ impl App {
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
                 ("ad_breaks", "auto") => "Auto cut",
+                ("silence_splitting", "analyze") => "Analyze",
+                ("silence_splitting", "split") => "Split",
+                ("silence_splitting", "trim") => "Trim",
+                ("silence_splitting", "chapters") => "Chapters",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
                 ("ad_breaks", "chapters") => "Chapters",
@@ -20642,7 +20723,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "audio_phaser" && key == "overwrite" {
+                let label = if self.operation.kind == "silence_splitting" && key == "overwrite" {
+                    format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
@@ -21168,6 +21251,20 @@ impl App {
                         "block_size" => "Block edge (pixels)", "block_delta" => "Block change (luma levels)",
                         "block_change_percent" => "Changed blocks (%)", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "silence_splitting" {
+                    match key {
+                        "source" => "Recording",
+                        "output" if self.operation.action == "split" => "Output folder",
+                        "output" if self.operation.action == "chapters" => "Chapter file",
+                        "output" => "Trimmed file",
+                        "threshold_db" => "Silence threshold (dBFS)",
+                        "min_silence_ms" => "Minimum silence (ms)",
+                        "keep_silence_ms" => "Keep on each side (ms)",
+                        "min_segment_ms" => "Minimum segment (ms)",
+                        "audio_track" => "Audio track (first is 1)",
+                        "workers" => "CPU workers (0 for all)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "ad_breaks" {
                     match key {
                         "source" => "Recording".into(),
@@ -21532,6 +21629,13 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "silence_splitting" {
+                match self.operation.action {
+                    "split" => "Save tracks",
+                    "trim" => "Save trimmed",
+                    "chapters" => "Save chapters",
+                    _ => "Find silence",
+                }
             } else if self.operation.kind == "job_notifications" {
                 match self.operation.action {
                     "configure" => "Save settings",
@@ -21601,6 +21705,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
         } else if self.operation.tremolo_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-tremolo", "Cancel render", 0);
+        } else if self.operation.silence_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-silence", "Cancel", 0);
         } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
@@ -31513,6 +31619,89 @@ mod operation_tests {
         assert!(joined.contains("on backup"), "{wrapped_lines:?}");
         assert!(joined.contains("187 ms round trip"), "{wrapped_lines:?}");
         assert!(joined.contains("video media_file"), "{wrapped_lines:?}");
+    }
+
+    #[test]
+    fn silence_splitting_panel_previews_exports_and_recovers() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("silence-panel");
+        let source = data.path.join("program.wav");
+        crate::recorded_break::recording(&source, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("cfg:set:silence_splitting.threshold_db:-45.5").unwrap();
+        app.action("cfg:set:silence_splitting.workers:5").unwrap();
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "silence_splitting").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:silence_splitting"));
+        app.action("op:kind:silence_splitting").unwrap();
+        assert_eq!(app.operation.remap_defaults["threshold_db"], -45.5);
+        assert_eq!(app.operation.action, "analyze");
+        assert!(!app.operation.visible_fields().contains(&"output:path"));
+        for (field, value) in [
+            ("source", source.to_str().unwrap()), ("threshold_db", "-52.25"),
+            ("min_silence_ms", "850"), ("min_segment_ms", "2000"),
+            ("keep_silence_ms", "125"), ("audio_track", "1"), ("workers", "3"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["segment_count"], 3);
+        assert_eq!(response["segments"][0]["end_ms"], 5125);
+        assert_eq!(response["workers"], 3);
+        assert_eq!(response["threshold_db"], -52.25);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_SILENCE_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                fs::write(path, crate::snapshot_png::encode(1440,900,canvas.data(),&[])).unwrap();
+            }
+        };
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "preview");
+        for action in ["analyze", "split", "trim", "chapters"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:action:{action}")));
+        }
+        for (action, name) in [("split","tracks"), ("trim","trim.wav"), ("chapters","chapters.xml")] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let path = data.path.join(name);
+            app.action("op:field:output").unwrap();
+            app.input(path.to_str().unwrap());
+            if action == "split" {
+                app.draw(&mut canvas);
+                snapshot(&mut canvas, "tracks");
+                for control in [
+                    "op:field:source", "op:pick:source", "op:field:output", "op:pick:output",
+                    "op:field:threshold_db", "op:field:min_silence_ms", "op:field:keep_silence_ms",
+                    "op:field:min_segment_ms", "op:field:audio_track", "op:field:workers",
+                    "op:toggle:overwrite", "op:execute",
+                ] {
+                    assert!(app.hits.iter().any(|h| h.action == control), "{control}");
+                }
+                app.action("op:toggle:overwrite").unwrap();
+                assert!(app.operation.effective_bool("overwrite"));
+                app.draw(&mut canvas);
+                snapshot(&mut canvas, "options");
+            }
+            execute(&mut app, &mut canvas);
+            assert!(path.exists(), "{}", app.operation.result);
+            assert!(!app.operation.effective_bool("overwrite"));
+            assert_eq!(app.operation.last_response.as_ref().unwrap()["action"], action);
+        }
+        app.action("op:action:analyze").unwrap();
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none() && app.operation.result.contains("Cannot open"));
+        app.operation.source = source.display().to_string();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-silence").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["segment_count"], 3);
     }
 
     #[test]

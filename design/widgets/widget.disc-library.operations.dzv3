@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:623449b51498800d591f3613391ad6b61d4ca6f0fd549f392e9f42085700dbda",
+  "content_digest": "sha256:7b6edf465753736273f77883cb28ce55cbb8f81d9b2a754c4ba1d92a5151c4f4",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -3278,6 +3278,26 @@
         "split_format:choice:pcm16|float32",
         "write_bpm_tag:bool",
         "workers:uint"
+      ]
+    },
+    "silence_splitting": {
+      "label": "Silence splitting",
+      "actions": [
+        "analyze",
+        "split",
+        "trim",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold_db:float",
+        "min_silence_ms:uint",
+        "keep_silence_ms:uint",
+        "min_segment_ms:uint",
+        "audio_track:uint",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "scene_cut": {
