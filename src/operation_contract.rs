@@ -13,6 +13,15 @@ fn record(properties: Value) -> Value {
 }
 
 #[inline(never)]
+fn properties_library_playlists(_name: &str, props: &mut Value) {
+    props["items"] = json!({"type":"array","items":{"oneOf":[
+        {"type":"string","minLength":1},
+        {"type":"object","required":["path"],"additionalProperties":false,
+         "properties":{"path":{"type":"string","minLength":1}}}
+    ]}});
+}
+
+#[inline(never)]
 fn properties_silence_splitting(_name: &str, props: &mut Value) {
     props["source"]["minLength"] = json!(1);
     props["output"]["minLength"] = json!(1);
@@ -836,6 +845,7 @@ fn properties_studio_compositor(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
