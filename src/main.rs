@@ -203,6 +203,7 @@ mod remote_disc;
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
 fn main() {
+    disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
