@@ -860,3 +860,361 @@ fn cli_and_rpc_real_video_tracking_audio_timing_and_scoped_failure_isolation() {
     }));
     assert!(!err_dim.is_empty());
 }
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new("tests/fixtures/face_recovery").join(name)
+}
+
+fn blur3_rgb24(rgb: &mut [u8], w: usize, h: usize) {
+    let src = rgb.to_vec();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let dst = (y * w + x) * 3;
+            for ch in 0..3 {
+                let mut sum = 0u32;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        let wt = if dx == 0 && dy == 0 {
+                            4
+                        } else if dx == 0 || dy == 0 {
+                            2
+                        } else {
+                            1
+                        };
+                        let i = ((y as isize + dy) as usize * w + (x as isize + dx) as usize) * 3;
+                        sum += u32::from(src[i + ch]) * wt;
+                    }
+                }
+                rgb[dst + ch] = ((sum + 8) / 16) as u8;
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_and_rpc_authentic_real_photographs_detection_restoration_and_isolation() {
+    let dir = ScratchDir::new("real-photos");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Single studio portrait with gold visor + flag distractors (CLI inspect).
+    let studio_a = fixture_path("portrait_studio_a.jpg");
+    let insp_a = cli_ok(
+        &data,
+        &json!({
+            "action": "inspect",
+            "source": studio_a,
+        }),
+    );
+    let fr_a = &insp_a["face_recovery"];
+    assert_eq!(fr_a["faces_detected"], 1, "studio_a must detect 1 face: {fr_a}");
+    assert_eq!(fr_a["identity_stored"], false);
+    assert_eq!(
+        fr_a["face_prior"]["model"],
+        "degradation_conditioned_codebook_prior"
+    );
+    assert_eq!(fr_a["face_prior"]["detector"], "two_stage_landmark_cnn");
+    let lm_a = fr_a["regions"][0]["landmarks_5pt"]
+        .as_array()
+        .expect("real portrait must emit 5-point landmarks");
+    assert_eq!(lm_a.len(), 5);
+    assert!(lm_a[0][0].as_f64().unwrap() < lm_a[1][0].as_f64().unwrap());
+
+    // 2. Diverse 4-person crew portrait: detect all 4 faces, selectively recover ONLY faces 1 and 3.
+    let group_four = fixture_path("group_portrait_four.jpg");
+    let group_clean_ppm = dir.join("group_clean.ppm");
+    let group_zero = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": group_four,
+            "output": group_clean_ppm,
+            "strength": 0.0,
+        }),
+    );
+    assert_eq!(
+        group_zero["face_recovery"]["faces_detected"], 4,
+        "group_portrait_four.jpg must detect all 4 diverse faces: {}",
+        group_zero["face_recovery"]
+    );
+    let (gw, gh, group_orig_rgb) = read_ppm(&group_clean_ppm);
+
+    let mut group_deg_rgb = group_orig_rgb.clone();
+    degrade_rgb24(&mut group_deg_rgb, gw, gh, 14, 7);
+    let group_deg_ppm = dir.join("group_deg.ppm");
+    write_ppm(&group_deg_ppm, gw, gh, &group_deg_rgb);
+
+    let group_sel_out = dir.join("group_sel_1_3.ppm");
+    let group_sel = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": group_deg_ppm,
+            "output": group_sel_out,
+            "strength": 0.85,
+            "denoise": 0.70,
+            "deblock": 0.65,
+            "deblur": 0.55,
+            "selected_regions": "1,3",
+        }),
+    );
+    assert_eq!(group_sel["face_recovery"]["faces_detected"], 4);
+    assert_eq!(group_sel["face_recovery"]["faces_recovered_total"], 2);
+    let (_, _, group_out_rgb) = read_ppm(&group_sel_out);
+    let regions = group_sel["face_recovery"]["regions"].as_array().unwrap();
+    for (idx, r) in regions.iter().enumerate() {
+        let b = &r["bounds"];
+        let bx = b["x"].as_u64().unwrap() as usize;
+        let by = b["y"].as_u64().unwrap() as usize;
+        let bw = b["width"].as_u64().unwrap() as usize;
+        let bh = b["height"].as_u64().unwrap() as usize;
+        let diff = mse_rgb24(&group_deg_rgb, &group_out_rgb, gw, bx, by, bw, bh);
+        if idx == 0 || idx == 2 {
+            assert!(diff > 0.5, "selected real face {} must be recovered", idx + 1);
+            let before_mse = mse_rgb24(&group_orig_rgb, &group_deg_rgb, gw, bx, by, bw, bh);
+            let after_mse = mse_rgb24(&group_orig_rgb, &group_out_rgb, gw, bx, by, bw, bh);
+            assert!(
+                after_mse < before_mse * 0.90,
+                "selected real face {} MSE must improve: {before_mse:.2} -> {after_mse:.2}",
+                idx + 1
+            );
+        } else {
+            assert_eq!(
+                diff, 0.0,
+                "unselected real face {} must remain bit-exact unchanged",
+                idx + 1
+            );
+        }
+    }
+
+    // 3. Authentic non-face Earth terrain landscape: 0 detections, bit-exact unchanged output.
+    let terrain = fixture_path("landscape_terrain.jpg");
+    let terrain_base = dir.join("terrain_base.ppm");
+    let _ = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": terrain,
+            "output": terrain_base,
+            "strength": 0.0,
+        }),
+    );
+    let terrain_out = dir.join("terrain_out.ppm");
+    let terrain_res = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": terrain_base,
+            "output": terrain_out,
+            "strength": 0.90,
+        }),
+    );
+    assert_eq!(terrain_res["face_recovery"]["faces_detected"], 0);
+    assert_eq!(terrain_res["face_recovery"]["pixels_modified"], 0);
+    assert_eq!(
+        fs::read(&terrain_base).unwrap(),
+        fs::read(&terrain_out).unwrap(),
+        "authentic non-face landscape must be bit-exact unchanged"
+    );
+
+    // 4. Live served MCP RPC on degraded authentic studio portrait + 1936 vintage B&W old photo
+    //    + same-server scoped-failure isolation with an unrelated picture workflow (halftone_print).
+    let server = ServeHarness::start(&data);
+
+    // Scoped failure on missing source must not write output or poison server/unrelated workflows.
+    let missing_out = dir.join("never_written.png");
+    let err = server.call_err(json!({
+        "action": "recover",
+        "source": dir.join("no_such_portrait.jpg"),
+        "output": missing_out,
+    }));
+    assert!(!err.is_empty());
+    assert!(!missing_out.exists());
+
+    // Unrelated workflow (halftone_print) succeeds immediately on the SAME server.
+    let halftone_out = dir.join("halftone_isolation.ppm");
+    let ht_res = server.call_tool(
+        "halftone_print",
+        json!({
+            "source": terrain_base,
+            "output": halftone_out,
+        }),
+    );
+    assert_eq!(
+        ht_res["isError"],
+        json!(false),
+        "unrelated halftone_print must remain available after scoped face_recovery failure: {ht_res}"
+    );
+    assert!(halftone_out.is_file() && fs::metadata(&halftone_out).unwrap().len() > 0);
+
+    // Degraded authentic studio_b portrait over served RPC: objective MSE + noise + VRE identity.
+    let studio_b_clean = dir.join("studio_b_clean.ppm");
+    let _ = cli_ok(
+        &data,
+        &json!({
+            "action": "recover",
+            "source": fixture_path("portrait_studio_b.jpg"),
+            "output": studio_b_clean,
+            "strength": 0.0,
+        }),
+    );
+    let (bw_img, bh_img, b_clean_rgb) = read_ppm(&studio_b_clean);
+    let mut b_deg_rgb = b_clean_rgb.clone();
+    blur3_rgb24(&mut b_deg_rgb, bw_img, bh_img);
+    degrade_rgb24(&mut b_deg_rgb, bw_img, bh_img, 16, 42);
+    let studio_b_deg = dir.join("studio_b_deg.ppm");
+    write_ppm(&studio_b_deg, bw_img, bh_img, &b_deg_rgb);
+
+    let studio_b_rec = dir.join("studio_b_rec.ppm");
+    let rpc_b = server.call_ok(json!({
+        "action": "recover",
+        "source": studio_b_deg,
+        "output": studio_b_rec,
+        "strength": 0.85,
+        "denoise": 0.70,
+        "deblock": 0.65,
+        "deblur": 0.55,
+        "skin_preserve": 0.75,
+    }));
+    let fr_b = &rpc_b["face_recovery"];
+    assert_eq!(fr_b["faces_detected"], 1);
+    assert!(
+        fr_b["face_prior"]["mean_identity_consistency"].as_f64().unwrap() >= 0.80,
+        "real portrait VRE identity consistency must remain high: {fr_b}"
+    );
+    assert!(
+        fr_b["metrics"]["noise_after"].as_f64().unwrap()
+            < fr_b["metrics"]["noise_before"].as_f64().unwrap() * 0.70,
+        "real portrait noise must decrease substantially: {}",
+        fr_b["metrics"]
+    );
+    let (_, _, b_rec_rgb) = read_ppm(&studio_b_rec);
+    let rb = &fr_b["regions"][0]["bounds"];
+    let rbx = rb["x"].as_u64().unwrap() as usize;
+    let rby = rb["y"].as_u64().unwrap() as usize;
+    let rbw = rb["width"].as_u64().unwrap() as usize;
+    let rbh = rb["height"].as_u64().unwrap() as usize;
+    let b_mse_before = mse_rgb24(&b_clean_rgb, &b_deg_rgb, bw_img, rbx, rby, rbw, rbh);
+    let b_mse_after = mse_rgb24(&b_clean_rgb, &b_rec_rgb, bw_img, rbx, rby, rbw, rbh);
+    assert!(
+        b_mse_after < b_mse_before * 0.85,
+        "real studio_b face MSE must drop >=15%: before={b_mse_before:.2} after={b_mse_after:.2}"
+    );
+
+    // 1936 authentic vintage grayscale portrait over served RPC.
+    let vintage_out = dir.join("vintage_bw_recovered.png");
+    let rpc_v = server.call_ok(json!({
+        "action": "recover",
+        "source": fixture_path("portrait_vintage_bw.jpg"),
+        "output": vintage_out,
+        "strength": 0.75,
+        "denoise": 0.65,
+        "deblock": 0.50,
+        "deblur": 0.55,
+    }));
+    assert!(vintage_out.is_file());
+    assert_eq!(rpc_v["face_recovery"]["faces_detected"], 1);
+    assert_eq!(rpc_v["face_recovery"]["faces_recovered_total"], 1);
+    assert!(
+        rpc_v["face_recovery"]["face_prior"]["mean_identity_consistency"]
+            .as_f64()
+            .unwrap()
+            >= 0.80
+    );
+}
+
+#[test]
+fn cli_and_rpc_authentic_degraded_real_footage_mp4_tracking_and_recovery() {
+    let dir = ScratchDir::new("real-footage-mp4");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let clean_mp4 = fixture_path("interview_clip.mp4");
+    let degraded_mp4 = fixture_path("interview_clip_degraded.mp4");
+    assert!(clean_mp4.is_file(), "missing authentic footage fixture {}", clean_mp4.display());
+    assert!(degraded_mp4.is_file(), "missing degraded authentic footage fixture {}", degraded_mp4.display());
+
+    let server = ServeHarness::start(&data);
+
+    // 1. Inspect authentic real-footage MP4 directly over served RPC.
+    let insp = server.call_ok(json!({
+        "action": "inspect",
+        "source": clean_mp4,
+    }));
+    let ifr = &insp["face_recovery"];
+    assert_eq!(ifr["frames_processed"], 8);
+    assert!(
+        ifr["frames_with_faces"].as_u64().unwrap() >= 7,
+        "authentic real interview footage must track the speaking face across frames: {ifr}"
+    );
+    assert_eq!(ifr["unique_tracks"], 1, "single speaking person should hold 1 consistent track: {ifr}");
+    assert_eq!(ifr["identity_stored"], false);
+
+    // 2. Recover degraded authentic real-footage MP4 (blur + 8x8 blocks + sensor noise) over served RPC.
+    let out_mp4 = dir.join("interview_degraded_recovered.mp4");
+    let rec = server.call_ok(json!({
+        "action": "recover",
+        "source": degraded_mp4,
+        "output": out_mp4,
+        "strength": 0.80,
+        "denoise": 0.70,
+        "deblock": 0.65,
+        "deblur": 0.55,
+        "temporal_smoothing": 0.70,
+        "workers": 2,
+        "bitrate_kbps": 6000,
+    }));
+    assert!(out_mp4.is_file());
+    assert_eq!(rec["width"], 320);
+    assert_eq!(rec["height"], 176);
+    assert_eq!(rec["frames"], 8);
+    assert_eq!(rec["fps"], json!([24, 1]));
+    assert_eq!(rec["audio_preserved"], true);
+    let rfr = &rec["face_recovery"];
+    assert_eq!(rfr["frames_processed"], 8);
+    assert!(
+        rfr["frames_with_faces"].as_u64().unwrap() >= 7,
+        "degraded real interview footage must track the speaking face: {rfr}"
+    );
+    assert!(
+        rfr["faces_recovered_total"].as_u64().unwrap() >= 7,
+        "degraded real interview footage must recover face across frames: {rfr}"
+    );
+    assert!(
+        rfr["metrics"]["noise_after"].as_f64().unwrap()
+            < rfr["metrics"]["noise_before"].as_f64().unwrap() * 0.78,
+        "degraded real footage noise must decrease substantially: {}",
+        rfr["metrics"]
+    );
+    assert!(
+        rfr["face_prior"]["mean_identity_consistency"]
+            .as_f64()
+            .unwrap()
+            >= 0.80,
+        "degraded real footage VRE identity consistency must remain high: {rfr}"
+    );
+    assert_eq!(rfr["identity_stored"], false);
+
+    // Verify playable output MP4 container directly: H.264 video + AAC audio + zero non-playback metadata.
+    let tracks = mp4::read_tracks(&out_mp4).expect("recovered real-footage MP4 must parse cleanly");
+    let vtrack = tracks
+        .iter()
+        .find(|t| t.handler == *b"vide")
+        .expect("output MP4 must contain video track");
+    let atrack = tracks
+        .iter()
+        .find(|t| t.handler == *b"soun")
+        .expect("output MP4 must preserve AAC audio track");
+    assert_eq!((vtrack.width, vtrack.height), (320, 176));
+    assert_eq!(vtrack.sizes.len(), 8);
+    assert!(!atrack.sizes.is_empty());
+
+    let mp4_bytes = fs::read(&out_mp4).unwrap();
+    for forbidden in [b"udta".as_slice(), b"c2pa".as_slice(), b"C2PA".as_slice()] {
+        assert!(
+            !mp4_bytes.windows(forbidden.len()).any(|w| w == forbidden),
+            "output MP4 must not contain non-playback metadata atom {:?}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+}

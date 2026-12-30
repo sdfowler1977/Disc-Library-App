@@ -6436,6 +6436,357 @@ pub fn face_blur3_separable_f64(
     "cpu_scalar"
 }
 
+fn face_axpy_f32_scalar(dst: &mut [f32], src: &[f32], weight: f32) {
+    let n = dst.len().min(src.len());
+    for i in 0..n {
+        dst[i] += src[i] * weight;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn face_axpy_f32_sse41(dst: &mut [f32], src: &[f32], weight: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len().min(src.len());
+    let vw = _mm_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vd = _mm_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm_loadu_ps(src.as_ptr().add(i));
+        let out = _mm_add_ps(vd, _mm_mul_ps(vs, vw));
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), out);
+        i += 4;
+    }
+    while i < n {
+        dst[i] += src[i] * weight;
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn face_axpy_f32_avx2(dst: &mut [f32], src: &[f32], weight: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len().min(src.len());
+    let vw = _mm256_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vd = _mm256_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm256_loadu_ps(src.as_ptr().add(i));
+        let out = _mm256_add_ps(vd, _mm256_mul_ps(vs, vw));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), out);
+        i += 8;
+    }
+    while i < n {
+        dst[i] += src[i] * weight;
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn face_axpy_f32_avx2_fma(dst: &mut [f32], src: &[f32], weight: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len().min(src.len());
+    let vw = _mm256_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let vd = _mm256_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm256_loadu_ps(src.as_ptr().add(i));
+        let out = _mm256_fmadd_ps(vs, vw, vd);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), out);
+        i += 8;
+    }
+    while i < n {
+        dst[i] += src[i] * weight;
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn face_axpy_f32_avx512f(dst: &mut [f32], src: &[f32], weight: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len().min(src.len());
+    let vw = _mm512_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vd = _mm512_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm512_loadu_ps(src.as_ptr().add(i));
+        let out = _mm512_fmadd_ps(vs, vw, vd);
+        _mm512_storeu_ps(dst.as_mut_ptr().add(i), out);
+        i += 16;
+    }
+    while i < n {
+        dst[i] += src[i] * weight;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn face_axpy_f32_neon(dst: &mut [f32], src: &[f32], weight: f32) {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(src.len());
+    let vw = vdupq_n_f32(weight);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vd = vld1q_f32(dst.as_ptr().add(i));
+        let vs = vld1q_f32(src.as_ptr().add(i));
+        let out = vfmaq_f32(vd, vs, vw);
+        vst1q_f32(dst.as_mut_ptr().add(i), out);
+        i += 4;
+    }
+    while i < n {
+        dst[i] += src[i] * weight;
+        i += 1;
+    }
+}
+
+/// Runtime-dispatched SIMD fused multiply-add (`dst[i] += weight * src[i]`)
+/// used by the pure-Rust neural face detector and face-prior convolution layers.
+pub fn face_axpy_f32(dst: &mut [f32], src: &[f32], weight: f32, allow_simd: bool) -> &'static str {
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; bounds checked inside.
+                unsafe {
+                    face_axpy_f32_neon(dst, src, weight);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F feature detected at runtime; bounds checked inside.
+                unsafe {
+                    face_axpy_f32_avx512f(dst, src, weight);
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA detected at runtime; bounds checked inside.
+                unsafe {
+                    face_axpy_f32_avx2_fma(dst, src, weight);
+                }
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; bounds checked inside.
+                unsafe {
+                    face_axpy_f32_avx2(dst, src, weight);
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 detected at runtime; bounds checked inside.
+                unsafe {
+                    face_axpy_f32_sse41(dst, src, weight);
+                }
+                return "cpu_sse41";
+            }
+        }
+    }
+    face_axpy_f32_scalar(dst, src, weight);
+    "cpu_scalar"
+}
+
+fn face_dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn face_dot_f32_sse41(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let mut acc = _mm_setzero_ps();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let va = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+        acc = _mm_add_ps(acc, _mm_mul_ps(va, vb));
+        i += 4;
+    }
+    let mut tmp = [0.0f32; 4];
+    _mm_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn face_dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(va, vb, acc);
+        i += 8;
+    }
+    let mut tmp = [0.0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn face_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(va, vb));
+        i += 8;
+    }
+    let mut tmp = [0.0f32; 8];
+    _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn face_dot_f32_avx512f(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let va = _mm512_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm512_loadu_ps(b.as_ptr().add(i));
+        acc = _mm512_fmadd_ps(va, vb, acc);
+        i += 16;
+    }
+    let mut tmp = [0.0f32; 16];
+    _mm512_storeu_ps(tmp.as_mut_ptr(), acc);
+    let mut sum: f32 = tmp.iter().sum();
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn face_dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let va = vld1q_f32(a.as_ptr().add(i));
+        let vb = vld1q_f32(b.as_ptr().add(i));
+        acc = vfmaq_f32(acc, va, vb);
+        i += 4;
+    }
+    let mut tmp = [0.0f32; 4];
+    vst1q_f32(tmp.as_mut_ptr(), acc);
+    let mut sum = tmp[0] + tmp[1] + tmp[2] + tmp[3];
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+/// Runtime-dispatched SIMD f32 dot product used by the pure-Rust neural face
+/// detector linear heads and face-prior codebook attention.
+pub fn face_dot_f32(a: &[f32], b: &[f32], allow_simd: bool) -> (f32, &'static str) {
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; bounds checked inside.
+                return (unsafe { face_dot_f32_neon(a, b) }, "cpu_neon");
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; bounds checked inside.
+                return (unsafe { face_dot_f32_avx512f(a, b) }, "cpu_avx512f");
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA detected at runtime; bounds checked inside.
+                return (unsafe { face_dot_f32_avx2_fma(a, b) }, "cpu_avx2_fma");
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; bounds checked inside.
+                return (unsafe { face_dot_f32_avx2(a, b) }, "cpu_avx2");
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 detected at runtime; bounds checked inside.
+                return (unsafe { face_dot_f32_sse41(a, b) }, "cpu_sse41");
+            }
+        }
+    }
+    (face_dot_f32_scalar(a, b), "cpu_scalar")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6488,6 +6839,25 @@ mod tests {
             for i in 0..n {
                 assert!((dst_s[i] - dst_v[i]).abs() < 1e-12, "w={w} h={h} i={i}");
             }
+        }
+
+        for n in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 63, 80, 129] {
+            let src: Vec<f32> = (0..n).map(|i| ((i * 37 + 5) % 101) as f32 * 0.01 - 0.5).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i * 61 + 19) % 97) as f32 * 0.01 - 0.4).collect();
+            let mut dst_s: Vec<f32> = (0..n).map(|i| (i % 13) as f32 * 0.1).collect();
+            let mut dst_v = dst_s.clone();
+            let bs = face_axpy_f32(&mut dst_s, &src, 0.375, false);
+            let bv = face_axpy_f32(&mut dst_v, &src, 0.375, true);
+            assert_eq!(bs, "cpu_scalar");
+            assert_eq!(bv, active);
+            for i in 0..n {
+                assert!((dst_s[i] - dst_v[i]).abs() < 1e-5, "axpy n={n} i={i}");
+            }
+            let (ds, bds) = face_dot_f32(&src, &b, false);
+            let (dv, bdv) = face_dot_f32(&src, &b, true);
+            assert_eq!(bds, "cpu_scalar");
+            assert_eq!(bdv, active);
+            assert!((ds - dv).abs() < 1e-4, "dot n={n}: {ds} vs {dv}");
         }
     }
 
