@@ -3689,7 +3689,7 @@ pub(crate) fn decode_still_picture(
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return Ok((media::decode_jpeg(path, bytes)?, "jpeg"));
     }
-    if let Some(decoded) = media::decode_still_bytes(path, bytes)? {
+    if let Some(decoded) = media::decode_still_bytes_with_alpha(path, bytes, preserve)? {
         return Ok(decoded);
     }
     Err(format!(
@@ -3905,7 +3905,7 @@ impl Staged {
 }
 
 // The fixed-code compressor holds a dictionary of 8192 sample positions.
-const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
+pub(crate) const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
 
 pub(crate) fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
     let ext = validate_picture_output_path(path)?;

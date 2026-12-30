@@ -245,6 +245,7 @@ pub(crate) struct IntraFormat {
     pub dimensions: (u32, u32, u16),
     pub codec: [u8; 4],
     pub config: Option<([u8; 4], Vec<u8>)>,
+    pub extensions: Vec<([u8; 4], Vec<u8>)>,
 }
 
 fn video_stbl(
@@ -271,10 +272,12 @@ fn video_stbl(
     if let Some((tag, body)) = &format.config {
         entry.extend(atom(tag, body)?);
     }
-    // A new codec description replaces the compressed bitstream's setup,
-    // but the display aperture, pixel aspect and color space still apply.
-    // PNG samples are full-range RGB, even when the input was limited YUV;
-    // ungraded review movies keep their source color atom verbatim.
+    // Preserve source display geometry and mastering metadata while retaining
+    // colour extensions selected by the new codec.
+    let supplied = |tag: &[u8; 4]| format.extensions.iter().any(|(candidate, _)| candidate == tag);
+    for (tag, bytes) in &format.extensions {
+        entry.extend(atom(tag, bytes)?);
+    }
     let descriptions = full(find(old, b"stsd")?)?
         .get(4..)
         .ok_or("Missing video description")?;
@@ -283,12 +286,11 @@ fn video_stbl(
             for (tag, begin, finish) in video_extensions(extensions)? {
                 let data = &extensions[begin..finish];
                 match &tag {
-                    b"pasp" | b"clap" | b"fiel" | b"gama" | b"mdcv" | b"clli" => {
-                        entry.extend(atom(&tag, data)?);
-                    }
-                    b"colr" if format.codec != *b"png " => {
-                        entry.extend(atom(&tag, data)?);
-                    }
+                    b"pasp" | b"clap" | b"fiel" | b"gama" | b"mdcv" | b"clli"
+                        if !supplied(&tag) => entry.extend(atom(&tag, data)?),
+                    b"st3d" | b"sv3d" if !supplied(&tag) => entry.extend(atom(&tag, data)?),
+                    b"colr" if supplied(&tag) => {}
+                    b"colr" if format.codec != *b"png " => entry.extend(atom(&tag, data)?),
                     b"colr" if data.len() >= 10 && matches!(&data[..4], b"nclx" | b"nclc") => {
                         let mut rgb = b"nclx".to_vec();
                         rgb.extend(&data[4..8]);
@@ -555,6 +557,7 @@ pub(super) fn render(
                 dimensions: dimensions.ok_or("Movie has no display pictures")?,
                 codec: *b"png ",
                 config: None,
+                extensions: Vec::new(),
             },
             sizes,
         ))
@@ -563,6 +566,25 @@ pub(super) fn render(
 
 /// Feed newly encoded pictures in display order. Keep edit lists, track
 /// clocks, chapters and the original audio samples, even with VFR or B frames.
+/// Replace only the picture samples. Compressed audio, edit lists and
+/// variable presentation durations are copied without resampling.
+pub(super) fn render_iso(
+    source: &Path,
+    out: &mut File,
+    mp4: bool,
+    cancelled: &dyn Fn() -> bool,
+    pictures: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<IntraFormat>,
+) -> R<usize> {
+    rewrite_iso(source, out, !mp4, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
+        let format = pictures(input, count, &mut |sample| {
+            sizes.push(u32::try_from(sample.len()).map_err(|_| "Video sample exceeds 4 GiB")?);
+            out.write_all(sample).map_err(|e| e.to_string())
+        })?;
+        Ok((format, sizes))
+    })
+}
+
 pub(crate) fn rewrite_iso(
     source: &Path,
     out: &mut File,
