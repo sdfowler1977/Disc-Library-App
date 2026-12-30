@@ -12,6 +12,7 @@ pub mod layout_scaling;
 pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
+pub mod job_notifications;
 pub mod spoken_language;
 pub mod speaker_diarization;
 pub mod sdi_config;

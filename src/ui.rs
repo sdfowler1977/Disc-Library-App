@@ -3430,11 +3430,23 @@ impl App {
         } else {
             "Recover".to_string()
         };
+        let has_clearable = self
+            .jobs
+            .iter()
+            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        // Lay out the queue actions from the tabs back toward the title.
+        let tabs_x = left + wide - 318;
+        let gap = 10;
+        let clear_w = disc_library::ui_font::measure_width("Clear finished", 13, true) + 20;
+        let notifications_w = 168;
+        let recover_w = 130;
+        let clear_x = tabs_x - gap - clear_w;
+        let notifications_x = if has_clearable { clear_x } else { tabs_x } - gap - notifications_w;
         self.btn(
             c,
-            left + wide - 580,
+            notifications_x - gap - recover_w,
             yy + 9,
-            130,
+            recover_w,
             30,
             "mm:open",
             &mm_label,
@@ -3450,16 +3462,22 @@ impl App {
             .iter()
             .filter(|j| !(self.hide_saved_in_all && j.phase == "Saved"))
             .count();
-        let has_clearable = self
-            .jobs
-            .iter()
-            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        self.btn(
+            c,
+            notifications_x,
+            yy + 9,
+            notifications_w,
+            30,
+            if self.operation.running { "" } else { "op:notifications" },
+            "Notifications",
+            0,
+        );
         if has_clearable {
             self.btn(
                 c,
-                left + wide - 442,
+                clear_x,
                 yy + 9,
-                114,
+                clear_w,
                 30,
                 "clear_finished",
                 "Clear finished",
@@ -3471,7 +3489,7 @@ impl App {
         let l2 = format!("Saved  {saved}");
         self.seg_row(
             c,
-            left + wide - 318,
+            tabs_x,
             yy + 9,
             302,
             30,
