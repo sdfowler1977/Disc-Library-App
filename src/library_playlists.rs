@@ -1351,6 +1351,25 @@ mod tests {
     }
 
     #[test]
+    fn an_item_is_found_by_the_path_the_platform_reads_as_the_same_file() {
+        with_store("case", |dir| {
+            let native = dir.join("clip.mp4").to_string_lossy().to_string();
+            // Windows reads a path without regard to case; elsewhere the
+            // spelling has to match exactly.
+            let respelled = if cfg!(windows) {
+                native.to_lowercase()
+            } else {
+                native.clone()
+            };
+            operation(&json!({"action":"create","name":"Cased"})).unwrap();
+            operation(&json!({"action":"add_item","name":"Cased","items":[native]})).unwrap();
+            let removed =
+                operation(&json!({"action":"remove_item","name":"Cased","path":respelled})).unwrap();
+            assert_eq!(removed["item_count"], json!(0));
+        });
+    }
+
+    #[test]
     fn m3u8_export_writes_absolute_paths_with_forward_slashes() {
         with_store("absolute-export", |dir| {
             let item = media_file(dir, "far.mp4");
