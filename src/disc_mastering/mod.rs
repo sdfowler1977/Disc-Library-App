@@ -665,6 +665,21 @@ pub fn operation_with_progress(
     input: &Value,
     on_progress: &mut dyn FnMut(MasteringProgress),
 ) -> Result<Value, String> {
+    let outcome = mastering_job(input, on_progress);
+    if matches!(
+        input["action"].as_str(),
+        Some("master_iso" | "append_session" | "author_dvd" | "author_bdmv" |
+             "author_cdda" | "author_mp3_cd" | "verify" | "burn_disc" | "burn_audio_cd")
+    ) {
+        disc_library::job_notifications::disc(input, &outcome);
+    }
+    outcome
+}
+
+fn mastering_job(
+    input: &Value,
+    on_progress: &mut dyn FnMut(MasteringProgress),
+) -> Result<Value, String> {
     let obj = input
         .as_object()
         .ok_or("disc_mastering request must be a JSON object")?;
