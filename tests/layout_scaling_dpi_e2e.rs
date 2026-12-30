@@ -1180,107 +1180,18 @@ fn pinned_scale_preference_updates_full_effective_metrics_and_fit() {
     assert!(fitted["height"].as_u64().unwrap() <= 1080 - 96);
 }
 
+#[cfg(target_os = "linux")]
+#[path = "support/display_server.rs"]
+mod display_server;
 /// P1 (Linux): Live X11 display detection honors `Xft.dpi=144` (reporting
 /// 150% instead of hardcoded 100%) and scales GUI snapshots automatically, AND
 /// saved `layout.*` settings still take precedence when a live monitor exists.
 #[cfg(target_os = "linux")]
 #[test]
 fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
-    struct XvfbGuard {
-        child: std::process::Child,
-        display_num: u32,
-    }
-    impl Drop for XvfbGuard {
-        fn drop(&mut self) {
-            let pid = self.child.id().to_string();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let lock_path = format!("/tmp/.X{}-lock", self.display_num);
-            if std::fs::read_to_string(&lock_path)
-                .map(|s| s.trim() == pid)
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_file(&lock_path);
-                let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.display_num));
-            }
-        }
-    }
-
-    // Pick a free X display number for a private 2560x1440 Xvfb session.
-    let mut started = None;
-    let mut last_err = String::new();
-    for offset in 0..25u32 {
-        let num = 71 + ((std::process::id() + offset) % 25);
-        let disp = format!(":{num}");
-        if std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()
-            || std::path::Path::new(&format!("/tmp/.X11-unix/X{num}")).exists()
-        {
-            continue;
-        }
-        let child = match Command::new("Xvfb")
-            .args([
-                &disp,
-                "-screen",
-                "0",
-                "2560x1440x24",
-                "-nolisten",
-                "tcp",
-                "-noreset",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e.to_string();
-                break;
-            }
-        };
-        let guard = XvfbGuard {
-            child,
-            display_num: num,
-        };
-        let socket = format!("/tmp/.X11-unix/X{num}");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if std::path::Path::new(&socket).exists() {
-                started = Some((disp.clone(), guard));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if started.is_some() {
-            break;
-        }
-    }
-    let (disp, _xvfb) = started
-        .unwrap_or_else(|| panic!("start private Xvfb display failed: {last_err}"));
-
-    let set_xft_dpi = |dpi: u32| {
-        let mut xrdb = Command::new("xrdb")
-            .env("DISPLAY", &disp)
-            .arg("-merge")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn xrdb");
-        {
-            use std::io::Write;
-            xrdb.stdin
-                .take()
-                .expect("xrdb stdin")
-                .write_all(format!("Xft.dpi: {dpi}\n").as_bytes())
-                .expect("write Xft.dpi");
-        }
-        let xrdb_out = xrdb.wait_with_output().expect("wait xrdb");
-        assert!(
-            xrdb_out.status.success(),
-            "xrdb -merge failed: {}",
-            String::from_utf8_lossy(&xrdb_out.stderr)
-        );
-    };
+    let server = display_server::Display::new(2560, 1440, false);
+    let disp = server.display.clone();
+    let set_xft_dpi = |dpi: u32| server.dpi(dpi);
 
     let home = scratch_home("live-xft-dpi");
 

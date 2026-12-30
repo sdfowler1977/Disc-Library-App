@@ -2,7 +2,7 @@
 //! and restoration presets across CLI (positional and JSON), settings
 //! persistence, served MCP RPC, and real legacy media fixtures (`DISCTAPE1`,
 //! `.vob`, `.ifo`, `.m2ts`, NTSC/PAL `.dv`, `.avi`, `.mp4`), verified with
-//! external `ffprobe` and `ffmpeg -v error -xerror`.
+//! in-process parsers and decoders.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -124,202 +124,118 @@ fn mcp_rpc(addr: &str, key: &str, method: &str, params: Value) -> Value {
     reply["result"].clone()
 }
 
-fn ffmpeg_run(args: &[&str]) {
-    let out = Command::new("ffmpeg")
-        .arg("-hide_banner")
-        .arg("-y")
-        .args(args)
-        .output()
-        .expect("ffmpeg must be installed in test environment");
-    assert!(
-        out.status.success(),
-        "ffmpeg {args:?} failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
+use media_oracle::{fields, fixture as fx};
+
+fn sound(codec: &'static str, hz: f32, duration: f32) -> fx::Sound {
+    fx::tone(codec, hz, 48000, 2, duration, 0.125)
 }
 
-fn split_outside_parens(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(s[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(s[start..].trim());
-    parts
-}
-
-fn parse_channel_layout(token: &str) -> Option<u64> {
-    let base = token.split('(').next().unwrap_or(token).trim();
-    match base {
-        "mono" | "1 channels" => Some(1),
-        "stereo" | "downmix" | "2 channels" => Some(2),
-        "2.1" | "3.0" => Some(3),
-        "quad" | "4.0" | "3.1" => Some(4),
-        "5.0" | "4.1" => Some(5),
-        "5.1" | "6.0" => Some(6),
-        "6.1" | "7.0" => Some(7),
-        "7.1" | "octagonal" => Some(8),
-        other => other
-            .strip_suffix(" channels")
-            .and_then(|n| n.trim().parse::<u64>().ok()),
-    }
-}
-
-fn probe_via_ffmpeg(path: &Path) -> Value {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"])
-        .arg(path)
-        .output()
-        .expect("ffprobe or ffmpeg must be installed in test environment");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut streams = Vec::new();
-    let mut format_tags = serde_json::Map::new();
-    let mut in_input_meta = false;
-
-    for raw_line in stderr.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.starts_with("  Metadata:") {
-            in_input_meta = true;
-            continue;
-        }
-        if in_input_meta {
-            if line.starts_with("    ") && !line.starts_with("      ") {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim();
-                    let val = v.strip_prefix(' ').unwrap_or(v);
-                    if !key.is_empty() {
-                        format_tags.insert(key.to_owned(), json!(val));
+// IEC 61834 DV25. Each sequence contains a header, subcode and VAUX,
+// followed by nine groups of one audio and fifteen video DIF blocks.
+// Flat colour bars need only DC and end-of-block in each DCT block.
+fn dv_frames(pal: bool, hz: f32) -> Vec<Vec<u8>> {
+    let sequences = if pal { 12 } else { 10 };
+    let mut time = 0usize;
+    (0..if pal { 5 } else { 6 })
+        .map(|i| {
+            let count = if pal {
+                1920
+            } else if i % 5 == 0 {
+                1600
+            } else {
+                1602
+            };
+            let mut bytes = vec![255; sequences * 150 * 80];
+            for (index, b) in bytes.chunks_exact_mut(80).enumerate() {
+                let seq = index / 150;
+                let block = index % 150;
+                b[1] = (seq as u8) << 4 | 7;
+                match block {
+                    0 => {
+                        b[0] = 0x1f;
+                        b[2] = 0;
+                        b[3] = if pal { 0xbf } else { 0x3f };
+                        b[4..8].fill(0xf8);
                     }
-                }
-                continue;
-            }
-            in_input_meta = false;
-        }
-        if let Some((_, rest)) = line.split_once(": Video: ") {
-            let parts = split_outside_parens(rest);
-            let codec_name = parts
-                .first()
-                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
-                .unwrap_or("")
-                .to_owned();
-            let mut width = None;
-            let mut height = None;
-            for part in &parts[1..] {
-                let first_tok = part.split_whitespace().next().unwrap_or("");
-                if let Some((w_s, h_s)) = first_tok.split_once('x') {
-                    if let (Ok(w), Ok(h)) = (w_s.parse::<u64>(), h_s.parse::<u64>()) {
-                        if w > 0 && h > 0 {
-                            width = Some(w);
-                            height = Some(h);
-                            break;
+                    1..=2 => {
+                        b[0] = 0x3f;
+                        b[2] = (block - 1) as u8;
+                    }
+                    3..=5 => {
+                        b[0] = 0x56;
+                        b[2] = (block - 3) as u8;
+                        b[3..8].copy_from_slice(&[
+                            0x60,
+                            255,
+                            255,
+                            if pal { 0xe0 } else { 0xc0 },
+                            255,
+                        ]);
+                    }
+                    _ if (block - 6) % 16 == 0 => {
+                        let a = (block - 6) / 16;
+                        b[0] = 0x76;
+                        b[2] = a as u8;
+                        let extra = count - if pal { 1896 } else { 1580 };
+                        b[3..8].copy_from_slice(&[
+                            0x50,
+                            0xc0 | extra as u8,
+                            0,
+                            if pal { 0xe0 } else { 0xc0 },
+                            0x80,
+                        ]);
+                        let stride = 3 * sequences;
+                        let base = (seq % (sequences / 2) * 6 + (a / 3) * (stride - 10)) % stride
+                            + (a % 3) * stride
+                            + seq / (sequences / 2);
+                        for (k, dst) in b[8..].chunks_exact_mut(2).enumerate() {
+                            let sample = (base + 9 * sequences * k) / 2;
+                            let phase =
+                                std::f32::consts::TAU * hz * (time + sample) as f32 / 48000.;
+                            let value = if sample < count {
+                                (4096. * phase.sin()) as i16
+                            } else {
+                                0
+                            };
+                            dst.copy_from_slice(&value.to_be_bytes());
+                        }
+                    }
+                    _ => {
+                        let number = (block - 6) / 16 * 15 + (block - 7) % 16;
+                        b[0] = 0x96;
+                        b[2] = number as u8;
+                        b[3] = 15;
+                        let m = number % 5;
+                        let slot = number / 5;
+                        let x = if pal {
+                            ([18, 9, 27, 0, 36][m] + slot / 3) * 16
+                        } else {
+                            ([9, 4, 13, 0, 18][m]
+                                + (slot + if m == 1 || m == 2 { 3 } else { 0 }) / 6)
+                                * 32
+                        };
+                        let (y, u, v) = [
+                            (180, 128, 128),
+                            (162, 44, 142),
+                            (131, 156, 44),
+                            (112, 72, 58),
+                            (84, 184, 198),
+                            (65, 100, 212),
+                            (35, 212, 114),
+                        ][x * 7 / 720];
+                        for (off, level) in [(4, y), (18, y), (32, y), (46, y), (60, v), (70, u)] {
+                            let code = ((((level - 128) * 2) as u16 & 511) << 7) | 6;
+                            b[off..off + 2].copy_from_slice(&code.to_be_bytes());
                         }
                     }
                 }
             }
-            let mut obj = serde_json::Map::new();
-            obj.insert("codec_type".into(), json!("video"));
-            obj.insert("codec_name".into(), json!(codec_name));
-            if let Some(w) = width {
-                obj.insert("width".into(), json!(w));
-            }
-            if let Some(h) = height {
-                obj.insert("height".into(), json!(h));
-            }
-            streams.push(Value::Object(obj));
-        } else if let Some((_, rest)) = line.split_once(": Audio: ") {
-            let parts = split_outside_parens(rest);
-            let codec_name = parts
-                .first()
-                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
-                .unwrap_or("")
-                .to_owned();
-            let mut sample_rate = None;
-            let mut channels = None;
-            for part in &parts[1..] {
-                if let Some(rate) = part.strip_suffix(" Hz") {
-                    if rate.trim().parse::<u64>().is_ok() {
-                        sample_rate = Some(rate.trim().to_owned());
-                    }
-                } else if channels.is_none() {
-                    channels = parse_channel_layout(part);
-                }
-            }
-            let mut obj = serde_json::Map::new();
-            obj.insert("codec_type".into(), json!("audio"));
-            obj.insert("codec_name".into(), json!(codec_name));
-            if let Some(rate) = sample_rate {
-                obj.insert("sample_rate".into(), json!(rate));
-            }
-            if let Some(ch) = channels {
-                obj.insert("channels".into(), json!(ch));
-            }
-            streams.push(Value::Object(obj));
-        }
-    }
-
-    assert!(
-        !streams.is_empty(),
-        "ffmpeg probe of {} found no streams:\n{stderr}",
-        path.display()
-    );
-    json!({
-        "streams": streams,
-        "format": {
-            "tags": Value::Object(format_tags)
-        }
-    })
-}
-
-fn ffprobe_json(path: &Path) -> Value {
-    match Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_streams",
-            "-show_format",
-            "-print_format",
-            "json",
-        ])
-        .arg(path)
-        .output()
-    {
-        Ok(out) => {
-            assert!(
-                out.status.success(),
-                "ffprobe {} failed: {}",
-                path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice(&out.stdout).expect("ffprobe JSON")
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => probe_via_ffmpeg(path),
-        Err(err) => panic!("ffprobe must be installed in test environment: {err}"),
-    }
-}
-
-fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-xerror", "-i"])
-        .arg(path)
-        .args(["-f", "null", "-"])
-        .output()
-        .expect("ffmpeg verify");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stderr.trim().is_empty(),
-        "ffmpeg -v error -xerror rejected {}: status={:?} stderr={stderr}",
-        path.display(),
-        out.status
-    );
+            time += count;
+            bytes
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -887,7 +803,7 @@ fn the_restoration_tool_restores_a_tape_capture_and_exports_mp4() {
     assert!(after <= before + 0.5, "hum grew: {before} -> {after}");
     assert!(fs::read(&output).unwrap().starts_with(&CONTAINER_MAGIC));
 
-    // Export the same DISCTAPE1 capture directly to a playable MP4 and verify with ffprobe/ffmpeg.
+    // Export the same DISCTAPE1 capture directly to a playable MP4 and verify with the media reader.
     let mp4_out = dir.join("restored_tape.mp4");
     let mp4_report = cli(
         dir,
@@ -902,8 +818,8 @@ fn the_restoration_tool_restores_a_tape_capture_and_exports_mp4() {
         ],
     );
     assert_eq!(mp4_report["audio_track_count"], 1);
-    assert_ffmpeg_decodes_cleanly(&mp4_out);
-    let probed = ffprobe_json(&mp4_out);
+    media_oracle::verify(&mp4_out);
+    let probed = media_oracle::describe(&mp4_out);
     let streams = probed["streams"].as_array().unwrap();
     assert!(
         streams.iter().any(|s| s["codec_type"] == "video" && s["codec_name"] == "h264"),
@@ -1003,7 +919,7 @@ fn the_legacy_intake_and_presets_and_served_rpc_work_end_to_end() {
 
 // ---------------------------------------------------------------------------
 // Real legacy-format media tests (VOB, IFO, M2TS/MTS, NTSC/PAL DV, MP4)
-// verified with external ffprobe and ffmpeg -v error -xerror
+// verified with the container reader and codec decoders
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1017,17 +933,11 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
 
     // Generate a real DVD-compliant NTSC 720x480 MPEG-2 VOB with TWO audio
     // tracks: AC-3 stereo (440 Hz) and MP2 stereo (880 Hz).
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.4:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "3500k",
-        "-c:a:0", "ac3", "-ac:0", "2", "-ar:0", "48000", "-b:a:0", "192k",
-        "-c:a:1", "mp2", "-ac:1", "2", "-ar:1", "48000", "-b:a:1", "192k",
-        "-f", "vob",
-        vob.to_str().unwrap(),
-    ]);
+    fx::mpeg(
+        &vob,
+        Some((720, 480, 12, 4)),
+        &[sound("ac3", 440., 0.4), sound("mp2", 880., 0.4)],
+    );
     // Write accompanying VTS_01_0.IFO declaring English AC-3 + French MP2.
     fs::write(&ifo, build_vts_ifo(&[(0, 2, *b"en"), (2, 2, *b"fr")])).unwrap();
 
@@ -1074,8 +984,8 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
     assert_eq!(cal["height"], 480);
     assert_eq!(cal["audio_track_count"], 2, "{cal}");
     assert!(cal["pictures"].as_u64().unwrap() >= 8);
-    assert_ffmpeg_decodes_cleanly(&cal_mp4);
-    let probe_cal = ffprobe_json(&cal_mp4);
+    media_oracle::verify(&cal_mp4);
+    let probe_cal = media_oracle::describe(&cal_mp4);
     let streams = probe_cal["streams"].as_array().unwrap();
     let vstream = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
     assert_eq!(vstream["width"], 720);
@@ -1107,8 +1017,8 @@ fn real_vob_and_ifo_preserve_all_audio_tracks_through_calibration_and_restore() 
     assert_eq!(res["width"], 720);
     assert_eq!(res["height"], 480);
     assert_eq!(res["audio_track_count"], 2, "{res}");
-    assert_ffmpeg_decodes_cleanly(&res_mp4);
-    let probe_res = ffprobe_json(&res_mp4);
+    media_oracle::verify(&res_mp4);
+    let probe_res = media_oracle::describe(&res_mp4);
     let res_audio: Vec<&Value> = probe_res["streams"]
         .as_array()
         .unwrap()
@@ -1127,18 +1037,11 @@ fn real_m2ts_and_mts_preserve_all_audio_tracks_through_calibration_and_restore()
 
     // Generate a real 192-byte BDAV M2TS file with MPEG-2 video + TWO audio
     // tracks: AC-3 stereo + AAC stereo.
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.4:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "1500k",
-        "-c:a:0", "ac3", "-ac:0", "2", "-ar:0", "48000", "-b:a:0", "192k",
-        "-c:a:1", "aac", "-ac:1", "2", "-ar:1", "48000", "-b:a:1", "128k",
-        "-mpegts_m2ts_mode", "1",
-        "-f", "mpegts",
-        m2ts.to_str().unwrap(),
-    ]);
+    fx::mpeg(
+        &m2ts,
+        Some((320, 240, 10, 3)),
+        &[sound("ac3", 440., 0.4), sound("aac", 660., 0.4)],
+    );
     fs::copy(&m2ts, &mts).unwrap();
 
     // 1. Legacy intake surveys .m2ts and .mts cleanly.
@@ -1174,8 +1077,8 @@ fn real_m2ts_and_mts_preserve_all_audio_tracks_through_calibration_and_restore()
     );
     assert_eq!(cal["format"], "m2ts");
     assert_eq!(cal["audio_track_count"], 2, "{cal}");
-    assert_ffmpeg_decodes_cleanly(&cal_mp4);
-    let probe_cal = ffprobe_json(&cal_mp4);
+    media_oracle::verify(&cal_mp4);
+    let probe_cal = media_oracle::describe(&cal_mp4);
     let audio_streams: Vec<&Value> = probe_cal["streams"]
         .as_array()
         .unwrap()
@@ -1200,8 +1103,8 @@ fn real_m2ts_and_mts_preserve_all_audio_tracks_through_calibration_and_restore()
     );
     assert_eq!(res["format"], "m2ts");
     assert_eq!(res["audio_track_count"], 2, "{res}");
-    assert_ffmpeg_decodes_cleanly(&res_mp4);
-    let probe_res = ffprobe_json(&res_mp4);
+    media_oracle::verify(&res_mp4);
+    let probe_res = media_oracle::describe(&res_mp4);
     assert_eq!(
         probe_res["streams"]
             .as_array()
@@ -1222,23 +1125,9 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     let pal_dv = dir.join("tape_pal.dv");
 
     // Real NTSC 720x480 4:1:1 DV25 with 48kHz stereo PCM audio.
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv411p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "dv",
-        ntsc_dv.to_str().unwrap(),
-    ]);
+    fs::write(&ntsc_dv, dv_frames(false, 440.).concat()).unwrap();
     // Real PAL 720x576 4:2:0 DV25 with 48kHz stereo PCM audio.
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x576:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv420p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "dv",
-        pal_dv.to_str().unwrap(),
-    ]);
+    fs::write(&pal_dv, dv_frames(true, 523.).concat()).unwrap();
 
     // 1. Legacy intake surveys real NTSC and PAL DV with audio & frame counts.
     let intake = cli(
@@ -1283,8 +1172,8 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
             > 100.0,
         "Decoded NTSC DV smptebars must carry full luminance range: {cal}"
     );
-    assert_ffmpeg_decodes_cleanly(&cal_ntsc);
-    let probe_ntsc = ffprobe_json(&cal_ntsc);
+    media_oracle::verify(&cal_ntsc);
+    let probe_ntsc = media_oracle::describe(&cal_ntsc);
     let streams = probe_ntsc["streams"].as_array().unwrap();
     let v = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
     assert_eq!(v["width"], 720);
@@ -1313,8 +1202,8 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     assert_eq!(res["width"], 720);
     assert_eq!(res["height"], 576);
     assert_eq!(res["audio_track_count"], 1, "{res}");
-    assert_ffmpeg_decodes_cleanly(&res_pal);
-    let probe_pal = ffprobe_json(&res_pal);
+    media_oracle::verify(&res_pal);
+    let probe_pal = media_oracle::describe(&res_pal);
     let pstreams = probe_pal["streams"].as_array().unwrap();
     let pv = pstreams.iter().find(|s| s["codec_type"] == "video").unwrap();
     assert_eq!(pv["width"], 720);
@@ -1327,11 +1216,15 @@ fn real_ntsc_and_pal_dv_decode_and_preserve_audio_through_calibration_and_restor
     // Verify decoded audio in calibrated NTSC DV MP4 is genuinely non-silent
     // (real 440Hz sine decoded by pure-Rust DV audio unshuffler -> AAC-LC).
     let pcm_out = dir.join("ntsc_audio.s16");
-    ffmpeg_run(&[
-        "-i", cal_ntsc.to_str().unwrap(),
-        "-vn", "-f", "s16le", "-acodec", "pcm_s16le",
-        pcm_out.to_str().unwrap(),
-    ]);
+    let samples = media_oracle::decoded(&cal_ntsc).audio.remove(0);
+    fs::write(
+        &pcm_out,
+        samples
+            .iter()
+            .flat_map(|x| ((x * 32768.) as i16).to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let pcm_bytes = fs::read(&pcm_out).unwrap();
     let max_amp = pcm_bytes
         .chunks_exact(2)
@@ -1351,16 +1244,13 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 
     // 1. Real H.264 MP4 with TWO audio tracks (AAC stereo + AC-3 stereo).
     let src_mp4 = dir.join("dual_audio.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.3",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-ac", "2", "-ar", "48000", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-ac", "2", "-ar", "48000", "-b:a:1", "192k",
-        src_mp4.to_str().unwrap(),
-    ]);
+    fx::movie(
+        &src_mp4,
+        Some(&fx::avc(320, 240, 8, 25, 66, false, 0)),
+        25,
+        &[sound("aac", 440., 0.3), sound("ac3", 880., 0.3)],
+        None,
+    );
     let cal_mp4 = dir.join("cal_dual.mp4");
     let cal = cli(
         dir,
@@ -1375,8 +1265,8 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
     );
     assert_eq!(cal["format"], "mp4");
     assert_eq!(cal["audio_track_count"], 2, "{cal}");
-    assert_ffmpeg_decodes_cleanly(&cal_mp4);
-    let probe_cal = ffprobe_json(&cal_mp4);
+    media_oracle::verify(&cal_mp4);
+    let probe_cal = media_oracle::describe(&cal_mp4);
     assert_eq!(
         probe_cal["streams"]
             .as_array()
@@ -1390,14 +1280,14 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 
     // 2. Real DV-in-AVI with stereo PCM audio.
     let src_avi = dir.join("capture_dv.avi");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.2:size=720x480:rate=30000/1001",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
-        "-c:v", "dvvideo", "-pix_fmt", "yuv411p",
-        "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
-        "-f", "avi",
-        src_avi.to_str().unwrap(),
-    ]);
+    fx::avi(
+        &src_avi,
+        720,
+        480,
+        &dv_frames(false, 440.),
+        true,
+        &sound("pcm", 440., 0.2).pcm,
+    );
     let res_avi_mp4 = dir.join("restored_dv_avi.mp4");
     let res = cli(
         dir,
@@ -1415,8 +1305,8 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
     assert_eq!(res["width"], 720);
     assert_eq!(res["height"], 480);
     assert_eq!(res["audio_track_count"], 1, "{res}");
-    assert_ffmpeg_decodes_cleanly(&res_avi_mp4);
-    let probe_avi = ffprobe_json(&res_avi_mp4);
+    media_oracle::verify(&res_avi_mp4);
+    let probe_avi = media_oracle::describe(&res_avi_mp4);
     assert_eq!(
         probe_avi["streams"]
             .as_array()
@@ -1491,18 +1381,14 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
     )
     .unwrap();
     let mp4_with_sub = dir.join("multi_audio_plus_sub.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.25:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.25",
-        "-i", srt_path.to_str().unwrap(),
-        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0", "-map", "3:s:0",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-b:a:1", "192k",
-        "-c:s", "mov_text",
-        mp4_with_sub.to_str().unwrap(),
-    ]);
+    let caption = fs::read_to_string(&srt_path).unwrap();
+    fx::movie(
+        &mp4_with_sub,
+        Some(&fx::avc(320, 240, 7, 25, 66, false, 0)),
+        25,
+        &[sound("aac", 440., 0.25), sound("ac3", 880., 0.25)],
+        Some(caption.lines().nth(2).unwrap()),
+    );
 
     // legacy_intake must see exactly 2 audio tracks (not 3).
     let intake = cli(
@@ -1536,8 +1422,8 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
         ],
     );
     assert_eq!(cal["audio_track_count"], 2, "{cal}");
-    assert_ffmpeg_decodes_cleanly(&cal_mp4);
-    let probe = ffprobe_json(&cal_mp4);
+    media_oracle::verify(&cal_mp4);
+    let probe = media_oracle::describe(&cal_mp4);
     assert_eq!(
         probe["streams"]
             .as_array()
@@ -1759,34 +1645,20 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
 
     // Build three real MP4 sources: AAC-only, AC-3-only, and dual AAC + AC-3.
     let mp4_aac = dir.join("src_aac.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "128k",
-        mp4_aac.to_str().unwrap(),
-    ]);
+    let video = fx::avc(320, 240, 8, 25, 66, false, 0);
+    fx::movie(&mp4_aac, Some(&video), 25, &[sound("aac", 440., 0.3)], None);
 
     let mp4_ac3 = dir.join("src_ac3.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=0.3",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "ac3", "-ac", "2", "-ar", "48000", "-b:a", "192k",
-        mp4_ac3.to_str().unwrap(),
-    ]);
+    fx::movie(&mp4_ac3, Some(&video), 25, &[sound("ac3", 660., 0.3)], None);
 
     let mp4_dual = dir.join("src_aac_ac3.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "smptebars=duration=0.3:size=320x240:rate=25",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
-        "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=0.3",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a:0", "aac", "-ac", "2", "-ar", "48000", "-b:a:0", "128k",
-        "-c:a:1", "ac3", "-ac", "2", "-ar", "48000", "-b:a:1", "192k",
-        mp4_dual.to_str().unwrap(),
-    ]);
+    fx::movie(
+        &mp4_dual,
+        Some(&video),
+        25,
+        &[sound("aac", 440., 0.3), sound("ac3", 880., 0.3)],
+        None,
+    );
 
     for (tag, src) in [("aac", &mp4_aac), ("ac3", &mp4_ac3), ("dual", &mp4_dual)] {
         let cal_tape = dir.join(format!("cal_{tag}.disctape"));
@@ -1829,7 +1701,7 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         assert!(rpeak > 0.05, "res {tag} decoded PCM must be non-silent, peak={rpeak}");
     }
 
-    // Round-trip one MP4-derived .disctape back to .mp4 and verify with ffprobe/ffmpeg.
+    // Round-trip one MP4-derived .disctape back to .mp4 and verify with the media reader.
     let roundtrip_mp4 = dir.join("roundtrip_from_disctape.mp4");
     let rt = cli(
         dir,
@@ -1844,7 +1716,7 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         ],
     );
     assert_eq!(rt["audio_track_count"], 1, "{rt}");
-    assert_ffmpeg_decodes_cleanly(&roundtrip_mp4);
+    media_oracle::verify(&roundtrip_mp4);
 
     // QuickTime .mov outputs from both calibration and restore must carry `qt  ` major brand.
     for (flag, out_name) in [
@@ -1865,9 +1737,13 @@ fn mp4_aac_and_ac3_preserve_nonzero_audio_on_disctape_and_mov_writes_qt_brand() 
         );
         assert_eq!(rep["audio_track_count"], 2, "{flag}: {rep}");
         let mov_bytes = fs::read(&mov_path).unwrap();
-        assert_eq!(&mov_bytes[4..12], b"ftypqt  ", "{out_name} must use qt   major brand");
-        assert_ffmpeg_decodes_cleanly(&mov_path);
-        let probed = ffprobe_json(&mov_path);
+        assert_eq!(
+            &mov_bytes[4..12],
+            b"ftypqt  ",
+            "{out_name} must use qt   major brand"
+        );
+        media_oracle::verify(&mov_path);
+        let probed = media_oracle::describe(&mov_path);
         assert_eq!(
             probed["format"]["tags"]["major_brand"].as_str(),
             Some("qt  "),
@@ -1976,44 +1852,30 @@ fn interlaced_h264_mp4_and_mov_auto_detect_field_order_and_deinterlace() {
     // Synthesize fast horizontally moving vertical bars at 50p and interlace
     // them into 25i TFF and 25i BFF H.264 MP4 and MOV containers so each coded
     // frame has strong field-to-field combing.
-    let moving_50p = "geq=lum='if(lt(mod(X+N*12\\,64)\\,32)\\,220\\,36)':cb=128:cr=128";
     let tff_mp4 = dir.join("interlaced_tff.mp4");
     let tff_mov = dir.join("interlaced_tff.mov");
     let bff_mp4 = dir.join("interlaced_bff.mp4");
     let bff_mov = dir.join("interlaced_bff.mov");
 
-    for (out, tinterlace_mode, x264_flag) in [
-        (&tff_mp4, "interleave_top", "tff=1"),
-        (&tff_mov, "interleave_top", "tff=1"),
-        (&bff_mp4, "interleave_bottom", "bff=1"),
-        (&bff_mov, "interleave_bottom", "bff=1"),
+    for (out, bottom) in [
+        (&tff_mp4, false),
+        (&tff_mov, false),
+        (&bff_mp4, true),
+        (&bff_mov, true),
     ] {
-        let vf = format!("{moving_50p},tinterlace=mode={tinterlace_mode}");
-        ffmpeg_run(&[
-            "-f", "lavfi",
-            "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
-            "-vf", &vf,
-            "-c:v", "libx264",
-            "-flags", "+ilme+ildct",
-            "-x264-params", x264_flag,
-            "-pix_fmt", "yuv420p",
-            out.to_str().unwrap(),
-        ]);
+        fx::movie(
+            out,
+            Some(&fields::mbaff(160, 120, 8, 100, true, bottom)),
+            25,
+            &[],
+            None,
+        );
     }
 
     // Also build a baseline frame_mbs_only_flag==1 H.264 MP4 whose interlacing
     // is signaled strictly by the container `fiel` box (detail 9 = TFF, 14 = BFF).
     let raw_combed = dir.join("combed_base.mp4");
-    let vf_top = format!("{moving_50p},tinterlace=mode=interleave_top");
-    ffmpeg_run(&[
-        "-f", "lavfi",
-        "-i", "color=c=black:s=160x120:r=50:d=0.32,format=yuv420p",
-        "-vf", &vf_top,
-        "-c:v", "libx264",
-        "-profile:v", "baseline",
-        "-pix_fmt", "yuv420p",
-        raw_combed.to_str().unwrap(),
-    ]);
+    fx::movie(&raw_combed, Some(&fields::progressive()), 25, &[], None);
     let fiel_tff_mp4 = dir.join("fiel_tff.mp4");
     let _ = cli(
         dir,
@@ -2610,34 +2472,7 @@ fn out_of_range_restore_numeric_bounds_rejected_across_cli_rpc_and_settings() {
 }
 
 fn decode_mp4_audio_track_mono_f32(path: &Path, track_index: usize, rate: u32) -> Vec<f32> {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            path.to_str().unwrap(),
-            "-map",
-            &format!("0:a:{track_index}"),
-            "-f",
-            "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            &rate.to_string(),
-            "-",
-        ])
-        .output()
-        .expect("ffmpeg decode audio track");
-    assert!(
-        out.status.success(),
-        "ffmpeg decode audio track {track_index} of {} failed: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    media_oracle::samples(path, track_index, 1, rate)
 }
 
 fn goertzel_amplitude(samples: &[f32], rate: f64, target_hz: f64) -> f64 {
@@ -2692,17 +2527,11 @@ fn multitrack_vob_ac3_and_mp2_never_clobber_secondary_track_on_restore() {
     let mix_vob = dir.join("mix.vob");
 
     // Track 0 = AC-3 (440 Hz), Track 1 = MP2 (1200 Hz, decoded internally to PCM).
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
-        "-f", "lavfi", "-i", "sine=frequency=1200:sample_rate=48000:duration=0.4",
-        "-map", "0:v", "-map", "1:a", "-map", "2:a",
-        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "800k",
-        "-c:a:0", "ac3", "-b:a:0", "192k", "-ac:a:0", "2",
-        "-c:a:1", "mp2", "-b:a:1", "192k", "-ac:a:1", "2",
-        "-f", "vob",
-        mix_vob.to_str().unwrap(),
-    ]);
+    fx::mpeg(
+        &mix_vob,
+        Some((64, 48, 10, 3)),
+        &[sound("ac3", 440., 0.4), sound("mp2", 1200., 0.4)],
+    );
 
     for (tag, extra) in [
         ("passthrough", json!({"hum": "off", "clicks": false, "dc": false, "hiss": 0.0})),
@@ -2718,7 +2547,7 @@ fn multitrack_vob_ac3_and_mp2_never_clobber_secondary_track_on_restore() {
         }
         let rep = cli(dir, &["--vhs-restore", &payload.to_string()]);
         assert_eq!(rep["audio_track_count"], 2, "{tag}: {rep}");
-        assert_ffmpeg_decodes_cleanly(&out_mp4);
+        media_oracle::verify(&out_mp4);
 
         let t0 = decode_mp4_audio_track_mono_f32(&out_mp4, 0, 48_000);
         let t1 = decode_mp4_audio_track_mono_f32(&out_mp4, 1, 48_000);
@@ -2760,22 +2589,23 @@ fn compressed_aac_and_ac3_tracks_are_genuinely_cleaned_and_reencoded_matching_re
     write_wav_stereo_i16(&wav_path, rate as u32, &sig, &sig);
 
     let aac_in = dir.join("aac_in.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
-        "-i", wav_path.to_str().unwrap(),
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-        aac_in.to_str().unwrap(),
-    ]);
+    let video = fx::avc(128, 96, 13, 25, 66, false, 0);
+    fx::movie(
+        &aac_in,
+        Some(&video),
+        25,
+        &[fx::from_wav(&wav_path, "aac", 48000, 160)],
+        None,
+    );
 
     let ac3_in = dir.join("ac3_in.mp4");
-    ffmpeg_run(&[
-        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
-        "-i", wav_path.to_str().unwrap(),
-        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-        "-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-        ac3_in.to_str().unwrap(),
-    ]);
+    fx::movie(
+        &ac3_in,
+        Some(&video),
+        25,
+        &[fx::from_wav(&wav_path, "ac3", 48000, 192)],
+        None,
+    );
 
     for (codec_tag, src_mp4, hum_arg) in [
         ("aac_explicit60", &aac_in, json!(60.0)),
@@ -2803,7 +2633,7 @@ fn compressed_aac_and_ac3_tracks_are_genuinely_cleaned_and_reencoded_matching_re
                 .to_string(),
             ],
         );
-        assert_ffmpeg_decodes_cleanly(&out_mp4);
+        media_oracle::verify(&out_mp4);
 
         let before_hum = rep["before"]["hum_level"].as_f64().unwrap();
         let after_hum = rep["after"]["hum_level"].as_f64().unwrap();
@@ -3385,11 +3215,7 @@ fn head_switch_bounds_calibration_border_levels_tbc_sine_jitter_and_live_r16_mem
     }
     let edge_std = |plane: &[u8]| -> f64 {
         let cols: Vec<f64> = (2..jh - 2)
-            .map(|y| {
-                (0..jw)
-                    .find(|&x| plane[y * jw + x] >= 125)
-                    .unwrap_or(64) as f64
-            })
+            .map(|y| (0..jw).find(|&x| plane[y * jw + x] >= 125).unwrap_or(64) as f64)
             .collect();
         let mean = cols.iter().sum::<f64>() / cols.len() as f64;
         (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
@@ -3778,11 +3604,7 @@ fn the_wired_tbc_stage_reduces_measured_jitter_below_the_integer_shift_baseline(
     }
     let edge_std = |plane: &[u8]| -> f64 {
         let cols: Vec<f64> = (2..jh - 2)
-            .map(|y| {
-                (0..jw)
-                    .find(|&x| plane[y * jw + x] >= 125)
-                    .unwrap_or(64) as f64
-            })
+            .map(|y| (0..jw).find(|&x| plane[y * jw + x] >= 125).unwrap_or(64) as f64)
             .collect();
         let mean = cols.iter().sum::<f64>() / cols.len() as f64;
         (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
