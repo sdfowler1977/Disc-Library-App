@@ -1,4 +1,6 @@
 // Operations panel for a local selection, grouped by match and by sequence step.
+const MOMENT_WAVEFORM_TITLE: &str = "Waveform";
+
 fn moment_label(key: &str) -> &str {
     match key {
         "query" => "Description or ordered events",
@@ -391,6 +393,7 @@ mod archive_moment_search_gui {
         wait(&mut app, &mut canvas);
         assert!(app.page == Page::Preview, "{}", app.operation.result);
         assert!(app.operation.moment_audio);
+        assert!(disc_library::ui_font::measure_width(MOMENT_WAVEFORM_TITLE, 23, true) <= 222);
         assert!(app.preview_view.transport.duration_ms > 1375);
         let deadline = Instant::now() + Duration::from_secs(60);
         while app.ms == 0 {

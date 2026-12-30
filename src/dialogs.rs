@@ -48,7 +48,7 @@ impl App {
             if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
-                Page::Preview if self.operation.moment_audio => "Audio waveform",
+                Page::Preview if self.operation.moment_audio => MOMENT_WAVEFORM_TITLE,
                 Page::Preview => "Video preview",
                 Page::Quality => "Video quality",
                 _ => "Connections",
