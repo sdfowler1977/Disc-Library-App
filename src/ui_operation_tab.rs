@@ -10430,15 +10430,20 @@ fn operation_result_lines(
                 )).collect();
                 return Some((lines, "Displays"));
             }
+            let count = |key: &str, label: &str| {
+                let value = &resp[key];
+                format!("{value} {label}{}", if value.as_u64() == Some(1) { "" } else { "s" })
+            };
             let mut lines = vec![
-                format!("{} × {}   ·   {} frames   ·   {:.2} s   ·   {} audio tracks",
-                    resp["width"], resp["height"], resp["frames"],
-                    resp["duration_ms"].as_f64().unwrap_or_default() / 1000.0, resp["audio_tracks"]),
-                format!("{} moves   ·   {} display changes   ·   {} clicks   ·   {} workers",
-                    resp["moves"], resp["display_switches"], resp["clicks"], resp["threads_used"]),
+                format!("{} × {}   ·   {}   ·   {:.2} s   ·   {}",
+                    resp["width"], resp["height"], count("frames", "frame"),
+                    resp["duration_ms"].as_f64().unwrap_or_default() / 1000.0, count("audio_tracks", "audio track")),
+                format!("{}   ·   {}   ·   {}   ·   {}",
+                    count("moves", "move"), count("display_switches", "display change"),
+                    count("clicks", "click"), count("threads_used", "worker")),
             ];
             if resp["padded_frames"] != 0 {
-                lines.push(format!("{} frames padded to fit smaller displays", resp["padded_frames"]));
+                lines.push(format!("{} padded to fit smaller displays", count("padded_frames", "frame")));
             }
             if let Some(path) = resp["output"].as_str() {
                 push_wrapped(&mut lines, format!("Saved {path}"));
@@ -12020,6 +12025,16 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
+    fn field_pages<'a>(&self, fields: &'a [&'static str]) -> Vec<&'a [&'static str]> {
+        // Keep live polling and desktop audio together on the recording page.
+        let split = if self.kind == "cursor_follow_capture" {
+            fields.iter().position(|s| s.starts_with("poll_ms:"))
+        } else {
+            None
+        };
+        let (main, live) = fields.split_at(split.unwrap_or(fields.len()));
+        main.chunks(9).chain(live.chunks(9)).collect()
+    }
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == "cursor_follow_capture" {
@@ -16350,7 +16365,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "cursor_follow_capture") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -17263,7 +17278,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "cursor_follow_capture")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -18347,6 +18362,14 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("cursor_follow_capture", "displays") => "Display positions use physical pixels on the desktop.",
+            ("cursor_follow_capture", action) => match self.operation.field_page {
+                0 if action == "record" => "Follow the pointer across displays. Set smoothing to 0 for instant movement.",
+                0 => "Pair a desktop movie with timed pointer samples. Replay keeps the original sound and timing.",
+                1 => "Use RGB colors such as #FFCC00. Opacity ranges from 0 to 1.",
+                2 => "Zero bitrate uses lossless encoding. PNG requires MOV.",
+                _ => "Sample the pointer independently of video. Leave the audio ID blank for system output.",
+            },
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
@@ -18461,6 +18484,9 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("cursor_follow_capture", "record") => "Record",
+                ("cursor_follow_capture", "replay") => "Replay",
+                ("cursor_follow_capture", "displays") => "Displays",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18746,16 +18772,6 @@ impl App {
             274
         };
         let col = (width - 64) / 3;
-        if self.operation.kind == "cursor_follow_capture" {
-            let hint = match (self.operation.action, self.operation.field_page) {
-                ("displays", _) => "Display positions use physical pixels on the desktop.",
-                ("record", 0) => "The region follows the pointer across displays. Set smoothing to 0 for instant movement.",
-                ("replay", 0) => "Pair a desktop movie with timed pointer samples. Replay keeps the original sound and timing.",
-                (_, 1) => "Use RGB colors such as #FFCC00. Opacity ranges from 0 to 1.",
-                _ => "Zero bitrate uses lossless encoding. PNG requires MOV.",
-            };
-            c.txt(x + 24, 237, width - 326, hint, 14, false, SOFT);
-        }
         if self.operation.kind == "photo_slideshow" {
             let hint = match (self.operation.field("controls"), self.operation.field_page) {
                 ("auto", _) => "Choose where to save your movie. Short soundtracks repeat to the end.",
@@ -18802,9 +18818,10 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
-        let start = self.operation.field_page * 9;
-        let visible = fields.len().saturating_sub(start).min(9);
-        for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
+        let field_pages = self.operation.field_pages(&fields);
+        let page_fields = field_pages.get(self.operation.field_page).copied().unwrap_or_default();
+        let visible = page_fields.len();
+        for (i, spec) in page_fields.iter().enumerate() {
             let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
             let kind = parts.get(1).copied().unwrap_or("text");
@@ -18946,6 +18963,7 @@ impl App {
                         ("clip_color_match", "consistency") => "Consistency".into(),
                         ("caption_burn_in", "output_depth") => "Output depth (bits)".into(),
                         ("caption_burn_in", "codec") => "Video codec".into(),
+                        ("cursor_follow_capture", "codec") => "Video codec".into(),
                         ("caption_burn_in", "rate_control") => "Rate control".into(),
                         ("library_export", "target") => "Library layout".into(),
                         ("library_export", "kinds") => "Media types (blank includes all)".into(),
@@ -19080,6 +19098,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "cursor_follow_capture"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19153,7 +19172,15 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "cursor_follow_capture" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "h264" => "H.264",
+                            "hevc" => "HEVC",
+                            "png" => "PNG",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19569,11 +19596,12 @@ impl App {
                 self.operation_field(c, fx, fy, col, key, &label);
             }
         }
-        if fields.len() > 9 {
-            let pages = fields.len().div_ceil(9);
+        if field_pages.len() > 1 {
+            let pages = field_pages.len();
+            let pager_y = if self.operation.kind == "cursor_follow_capture" { 218 } else { top - 42 };
             let quality = matches!(self.operation.kind, "target_quality_encoding" | "cursor_follow_capture");
             if quality {
-                c.txt(x + width - 307, top - 33, 125,
+                c.txt(x + width - 307, pager_y + 9, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
             }
@@ -19583,7 +19611,7 @@ impl App {
             self.btn(
                 c,
                 x + width - 178,
-                top - 42,
+                pager_y,
                 70,
                 32,
                 if self.operation.field_page > 0 {
@@ -19597,7 +19625,7 @@ impl App {
             self.btn(
                 c,
                 x + width - 100,
-                top - 42,
+                pager_y,
                 70,
                 32,
                 if self.operation.field_page + 1 < pages {
@@ -19641,7 +19669,7 @@ impl App {
                 "Running…"
             } else if self.operation.kind == "cursor_follow_capture" {
                 match self.operation.action {
-                    "record" => "Start recording",
+                    "record" => "Record screen",
                     "replay" => "Save replay",
                     _ => "List displays",
                 }
@@ -21671,10 +21699,23 @@ mod operation_tests {
         for action in ["record", "replay"] {
             app.action(&format!("op:action:{action}")).unwrap();
             let fields = app.operation.visible_fields();
-            for (index, chunk) in fields.chunks(9).enumerate() {
+            for (index, chunk) in app.operation.field_pages(&fields).into_iter().enumerate() {
                 app.action(&format!("op:fields:{index}")).unwrap();
                 app.draw(&mut canvas);
                 snapshot(&mut canvas, &format!("pointer-{action}-{}.png", chunk[0].split(':').next().unwrap()));
+                if index == 0 {
+                    assert!(app.hits.iter().any(|hit| hit.action == "op:pick:output"));
+                }
+                if index == 2 {
+                    for codec in ["auto", "h264", "hevc", "png"] {
+                        assert!(app.hits.iter().any(|hit| hit.action == format!("op:choice:codec:{codec}")));
+                    }
+                }
+                if action == "record" && index == 3 {
+                    assert_eq!(chunk.len(), 4);
+                    assert!(chunk.contains(&"desktop_audio:bool"));
+                    assert!(chunk.contains(&"audio_bitrate_kbps:uint"));
+                }
                 for spec in chunk {
                     let mut parts = spec.split(':');
                     let field = parts.next().unwrap();

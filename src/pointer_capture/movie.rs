@@ -255,6 +255,9 @@ impl Movie {
                 }
             };
             let index = self.writer.add_audio(spec);
+            if track.codec == "mp4a" {
+                self.writer.set_aac_config(index, track.aac_config())?;
+            }
             self.writer.set_audio_default(index, track.enabled);
             self.writer.set_audio_lead_ms(index, track.start_delay_ms);
             self.writer
@@ -308,7 +311,7 @@ impl Movie {
             "codec":video.codec,"bit_depth":self.format.depth,"audio_tracks":self.sound_tracks,
             "duration_ms":ticks as f64 * 1000.0 / f64::from(self.scale),
             "timescale":self.scale,"duration_ticks":ticks,"threads_used":self.threads,
-            "resource_mode":crate::memory_budget::shared_mode().label()}),
+            "resource_mode":crate::memory_budget::shared_mode().key()}),
         )
     }
 }

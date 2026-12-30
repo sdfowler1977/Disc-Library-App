@@ -51,7 +51,31 @@ fn client(mut stream: UnixStream, screen: &Screen) {
         let mut payload = Vec::new();
         match header[0] {
             55 => continue,         // CreateGC
-            3 | 16 | 98 | 101 => {} // attributes, atom, extensions, key map
+            3 | 16 | 17 | 101 => {} // attributes, atoms, key map
+            98 => {
+                if body[4..].starts_with(b"RANDR") {
+                    reply[8] = 1;
+                    reply[9] = 140;
+                }
+            }
+            140 if header[1] == 42 => {
+                // Two adjacent, backed monitors. Their virtual desktop
+                // starts at -80 while the root drawable starts at zero.
+                reply[12] = 2;
+                reply[16] = 2;
+                for (id, origin) in [(1, -80i16), (2, 0i16)] {
+                    let mut monitor = [0; 28];
+                    monitor[0] = id;
+                    monitor[4] = u8::from(id == 1);
+                    monitor[6] = 1;
+                    monitor[8..10].copy_from_slice(&origin.to_le_bytes());
+                    monitor[12] = 80;
+                    monitor[14] = 80;
+                    monitor[24] = id;
+                    payload.extend_from_slice(&monitor);
+                }
+                reply[4] = 14;
+            }
             14 => {
                 reply[1] = 24;
                 reply[16] = 160;
@@ -60,7 +84,7 @@ fn client(mut stream: UnixStream, screen: &Screen) {
             38 => {
                 let (x, y, buttons) = match screen.reads.lock().unwrap().len() {
                     0 => (0, 0, 0),
-                    1 => (100, 40, 1),
+                    1 => (82, 40, 1),
                     _ => (159, 79, 0),
                 };
                 reply[1] = 1;
@@ -77,6 +101,7 @@ fn client(mut stream: UnixStream, screen: &Screen) {
                 );
                 assert_eq!((w, h), (32, 32));
                 assert!(x + w <= 160 && y + h <= 80);
+                assert!(x + w <= 80 || x >= 80, "cross-display read at {x}");
                 let mut reads = screen.reads.lock().unwrap();
                 let frame = &screen.frames[reads.len() % screen.frames.len()];
                 for row in y..y + h {
@@ -128,6 +153,13 @@ fn cursor_follow_capture_live_records_os_regions_and_scopes_missing_display() {
             }
         });
     });
+    let displays = case
+        .command()
+        .env("DISPLAY", case.path("display"))
+        .env("XAUTHORITY", case.path("noauth"))
+        .args([FLAG, "displays", "{}"])
+        .output()
+        .unwrap();
     let movie = case.path("recording.mp4");
     let args = json!({"output":movie,"width":32,"height":32,"fps":10,"poll_ms":2,
         "duration_ms":1100,"smoothing_ms":0,"cursor":false,"click_highlights":false,"workers":2});
@@ -142,6 +174,14 @@ fn cursor_follow_capture_live_records_os_regions_and_scopes_missing_display() {
     let _ = UnixStream::connect(&socket);
     server.join().unwrap();
     assert!(
+        displays.status.success(),
+        "{}",
+        String::from_utf8_lossy(&displays.stderr)
+    );
+    let layout: Value = serde_json::from_slice(&displays.stdout).unwrap();
+    assert_eq!(layout["displays"][0]["x"], -80);
+    assert_eq!(layout["displays"][1]["x"], 0);
+    assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
@@ -149,9 +189,12 @@ fn cursor_follow_capture_live_records_os_regions_and_scopes_missing_display() {
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     let reads = screen.reads.lock().unwrap();
     assert_eq!(reads[0], (0, 0));
-    assert!(reads.contains(&(84, 24)), "{reads:?}");
+    assert!(reads.contains(&(80, 24)), "{reads:?}");
     assert_eq!(reads.last(), Some(&(128, 48)));
     assert_eq!(report["clicks"], 1);
+    assert_eq!(report["display_switches"], 1);
+    assert_eq!(report["first_region"]["x"], -80);
+    assert_eq!(report["last_region"]["x"], 48);
     assert_eq!(report["duration_ms"], 1100.0);
     let decoded = decode(&movie);
     assert_eq!(decoded.len(), reads.len());

@@ -419,6 +419,7 @@ struct SubtitleState {
 
 struct AudioState {
     spec: AudioTrackSpec,
+    aac_config: Option<Vec<u8>>,
     sizes: AccountedVec<u32>,
     durations: AccountedVec<u32>,
     media_start: u64,
@@ -797,6 +798,7 @@ impl Mp4Writer {
         let yolo = self.yolo;
         self.audio.push(AudioState {
             spec,
+            aac_config: None,
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
@@ -807,6 +809,23 @@ impl Mp4Writer {
             default_override: None,
         });
         index
+    }
+
+    /// Retain the complete decoder configuration when copying AAC samples.
+    /// Explicit frequencies, channel layouts and sync extensions may all
+    /// extend beyond the two-byte configuration produced by the encoder.
+    pub fn set_aac_config(&mut self, track: usize, config: &[u8]) -> R<()> {
+        let state = self.audio.get_mut(track).ok_or("Unknown audio track")?;
+        if !matches!(state.spec.codec, AudioCodec::Aac { .. }) || config.len() < 2 {
+            return Err("Expected an AAC track and AudioSpecificConfig".into());
+        }
+        // An ES descriptor has at most four 7-bit length groups. Its body
+        // includes 19 fixed bytes and two nested tag/length pairs.
+        if config.len() > 0x0fff_ffff - 29 {
+            return Err("AAC configuration exceeds the ES descriptor length".into());
+        }
+        state.aac_config = Some(config.to_vec());
+        Ok(())
     }
 
     /// Explicitly set whether an audio track is marked enabled/default in its
@@ -1838,7 +1857,9 @@ impl Mp4Writer {
         let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
             AudioCodec::Aac {
                 audio_specific_config,
-            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+            } => (b"mp4a", 16u16, write_esds_audio(
+                state.aac_config.as_deref().unwrap_or(audio_specific_config), avg_bps,
+            )),
             AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(&state.header)),
             AudioCodec::Alac { magic_cookie } => {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
@@ -2374,22 +2395,35 @@ fn normalize_iso639_2t(code: [u8; 3]) -> [u8; 3] {
 }
 
 pub fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
-    let mut body = Vec::with_capacity(40);
-    body.push(0x03);
-    body.push(25);
+    write_esds_audio(asc, bitrate_bps)
+}
+
+fn write_esds_audio(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
+    fn header(tag: u8, size: usize) -> Vec<u8> {
+        let mut h = vec![tag];
+        for shift in [21, 14, 7] {
+            if size >> shift != 0 {
+                h.push(0x80 | ((size >> shift) as u8 & 0x7f));
+            }
+        }
+        h.push(size as u8 & 0x7f);
+        h
+    }
+    let specific = header(0x05, asc.len());
+    let decoder_size = 13 + specific.len() + asc.len();
+    let decoder = header(0x04, decoder_size);
+    let mut body = header(0x03, 3 + decoder.len() + decoder_size + 3);
     body.extend_from_slice(&1u16.to_be_bytes());
     body.push(0x00);
 
-    body.push(0x04);
-    body.push(17);
+    body.extend_from_slice(&decoder);
     body.push(0x40);
     body.push(0x15);
     body.extend_from_slice(&[0x00, 0x06, 0x00]);
     body.extend_from_slice(&bitrate_bps.to_be_bytes());
     body.extend_from_slice(&bitrate_bps.to_be_bytes());
 
-    body.push(0x05);
-    body.push(asc.len() as u8);
+    body.extend_from_slice(&specific);
     body.extend_from_slice(asc);
 
     body.push(0x06);
@@ -5800,6 +5834,12 @@ mod tests {
 
     #[test]
     fn aac_descriptors_accept_expandable_lengths_and_reject_truncation() {
+        for size in [2, 5, 105, 126, 128, 16384] {
+            let mut config = vec![0; size];
+            config[..2].copy_from_slice(&[0x11, 0x88]);
+            let esds = write_esds_audio(&config, 96000);
+            assert_eq!(parse_esds_audio_config(&esds[8..]).unwrap().1, config);
+        }
         let short = write_esds_aac(&[0x11, 0x88], 96000);
         assert_eq!(find_audio_specific_config(&short[8..]), Some([0x11, 0x88]));
         let mut nested = vec![0, 0, 0, 0, 3, 0x80, 0x80, 0x80, 25];

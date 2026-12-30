@@ -86,6 +86,9 @@ impl Case {
             2,
             sound.audio_specific_config(),
         ));
+        let mut config = sound.audio_specific_config().to_vec();
+        config.extend_from_slice(&[0x56, 0xe5, 0x00]); // sync extension, SBR absent
+        w.set_aac_config(index, &config).unwrap();
         w.set_audio_lead_ms(index, 4);
         w.set_audio_media_start(index, 192).unwrap();
         let chroma = vec![128; 80 * 40];
@@ -210,7 +213,9 @@ fn assert_movie(case: &Case, name: &str) {
             .collect();
         let decoded = decode_audio_with_rate(&units, 2, 48_000).unwrap();
         assert!(!decoded.is_empty());
+        assert_eq!(track.aac_config().len(), 5);
         (
+            track.aac_config().to_vec(),
             track.language,
             track.sample_rate,
             track.channels,
@@ -249,6 +254,25 @@ fn cursor_follow_capture_cli_preserves_variable_timing_audio_and_every_cropped_p
         fs::read(case.path("explicit.mp4")).unwrap(),
         fs::read(case.path("crop.mp4")).unwrap()
     );
+    let status = case
+        .command()
+        .args(["--settings-set", "memory_budget.mode=yolo"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let available = std::thread::available_parallelism().unwrap().get();
+    let automatic = case.run(&case.request("auto.mp4"));
+    assert_eq!(automatic["resource_mode"], "yolo");
+    assert_eq!(automatic["workers"], available);
+    assert_eq!(automatic["threads_used"], available.min(32 * 32));
+    request["output"] = json!(case.path("single.mp4"));
+    request["workers"] = json!(1);
+    assert_eq!(case.run(&request)["threads_used"], 1);
+    assert_movie(&case, "single.mp4");
 }
 
 #[test]
@@ -395,6 +419,78 @@ fn cursor_follow_capture_served_rpc_isolates_invalid_input_and_recovers() {
 }
 
 #[test]
+fn cursor_follow_capture_served_cancel_during_encoding_discards_staging() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let case = Case::new("cancel");
+    enable_mcp_settings(&case.0);
+    let (_child, port, key) = start_serve(&case.0);
+    let dest = case.path("recording.mov");
+    let original = fs::read(case.path("screen.mp4")).unwrap();
+    fs::write(&dest, &original).unwrap();
+    let mut request = case.request("recording.mov");
+    request["width"] = json!(1280);
+    request["height"] = json!(720);
+    request["codec"] = json!("png");
+    request["overwrite"] = json!(true);
+    request["workers"] = json!(1);
+    let staged = || {
+        fs::read_dir(&case.0).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".recording.mov.tmp-")
+        })
+    };
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            rpc_call(
+                port,
+                &key,
+                "tools/call",
+                json!({"name":OP, "arguments":request}),
+            )
+        });
+        // The shared helper assigns id 1. Wait for production to open the
+        // destination stage so this cannot pass by cancelling a queued call.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !staged() && !call.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(staged(), "the capture did not start writing");
+        let body = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":1}})
+        .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let result = call.join().unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"),
+            "{result}"
+        );
+    });
+    assert_eq!(original, fs::read(&dest).unwrap());
+    assert!(!staged());
+    assert_eq!(
+        tool_call(port, &key, OP, case.request("recovered.mp4"))["frames"],
+        6
+    );
+    assert_movie(&case, "recovered.mp4");
+}
+
+#[test]
 fn cursor_follow_capture_ten_bit_odd_extent_and_smaller_monitor_preserve_precision() {
     let case = Case::new("precision");
     let color = ColorMetadata {
@@ -452,4 +548,75 @@ fn cursor_follow_capture_ten_bit_odd_extent_and_smaller_monitor_preserve_precisi
         assert_eq!(frame.y[84], 501 + i as u16);
         assert_eq!(frame.y[85], 64);
     }
+}
+
+#[test]
+fn cursor_follow_capture_preserves_straight_alpha_and_discards_a_late_frame_error() {
+    let case = Case::new("alpha");
+    let source = case.path("desktop.mov");
+    let create = |truncate_last: bool| {
+        let mut writer =
+            Mp4Writer::create(&source, 160, 80, 25, &MediaTags::default(), &[]).unwrap();
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        writer.set_video_sample_depth(64);
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_video_delay_ms(17).unwrap();
+        for i in 0..3 {
+            let mut argb = Vec::new();
+            for p in 0..160 * 80u16 {
+                for value in [p + i, 1001 + p, 32002 + i, 61591] {
+                    argb.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            if truncate_last && i == 2 {
+                argb.truncate(8);
+            }
+            writer.write_video_sample(&argb, true).unwrap();
+        }
+        writer.finish().unwrap();
+    };
+    create(false);
+    let mut request = case.request("result.mov");
+    request["source"] = json!(source);
+    request["width"] = json!(33);
+    request["height"] = json!(29);
+    let report = case.run(&request);
+    assert_eq!(report["frames"], 3);
+    assert_eq!(report["bit_depth"], 16);
+    let output = case.path("result.mov");
+    {
+        let tracks = read_tracks(&output).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(video.start_delay_ms, 17);
+        assert_eq!(video.codec, "png ");
+        let mut file = File::open(&output).unwrap();
+        for (i, (x, y)) in [(0, 0), (24, 26), (24, 26)].into_iter().enumerate() {
+            let bytes = read_sample(&mut file, video, i).unwrap();
+            let frame = disc_library::jpeg2000::image_io::decode_png(&bytes).unwrap();
+            assert_eq!(
+                (frame.width, frame.height, frame.components.len()),
+                (33, 29, 4)
+            );
+            for k in 0..33 * 29 {
+                let p = ((y + k / 33) * 160 + x + k % 33) as i64;
+                let actual = [0, 1, 2, 3].map(|channel| frame.components[channel].samples[k]);
+                assert_eq!(actual, [1001 + p, 32002 + i as i64, 61591, p + i as i64]);
+            }
+        }
+    }
+    let original = fs::read(&output).unwrap();
+    create(true);
+    request["overwrite"] = json!(true);
+    let failed = case
+        .command()
+        .args([FLAG, &request.to_string()])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Truncated b64a"));
+    assert_eq!(fs::read(&output).unwrap(), original);
+    assert!(!fs::read_dir(&case.0)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")));
 }

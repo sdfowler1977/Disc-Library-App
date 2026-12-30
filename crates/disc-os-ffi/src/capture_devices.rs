@@ -2385,6 +2385,13 @@ mod platform {
             }
             let x = rect.x.checked_sub(self.bounds.x).ok_or("Invalid screen x")?;
             let y = rect.y.checked_sub(self.bounds.y).ok_or("Invalid screen y")?;
+            // GetImage carries signed 16-bit coordinates and unsigned sizes.
+            // An unrepresentable origin must never silently select other pixels.
+            if i16::try_from(x).is_err() || i16::try_from(y).is_err()
+                || u16::try_from(rect.width).is_err() || u16::try_from(rect.height).is_err()
+            {
+                return Err("Screen region exceeds the drawable coordinate range".into());
+            }
             x11::safe_read_drawable_bgra(self.display, self.root, x, y, rect.width, rect.height)
                 .ok_or_else(|| "Cannot read the complete screen region".to_string())
         }
