@@ -6,6 +6,7 @@
   "title": "Operations",
   "content_digest": "sha256:687684061fc6b96634a9302965395c8c6d14da1a12ae75320d17b479516b8de2",
   "content_digest": "sha256:03cea7012de6bf3747c91692c4449716b12029ecf0cbb94e0974c2f35808a23d",
+  "content_digest": "sha256:59ac226e251bce84de735e0a12f368ac6c5aa1d8fa8abff332b1c2a3ff797a0c",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -263,6 +264,26 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
