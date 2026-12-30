@@ -36596,11 +36596,11 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         let files = response["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
-        let first = crate::cineon_sequence::read(std::path::Path::new(
+        let first = crate::film_log_sequence::read(std::path::Path::new(
             files[0].as_str().unwrap(),
         ))
         .unwrap();
-        let second = crate::cineon_sequence::read(std::path::Path::new(
+        let second = crate::film_log_sequence::read(std::path::Path::new(
             files[1].as_str().unwrap(),
         ))
         .unwrap();

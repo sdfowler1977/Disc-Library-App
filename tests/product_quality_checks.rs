@@ -294,7 +294,7 @@ impl Drop for TempDir {
 /// while preserving minimal OS loader variables (`SystemRoot`/`WINDIR` on Windows)
 /// so native system DLLs (e.g., Media Foundation) can resolve cleanly.
 fn isolated_cmd(bin: &Path, data: &Path) -> Command {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(workspace_binary::verified(bin));
     cmd.env_clear();
     cmd.env("DISC_LIBRARY_DATA", data);
     #[cfg(windows)]
@@ -840,3 +840,7 @@ fn documentation_cites_only_published_references() {
         );
     }
 }
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;
+
