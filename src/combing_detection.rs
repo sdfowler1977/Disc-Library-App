@@ -267,6 +267,7 @@ impl Detector {
             pool.try_reserve_exact(self.workers)
                 .map_err(|e| e.to_string())?;
             for worker in 0..self.workers {
+                check(cancel)?;
                 let start = ((area as u128 * worker as u128) / self.workers as u128) as usize;
                 let end = ((area as u128 * (worker + 1) as u128) / self.workers as u128) as usize;
                 let (send, work) = mpsc::sync_channel::<Window>(1);
@@ -574,6 +575,10 @@ mod tests {
         let frames = [edge(4), edge(12), edge(20), edge(28)];
         let mut d = full();
         d.min_duration_ms = 80;
+        // The nearest samples of consecutive plateaus are four pixels apart.
+        d.tracking_radius = 3;
+        assert!(scan(d, &frames).iter().all(Vec::is_empty));
+        d.tracking_radius = 4;
         let hits = scan(d, &frames);
         assert!(hits[0].is_empty() && hits[3].is_empty());
         for i in [1, 2] {

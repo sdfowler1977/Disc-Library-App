@@ -4712,9 +4712,6 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
-/// The panel lines of one scene-cut scan: what was measured, every cut with
-/// the evidence behind it, the chapters, the black and freeze runs, and the
-/// files one export wrote.
 fn format_combing_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = vec![format!(
         "{} of {} frames affected   ·   {} × {}   ·   {} workers",
@@ -4741,6 +4738,9 @@ fn format_combing_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one scene-cut scan: what was measured, every cut with
+/// the evidence behind it, the chapters, the black and freeze runs, and the
+/// files one export wrote.
 fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let source = response["source"].as_str().unwrap_or("");
@@ -19490,8 +19490,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = matches!(self.operation.kind, "target_quality_encoding" | "combing_detection");
-            if quality {
+            let show_page_number = matches!(self.operation.kind, "target_quality_encoding" | "combing_detection");
+            if show_page_number {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19510,7 +19510,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if show_page_number { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19524,7 +19524,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if show_page_number { "Next" } else { "Fields ›" },
                 0,
             );
         }
