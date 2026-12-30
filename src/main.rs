@@ -14,6 +14,7 @@ mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;
+mod bonus_extras;
 mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
@@ -70,6 +71,7 @@ mod library;
 mod library_catalog;
 mod library_search;
 pub use disc_library::library_export;
+pub use disc_library::intro_credits_markers;
 mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
