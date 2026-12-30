@@ -57,6 +57,26 @@ fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
 }
 
 #[test]
+fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
+    let mut settings = SettingsRegistry::new();
+    assert!(settings.get_bool("capture_performance.enabled").unwrap());
+    assert!(!settings.get_bool("capture_performance.record_summary").unwrap());
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        let key = format!("capture_performance.{name}");
+        assert!(settings.set_user(&key, SettingValue::Int(0)).is_err());
+        settings.set_user(&key, SettingValue::Int(7777)).unwrap();
+    }
+    settings.set_user("capture_performance.record_summary", SettingValue::Bool(true)).unwrap();
+    settings.set_user("capture_performance.ring_capacity", SettingValue::Int(0)).unwrap();
+    let saved = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert!(saved.get_bool("capture_performance.record_summary").unwrap());
+    assert_eq!(saved.get_u64("capture_performance.ring_capacity").unwrap(), 0);
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        assert_eq!(saved.get_u64(&format!("capture_performance.{name}")).unwrap(), 7777);
+    }
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 
@@ -2808,6 +2828,18 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
     assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
     assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
     assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}
+
+#[test]
+fn teletext_subtitles_settings_keep_service_and_worker_preferences() {
+    let mut registry = SettingsRegistry::new();
+    let key = "teletext_subtitles";
+    let defaults = registry.get_text(key).unwrap();
+    let preferences = r#"{"page":777,"language":"deu","pid":258,"format":"vtt","workers":512,"resource_mode":"yolo"}"#;
+    registry.set_user(key, SettingValue::Text(preferences.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), preferences);
+    assert_eq!(SettingsRegistry::new().get_text(key).unwrap(), defaults);
 }
 
 #[test]

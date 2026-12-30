@@ -4,8 +4,31 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4380d9881f95112e2d0b0a2f8b333ed1302571253d661f4f0674185900d145fc",
+  "content_digest": "sha256:9d9981c9b556c89c25605b36fe4a69a26f374bee44eea3fd7f6d507e82da11f3",
   "controls": {
+    "teletext_subtitles": {
+      "label": "Teletext subtitles",
+      "actions": [
+        "inspect",
+        "extract",
+        "embed"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "page:uint",
+        "language:text",
+        "format:choice:srt|vtt|ttml",
+        "pid:uint",
+        "output_pid:uint",
+        "charset:text",
+        "boxes:choice:auto|boxed|all",
+        "timeline:choice:media|pts",
+        "final_hold_ms:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "combing_detection": {
       "label": "Combing detection",
       "actions": ["analyze", "preview"],
@@ -1535,6 +1558,35 @@
         "frames_sent:uint",
         "bytes_sent:uint",
         "recorded_at_ms:uint"
+      ]
+    },
+    "capture_performance": {
+      "label": "Capture performance",
+      "actions": [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary"
+      ],
+      "fields": [
+        "cpu_warn_percent:float",
+        "cpu_critical_percent:float",
+        "memory_warn_percent:float",
+        "memory_critical_percent:float",
+        "encoder_ms_warn:float",
+        "encoder_ms_critical:float",
+        "render_ms_warn:float",
+        "render_ms_critical:float",
+        "write_lag_ms_warn:float",
+        "write_lag_ms_critical:float",
+        "dropped_frames_warn:uint",
+        "dropped_frames_critical:uint",
+        "audio_underruns_warn:uint",
+        "audio_underruns_critical:uint",
+        "window_frames:uint",
+        "ring_capacity:uint"
       ]
     },
     "jpeg2000": {

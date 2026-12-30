@@ -5493,6 +5493,7 @@ pub struct ContainerMediaSink {
     base_path: PathBuf,
     segment_index: u32,
     segment_frames: u64,
+    video_write_time: std::time::Duration,
     segment_bytes: u64,
     options: ContainerEncodeOptions,
     video_coder: VideoCoder,
@@ -6529,6 +6530,7 @@ impl ContainerMediaSink {
             base_path: path.to_path_buf(),
             segment_index: 1,
             segment_frames: 0,
+            video_write_time: std::time::Duration::ZERO,
             segment_bytes: 0,
             options,
             video_coder,
@@ -8130,6 +8132,12 @@ impl ContainerMediaSink {
         Ok(())
     }
 
+    /// Cumulative time spent muxing and writing encoded video samples.
+    /// Capture loops take deltas around submissions, including buffered codecs.
+    pub(crate) fn video_write_time(&self) -> std::time::Duration {
+        self.video_write_time
+    }
+
     fn write_video_sample_to_backend(
         &mut self,
         sample_bytes: &[u8],
@@ -8139,6 +8147,7 @@ impl ContainerMediaSink {
     ) -> R<()> {
         self.segment_bytes += sample_bytes.len() as u64;
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
+        let write_start = std::time::Instant::now();
         Self::write_sample_bytes_to_backend(
             backend,
             &self.video_coder,
@@ -8150,6 +8159,7 @@ impl ContainerMediaSink {
             self.options.fragment_frames,
             self.options.fragment_bytes,
         )?;
+        self.video_write_time += write_start.elapsed();
         self.frame_index += 1;
         self.segment_frames += 1;
         let at_ms = self
