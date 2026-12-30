@@ -68,6 +68,28 @@ fn path_text(path: &Path) -> R<&str> {
         .ok_or_else(|| format!("Non-Unicode library path: {}", path.display()))
 }
 
+/// Return an ordinary drive or share path when the operating system adds an
+/// extended Windows namespace prefix during canonicalization.
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_owned();
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    if let Some(drive_path) = text.strip_prefix(r"\\?\") {
+        let bytes = drive_path.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+            return PathBuf::from(drive_path.to_owned());
+        }
+    }
+    path.to_owned()
+}
+
+fn normalize_path_text(text: &str) -> String {
+    normalize_path(Path::new(text)).to_string_lossy().into_owned()
+}
+
 fn files(
     root: &Path,
     recursive: bool,
@@ -215,8 +237,9 @@ impl Catalog {
             Ok(meta) if !meta.is_file() => Err("Expected a regular versions catalog".into()),
             Ok(_) => {
                 let data = fs::read(file).map_err(|e| e.to_string())?;
-                let catalog: Self = serde_json::from_slice(&data)
+                let mut catalog: Self = serde_json::from_slice(&data)
                     .map_err(|e| format!("Cannot read versions catalog: {e}"))?;
+                catalog.normalize_paths();
                 if catalog.format != "media-versions"
                     || catalog.libraries.values().any(|lib| {
                         lib.items
@@ -234,6 +257,50 @@ impl Catalog {
             }),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn normalize_paths(&mut self) {
+        let mut libraries = BTreeMap::<String, Library>::new();
+        for (root, mut library) in std::mem::take(&mut self.libraries) {
+            for row in &mut library.items {
+                for key in ["path", "automatic_group"] {
+                    if let Some(value) = row.get(key).and_then(Value::as_str) {
+                        row[key] = normalize_path_text(value).into();
+                    }
+                }
+                if let Some(reference) = row
+                    .get_mut("comparison")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|comparison| comparison.get_mut("reference"))
+                    .and_then(|value| value.as_str())
+                    .map(normalize_path_text)
+                {
+                    row["comparison"]["reference"] = reference.into();
+                }
+            }
+            for group in &mut library.manual {
+                *group = std::mem::take(group)
+                    .into_iter()
+                    .map(|member| normalize_path_text(&member))
+                    .collect();
+            }
+            library.detached = std::mem::take(&mut library.detached)
+                .into_iter()
+                .map(|member| normalize_path_text(&member))
+                .collect();
+            library.preferred = std::mem::take(&mut library.preferred)
+                .into_iter()
+                .map(|member| normalize_path_text(&member))
+                .collect();
+
+            let root = normalize_path_text(&root);
+            if let Some(existing) = libraries.get_mut(&root) {
+                existing.merge(library);
+            } else {
+                libraries.insert(root, library);
+            }
+        }
+        self.libraries = libraries;
     }
 
     fn save(&self, file: &Path, cancel: Option<&AtomicBool>) -> R<()> {
@@ -259,6 +326,46 @@ impl Catalog {
 }
 
 impl Library {
+    fn merge(&mut self, other: Self) {
+        let use_other_settings = self.items.is_empty();
+        let mut known: BTreeSet<String> = self
+            .items
+            .iter()
+            .map(|row| path(row).to_owned())
+            .collect();
+        for item in other.items {
+            if known.insert(path(&item).to_owned()) {
+                self.items.push(item);
+            }
+        }
+        for mut incoming in other.manual {
+            let mut index = 0;
+            while index < self.manual.len() {
+                if !self.manual[index].is_disjoint(&incoming) {
+                    incoming.extend(self.manual.remove(index));
+                    index = 0;
+                } else {
+                    index += 1;
+                }
+            }
+            self.manual.push(incoming);
+        }
+        self.detached.extend(other.detached);
+        for preferred in other.preferred {
+            if !self.preferred.contains(&preferred) {
+                self.preferred.push(preferred);
+            }
+        }
+        for warning in other.warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        if use_other_settings {
+            self.settings = other.settings;
+        }
+    }
+
     fn scan(
         &mut self,
         root: &Path,
@@ -444,15 +551,19 @@ pub fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or("Choose a library folder")?;
-    let root =
-        fs::canonicalize(requested).map_err(|e| format!("Library folder {requested}: {e}"))?;
+    let root = normalize_path(
+        &fs::canonicalize(requested)
+            .map_err(|e| format!("Library folder {requested}: {e}"))?,
+    );
     if !root.is_dir() {
         return Err(format!("Expected a library folder at {requested}"));
     }
     let mut selected = BTreeSet::new();
     for value in input["members"].as_array().into_iter().flatten() {
         let member = value.as_str().ok_or("Expected a member path")?;
-        let file = fs::canonicalize(root.join(member)).map_err(|e| format!("{member}: {e}"))?;
+        let file = normalize_path(
+            &fs::canonicalize(root.join(member)).map_err(|e| format!("{member}: {e}"))?,
+        );
         if !file.starts_with(&root) || !file.is_file() {
             return Err(format!("Not a file inside this library: {member}"));
         }
@@ -501,6 +612,52 @@ pub fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_extended_drive_and_share_paths_have_ordinary_forms() {
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\C:\Library\Recording.wav")),
+            PathBuf::from(r"C:\Library\Recording.wav")
+        );
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\UNC\media-host\library\Recording.wav")),
+            PathBuf::from(r"\\media-host\library\Recording.wav")
+        );
+        assert_eq!(
+            normalize_path(Path::new(r"\\?\Volume{abc}\Recording.wav")),
+            PathBuf::from(r"\\?\Volume{abc}\Recording.wav")
+        );
+    }
+
+    #[test]
+    fn catalog_migration_normalizes_all_path_references() {
+        let extended_root = r"\\?\C:\Library";
+        let extended_file = r"\\?\C:\Library\Recording.wav";
+        let mut library = Library::default();
+        library.items.push(json!({
+            "path": extended_file,
+            "automatic_group": extended_file,
+            "comparison": {"reference": extended_file}
+        }));
+        library.manual.push(BTreeSet::from([extended_file.to_owned()]));
+        library.detached.insert(extended_file.to_owned());
+        library.preferred.push(extended_file.to_owned());
+        let mut catalog = Catalog {
+            format: "media-versions".into(),
+            libraries: BTreeMap::from([(extended_root.to_owned(), library)]),
+        };
+
+        catalog.normalize_paths();
+
+        let library = catalog.libraries.get(r"C:\Library").unwrap();
+        let ordinary_file = r"C:\Library\Recording.wav";
+        assert_eq!(path(&library.items[0]), ordinary_file);
+        assert_eq!(library.items[0]["automatic_group"], ordinary_file);
+        assert_eq!(library.items[0]["comparison"]["reference"], ordinary_file);
+        assert!(library.manual[0].contains(ordinary_file));
+        assert!(library.detached.contains(ordinary_file));
+        assert_eq!(library.preferred, vec![ordinary_file]);
+    }
 
     #[test]
     fn cancellation_before_publish_does_not_change_a_previous_catalog() {

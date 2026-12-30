@@ -76,12 +76,8 @@ Publication uses a temporary sibling and an atomic rename. Cancellation
 before publication or a failed request preserves the last saved catalog.
 A mixed scan reports skipped files. A scan with no playable media fails.
 
-## Research references
+## Method notes
 
-The [video library guide](https://audials.com/en/i-want-to/record-films)
-describes finding the original and switching between related video edits.
-The [music library guide](https://audials.com/en/i-want-to/record-music)
-describes showing the best copy first, changing the displayed version and
-finding tracks with multiple copies. The [version selection guide](https://audials.com/how-to/en/music-load-discover-music-2/)
-illustrates expanding a single entry to see alternatives. Media versions
-keeps all copies and limits changes to catalog relationships.
+The measurements above are produced by the built-in media readers and
+deterministic comparison code. The catalog keeps source files unchanged and
+stores grouping choices separately from measured media facts.

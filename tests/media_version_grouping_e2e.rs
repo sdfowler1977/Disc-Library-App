@@ -20,6 +20,47 @@ use std::{
 const NAME: &str = "media_version_grouping";
 const CLI: &str = "--media-version-grouping";
 
+#[test]
+fn feature_documentation_has_no_external_product_links() {
+    let documentation = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/media-version-grouping.md"),
+    )
+    .expect("feature documentation is available");
+    assert!(documentation.contains("## Method notes"));
+    assert!(!documentation.contains("http://"));
+    assert!(!documentation.contains("https://"));
+}
+
+#[test]
+fn operations_widget_keeps_merged_controls_and_canonical_digest() {
+    use sha2::Digest;
+
+    let raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("design/widgets/widget.disc-library.operations.dzv3"),
+    )
+    .expect("operations widget is available");
+    let mut document: Value = serde_json::from_str(&raw).expect("operations widget parses");
+    let controls = document["controls"].as_object().expect("controls object");
+    for control in [
+        "media_version_grouping",
+        "combing_detection",
+        "audio_tremolo",
+        "audio_phaser",
+        "universal_auto_capture",
+    ] {
+        assert!(controls.contains_key(control), "missing merged control {control}");
+    }
+    let declared = document["content_digest"]
+        .as_str()
+        .expect("widget digest is present")
+        .to_owned();
+    document.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&document).expect("canonical widget JSON");
+    let computed = format!("sha256:{:x}", sha2::Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations widget digest matches its content");
+}
+
 struct Library {
     data: PathBuf,
     root: PathBuf,
@@ -83,6 +124,7 @@ fn audio_scan_manual_groups_preferences_and_non_destructive_rescan() {
     let report = library.action("scan", json!({}));
     assert_eq!(report["total"], 3, "{report}");
     assert_eq!(report["group_count"], 1, "{report}");
+    assert!(!report.to_string().contains(r"\\?\"), "{report}");
     assert_eq!(report["singles"][0]["path"], json!(paths[2]));
     assert_eq!(report["singles"][0]["title"], "Sweep");
     assert_eq!(report["singles"][0]["artist"], "Ensemble");
