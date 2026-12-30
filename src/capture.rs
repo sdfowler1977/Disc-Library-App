@@ -292,8 +292,12 @@ impl CaptureHandle {
             .map(|controller| controller.status())
     }
     pub fn stop(mut self) -> R<CaptureSummary> {
-        crate::recording_pause::clear_active(&self.pause);
+        let end = Instant::now();
+        if let Ok(mut clock) = self.pause.lock() {
+            clock.finish_recording(end);
+        }
         self.stop.store(true, Ordering::SeqCst);
+        crate::recording_pause::clear_active(&self.pause);
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
             None => Err("Capture already stopped".into()),
