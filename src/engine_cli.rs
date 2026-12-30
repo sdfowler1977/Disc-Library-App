@@ -3713,6 +3713,16 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "media_metadata" => {
+            // The module's own field set: the path or root to read, the
+            // field groups to read, and the worker count.
+            let allowed: &[&str] = &["path", "root", "fields", "workers"];
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown media_metadata field {key:?}"));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -8087,6 +8097,9 @@ fn operation_defaults_inner(
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
+    if name == "intro_credits_markers" {
+        crate::intro_credits_markers::validate_defaults(&values)?;
+    }
     if name == "jpeg_sequence" {
         crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8595,7 +8608,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
-        "library_search" => validate_strict_operation_fields(name, fields),
+        "library_search" | "media_metadata" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8813,6 +8826,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "farbfeld_sequence"
             | "dds_sequence"
             | "sgi_rgb_sequence"
+            | "subtitle_image_recognition"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -9179,6 +9193,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
+                | "intro_credits_markers"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -9207,6 +9222,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
+                "intro_credits_markers" => crate::intro_credits_markers::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -9242,6 +9258,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
+            }
+            if name == "intro_credits_markers" {
+                crate::intro_credits_markers::validate_defaults(&saved_map)?;
             }
         } else if matches!(
             name,
@@ -9349,6 +9368,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
         "png_sequence" => Some("png_sequence."),
@@ -9369,6 +9389,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
+        "intro_credits_markers" => Some("intro_credits_markers."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -10328,6 +10349,7 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
@@ -10363,6 +10385,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
+        "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -10400,6 +10423,10 @@ fn run_operation_inner(
         "music_video_rip" => {
             sync_memory_budget_settings()?;
             crate::music_video_rip::operation(&x)
+        }
+        "intro_credits_markers" => {
+            sync_memory_budget_settings()?;
+            crate::intro_credits_markers::operation(&x)
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
@@ -11227,6 +11254,11 @@ fn decode_color_scopes_video(
 /// writes to.
 pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     let settings = runtime_settings().unwrap_or_default();
+    let mut extensions = crate::library::configured_extensions();
+    // Include photos in the default catalog without widening custom scan lists.
+    if extensions == crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS {
+        extensions.extend(crate::media_metadata::IMAGE_EXTENSIONS.iter().map(|ext| ext.to_string()));
+    }
     let catalog_dir = settings
         .get_text("library.catalog_dir")
         .ok()
@@ -11237,7 +11269,7 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     crate::library_catalog::Config {
         catalog_dir,
         scan: crate::library_catalog::ScanOptions {
-            extensions: crate::library::configured_extensions(),
+            extensions,
             probe_content: crate::library::configured_probe_content(),
         },
         digest_content: settings

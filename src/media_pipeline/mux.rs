@@ -14,6 +14,7 @@
 use std::path::Path;
 
 use super::ac3;
+pub use super::mp4::SubtitleFormat;
 use super::mp4::{self, AudioTrackSpec, Mp4Writer, SubtitleTrackSpec};
 use super::types::{MarkerSpan, MediaTags};
 
@@ -36,6 +37,9 @@ pub struct SubtitleTrack {
     pub height: u32,
     pub palette_yuv: [u8; 64],
     pub enabled: bool,
+    /// The kind of subtitle the track holds: a picture track or a timed-text
+    /// track.
+    pub format: SubtitleFormat,
     pub samples: Vec<SubtitleSample>,
 }
 
@@ -292,14 +296,18 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         if sub.samples.is_empty() {
             continue;
         }
-        let sub_idx = writer.add_subtitle(SubtitleTrackSpec {
+        let spec = SubtitleTrackSpec {
             name: sub.name.clone(),
             language_iso639_2: sub.language,
             width: sub.width,
             height: sub.height,
             palette_yuv: sub.palette_yuv,
             enabled: sub.enabled,
-        });
+        };
+        let sub_idx = match sub.format {
+            SubtitleFormat::Tx3g => writer.add_text_subtitle(spec),
+            SubtitleFormat::VobSub => writer.add_subtitle(spec),
+        };
         for cue in &sub.samples {
             writer.write_subtitle_sample(sub_idx, cue.pts_ms, cue.duration_ms, &cue.data)?;
         }
