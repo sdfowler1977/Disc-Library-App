@@ -407,6 +407,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 }
                                 37 if a.preview_view_command("pv:step_back") => {}
                                 39 if a.preview_view_command("pv:step_forward") => {}
+                                83 if a.preview_view_command("pv:skip_intro") => {}
                                 9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
                                     hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
