@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bda9a6ff8294334debc46ee27cd5ff5e939a07cbbf78fba9314b192ab62c88c6",
+  "content_digest": "sha256:dce2b93dad915d4484819dd53b5aee144a61291471d161d74ceb1c76948295ee",
   "controls": {
     "cursor_follow_capture": {
       "label": "Cursor follow capture",
@@ -1004,14 +1004,29 @@
         "report",
         "save",
         "recover",
-        "status"
+        "status",
+        "collections",
+        "create_collection",
+        "rename_collection",
+        "order_collections",
+        "order_items",
+        "delete_collection",
+        "assign_items",
+        "remove_items",
+        "auto_group_franchises"
       ],
       "fields": [
         "root:path",
         "source:path",
         "destination:path",
         "file_name:text",
-        "directory:path"
+        "directory:path",
+        "name:text",
+        "collection:text",
+        "new_name:text",
+        "names:list:name.text",
+        "items:list:path.path",
+        "digest:bool"
       ]
     },
     "per_app_audio": {
