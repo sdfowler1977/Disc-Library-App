@@ -8256,6 +8256,10 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // Ensure baseline OS system environment variables (such as Windows
+        // SystemRoot for Winsock provider expansion) are present even when
+        // launched under a cleared environment.
+        disc_os_ffi::fs::ensure_system_env();
         // Individual widget operations own their input validation. Local
         // protocol listeners depend on configured endpoints, never on optional
         // design files on disk.
@@ -9101,13 +9105,18 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status"]},
+                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status", "collections", "create_collection", "rename_collection", "order_collections", "order_items", "delete_collection", "assign_items", "remove_items", "auto_group_franchises"]},
                     "root": {"type": "string"},
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"},
-                    "digest": {"type": ["boolean", "null"]}
+                    "digest": {"type": ["boolean", "null"]},
+                    "name": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "names": {"type": "array", "items": {"type": "string"}},
+                    "items": {"type": "array", "items": {"type": "string"}}
                 });
             } else if name == "library_search" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -13874,6 +13883,7 @@ pub fn studio_remote(args: &[String]) -> R<()> {
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {
+    disc_os_ffi::fs::ensure_system_env();
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     let _ = crate::engine_cli::sync_memory_budget_settings();
@@ -17667,5 +17677,30 @@ audio_mute track=1 mute=false
         // Targeting the matching second_id reaps it cleanly (returning the worker's error).
         assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
         assert!(studio.lock().capture.is_none());
+    }
+
+    #[test]
+    fn start_headless_fills_served_banner_endpoint_address() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("headless-served-banner");
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.path.join("settings"), rows.join("\n")).unwrap();
+        let (state, _rx) = State::start_headless(Some(0)).expect("headless MCP listener starts");
+        let addresses = state.addresses();
+        assert!(
+            !addresses.is_empty(),
+            "headless server must emit at least one served banner endpoint"
+        );
+        let mcp = addresses
+            .iter()
+            .find(|url| url.ends_with("/mcp"))
+            .expect("served banner includes the /mcp endpoint");
+        assert!(
+            mcp.starts_with("http://127.0.0.1:"),
+            "served banner endpoint must target loopback: {mcp}"
+        );
+        let port = state.bound_port().expect("listener reports bound port");
+        assert_eq!(mcp, &format!("http://127.0.0.1:{port}/mcp"));
     }
 }
