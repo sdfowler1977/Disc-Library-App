@@ -505,6 +505,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "beat_analysis"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "intro_credits_markers"
                 | "spectral_audio_editor"
                 | "radio_recorder"
                 | "podcast_manager"
