@@ -5619,19 +5619,89 @@ pub fn read_sample_into(
         if u64::from(size) > s.memory_bytes {
             return Err("Media sample exceeds conversion memory budget".into());
         }
-        buffer.try_reserve_exact((size as usize).saturating_sub(buffer.len()))
+    }
+    let size_usize =
+        usize::try_from(size).map_err(|_| "Media sample exceeds addressable memory".to_string())?;
+    if size_usize > buffer.capacity() {
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect media file: {e}"))?
+            .len();
+        if offset
+            .checked_add(u64::from(size))
+            .map_or(true, |end| end > file_len)
+        {
+            return Err("Sample extends past end of MP4 file".into());
+        }
+        buffer
+            .try_reserve_exact(size_usize.saturating_sub(buffer.len()))
             .map_err(|e| format!("Sample buffer: {e}"))?;
     }
-    buffer.resize(size as usize, 0);
+    buffer.resize(size_usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
     if let Some(s) = schedule {
         for block in buffer.chunks_mut(s.io_bytes) {
-            file.read_exact(block).map_err(|e| format!("Cannot read the sample: {e}"))?;
+            file.read_exact(block)
+                .map_err(|e| format!("Cannot read the sample: {e}"))?;
             s.record_transfer(block.len());
         }
     } else {
         file.read_exact(buffer)
+            .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Read one sample of a track into a caller-owned R16-accounted buffer,
+/// reserving its live capacity against the active memory budget (uncapped in
+/// YOLO mode) and using fallible allocation before reading.
+pub fn read_sample_into_budgeted(
+    file: &mut File,
+    track: &Mp4Track,
+    index: usize,
+    buffer: &mut AccountedVec<u8>,
+) -> R<()> {
+    let size = *track
+        .sizes
+        .get(index)
+        .ok_or_else(|| "Sample index out of range".to_string())?;
+    let offset = *track
+        .offsets
+        .get(index)
+        .ok_or_else(|| "Sample offset out of range".to_string())?;
+    use std::io::{Read, Seek, SeekFrom};
+    let schedule = super::compute::ConversionSchedule::current();
+    if let Some(s) = &schedule {
+        if u64::from(size) > s.memory_bytes {
+            return Err("Media sample exceeds conversion memory budget".into());
+        }
+    }
+    let size_usize =
+        usize::try_from(size).map_err(|_| "Media sample exceeds addressable memory".to_string())?;
+    if size_usize > buffer.capacity() {
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Cannot inspect media file: {e}"))?
+            .len();
+        if offset
+            .checked_add(u64::from(size))
+            .map_or(true, |end| end > file_len)
+        {
+            return Err("Sample extends past end of MP4 file".into());
+        }
+    }
+    buffer.resize_filled(size_usize, 0, "MP4 sample buffer")?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
+    if let Some(s) = schedule {
+        for block in buffer.as_mut_slice().chunks_mut(s.io_bytes) {
+            file.read_exact(block)
+                .map_err(|e| format!("Cannot read the sample: {e}"))?;
+            s.record_transfer(block.len());
+        }
+    } else {
+        file.read_exact(buffer.as_mut_slice())
             .map_err(|e| format!("Cannot read the sample: {e}"))?;
     }
     Ok(())
@@ -6500,6 +6570,197 @@ mod tests {
                 yolo_tracks.tracks.iter().find(|t| t.is_audio()).unwrap().name,
                 expected_name
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_sample_into_budgeted_and_picture_replacement_enforce_standard_budget_on_aux_samples() {
+        use disc_library::memory_budget::{
+            enter_local_config, shared_budget_test_lock, shared_ledger, shared_status,
+            BudgetConfig, Ceiling, ResourceMode,
+        };
+        use sample_edits::PictureReplacement;
+
+        let _budget_lock = shared_budget_test_lock();
+        let dir = scratch_dir("mp4-picture-replacement-budget");
+        let source = dir.join("source.mov");
+
+        let video_sample = vec![0x22u8; 32 * 24 * 8];
+        let aux_sample_bytes = 512 * 1024usize;
+        let aux_payload: Vec<u8> = (0..aux_sample_bytes).map(|i| (i % 251) as u8).collect();
+
+        let mut writer =
+            Mp4Writer::create(&source, 32, 24, 25, &MediaTags::default(), &[]).expect("writer");
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        writer.write_video_sample(&video_sample, true).unwrap();
+        let audio = writer.add_audio(AudioTrackSpec::pcm(
+            "Sound",
+            *b"eng",
+            48_000,
+            1,
+            PcmDepth::Float32,
+        ));
+        writer
+            .write_audio_sample_with_duration(audio, &aux_payload, (aux_sample_bytes / 4) as u32)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let tracks = read_tracks(&source).expect("tracks");
+        let audio_track = tracks.iter().find(|t| t.is_audio()).expect("audio track");
+        assert_eq!(audio_track.sizes, vec![aux_sample_bytes as u32]);
+        let moov_len = top_level_box(&source, b"moov").expect("moov").len() as u64;
+
+        let ledger_bytes_for = |prefix: &str| -> u64 {
+            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger
+                .resident_modules()
+                .into_iter()
+                .filter(|m| m.name.starts_with(prefix))
+                .map(|m| m.system_bytes)
+                .sum()
+        };
+
+        let baseline = shared_status().resident_system;
+        // Tight ceiling: fits `moov`, parsed track tables, and rebuilt `moov`,
+        // but cannot fit the 512 KiB auxiliary audio sample buffer.
+        let tight_ceiling = baseline + moov_len * 4 + 64 * 1024;
+        assert!(tight_ceiling < baseline + aux_sample_bytes as u64);
+
+        // 1. Direct `read_sample_into_budgeted` refuses over-budget sample
+        //    before allocating, tracks live capacity when admitted, allows
+        //    YOLO, and rejects out-of-bounds sample sizes without allocating.
+        {
+            let mut file = File::open(&source).expect("open source");
+            {
+                let _tight = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(tight_ceiling),
+                    reserve: Some(0),
+                });
+                let mut buf = AccountedVec::new("test:aux_sample", false);
+                let err = read_sample_into_budgeted(&mut file, audio_track, 0, &mut buf)
+                    .expect_err("over-budget auxiliary sample must be refused");
+                assert!(err.contains("test:aux_sample"), "{err}");
+                assert!(err.contains("memory budget"), "{err}");
+                assert_eq!(buf.capacity(), 0);
+                assert_eq!(buf.reserved_bytes(), 0);
+            }
+            {
+                let _ample = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(baseline + aux_sample_bytes as u64 * 4),
+                    reserve: Some(0),
+                });
+                let mut buf = AccountedVec::new("test:aux_sample", false);
+                read_sample_into_budgeted(&mut file, audio_track, 0, &mut buf)
+                    .expect("sample fits within Standard budget");
+                assert_eq!(buf.as_slice(), aux_payload.as_slice());
+                assert!(buf.reserved_bytes() >= aux_sample_bytes as u64);
+                buf.clear_and_release();
+                assert_eq!(buf.reserved_bytes(), 0);
+            }
+            {
+                let _tight = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(tight_ceiling),
+                    reserve: Some(0),
+                });
+                let mut buf = AccountedVec::new("test:aux_sample", true);
+                read_sample_into_budgeted(&mut file, audio_track, 0, &mut buf)
+                    .expect("YOLO lifts software ceiling");
+                assert_eq!(buf.as_slice(), aux_payload.as_slice());
+                assert_eq!(buf.reserved_bytes(), 0);
+            }
+            {
+                let mut bogus = audio_track.clone();
+                bogus.sizes[0] = u32::MAX;
+                let mut buf = AccountedVec::new("test:aux_eof", true);
+                let err = read_sample_into_budgeted(&mut file, &bogus, 0, &mut buf)
+                    .expect_err("sample past EOF must fail before allocation");
+                assert!(err.contains("past end of MP4 file"), "{err}");
+                assert_eq!(buf.capacity(), 0);
+            }
+        }
+
+        // 2. `PictureReplacement::finish` refuses the 512 KiB auxiliary sample
+        //    in Standard mode under `tight_ceiling` with zero lingering leases.
+        {
+            let _tight = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tight_ceiling),
+                reserve: Some(0),
+            });
+            let out_path = dir.join("refused.mov");
+            let mut repl = PictureReplacement::new(
+                File::create(&out_path).unwrap(),
+                Mp4Brand::QuickTime,
+                *b"b64a",
+                Vec::new(),
+            )
+            .unwrap();
+            repl.picture(&video_sample).unwrap();
+            let err = repl
+                .finish(&source, false, || Ok(()))
+                .expect_err("PictureReplacement must refuse auxiliary sample over Standard budget");
+            assert!(err.contains("picture_replacement:aux_sample"), "{err}");
+            assert!(err.contains("memory budget"), "{err}");
+            assert_eq!(ledger_bytes_for("picture_replacement:"), 0);
+            assert_eq!(ledger_bytes_for("mp4_reader:"), 0);
+        }
+
+        // 3. With adequate Standard budget, `PictureReplacement::finish`
+        //    succeeds, preserves auxiliary bytes identically, and releases leases.
+        {
+            let _ample = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + aux_sample_bytes as u64 * 4),
+                reserve: Some(0),
+            });
+            let out_path = dir.join("standard.mov");
+            let mut repl = PictureReplacement::new(
+                File::create(&out_path).unwrap(),
+                Mp4Brand::QuickTime,
+                *b"b64a",
+                Vec::new(),
+            )
+            .unwrap();
+            repl.picture(&video_sample).unwrap();
+            repl.finish(&source, false, || Ok(()))
+                .expect("PictureReplacement succeeds within Standard budget");
+            assert_eq!(ledger_bytes_for("picture_replacement:"), 0);
+            assert_eq!(ledger_bytes_for("mp4_reader:"), 0);
+            let out_tracks = read_tracks(&out_path).expect("output tracks");
+            let out_audio = out_tracks.iter().find(|t| t.is_audio()).expect("out audio");
+            let mut f = File::open(&out_path).unwrap();
+            assert_eq!(read_sample(&mut f, out_audio, 0).unwrap(), aux_payload);
+        }
+
+        // 4. In YOLO mode under the same tight ceiling, `PictureReplacement::finish`
+        //    succeeds and preserves the exact auxiliary payload.
+        {
+            let _tight = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tight_ceiling),
+                reserve: Some(0),
+            });
+            let out_path = dir.join("yolo.mov");
+            let mut repl = PictureReplacement::new(
+                File::create(&out_path).unwrap(),
+                Mp4Brand::QuickTime,
+                *b"b64a",
+                Vec::new(),
+            )
+            .unwrap();
+            repl.picture(&video_sample).unwrap();
+            repl.finish(&source, true, || Ok(()))
+                .expect("PictureReplacement succeeds in YOLO mode");
+            let out_tracks = read_tracks(&out_path).expect("output tracks");
+            let out_audio = out_tracks.iter().find(|t| t.is_audio()).expect("out audio");
+            let mut f = File::open(&out_path).unwrap();
+            assert_eq!(read_sample(&mut f, out_audio, 0).unwrap(), aux_payload);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -234,6 +234,13 @@ fn verify_hevc_sample_clean_with_len_size(sample: &[u8], nal_length_size: usize)
     Ok(())
 }
 
+fn sanitize_auxiliary_sample(t: &Mp4Track, buf: &mut [u8]) -> R<()> {
+    if t.is_audio() && t.codec == "mp4a" && t.audio_specific_config != [0, 0] {
+        clean_aac_sample(buf)?;
+    }
+    Ok(())
+}
+
 fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>) -> R<()> {
     if t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3") {
         let nal_len_size = avcc_nal_length_size(&t.avcc_record);
@@ -245,8 +252,8 @@ fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>) -> R<()> {
         let cleaned = strip_hevc_non_playback_sei_with_len_size(buf, nal_len_size)?;
         verify_hevc_sample_clean_with_len_size(&cleaned, nal_len_size)?;
         *buf = cleaned;
-    } else if t.is_audio() && t.codec == "mp4a" && t.audio_specific_config != [0, 0] {
-        clean_aac_sample(buf)?;
+    } else {
+        sanitize_auxiliary_sample(t, buf)?;
     }
     Ok(())
 }

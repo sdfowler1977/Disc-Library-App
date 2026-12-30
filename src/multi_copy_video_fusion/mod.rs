@@ -475,4 +475,155 @@ mod tests {
             .to_string_lossy()
             .contains("fusion")));
     }
+
+    #[test]
+    fn mp4_replacement_auxiliary_sample_enforces_standard_budget_and_allows_yolo() {
+        use crate::media_pipeline::{
+            mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer, PcmDepth},
+            types::MediaTags,
+        };
+        use crate::memory_budget::{
+            enter_local_config, shared_budget_test_lock, shared_ledger, shared_status,
+            BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let _budget_lock = shared_budget_test_lock();
+        let dir = crate::overrides::TestDataDir::new("fusion-mp4-aux-budget");
+        let reference = dir.path.join("reference.mov");
+        let second = dir.path.join("second.mov");
+        let aux_bytes = 2 * 1024 * 1024usize;
+        let aux_payload: Vec<u8> = (0..aux_bytes).map(|i| (i % 251) as u8).collect();
+
+        let write_copy = |path: &std::path::Path, include_aux: bool| {
+            let mut writer =
+                Mp4Writer::create(path, 32, 24, 25, &MediaTags::default(), &[]).unwrap();
+            writer.set_brand(Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            if include_aux {
+                let audio = writer.add_audio(AudioTrackSpec::pcm(
+                    "Sound",
+                    *b"eng",
+                    48_000,
+                    1,
+                    PcmDepth::Float32,
+                ));
+                writer
+                    .write_audio_sample_with_duration(audio, &aux_payload, (aux_bytes / 4) as u32)
+                    .unwrap();
+            }
+            for level in [20_000u16, 40_000] {
+                let mut frame = Vec::with_capacity(32 * 24 * 8);
+                for _ in 0..32 * 24 {
+                    for v in [u16::MAX, level, level, level] {
+                        frame.extend(v.to_be_bytes());
+                    }
+                }
+                writer.write_video_sample(&frame, true).unwrap();
+            }
+            writer.finish().unwrap();
+        };
+        write_copy(&reference, true);
+        write_copy(&second, false);
+
+        let base_request = |output: &std::path::Path| -> Value {
+            let defaults = crate::settings_registry::OPERATIONS
+                .iter()
+                .find(|op| op.0 == "multi_copy_video_fusion")
+                .unwrap()
+                .2;
+            let mut req: Value = serde_json::from_str(defaults).unwrap();
+            req["action"] = json!("fuse");
+            req["copies"] = json!([reference, second]);
+            req["output"] = json!(output);
+            req["workers"] = json!(1);
+            req["temporal_radius"] = json!(0);
+            req["spatial_radius"] = json!(0);
+            req["local_radius"] = json!(0);
+            req
+        };
+
+        let leased_bytes = || -> u64 {
+            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger
+                .resident_modules()
+                .into_iter()
+                .filter(|m| {
+                    m.name.starts_with("video fusion")
+                        || m.name.starts_with("picture_replacement:")
+                        || m.name.starts_with("mp4_reader:")
+                })
+                .map(|m| m.system_bytes)
+                .sum()
+        };
+
+        let baseline = shared_status().resident_system;
+        // Large enough for the two tiny 32x24 copies, alignment, and MP4 headers,
+        // but strictly smaller than adding the 2 MiB auxiliary audio sample.
+        let tight_ceiling = baseline + 1024 * 1024;
+        let stop = AtomicBool::new(false);
+
+        // 1. Standard mode under tight ceiling must refuse the auxiliary sample
+        //    without publishing or leaving staged files or ledger leases behind.
+        let refused_out = dir.path.join("refused.mov");
+        {
+            let _tight = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(tight_ceiling),
+                reserve: Some(0),
+            });
+            let err = operation(&base_request(&refused_out), &stop, None)
+                .expect_err("fusion MP4 replacement must enforce Standard budget on aux sample");
+            assert!(err.contains("picture_replacement:aux_sample"), "{err}");
+            assert!(err.contains("memory budget"), "{err}");
+        }
+        assert!(!refused_out.exists());
+        assert_eq!(leased_bytes(), 0);
+        assert!(fs::read_dir(&dir.path).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("fusion")));
+
+        // 2. Standard mode with sufficient ceiling succeeds and preserves exact
+        //    auxiliary sample bytes with zero lingering leases.
+        let standard_out = dir.path.join("standard.mov");
+        {
+            let _ample = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + 8 * 1024 * 1024),
+                reserve: Some(0),
+            });
+            let result = operation(&base_request(&standard_out), &stop, None)
+                .expect("fusion succeeds when auxiliary sample fits in Standard budget");
+            assert_eq!(result["frames"], 2);
+        }
+        assert_eq!(leased_bytes(), 0);
+        let tracks = mp4::read_tracks(&standard_out).unwrap();
+        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+        let mut f = fs::File::open(&standard_out).unwrap();
+        assert_eq!(mp4::read_sample(&mut f, audio, 0).unwrap(), aux_payload);
+
+        // 3. YOLO mode lifts the software cap under the same tight ceiling and
+        //    preserves the exact auxiliary sample bytes.
+        let yolo_out = dir.path.join("yolo.mov");
+        {
+            let _yolo = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: Ceiling::Bytes(tight_ceiling),
+                reserve: Some(0),
+            });
+            let result = operation(&base_request(&yolo_out), &stop, None)
+                .expect("fusion succeeds in YOLO mode under tight configured ceiling");
+            assert_eq!(result["frames"], 2);
+        }
+        assert_eq!(leased_bytes(), 0);
+        let yolo_tracks = mp4::read_tracks(&yolo_out).unwrap();
+        let yolo_audio = yolo_tracks.iter().find(|t| t.is_audio()).unwrap();
+        let mut yf = fs::File::open(&yolo_out).unwrap();
+        assert_eq!(
+            mp4::read_sample(&mut yf, yolo_audio, 0).unwrap(),
+            aux_payload
+        );
+    }
 }
