@@ -8554,7 +8554,8 @@ pub(crate) fn teletext_operation(x: &Value, cancel: &std::sync::atomic::AtomicBo
     let report = process(&source, output.as_deref(), mode, &cfg, cancel)?;
     let services: Vec<_> = report.services.iter().map(|s| json!({
         "page":s.page, "pid":s.pid, "language":s.language, "hearing_impaired":s.hearing_impaired,
-        "headers":s.headers, "untimed_headers":s.untimed, "cue_count":s.cues, "designation":s.designation,
+        "headers":s.headers, "untimed_headers":s.untimed, "clock_error":s.clock_error,
+        "cue_count":s.cues, "designation":s.designation,
     })).collect();
     let selected = report.selected.map(|i| &services[i]);
     let sample = report.cues.first().map(|cue| json!({

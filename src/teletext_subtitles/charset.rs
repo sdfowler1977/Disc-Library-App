@@ -73,7 +73,7 @@ fn national_set(set: u8) -> &'static str {
 pub(super) fn primary(set: u8, code: u8, national: bool) -> char {
     let special = match set {
         32 if code >= 64 => slot(
-            "ЧАБЦДЕФГХИЈКЛМНОПКРСТУВЃЉЊЗЋЖЂШЏчабцдефгхијклмнопкрстувѓљњзћжђш■",
+            "ЧАБЦДЕФГХИЈКЛМНОПЌРСТУВЃЉЊЗЋЖЂШЏчабцдефгхијклмнопќрстувѓљњзћжђш■",
             code - 64,
         ),
         36 if code >= 64 => slot(
@@ -126,10 +126,40 @@ fn supplementary(set: u8, code: u8) -> char {
     let table = match set {
         32 | 36 | 37 => " ¡¢£$¥ § ‘“«←↑→↓°±²³×µ¶·÷’”»¼½¾¿ \u{300}\u{301}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{323}\u{30a}\u{327}\u{332}\u{30b}\u{328}\u{30c}—¹®©™♪€‰αŁłß⅛⅜⅝⅞D FGIJKLNQRSUVWZcefgijklnqrsuvwz",
         55 => " ab£ehi§:‘“k←↑→↓°±²³xmnp÷’”t¼½¾x \u{300}\u{301}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{323}\u{30a}\u{327}\u{332}\u{30b}\u{328}\u{30c}?¹®©™♪€‰αΙΥΩ⅛⅜⅝⅞CDFGJLQRSUVWYZΆΉcdfgjlqrsuvwyzΈ■",
-        64 | 68 | 71 | 85 | 87 => " ءآأؤإئئييهبيبتث٠١٢٣٤٥٦٧٨٩غعﻻهههàABCDEFGHIJKLMNOPQRSTUVWXYZëêùî#éabcdefghijklmnopqrstuvwxyzâôûç ",
+        64 | 68 | 71 | 85 | 87 => " ءآأؤإئئييجبيبتث٠١٢٣٤٥٦٧٨٩غعﻻهههàABCDEFGHIJKLMNOPQRSTUVWXYZëêùî#éabcdefghijklmnopqrstuvwxyzâôûç ",
         _ => " ¡¢£$¥#§¤‘“«←↑→↓°±²³×µ¶·÷’”»¼½¾¿ \u{300}\u{301}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{323}\u{30a}\u{327}\u{332}\u{30b}\u{328}\u{30c}—¹®©™♪€‰α   ⅛⅜⅝⅞ΩÆĐªĦ ĲĿŁØŒºÞŦŊŉĸæđðħıĳŀłøœßþŧŋ■",
     };
     slot(table, code - 32)
+}
+
+// EN 300 706 sends cells in screen order. Unicode subtitle readers apply
+// their own bidirectional layout, so store RTL lines in reading order while
+// keeping numbers and embedded Latin names in their original order.
+pub(super) fn reading_order(line: &str) -> String {
+    let rtl = |c: char| matches!(c, 'א'..='ת' | 'ء'..='ي' | 'ﻻ');
+    if !line.chars().any(rtl) {
+        return line.to_owned();
+    }
+    let mut cells: Vec<_> = line.chars().rev().collect();
+    for run in cells.split_mut(|c| rtl(*c)) {
+        let Some(first) = run.iter().position(|c| c.is_alphanumeric()) else {
+            continue;
+        };
+        let last = run.iter().rposition(|c| c.is_alphanumeric()).unwrap();
+        run[first..=last].reverse();
+    }
+    let mut result = String::new();
+    for c in cells {
+        match c {
+            '(' => result.push(')'),
+            ')' => result.push('('),
+            '<' => result.push('>'),
+            '>' => result.push('<'),
+            'ﻻ' => result.push_str("لا"),
+            _ => result.push(c),
+        }
+    }
+    result
 }
 
 // Combine common pairs directly. Retain an unlisted accent as a Unicode
@@ -198,5 +228,8 @@ mod tests {
         assert_eq!(replacement(0, 18, 101), ('é', None));
         assert_eq!(replacement(0, 31, 83), ('Š', None));
         assert_eq!(replacement(0, 15, 0x7a), ('œ', None));
+        assert_eq!(primary(32, 0x51, true), 'Ќ');
+        assert_eq!(primary(32, 0x71, true), 'ќ');
+        assert_eq!(replacement(71, 15, 0x2a), ('ج', None));
     }
 }

@@ -70,6 +70,20 @@ fn payload(packet: &[u8]) -> &[u8] {
     &packet[offset..]
 }
 
+fn set_text_pts(stream: &mut [u8], event: usize, pts: u64) {
+    let packet = stream
+        .chunks_exact_mut(188)
+        .filter(|p| pid(p) == TEXT && p[1] & 64 != 0)
+        .nth(event)
+        .unwrap();
+    let encoded = (0x21u64 << 32)
+        | ((pts >> 30 & 7) << 33)
+        | ((pts >> 15 & 32767) << 17)
+        | (pts & 32767) << 1
+        | 0x10001;
+    packet[13..18].copy_from_slice(&encoded.to_be_bytes()[3..]);
+}
+
 fn verify_media(recording: &[u8]) {
     let tracks = demux(recording).unwrap();
     let video = tracks.iter().find(|t| t.pid == VIDEO).unwrap();
@@ -217,6 +231,7 @@ fn cli_saved_settings_page_language_format_and_scoped_failures() {
     );
     let report=home.cli(&["--teletext-subtitles",r#"{"source":"source.ts","output":"speech.srt","pid":258,"language":"eng","page":888,"workers":45,"resource_mode":"yolo","format":"srt"}"#],true);
     assert!(report.contains(r#""workers":45"#), "{report}");
+    assert!(report.contains(r#""active_workers":45"#), "{report}");
     let saved = fs::read_to_string(home.0.join("speech.srt")).unwrap();
     assert_eq!(saved,"1\n00:00:00,250 --> 00:00:01,250\nFirst &amp; &lt;text&gt;\nToday\n\n2\n00:00:01,250 --> 00:00:02,250\nSecond\n\n");
     for request in [
@@ -315,6 +330,121 @@ fn wraparound_m2ts_parity_packets_and_worker_determinism() {
 }
 
 #[test]
+fn a_backward_page_clock_only_excludes_that_service() {
+    let home = Session::new("backwards");
+    let source = home.0.join("source.ts");
+    let mut stream = fs::read(&source).unwrap();
+    // The German page is cleared at 90,000 ticks, before its first header.
+    set_text_pts(&mut stream, 3, 90000);
+    fs::write(&source, stream).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut cfg = Config::default();
+    let report = process(&source, None, Action::Inspect, &cfg, &cancel).unwrap();
+    assert_eq!(report.services[report.selected.unwrap()].page, 888);
+    assert_eq!(report.cues.len(), 2);
+    assert!(report
+        .services
+        .iter()
+        .any(|s| s.page == 777 && s.clock_error));
+    cfg.page = 777;
+    assert!(process(&source, None, Action::Inspect, &cfg, &cancel).is_err());
+}
+
+#[test]
+fn pcr_fallback_unboxed_text_and_configured_hold_without_clear() {
+    let home = Session::new("pcr");
+    let source = home.0.join("source.ts");
+    let mut stream = fs::read(&source).unwrap();
+    let first = stream
+        .chunks_exact_mut(188)
+        .find(|p| pid(p) == TEXT)
+        .unwrap();
+    first[11] = 0;
+    first[13..18].fill(0xff);
+    let clear = stream
+        .chunks_exact(188)
+        .rposition(|p| pid(p) == TEXT)
+        .unwrap();
+    stream.drain(clear * 188..(clear + 1) * 188);
+    fs::write(&source, stream).unwrap();
+    let cfg = Config {
+        final_hold_ms: 1750,
+        boxes: "all".into(),
+        ..Config::default()
+    };
+    let report = process(
+        &source,
+        None,
+        Action::Inspect,
+        &cfg,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.pcr_fallbacks, 1);
+    assert_eq!(report.cues[0].start, 7 * 3003 - 9000);
+    assert!(report.cues[0].text.starts_with("TICKER"));
+    assert_eq!(report.cues.last().unwrap().end, 112500 + 1750 * 90);
+}
+
+#[test]
+fn late_page_clear_repeats_timed_text_across_activation_intervals() {
+    let home = Session::new("refresh");
+    let source = home.0.join("source.ts");
+    let dest = home.0.join("subtitles.ts");
+    let mut stream = fs::read(&source).unwrap();
+    set_text_pts(&mut stream, 4, 202500 + 11 * 90000);
+    fs::write(&source, stream).unwrap();
+    let cfg = Config {
+        page: 888,
+        ..Config::default()
+    };
+    let report = process(
+        &source,
+        Some(&dest),
+        Action::Embed,
+        &cfg,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let target = report.output_pid.unwrap();
+    let embedded = fs::read(&dest).unwrap();
+    let docs: Vec<_> = embedded
+        .chunks_exact(188)
+        .filter(|p| pid(p) == target)
+        .flat_map(payload)
+        .copied()
+        .collect();
+    let text = String::from_utf8_lossy(&docs);
+    assert_eq!(text.matches("Second</p>").count(), 3);
+    assert_eq!(text.matches("end=\"00:00:05.000000\"").count(), 2);
+    assert_eq!(text.matches("end=\"00:00:01.000000\"").count(), 2);
+}
+
+#[test]
+fn local_memory_budget_failure_preserves_output_and_yolo_is_scoped() {
+    use disc_library::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+    let home = Session::new("budget");
+    let source = home.0.join("source.ts");
+    let dest = home.0.join("keep.srt");
+    fs::write(&dest, "existing").unwrap();
+    let cancel = AtomicBool::new(false);
+    let _local = enter_local_config(BudgetConfig {
+        ceiling: Ceiling::Bytes(64),
+        ..BudgetConfig::new(ResourceMode::Standard)
+    });
+    let mut cfg = Config::default();
+    let extract = |cfg: &Config| process(&source, Some(&dest), Action::Extract, cfg, &cancel);
+    assert!(extract(&cfg).is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "existing");
+    cfg.resource_mode = "yolo".into();
+    let report = extract(&cfg).unwrap();
+    assert_eq!(report.resource_mode, "yolo");
+    assert_eq!(report.cues.len(), 2);
+    assert!(extract(&Config::default()).is_err());
+    assert!(fs::read_to_string(&dest).unwrap().contains("Second"));
+}
+
+#[test]
 fn failure_after_staging_and_cancellation_never_replace_a_recording() {
     let home = Session::new("safety");
     let source = home.0.join("source.ts");
@@ -333,6 +463,18 @@ fn failure_after_staging_and_cancellation_never_replace_a_recording() {
     fs::hard_link(&source, &alias).unwrap();
     assert!(process(&source, Some(&alias), Action::Extract, &cfg, &cancel).is_err());
     assert_eq!(fs::read(&alias).unwrap(), bytes);
+    let mut damaged = bytes.clone();
+    damaged
+        .chunks_exact_mut(188)
+        .find(|p| pid(p) == PMT)
+        .unwrap()[1] |= 128;
+    fs::write(&source, damaged).unwrap();
+    assert!(
+        process(&source, Some(&destination), Action::Embed, &cfg, &cancel)
+            .unwrap_err()
+            .contains("program map")
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"previous file");
     bytes
         .chunks_exact_mut(188)
         .rev()
@@ -374,6 +516,7 @@ impl Drop for Server {
 }
 impl Server {
     fn start(home: &Session) -> Self {
+        home.cli(&["--settings-set", "daemon.mcp=true"], true);
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()

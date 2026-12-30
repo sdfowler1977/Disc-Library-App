@@ -5,10 +5,11 @@ use super::{
     Config, Result,
 };
 use crate::media_pipeline::transport::{parse_pes_timestamp, table_packet};
+use crate::memory_budget::AccountedVec;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{Read, Seek},
     sync::atomic::AtomicBool,
 };
 
@@ -51,17 +52,23 @@ impl Layout {
         mut visit: impl FnMut(Packet<'_>) -> Result<()>,
     ) -> Result<()> {
         file.rewind().map_err(|e| e.to_string())?;
-        let mut reader = BufReader::with_capacity(io, file);
-        let mut bytes = [0; 208];
-        loop {
+        let mut remaining = file.metadata().map_err(|e| e.to_string())?.len();
+        let block = (io / self.stride).max(1) * self.stride;
+        let mut data = AccountedVec::new("teletext_subtitles", false);
+        data.resize_filled(block, 0u8, "transport buffer")?;
+        while remaining > 0 {
             check_cancel(cancel)?;
-            if reader.read(&mut bytes[..1]).map_err(|e| e.to_string())? == 0 {
-                break;
+            let size = remaining.min(block as u64) as usize;
+            if size % self.stride != 0 {
+                return Err("Truncated transport packet".into());
             }
-            reader
-                .read_exact(&mut bytes[1..self.stride])
+            file.read_exact(&mut data[..size])
                 .map_err(|e| format!("Truncated transport packet: {e}"))?;
-            visit(Packet::parse(&bytes[self.prefix..self.prefix + 188])?)?;
+            for bytes in data[..size].chunks_exact(self.stride) {
+                check_cancel(cancel)?;
+                visit(Packet::parse(&bytes[self.prefix..self.prefix + 188])?)?;
+            }
+            remaining -= size as u64;
         }
         Ok(())
     }
@@ -74,7 +81,7 @@ pub(super) struct Packet<'a> {
     pub payload: &'a [u8],
     pub pcr: Option<i64>,
     discontinuity: bool,
-    damaged: bool,
+    pub damaged: bool,
 }
 
 fn pid_at(b: &[u8]) -> u16 {
@@ -194,6 +201,11 @@ impl Scan {
         if sec.len() < 12 || sec[5] & 1 == 0 {
             return Ok(());
         }
+        if crate::disc_mastering::bdmv_author::mpeg2_crc32(sec) != 0 {
+            // A later repetition can still supply valid signalling.
+            self.losses += 1;
+            return Ok(());
+        }
         let end = sec.len() - 4;
         if pid == 0 && sec[0] == 0 {
             for e in sec[8..end].chunks_exact(4) {
@@ -267,15 +279,15 @@ impl Scan {
         Ok(())
     }
 
-    fn private(&mut self, pid: u16, pes: &[u8], units: &mut Vec<Unit>) {
+    fn private(&mut self, pid: u16, pes: &[u8], units: &mut AccountedVec<Unit>) -> Result<()> {
         if pes.len() < 10 || pes[6] & 0xc0 != 0x80 {
-            return;
+            return Ok(());
         }
         let Some(body) = pes.get(9 + usize::from(pes[8])..) else {
-            return;
+            return Ok(());
         };
         if !matches!(body.first(), Some(0x10..=0x1f)) {
-            return;
+            return Ok(());
         }
         let mut pos = 1;
         let mut pts = None;
@@ -308,8 +320,9 @@ impl Scan {
                 pts,
                 subtitle: id == 3,
                 bytes: data.try_into().unwrap(),
-            });
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -332,7 +345,7 @@ pub(super) fn scan(
     let mut tables = BTreeMap::new();
     let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut continuity = BTreeMap::new();
-    let mut units = vec![];
+    let mut units = AccountedVec::new("teletext_subtitles", false);
     let batch_size = io.div_ceil(std::mem::size_of::<Unit>()).max(workers);
     layout.read(file, io, cancel, |pkt| {
         scan.packets += 1;
@@ -381,7 +394,7 @@ pub(super) fn scan(
         if pkt.start {
             if let Some(previous) = pending.remove(&pid) {
                 if previous.len() >= 6 && previous[4..6] == [0, 0] {
-                    scan.private(pid, &previous, &mut units);
+                    scan.private(pid, &previous, &mut units)?;
                 } else if scan.clocks.contains_key(&pid) {
                     scan.losses += 1;
                 }
@@ -418,7 +431,7 @@ pub(super) fn scan(
         }
         let len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
         if len != 0 && buf.len() >= 6 + len {
-            scan.private(pid, &buf[..6 + len], &mut units);
+            scan.private(pid, &buf[..6 + len], &mut units)?;
             pending.remove(&pid);
         } else if buf.len() > 65541 {
             pending.remove(&pid);
@@ -431,7 +444,7 @@ pub(super) fn scan(
     })?;
     for (pid, buf) in pending {
         if buf.len() >= 6 && buf[3..6] == [0xbd, 0, 0] {
-            scan.private(pid, &buf, &mut units);
+            scan.private(pid, &buf, &mut units)?;
         } else if scan.clocks.contains_key(&pid) {
             return Err(format!("Truncated teletext PES on PID {pid}"));
         }

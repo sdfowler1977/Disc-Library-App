@@ -1,6 +1,7 @@
 //! DVB data units arrive in transmission order. Decode the independent lines
 //! in parallel, then apply them to the magazine memories in broadcast order.
 use super::{charset, check_cancel, Config, Result};
+use crate::memory_budget::{AccountedVec, BudgetLease};
 use std::{collections::BTreeMap, sync::atomic::AtomicBool};
 
 const HAMMING: [u8; 16] = [
@@ -134,12 +135,19 @@ impl Alphabet {
     }
 }
 
+struct Enhancement {
+    set: Option<u8>,
+    mode: u8,
+    data: u8,
+}
+
 #[derive(Default)]
 struct Screen {
     rows: BTreeMap<u8, [u8; 40]>,
-    overrides: BTreeMap<(u8, u8), (u8, u8)>,
+    overrides: BTreeMap<(u8, u8), Enhancement>,
     alphabet: Alphabet,
     active_row: u8,
+    modified: Option<u8>,
 }
 
 impl Screen {
@@ -149,15 +157,35 @@ impl Screen {
             let mode = ((t >> 6) & 31) as u8;
             let data = (t >> 11) as u8;
             if address >= 40 {
-                match mode {
-                    1 | 4 => self.active_row = if address == 40 { 24 } else { address - 40 },
-                    7 if address == 63 => self.active_row = 0,
+                let row = match mode {
+                    1 | 4 => {
+                        if address == 40 {
+                            24
+                        } else {
+                            address - 40
+                        }
+                    }
+                    7 if address == 63 => 0,
                     31 => break,
-                    _ => (),
+                    _ => continue,
+                };
+                if row != self.active_row {
+                    self.active_row = row;
+                    self.modified = None;
                 }
+            } else if mode == 8 {
+                // Table 34 designations apply only to subsequent X/26
+                // characters on this row, independently of the ESC state.
+                self.modified = Some(data);
             } else if matches!(mode, 9 | 15..=31) && data >= 32 {
-                self.overrides
-                    .insert((self.active_row, address), (mode, data));
+                self.overrides.insert(
+                    (self.active_row, address),
+                    Enhancement {
+                        set: self.modified,
+                        mode,
+                        data,
+                    },
+                );
             }
         }
     }
@@ -191,8 +219,9 @@ impl Screen {
                     line.push(' ');
                 } else if conceal || (boxed && !inside) {
                     line.push(' ');
-                } else if let Some(&(mode, data)) = replacement {
-                    let (base, mark) = charset::replacement(active, mode, data);
+                } else if let Some(cell) = replacement {
+                    let (base, mark) =
+                        charset::replacement(cell.set.unwrap_or(set), cell.mode, cell.data);
                     line.push(base);
                     if let Some(mark) = mark {
                         line.push(mark);
@@ -205,7 +234,7 @@ impl Screen {
             }
             let line = line.trim();
             if !line.is_empty() {
-                lines.push(line.to_owned());
+                lines.push(charset::reading_order(line));
             }
         }
         lines.join("\n")
@@ -226,6 +255,9 @@ pub(super) struct Page {
     pub displays: Vec<Display>,
     pub set: u8,
     pub untimed: u64,
+    pub clock_error: bool,
+    text_bytes: u64,
+    storage: Option<BudgetLease>,
     screen: Screen,
     subcode: u16,
     pts: Option<i64>,
@@ -242,6 +274,7 @@ impl Page {
             self.screen = Screen::default();
         }
         self.screen.active_row = 0;
+        self.screen.modified = None;
         self.headers += 1;
         self.pts = pts;
         self.subcode = subcode;
@@ -255,8 +288,13 @@ impl Page {
             self.untimed += 1;
             return Ok(());
         };
-        if self.last_time.is_some_and(|last| pts < last) {
-            return Err("Teletext presentation clock moved backwards".into());
+        if self.clock_error || self.last_time.is_some_and(|last| pts < last) {
+            // One service can have a faulty clock while another page in
+            // the same multiplex remains usable.
+            self.clock_error = true;
+            self.displays = Vec::new();
+            self.storage = None;
+            return Ok(());
         }
         self.last_time = Some(pts);
         self.set = charset::resolve(
@@ -264,7 +302,7 @@ impl Page {
             self.screen.alphabet.primary,
             self.magazine.primary,
             self.national,
-            if self.language.is_empty() {
+            if matches!(self.language.as_str(), "" | "und") {
                 &cfg.language
             } else {
                 &self.language
@@ -285,12 +323,25 @@ impl Page {
                 return Ok(());
             }
             if last.start == pts {
-                self.displays.pop();
+                self.text_bytes -= self.displays.pop().unwrap().text.capacity() as u64;
             } else {
                 last.end = Some(pts);
             }
         }
         if !text.is_empty() {
+            // Reserve cue data geometrically. Both the source display and
+            // destination cue arrays are live while the timeline is rebased.
+            self.text_bytes += text.capacity() as u64;
+            let bytes = self.text_bytes
+                + (self.displays.len() as u64 + 1)
+                    * (std::mem::size_of::<Display>() + std::mem::size_of::<super::Cue>()) as u64;
+            let lease = self.storage.get_or_insert_with(BudgetLease::empty);
+            if bytes > lease.reserved_bytes() {
+                lease.resize("teletext_subtitles", bytes.saturating_mul(2), false)?;
+            }
+            self.displays
+                .try_reserve(1)
+                .map_err(|e| format!("Subtitle cues: {e}"))?;
             self.displays.push(Display {
                 start: pts,
                 end: None,
@@ -332,7 +383,7 @@ pub(super) fn page_number(magazine: u8, number: u8) -> Option<u16> {
 impl Decoder {
     pub fn batch(
         &mut self,
-        units: &mut Vec<Unit>,
+        units: &mut AccountedVec<Unit>,
         workers: usize,
         cfg: &Config,
         cancel: &AtomicBool,
@@ -340,12 +391,23 @@ impl Decoder {
         if units.is_empty() {
             return Ok(());
         }
-        // Launch a worker per nonempty partition. An explicit budget is
-        // independent of topology, even in Standard mode.
-        let n = workers.min(units.len());
+        // Explicit worker counts are independent of topology and resource
+        // mode. Automatic scheduling only needs workers for nonempty parts.
+        let n = if cfg.workers == 0 {
+            workers.min(units.len())
+        } else {
+            workers
+        };
         self.parallelism = self.parallelism.max(n);
+        let _decoded = BudgetLease::reserve(
+            "teletext_subtitles",
+            (units.len() * std::mem::size_of::<Option<Line>>()) as u64,
+            false,
+        )?;
         std::thread::scope(|scope| -> Result<()> {
             let mut jobs = Vec::new();
+            jobs.try_reserve_exact(n)
+                .map_err(|e| format!("Teletext workers: {e}"))?;
             let mut rest = &units[..];
             for left in (1..=n).rev() {
                 check_cancel(cancel)?;
@@ -372,7 +434,7 @@ impl Decoder {
             }
             Ok(())
         })?;
-        units.clear();
+        units.clear_and_release();
         Ok(())
     }
 
@@ -537,6 +599,43 @@ mod tests {
     }
 
     #[test]
+    fn modified_x26_alphabet_only_changes_enhancements_on_the_current_row() {
+        let mut screen = Screen::default();
+        let mut triplets = [None; 13];
+        triplets[..5].copy_from_slice(&[
+            Some(60 | (4 << 6)),
+            Some((8 << 6) | (36 << 11)),
+            Some((9 << 6) | (64 << 11)),
+            Some(61 | (4 << 6)),
+            Some((9 << 6) | (64 << 11)),
+        ]);
+        let mut row = [32; 40];
+        row[1] = b'@';
+        screen.enhance(triplets);
+        screen.rows.insert(20, row);
+        screen.rows.insert(21, row);
+        assert_eq!(screen.text(0, None, "all"), "Ю@\n@@");
+    }
+
+    #[test]
+    fn untagged_page_uses_requested_language_when_region_is_ambiguous() {
+        let mut page = Page {
+            language: "und".into(),
+            ..Page::default()
+        };
+        page.begin([0; 8], Some(90), Alphabet::default());
+        let mut row = [32; 40];
+        row[0] = b'@';
+        page.screen.rows.insert(22, row);
+        page.finish(&Config {
+            language: "rus".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        assert_eq!(page.displays[0].text, "Ю");
+    }
+
+    #[test]
     fn partial_refresh_erase_and_inhibited_display_follow_control_bits() {
         let mut page = Page::default();
         let config = Config::default();
@@ -585,6 +684,20 @@ mod tests {
         screen.rows.insert(1, row);
         assert_eq!(screen.text(0, None, "auto"), "Hi");
         assert_eq!(screen.text(0, None, "all"), "bad  Hi");
+    }
+
+    #[test]
+    fn rtl_cells_are_exported_in_reading_order_with_numbers_and_latin_words() {
+        let mut screen = Screen::default();
+        let mut row = [32; 40];
+        // Left to right screen positions for a Hebrew greeting.
+        row[..11].copy_from_slice(b"12 ABC \x6d\x65\x6c\x79");
+        screen.rows.insert(1, row);
+        assert_eq!(screen.text(85, None, "all"), "שלום 12 ABC");
+        let mut row = [32; 40];
+        row[..9].copy_from_slice(b"12:45 \x65\x7e\x53");
+        screen.rows.insert(1, row);
+        assert_eq!(screen.text(71, None, "all"), "سلام 12:45");
     }
 
     #[test]

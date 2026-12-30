@@ -26,9 +26,13 @@ disc-library --teletext-subtitles embed '{"source":"recording.ts","language":"de
 
 Save preferences under the `teletext_subtitles` setting, for example `disc-library --settings-set 'teletext_subtitles={"format":"ttml","workers":4}'`. Request fields override saved settings. Paths and actions are always supplied per operation.
 
-The reader accepts 188-byte TS, 192-byte M2TS and 204/208-byte packets with parity trailers. It reassembles program tables and private PES packets. Page state is independent per PID and magazine. The converter retains visible text, line order, changes and clears. It omits mosaic graphics, color and font styling. Cues retain 90 kHz ticks until serialization. A stream without usable presentation or program clock timing cannot produce timed subtitles.
+The reader accepts 188-byte TS, 192-byte M2TS and 204/208-byte packets with parity trailers. It reassembles program tables and private PES packets. Page state is independent per PID and magazine. Equal page refreshes extend a cue. Erasure, inhibited display and replacements close it. Cues retain 90 kHz ticks until serialization, including across the 33-bit clock rollover. If a PES omits its timestamp, the reader uses the most recent program clock reference. A stream without usable timing cannot produce timed subtitles. A backwards timestamp excludes the affected page from automatic selection.
+
+Character decoding handles Latin national options, Cyrillic, Greek, Hebrew, Arabic, a secondary alphabet and character replacements from enhancement packets. The converter keeps visible text and line order. It omits mosaic graphics, color and font styling. On Linux the panel shows first-cue timing and previews the text when the built-in font covers the characters. The command report and exported files retain the Unicode text.
 
 Embedding writes 188-byte TS, preserving the original audio, video, timing and other stream payloads. It requires a usable program map with space for another stream. The selected program map gains a timed-text descriptor and a new PID carrying uncompressed TTML documents. The original teletext remains available. Playback of the new track requires DVB TTML support.
+
+Use **Cancel** during a running conversion to discard the staged file. The converter writes beside the destination and publishes the completed file in one rename. It refuses source aliases, including hard links, and occupied output PIDs.
 
 ## Research references
 

@@ -2764,6 +2764,18 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn teletext_subtitles_settings_keep_service_and_worker_preferences() {
+    let mut registry = SettingsRegistry::new();
+    let key = "teletext_subtitles";
+    let defaults = registry.get_text(key).unwrap();
+    let preferences = r#"{"page":777,"language":"deu","pid":258,"format":"vtt","workers":512,"resource_mode":"yolo"}"#;
+    registry.set_user(key, SettingValue::Text(preferences.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), preferences);
+    assert_eq!(SettingsRegistry::new().get_text(key).unwrap(), defaults);
+}
+
+#[test]
 fn intro_credits_markers_workers_has_no_256_cap() {
     let mut registry = SettingsRegistry::new();
     let descriptor = registry

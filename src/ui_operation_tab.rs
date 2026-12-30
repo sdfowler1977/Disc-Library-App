@@ -10873,23 +10873,36 @@ fn operation_result_lines(
         }
         if kind == "teletext_subtitles" {
             let mut lines = Vec::new();
+            if let Some(path) = resp["output"].as_str() {
+                let file = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                lines.push(format!("Saved {file}  ·  {} bytes", resp["bytes"]));
+            }
             for service in resp["services"].as_array().into_iter().flatten() {
-                let label = if service["hearing_impaired"] == true { " · hearing impaired" } else { "" };
-                lines.push(format!("Page {}  ·  {}  ·  PID {}  ·  {} cues{label}",
+                let label = if service["clock_error"] == true { " · invalid timing" }
+                    else if service["hearing_impaired"] == true { " · hearing impaired" } else { "" };
+                let selected = service["page"] == resp["page"] && service["pid"] == resp["pid"];
+                let prefix = if selected { "Selected page" } else { "Page" };
+                let noun = if service["cue_count"] == 1 { "cue" } else { "cues" };
+                lines.push(format!("{prefix} {}  ·  {}  ·  PID {}  ·  {} {noun}{label}",
                     service["page"], service["language"].as_str().unwrap_or("und"),
                     service["pid"], service["cue_count"]));
             }
             if let Some(sample) = resp["sample"]["text"].as_str() {
-                lines.push(format!("Selected page {}  ·  {} cues", resp["page"], resp["cue_count"]));
-                for row in sample.lines() { push_wrapped(&mut lines, row.to_owned()); }
-            }
-            if let Some(path) = resp["output"].as_str() {
-                push_wrapped(&mut lines, format!("Saved {path}  ·  {} bytes", resp["bytes"]));
+                let seconds = |key: &str| resp["sample"][key].as_i64().unwrap_or(0) as f64 / 90000.0;
+                lines.push(format!("First cue  ·  {:.3} s to {:.3} s",
+                    seconds("start_ticks"), seconds("end_ticks")));
+                // Do not draw placeholder boxes for scripts outside the
+                // bitmap font. The report and subtitle retain the full text.
+                if !cfg!(target_os = "linux") || sample.lines().all(|row| row.chars().all(|ch|
+                    disc_library::ui_font::glyph_6x9(ch) != disc_library::ui_font::glyph_6x9('�')
+                )) {
+                    for row in sample.lines() { lines.push(row.to_owned()); }
+                }
             }
             if resp["damaged_symbols"] != 0 || resp["discontinuities"] != 0 {
                 lines.push(format!("{} damaged symbols  ·  {} transport gaps", resp["damaged_symbols"], resp["discontinuities"]));
             }
-            return Some((lines, "Subtitle pages"));
+            return Some((lines, "Text"));
         }
         if kind == "audio_track_splitter" {
             let lines = format_audio_track_splitter_lines(resp);
@@ -18404,7 +18417,10 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if self.operation.kind == "dvd_nav" {
+            if self.operation.kind == "teletext_subtitles" {
+                let bw = ((width - 344) / 3).clamp(144, 190);
+                (3, bw, 36, bw + 8, 44)
+            } else if self.operation.kind == "dvd_nav" {
                 let cols = 4usize;
                 let gap = 8;
                 let usable = (width - 48).max(560);
@@ -19536,8 +19552,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "teletext_subtitles");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19556,7 +19572,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19570,7 +19586,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -36936,6 +36952,10 @@ mod operation_tests {
         for key in ["op:action:inspect", "op:action:extract", "op:action:embed", "op:field:source", "op:field:page"] {
             assert!(app.hits.iter().any(|h| h.action == key), "{key}");
         }
+        for (action, label) in [("inspect", "Subtitle pages"), ("extract", "Subtitle file"), ("embed", "Embedded track")] {
+            let button = app.hits.iter().find(|h| h.action == format!("op:action:{action}")).unwrap();
+            assert_eq!(disc_library::ui_font::fit_text(label, button.w - 8, 13, true), label);
+        }
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
         execute(&mut app, &mut canvas);
@@ -36944,14 +36964,42 @@ mod operation_tests {
         assert_eq!(inspect["workers"], 2);
         app.action("op:action:extract").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:format:vtt"));
+        for key in [
+            "op:choice:format:vtt", "op:field:language", "op:field:pid", "op:field:charset",
+            "op:choice:boxes:boxed", "op:choice:timeline:media", "op:fields:1",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:field:workers", "op:field:final_hold_ms", "op:choice:resource_mode:yolo"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:field:final_hold_ms").unwrap();
+        app.input("1800");
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
         app.action("op:choice:format:vtt").unwrap();
-        app.action("op:field:page").unwrap();
-        app.input("777");
+        app.action("op:choice:boxes:boxed").unwrap();
+        app.action("op:choice:timeline:media").unwrap();
+        for (key, value) in [("page", "777"), ("language", "deu"), ("pid", "258"), ("charset", "deu")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
         app.action("op:field:output").unwrap();
         let output = data.path.join("speech.vtt");
         app.input(output.to_str().unwrap());
         execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["active_workers"], 3);
+        assert_eq!(result["resource_mode"], "yolo");
+        let (lines, _) = operation_result_lines("teletext_subtitles", Some(result), "").unwrap();
+        assert!(lines[0].starts_with("Saved speech.vtt"));
+        assert!(lines.iter().any(|line| line.ends_with("1 cue · hearing impaired")));
+        assert!(lines.iter().any(|line| line == "Grüße"));
         let text = fs::read_to_string(&output).expect(&app.operation.result);
         assert!(text.starts_with("WEBVTT") && text.contains("Grüße"), "{text}");
         if let Some(path) = std::env::var_os("DISC_TELETEXT_PANEL") {
@@ -36964,9 +37012,10 @@ mod operation_tests {
         app.operation.source = source.display().to_string();
         app.action("op:action:embed").unwrap();
         app.draw(&mut canvas);
-        assert!(app.operation.visible_fields().contains(&"output_pid:uint"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output_pid"));
+        app.action("op:field:output_pid").unwrap();
+        app.input("420");
         app.operation.output = data.path.join("track.ts").display().to_string();
-        app.operation.fields.insert("output_pid".into(), "420".into());
         execute(&mut app, &mut canvas);
         let embedded = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(embedded["output_pid"], 420);

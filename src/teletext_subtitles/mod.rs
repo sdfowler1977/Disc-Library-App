@@ -99,6 +99,7 @@ pub struct Service {
     pub hearing_impaired: bool,
     pub headers: u64,
     pub untimed: u64,
+    pub clock_error: bool,
     pub cues: usize,
     pub designation: u8,
 }
@@ -177,10 +178,12 @@ pub fn process(
             }
         }
     }
-    let policy = match ResourceMode::parse_strict(&cfg.resource_mode) {
-        Some(mode) => memory_budget::system_policy_for(mode),
-        None => memory_budget::shared_system_policy(),
-    };
+    let mut budget = memory_budget::effective_config();
+    if let Some(mode) = ResourceMode::parse_strict(&cfg.resource_mode) {
+        budget.mode = mode;
+    }
+    let _budget_guard = memory_budget::enter_local_config(budget);
+    let policy = memory_budget::shared_system_policy();
     let limits = policy.runtime_limits();
     let workers = if cfg.workers == 0 {
         limits.cpu_cores
@@ -194,29 +197,20 @@ pub fn process(
         return Err("Expected a transport recording file".into());
     }
     let layout = transport::Layout::probe(&mut input)?;
-    let mut scan = transport::scan(
-        &mut input,
-        layout,
-        cfg,
-        workers,
-        limits.io_chunk_bytes,
-        cancel,
-    )?;
+    let io = limits
+        .io_chunk_bytes
+        .min(usize::try_from(metadata.len()).unwrap_or(usize::MAX));
+    let mut scan = transport::scan(&mut input, layout, cfg, workers, io, cancel)?;
     let language = cfg.language.to_ascii_lowercase();
     let mut services = vec![];
     let mut candidates = vec![];
     for (&(pid, page), state) in &scan.decoder.pages {
         let unknown = matches!(state.language.as_str(), "" | "und");
-        let lang = if !unknown {
-            &state.language
-        } else if language == "auto" {
-            "und"
-        } else {
-            &language
-        };
+        let lang = if unknown { "und" } else { &state.language };
         if (cfg.page == 0 || cfg.page == page)
             && (cfg.pid == 0 || cfg.pid == pid)
             && (language == "auto" || unknown || canonical(&language) == canonical(lang))
+            && !state.clock_error
             && !state.displays.is_empty()
         {
             candidates.push((unknown, state.kind == 0, state.kind == 5, services.len()));
@@ -228,6 +222,7 @@ pub fn process(
             hearing_impaired: state.kind == 5,
             headers: state.headers,
             untimed: state.untimed,
+            clock_error: state.clock_error,
             cues: state.displays.len(),
             designation: state.set,
         });
@@ -266,7 +261,10 @@ pub fn process(
             report.services.len()
         ));
     };
-    let service = &report.services[index];
+    let service = &mut report.services[index];
+    if service.language == "und" && language != "auto" {
+        service.language = language;
+    }
     let (origin, end) = scan.bounds(service.pid);
     let state = scan
         .decoder
@@ -274,6 +272,7 @@ pub fn process(
         .get_mut(&(service.pid, service.page))
         .unwrap();
     let first = state.displays[0].start;
+    let last_header = state.last_time.unwrap_or(first);
     let media_start = origin.map_or(first, |t| transport::nearest(t, first));
     report.origin_pts = if action == Action::Embed || (cfg.timeline == "media" && origin.is_some())
     {
@@ -321,7 +320,12 @@ pub fn process(
                     .find(|pid| !scan.taken.contains(pid))
                     .ok_or("No available subtitle PID")?
             };
-            let duration = end.zip(origin).map_or(0, |(end, start)| end - start);
+            // An explicit clear or refresh can be the last clock sample in a
+            // recording, even when the audio/video ended earlier.
+            let duration = end
+                .zip(origin)
+                .map_or(0, |(end, start)| end - start)
+                .max(last_header - media_start);
             let track = output::Track {
                 service,
                 program,
@@ -330,13 +334,7 @@ pub fn process(
                 duration,
                 cues: &report.cues,
             };
-            track.embed(
-                &mut input,
-                layout,
-                limits.io_chunk_bytes,
-                staged.writer(),
-                cancel,
-            )?;
+            track.embed(&mut input, layout, io, staged.writer(), cancel)?;
             report.output_pid = Some(target);
         } else {
             output::sidecar(

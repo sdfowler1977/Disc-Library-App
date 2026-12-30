@@ -286,6 +286,9 @@ impl Track<'_> {
         };
         layout.read(file, io, cancel, |pkt| {
             if pkt.pid == self.program.pmt {
+                if pkt.damaged {
+                    return Err("Cannot rewrite a damaged or scrambled program map".into());
+                }
                 if pkt.pcr.is_some() {
                     return Err("Program map shares a clock packet".into());
                 }
@@ -299,11 +302,15 @@ impl Track<'_> {
                 }
                 return Ok(());
             }
-            if let Some(stamp) = pkt.pcr.filter(|_| pkt.pid == self.program.pcr).or_else(|| {
-                (pkt.start && self.program.streams.contains(&pkt.pid))
+            // Interleave text with the PES for the corresponding media
+            // presentation, ahead of the slower program clock where possible.
+            let presentation =
+                (pkt.start && !pkt.damaged && self.program.streams.contains(&pkt.pid))
                     .then(|| transport::pes_time(pkt.payload))
-                    .flatten()
-            }) {
+                    .flatten();
+            if let Some(stamp) =
+                presentation.or_else(|| pkt.pcr.filter(|_| pkt.pid == self.program.pcr))
+            {
                 reference = transport::nearest(stamp, reference);
                 now = now.max(reference - self.origin);
             }
