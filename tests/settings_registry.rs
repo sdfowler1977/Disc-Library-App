@@ -3740,3 +3740,70 @@ fn combing_detection_defaults_match_the_live_settings_and_preserve_worker_counts
         .unwrap();
     assert_eq!(registry.get_int("combing_detection.workers").unwrap(), 513);
 }
+
+#[test]
+fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_json() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 0);
+
+    registry
+        .set_user("motion_blur.max_cached_frames", SettingValue::Int(12))
+        .unwrap();
+    assert_eq!(registry.get_u64("motion_blur.max_cached_frames").unwrap(), 12);
+
+    registry
+        .set_user(
+            "motion_blur.max_cached_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_u64("motion_blur.max_cached_frames").unwrap(),
+        u64::MAX
+    );
+
+    for refused in [
+        SettingValue::Int(-1),
+        SettingValue::Int(i128::from(u64::MAX) + 1),
+        SettingValue::Text("eight".into()),
+        SettingValue::Float(4.5),
+    ] {
+        assert!(
+            registry
+                .set_user("motion_blur.max_cached_frames", refused.clone())
+                .is_err(),
+            "motion_blur.max_cached_frames must refuse {refused:?}"
+        );
+    }
+
+    let mut via_cli = SettingsRegistry::new();
+    let set = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "motion_blur.max_cached_frames=16".to_owned(),
+        ],
+        &mut via_cli,
+    );
+    match set {
+        CliOutcome::Set(view) => assert_eq!(view.value, SettingValue::Int(16)),
+        other => panic!("CLI must set motion_blur.max_cached_frames: {other:?}"),
+    }
+
+    let mut via_rpc = SettingsRegistry::new();
+    let set_resp: Value = serde_json::from_str(&rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "motion_blur.max_cached_frames", "value": 24}"#,
+    ))
+    .unwrap();
+    assert_eq!(set_resp["ok"], json!(true));
+    let get_resp: Value = serde_json::from_str(&rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.get", "key": "motion_blur.max_cached_frames"}"#,
+    ))
+    .unwrap();
+    assert_eq!(get_resp["result"]["value"], json!(24));
+
+    let doc = via_rpc.to_json_string();
+    let reloaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(reloaded.get_u64("motion_blur.max_cached_frames").unwrap(), 24);
+}
