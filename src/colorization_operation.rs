@@ -10,8 +10,8 @@ use crate::color_scopes::{
     stage_picture, still_source, Frame, Staged, VideoSelection, MOVIE_WRITER,
 };
 use crate::container_recording::{
-    ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
-    RecordingVideoCodec,
+    AudioTrackSource, ContainerEncodeOptions, ContainerMediaSink, ExtraAudioTrackConfig,
+    RecordingAudioCodec, RecordingContainer, RecordingVideoCodec,
 };
 use crate::video_colorization::{
     analyze_scene, checkpoint, compute_parameter_diff, critique_frame,
@@ -531,10 +531,10 @@ fn build_ai_task(obs: &ColorizationObservation, baseline: &ColorizationProposal)
     let goal = match obs.role {
         AdvisorRole::Propose => {
             "Act as a colorization proposer. Inspect the scene telemetry (and attached preview if present) \
-             and return ONE JSON object with optional keys: saturation (0..4), reference_strength (0..1), \
-             propagation (0..1), scene_threshold (0..1), tolerance (0.005..0.5), search_radius (0..64), \
-             patch_radius (0..16), semantic_strength (0..2), color_temperature (-1..1), \
-             refinement_passes (0..8), semantic_anchors (array of {x,y,radius,red,green,blue,weight,label}), \
+             and return ONE JSON object with optional keys: saturation (finite and nonnegative), reference_strength (0..1), \
+             propagation (0..1), scene_threshold (0..1), tolerance (positive and finite), search_radius (nonnegative integer), \
+             patch_radius (nonnegative integer), semantic_strength (0..2), color_temperature (-1..1), \
+             refinement_passes (nonnegative integer), semantic_anchors (array of {x,y,radius,red,green,blue,weight,label}), \
              reasons (object mapping field name to short reason), rationale (string). \
              Return JSON only; deterministic execution remains authority."
         }
@@ -599,44 +599,47 @@ fn parse_ai_proposal(
         }
     }
 
-    let clamp_f64 = |key: &str, lo: f64, hi: f64, target: &mut f64| -> R<()> {
+    let set_f64 = |key: &str, target: &mut f64| -> R<()> {
         if let Some(v) = obj.get(key) {
             let n = v
                 .as_f64()
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| format!("AI field '{key}' is not a finite number"))?;
-            *target = n.clamp(lo, hi);
+            *target = n;
         }
         Ok(())
     };
-    let clamp_usize = |key: &str, lo: usize, hi: usize, target: &mut usize| -> R<()> {
+    let set_usize = |key: &str, target: &mut usize| -> R<()> {
         if let Some(v) = obj.get(key) {
             let n = v
                 .as_u64()
                 .and_then(|x| usize::try_from(x).ok())
                 .ok_or_else(|| format!("AI field '{key}' is not a whole number"))?;
-            *target = n.clamp(lo, hi);
+            *target = n;
         }
         Ok(())
     };
 
-    clamp_f64("saturation", 0.0, 4.0, &mut proposed.saturation)?;
-    clamp_f64("reference_strength", 0.0, 1.0, &mut proposed.reference_strength)?;
-    clamp_f64("propagation", 0.0, 1.0, &mut proposed.propagation)?;
-    clamp_f64("scene_threshold", 0.0, 1.0, &mut proposed.scene_threshold)?;
-    clamp_f64("tolerance", 0.005, 0.5, &mut proposed.tolerance)?;
-    clamp_f64("semantic_strength", 0.0, 2.0, &mut proposed.semantic_strength)?;
-    clamp_f64("color_temperature", -1.0, 1.0, &mut proposed.color_temperature)?;
-    clamp_usize("search_radius", 0, 64, &mut proposed.search_radius)?;
-    clamp_usize("patch_radius", 0, 16, &mut proposed.patch_radius)?;
-    clamp_usize("refinement_passes", 0, 8, &mut proposed.refinement_passes)?;
+    set_f64("saturation", &mut proposed.saturation)?;
+    set_f64("reference_strength", &mut proposed.reference_strength)?;
+    set_f64("propagation", &mut proposed.propagation)?;
+    set_f64("scene_threshold", &mut proposed.scene_threshold)?;
+    set_f64("tolerance", &mut proposed.tolerance)?;
+    set_f64("semantic_strength", &mut proposed.semantic_strength)?;
+    set_f64("color_temperature", &mut proposed.color_temperature)?;
+    set_usize("search_radius", &mut proposed.search_radius)?;
+    set_usize("patch_radius", &mut proposed.patch_radius)?;
+    set_usize("refinement_passes", &mut proposed.refinement_passes)?;
 
     if let Some(anchors_val) = obj.get("semantic_anchors") {
         let arr = anchors_val
             .as_array()
             .ok_or("AI field 'semantic_anchors' must be an array")?;
-        let mut parsed_anchors = Vec::with_capacity(arr.len().min(32));
-        for entry in arr.iter().take(32) {
+        let mut parsed_anchors = Vec::new();
+        parsed_anchors
+            .try_reserve_exact(arr.len())
+            .map_err(|e| format!("Could not allocate AI semantic anchors: {e}"))?;
+        for entry in arr {
             parsed_anchors.push(SemanticAnchor::from_json(entry)?);
         }
         proposed.semantic_anchors = parsed_anchors;
@@ -944,6 +947,33 @@ fn frame_to_rgba16_quads(frame: &Frame) -> Vec<[u16; 4]> {
         out.push([frame.red[i], frame.green[i], frame.blue[i], a]);
     }
     out
+}
+
+fn frame_from_precision(
+    decoded: crate::footage::PrecisionFrame,
+    header: &crate::footage::PrecisionHeader,
+) -> R<Frame> {
+    let picture = match decoded {
+        crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+        crate::footage::PrecisionFrame::Rgb16(picture) => picture,
+    };
+    let width = usize::try_from(picture.width()).map_err(|_| "Picture width exceeds host range")?;
+    let height = usize::try_from(picture.height()).map_err(|_| "Picture height exceeds host range")?;
+    if width != header.width || height != header.height {
+        return Err("Decoded picture geometry changed within the source".into());
+    }
+    let mut frame = Frame::new(width, height)?;
+    for (index, pixel) in picture.pixels().iter().enumerate() {
+        frame.red[index] = pixel.r;
+        frame.green[index] = pixel.g;
+        frame.blue[index] = pixel.b;
+    }
+    frame.depth = header.bit_depth;
+    frame.alpha = picture.alpha().map(<[u16]>::to_vec);
+    frame.primaries = Some(header.color.primaries);
+    frame.transfer = Some(header.color.transfer_characteristics);
+    frame.matrix = Some(header.color.matrix_coefficients);
+    Ok(frame)
 }
 
 /// Pure-Rust uncompressed true-color TGA (24-bit BGR or 32-bit BGRA, top-down).
@@ -1256,36 +1286,64 @@ pub fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
         let container = container_for_video_ext(&format)?;
         let codec = resolve_video_codec(container, &requested_codec)?;
         resolved_codec = codec.key().to_owned();
-        let clip = crate::footage::read_rgba(source, true)?;
-        if clip.width == 0 || clip.height == 0 || clip.frames.is_empty() {
+        let mut reader = crate::footage::PrecisionVideoReader::open(source, 2)?;
+        let header = reader.header().clone();
+        if header.width == 0 || header.height == 0 || header.frame_count == 0 {
             return Err("No pictures in source".into());
         }
-        let has_alpha = clip
-            .frames
-            .iter()
-            .any(|f| f.chunks_exact(4).any(|px| px[3] < 255));
-        let audio_format = clip
-            .audio
+        let audio_bytes = header.estimated_audio_bytes;
+        let _audio_memory = reserve_budget(audio_bytes)?;
+        let audio = reader.read_audio_tracks()?;
+        let audio_format = audio
             .first()
             .filter(|a| a.sample_rate > 0 && a.channels > 0 && !a.samples.is_empty())
             .map(|a| (a.sample_rate, a.channels));
         let mut encode_opts = ContainerEncodeOptions::basic_default(
             container,
-            clip.width,
-            clip.height,
-            clip.fps,
+            header.width,
+            header.height,
+            header.fps,
             bitrate_kbps,
             audio_format,
         );
+        encode_opts.primary_audio_name = audio
+            .first()
+            .map(|track| track.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Sound".into());
+        encode_opts.primary_audio_language = audio
+            .first()
+            .map_or(*b"eng", |track| track.language);
+        for (index, track) in audio.iter().enumerate().skip(1) {
+            encode_opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+                name: if track.name.is_empty() {
+                    format!("Audio {}", index + 1)
+                } else {
+                    track.name.clone()
+                },
+                language: track.language,
+                sample_rate: track.sample_rate,
+                channels: track.channels,
+                source: AudioTrackSource::MixBus(format!("source track {}", index + 1)),
+            });
+        }
+        let presentation = header.presentation_ns.clone().filter(|times| {
+            times.len() == header.frame_count.saturating_add(1)
+                && times.windows(2).all(|pair| pair[1] > pair[0])
+        });
+        encode_opts.cfr = presentation.is_none();
         encode_opts.video_codec = codec;
         if container == RecordingContainer::Matroska && codec == RecordingVideoCodec::Ffv1 {
             encode_opts.audio_codec = RecordingAudioCodec::Pcm;
         }
         let use_rgba16 = matches!(
             codec,
-            RecordingVideoCodec::ProRes4444
+            RecordingVideoCodec::ProResProxy
+                | RecordingVideoCodec::ProResLt
+                | RecordingVideoCodec::ProRes422
+                | RecordingVideoCodec::ProRes422Hq
+                | RecordingVideoCodec::ProRes4444
                 | RecordingVideoCodec::ProRes4444Xq
-                | RecordingVideoCodec::Ffv1
         );
         Staged::new_with_path(output, "output", |staged_path, file| {
             let mut sink = ContainerMediaSink::create_with_file(
@@ -1293,12 +1351,26 @@ pub fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
                 file.try_clone().map_err(|e| e.to_string())?,
                 encode_opts.clone(),
             )?;
-            for rgba in &clip.frames {
+            for frame_index in 0..header.frame_count {
                 checkpoint(stop)?;
-                let mut frame = frame_from_rgba8(clip.width, clip.height, rgba, has_alpha)?;
+                let decoded = reader.load_frame(frame_index)?;
+                let mut frame = frame_from_precision(decoded, &header)?;
                 let _memory = reserve_budget(frame_resident_bytes(&frame).saturating_mul(4))?;
                 process(&mut frame)?;
-                if use_rgba16 {
+                if let Some(times) = &presentation {
+                    let pts_us = times[frame_index] / 1_000;
+                    let duration_us = times[frame_index + 1]
+                        .saturating_sub(times[frame_index])
+                        .div_ceil(1_000)
+                        .max(1);
+                    if use_rgba16 {
+                        let quads = frame_to_rgba16_quads(&frame);
+                        sink.push_rgba16_vfr(&quads, pts_us, duration_us)?;
+                    } else {
+                        let bgra = frame_to_bgra8(&frame);
+                        sink.push_bgra_vfr(&bgra, pts_us, duration_us)?;
+                    }
+                } else if use_rgba16 {
                     let quads = frame_to_rgba16_quads(&frame);
                     sink.push_rgba16(&quads)?;
                 } else {
@@ -1306,12 +1378,21 @@ pub fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
                     sink.push_bgra(&bgra)?;
                 }
             }
-            if let Some(track) = clip.audio.first() {
+            if let Some(track) = audio.first() {
                 if !track.samples.is_empty() && track.channels > 0 {
                     for chunk in track.samples.chunks(4096 * track.channels) {
                         checkpoint(stop)?;
                         sink.push_audio_exact(chunk)?;
                     }
+                }
+            }
+            for (extra_index, track) in audio.iter().enumerate().skip(1) {
+                if track.channels == 0 || track.samples.is_empty() {
+                    continue;
+                }
+                for chunk in track.samples.chunks(4096 * track.channels) {
+                    checkpoint(stop)?;
+                    sink.push_extra_audio_exact(extra_index - 1, chunk)?;
                 }
             }
             checkpoint(stop)?;

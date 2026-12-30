@@ -8691,6 +8691,13 @@ fn operation_defaults_inner(
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "video_colorization" {
+        for key in ["reference", "reference_frame", "references"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the current colorization job"));
+            }
+        }
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8967,6 +8974,7 @@ pub fn operation_cancellable(
     match name {
         "video_colorization" => {
             sync_memory_budget_settings()?;
+            register_scope_codecs();
             let x = operation_input(name, input, false)?;
             crate::colorization_operation::operation(&x, cancel)
         }
@@ -9154,6 +9162,16 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn colorization_panel_fields(input: &Value) -> R<Value> {
+    merged_operation_fields("video_colorization", input, true, true)
+}
+
+pub(crate) fn colorization_preview(input: &Value) -> R<(crate::color_scopes::Frame, crate::color_scopes::Frame)> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::colorization_operation::preview(&colorization_panel_fields(input)?)
 }
 
 pub(crate) fn combing_panel_defaults() -> R<Value> {
@@ -9628,6 +9646,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "chroma_key"
                 | "kaleidoscope"
                 | "motion_blur"
+                | "video_colorization"
         )
     {
         if name == "capture_studio_widgets" {
@@ -10966,6 +10985,7 @@ fn run_operation_inner(
             crate::audio_phaser::operation(&x, &stop)
         }
         "video_colorization" => {
+            register_scope_codecs();
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::colorization_operation::operation(&x, &stop)
         }

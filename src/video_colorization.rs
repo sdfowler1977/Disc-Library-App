@@ -339,14 +339,37 @@ struct DeviceLumaResult {
     transfer_bytes: u64,
 }
 
+/// Nominal picture edge below which GPU/NPU dispatch is decided by timing both
+/// paths for the exact geometry instead of by an assumed capability.
+const GPU_NPU_TILE_EDGE: usize = 16;
+
+/// Runtime measurement deciding whether the device path wins for pictures
+/// below [`GPU_NPU_TILE_EDGE`]. Re-measured when geometry or device changes.
+#[derive(Clone, Debug)]
+struct SmallFrameMeasurement {
+    width: usize,
+    height: usize,
+    device: String,
+    use_device: bool,
+}
+
+impl SmallFrameMeasurement {
+    fn matches(&self, width: usize, height: usize, device: &str) -> bool {
+        self.width == width && self.height == height && self.device == device
+    }
+}
+
 /// Attempt GPU/NPU luminance plane extraction via native OS compute interface.
 /// Validates numerical equivalence against deterministic reference samples before
 /// accepting the result; returns `Err(reason)` for truthful CPU SIMD/scalar
 /// fallback when disabled, masked, absent, over budget, or divergent.
+/// Pictures below [`GPU_NPU_TILE_EDGE`] are dispatched by timing the device and
+/// CPU paths for the exact geometry; the verdict is cached in `measurement`.
 fn try_gpu_npu_luma(
     frame: &Frame,
     settings: &Settings,
     policy: &BudgetPolicy,
+    measurement: &mut Option<SmallFrameMeasurement>,
 ) -> Result<DeviceLumaResult, String> {
     if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
         return Err("CPU/SIMD accelerator selected".into());
@@ -354,9 +377,7 @@ fn try_gpu_npu_luma(
     if gpu_masked_by_env() {
         return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
     }
-    if frame.width < 16 || frame.height < 16 {
-        return Err("picture dimensions below GPU/NPU tile threshold".into());
-    }
+    let small_frame = frame.width < GPU_NPU_TILE_EDGE || frame.height < GPU_NPU_TILE_EDGE;
     let report = match settings.accelerator {
         AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
         AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
@@ -396,6 +417,20 @@ fn try_gpu_npu_luma(
     }) else {
         return Err("no verified compatible GPU/NPU device within memory budget".into());
     };
+    let id = format!("{}:{}", device.backend, device.id);
+    let mut measured_this_frame = false;
+    if small_frame {
+        if let Some(cached) = measurement.as_ref().filter(|m| m.matches(frame.width, frame.height, &id)) {
+            if !cached.use_device {
+                return Err(format!(
+                    "measured CPU path faster than {} device for {}×{} picture",
+                    device.backend, frame.width, frame.height
+                ));
+            }
+        } else {
+            measured_this_frame = true;
+        }
+    }
 
     let input_bytes = (input_len * std::mem::size_of::<f32>()) as u64;
     let _in_lease = reserve_dispatch(policy, input_bytes, None)
@@ -413,7 +448,6 @@ fn try_gpu_npu_luma(
     weights[9 + 4] = w[1] as f32;
     weights[18 + 4] = w[2] as f32;
 
-    let id = format!("{}:{}", device.backend, device.id);
     struct RestoreDevice(Option<String>);
     impl Drop for RestoreDevice {
         fn drop(&mut self) {
@@ -421,6 +455,7 @@ fn try_gpu_npu_luma(
         }
     }
     let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+    let device_started = Instant::now();
     let output = disc_os_ffi::compute::convolve(
         device.backend == "npu",
         &input,
@@ -430,6 +465,7 @@ fn try_gpu_npu_luma(
         1,
         &weights,
     )?;
+    let device_elapsed = device_started.elapsed();
     drop(input);
     if output.len() != plane || output.iter().any(|v| !v.is_finite()) {
         return Err("accelerator returned non-finite or short luma readback".into());
@@ -439,6 +475,37 @@ fn try_gpu_npu_luma(
         let reference = light(frame, idx, w) as f32;
         if (output[idx] - reference).abs() > 1e-4 {
             return Err("accelerator readback diverged from deterministic reference".into());
+        }
+    }
+    if measured_this_frame {
+        let mut cpu_luma = buffer::<f32>(plane)?;
+        let cpu_weights = [w[0] as f32, w[1] as f32, w[2] as f32];
+        let cpu_started = Instant::now();
+        disc_os_ffi::simd_kernels::colorize_luma_plane_f32(
+            &frame.red,
+            &frame.green,
+            &frame.blue,
+            cpu_weights,
+            &mut cpu_luma,
+            true,
+        );
+        let cpu_elapsed = cpu_started.elapsed();
+        let use_device = device_elapsed < cpu_elapsed;
+        *measurement = Some(SmallFrameMeasurement {
+            width: frame.width,
+            height: frame.height,
+            device: id.clone(),
+            use_device,
+        });
+        if !use_device {
+            return Err(format!(
+                "measured CPU path faster than {} device for {}×{} picture ({} ns vs {} ns)",
+                device.backend,
+                frame.width,
+                frame.height,
+                cpu_elapsed.as_nanos(),
+                device_elapsed.as_nanos()
+            ));
         }
     }
     let out_bytes = (plane * std::mem::size_of::<f32>()) as u64;
@@ -1748,6 +1815,7 @@ impl Reference {
                 let py = (i / self.width) as f64 / self.height.max(1) as f64;
                 let ly = self.points[i].y;
                 let mut total_w = 0.0f64;
+                let mut peak_w = 0.0f64;
                 let mut mix_r = 0.0f64;
                 let mut mix_b = 0.0f64;
                 for &(ax, ay, rad, anchor_y, ac, aw) in &anchor_data {
@@ -1762,6 +1830,7 @@ impl Reference {
                     let range = (-0.5 * luma_diff * luma_diff).exp();
                     let w = aw * spatial * range;
                     total_w += w;
+                    peak_w = peak_w.max(w);
                     mix_r += w * f64::from(ac.red);
                     mix_b += w * f64::from(ac.blue);
                 }
@@ -1770,7 +1839,12 @@ impl Reference {
                         red: (mix_r / total_w) as f32,
                         blue: (mix_b / total_w) as f32,
                     };
-                    let share = total_w.min(1.0);
+                    // Redundant or overlapping anchors must not stack past the
+                    // strongest single influence. The mix share tracks the peak
+                    // anchor weight while the target stays the weighted average,
+                    // so a cluster of identical anchors colors its region once
+                    // instead of bleeding proportionally to the anchor count.
+                    let share = peak_w.min(1.0);
                     color = color.mix(target, share);
                     conf = conf.max(share as f32);
                 }
@@ -1903,6 +1977,7 @@ pub struct Colorizer {
     settings: Settings,
     history: Option<Reference>,
     pub stats: Statistics,
+    small_frame_measurement: Option<SmallFrameMeasurement>,
 }
 
 impl Colorizer {
@@ -1912,6 +1987,7 @@ impl Colorizer {
             settings,
             history: None,
             stats: Statistics::default(),
+            small_frame_measurement: None,
         })
     }
 
@@ -1935,7 +2011,12 @@ impl Colorizer {
         // Attempt optional GPU/NPU luma acceleration with truthful deterministic fallback.
         let mut device_backend: Option<(String, String, bool, u64, u64)> = None;
         let mut fallback: Option<(String, String)> = None;
-        let gpu_luma = match try_gpu_npu_luma(frame, &settings, &policy) {
+        let gpu_luma = match try_gpu_npu_luma(
+            frame,
+            &settings,
+            &policy,
+            &mut self.small_frame_measurement,
+        ) {
             Ok(res) => {
                 device_backend = Some((
                     res.backend.clone(),

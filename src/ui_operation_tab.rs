@@ -21590,6 +21590,14 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
         } else if self.operation.watch_folder_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
+        } else if colorization
+            && self
+                .operation
+                .last_response
+                .as_ref()
+                .map_or(false, |response| response["status"] == "pending_acceptance")
+        {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:accept-colorization", "Accept proposal", 2);
         } else if colorization || (self.operation.kind == "color_scopes" && self.operation.action == "grade") {
             let label = if colorization {
                 if self.operation.color_preview_rx.is_some() { "Updating…" }
@@ -35128,6 +35136,83 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.result.contains("already exists"), "{}", app.operation.result);
         assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn video_colorization_propose_accept_applies_settings_and_executes() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("colorization-accept");
+        let source = data.path.join("landscape.pgm");
+        let output = data.path.join("accepted.ppm");
+        let reference = data.path.join("palette.ppm");
+        let mut pgm = b"P5\n320 180\n255\n".to_vec();
+        let mut ppm = b"P6\n320 180\n255\n".to_vec();
+        for y in 0..180i32 {
+            for x in 0..320i32 {
+                let ridge = 94 + (x - 162).abs() / 4;
+                let (level, rgb) = if (x - 77).pow(2) + (y - 46).pow(2) < 21 * 21 {
+                    (218, [248, 190, 109])
+                } else if y < ridge {
+                    (134 + y as u8 / 3, [70, 155, 221])
+                } else {
+                    (88 + (x as u8 % 7), [63, 120, 47])
+                };
+                pgm.push(level);
+                ppm.extend(rgb);
+            }
+        }
+        fs::write(&source, pgm).unwrap();
+        fs::write(&reference, ppm).unwrap();
+        let saved = serde_json::json!({"saturation":0.15,"workers":2,"reference_selection":"nearest"});
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides":{"video_colorization":saved.to_string()}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:video_colorization").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.action("op:list:references").unwrap();
+        app.draw(&mut canvas);
+        for (key, value) in [("at", "0"), ("path", reference.to_str().unwrap()), ("frame", "0")] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("saturation", "0.4"),
+            ("propagation", "0.5"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        // The deterministic advisor stages a proposal; no AI provider is required.
+        app.action("op:choice:action:propose").unwrap();
+        execute(&mut app, &mut canvas);
+        let proposal = app.operation.last_response.clone().expect(&app.operation.result);
+        assert_eq!(proposal["status"], "pending_acceptance");
+        let proposed = proposal["proposed_settings"]
+            .as_object()
+            .expect("proposed settings object")
+            .clone();
+        assert!(proposed.contains_key("saturation"));
+        assert!(!output.exists(), "propose must not write the output");
+        // The Accept proposal button is offered while a proposal is pending.
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:accept-colorization"),
+            "accept-proposal button missing"
+        );
+        // Accepting applies the proposed settings and runs colorization.
+        app.action("op:accept-colorization").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        let reply = app.operation.last_response.clone().expect(&app.operation.result);
+        assert_eq!(reply["mode"], "reference");
+        assert!(output.exists(), "accepted colorization did not write output");
+        assert_eq!(reply["saturation"], proposed["saturation"]);
     }
 
     #[test]

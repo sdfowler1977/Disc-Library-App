@@ -224,6 +224,129 @@ fn verify_movie(source: &Path, output: &Path) {
         .any(|w| w == b"pasp\0\0\0\x04\0\0\0\x03"));
 }
 
+fn dual_sound_movie(path: &Path) {
+    let mut writer = Mp4Writer::create(path, 64, 32, 30, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 32, 30, 2400);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_color_info(1, 1, 1, false);
+    writer.set_hdr_boxes(vec![(*b"pasp", vec![0, 0, 0, 4, 0, 0, 0, 3])]);
+    writer.set_picture_rate(90000, 3003).unwrap();
+    for frame in 0..5 {
+        let y: Vec<_> = (0..64 * 32)
+            .map(|i| {
+                let x = i % 64;
+                if (10 + frame * 2..26 + frame * 2).contains(&x) && (7..24).contains(&(i / 64)) {
+                    180
+                } else {
+                    80
+                }
+            })
+            .collect();
+        let (packet, _) = encoder.encode_yuv420p(
+            &topology,
+            &y,
+            &[128; 512],
+            &[128; 512],
+            (frame * 33367) as u64,
+            frame == 0,
+        );
+        writer
+            .write_video_sample(&packet.avcc_sample, packet.keyframe)
+            .unwrap();
+    }
+    writer
+        .set_video_durations(&[3003, 1502, 4504, 3003, 3003])
+        .unwrap();
+    let left = writer.add_audio(AudioTrackSpec::aac(
+        "Left",
+        *b"eng",
+        48000,
+        1,
+        [0x11, 0x88],
+    ));
+    let right = writer.add_audio(AudioTrackSpec::aac(
+        "Right",
+        *b"eng",
+        48000,
+        1,
+        [0x11, 0x88],
+    ));
+    let mut left_history = vec![[0.0; 1024]];
+    let mut right_history = vec![[0.0; 1024]];
+    for frame in 0..8 {
+        let left_pcm: Vec<_> = (0..1024)
+            .map(|sample| {
+                let phase =
+                    (frame * 1024 + sample) as f64 * std::f64::consts::TAU * 440.0 / 48000.0;
+                (phase.sin() * 8000.0) as i16
+            })
+            .collect();
+        let right_pcm: Vec<_> = (0..1024)
+            .map(|sample| {
+                let phase =
+                    (frame * 1024 + sample) as f64 * std::f64::consts::TAU * 660.0 / 48000.0;
+                (phase.sin() * 6000.0) as i16
+            })
+            .collect();
+        let left_bytes = encode_aac_lc_frame(&left_pcm, &mut left_history, 1, 48000, 64);
+        let right_bytes = encode_aac_lc_frame(&right_pcm, &mut right_history, 1, 48000, 64);
+        writer
+            .write_audio_sample_with_duration(left, &left_bytes, 1024)
+            .unwrap();
+        writer
+            .write_audio_sample_with_duration(right, &right_bytes, 1024)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn verify_dual_audio_movie(source: &Path, output: &Path) {
+    let before = mp4::read_tracks(source).unwrap();
+    let after = mp4::read_tracks(output).unwrap();
+    assert_eq!(before.len(), 3);
+    assert_eq!(before.len(), after.len());
+    let mut audio_tracks = 0;
+    let mut decoded: Vec<Vec<f32>> = Vec::new();
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a.timescale, b.timescale);
+        assert_eq!(a.sample_durations, b.sample_durations);
+        assert_eq!(a.duration_ticks, b.duration_ticks);
+        assert_eq!(a.media_start, b.media_start);
+        if a.is_video() {
+            assert_eq!((b.width, b.height, b.sizes.len()), (64, 32, 5));
+        } else {
+            assert!(a.is_audio() && b.is_audio());
+            audio_tracks += 1;
+            assert_eq!(a.language, b.language);
+            assert_eq!(a.codec, b.codec);
+            assert_eq!(a.audio_specific_config_raw, b.audio_specific_config_raw);
+            assert!(
+                b.sizes.len() >= 8,
+                "audio track truncated to {} samples",
+                b.sizes.len()
+            );
+            let mut out = File::open(output).unwrap();
+            let mut decoder = AacLcStreamDecoder::new(1, 48000).unwrap();
+            let mut pcm = Vec::new();
+            for i in 0..b.sizes.len() {
+                let packet = mp4::read_sample(&mut out, b, i).unwrap();
+                decoder.decode_frame(&packet, &mut pcm).unwrap();
+            }
+            assert!(pcm.len() >= 8 * 1024);
+            assert!(pcm.iter().all(|s| s.is_finite()));
+            assert!(pcm.iter().any(|s| s.abs() > 0.01));
+            decoded.push(pcm);
+        }
+    }
+    assert_eq!(audio_tracks, 2);
+    assert_eq!(decoded.len(), 2);
+    assert_ne!(
+        decoded[0], decoded[1],
+        "the two audio tracks must carry distinct content"
+    );
+}
+
 #[test]
 fn automatic_pgm_has_multiple_hues_and_exact_rounded_lightness() {
     let job = Job::new();
@@ -790,6 +913,27 @@ fn video_exports_support_mp4_mkv_webm_and_explicit_mov_codecs_with_audio() {
 }
 
 #[test]
+fn multi_audio_tracks_survive_colorization_export() {
+    let job = Job::new();
+    let source = job.path("dual-audio.mp4");
+    dual_sound_movie(&source);
+
+    let output = job.path("colorized.mp4");
+    let report = job.execute(json!({
+        "source": source,
+        "output": output,
+        "video_codec": "h264",
+        "bitrate_kbps": 3000,
+        "workers": 2
+    }));
+    assert_eq!(report["format"], "mp4");
+    assert_eq!(report["video_codec"], "h264");
+    assert_eq!(report["frames"], 5);
+    verify_dual_audio_movie(&source, &output);
+    job.assert_clean();
+}
+
+#[test]
 fn ai_proposer_critic_refiner_and_parameter_diff_work_offline_and_with_provider() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -860,7 +1004,7 @@ fn ai_proposer_critic_refiner_and_parameter_diff_work_offline_and_with_provider(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..3 {
+        for request_index in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut raw = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -892,30 +1036,46 @@ fn ai_proposer_critic_refiner_and_parameter_diff_work_offline_and_with_provider(
                     }
                 }
             }
-            let ai_json = json!({
-                "saturation": 1.35,
-                "color_temperature": 0.12,
-                "semantic_strength": 1.25,
-                "refinement_passes": 3,
-                "semantic_anchors": [
-                    {
-                        "x": 0.5,
-                        "y": 0.7,
-                        "radius": 0.25,
-                        "red": 0.92,
-                        "green": 0.16,
-                        "blue": 0.14,
-                        "weight": 0.95,
-                        "label": "crimson_subject"
-                    }
-                ],
-                "reasons": {
-                    "saturation": "Rich natural daylight chroma",
-                    "semantic_anchors": "Locked crimson hue for ambiguous foreground subject"
-                },
-                "critic_notes": ["Foreground subject hue disambiguated via crimson anchor"],
-                "rationale": "Proposed daylight balance with localized crimson subject anchor"
-            });
+            let ai_anchors = (0..40)
+                .map(|index| json!({
+                    "x": 0.5,
+                    "y": 0.7,
+                    "radius": 0.25,
+                    "red": 0.92,
+                    "green": 0.16,
+                    "blue": 0.14,
+                    "weight": 0.95,
+                    "label": format!("crimson_subject_{index}")
+                }))
+                .collect::<Vec<_>>();
+            let ai_json = if request_index == 0 {
+                json!({
+                    "saturation": 7.25,
+                    "tolerance": 0.75,
+                    "search_radius": 80,
+                    "patch_radius": 20,
+                    "refinement_passes": 10,
+                    "color_temperature": 0.12,
+                    "semantic_strength": 1.25,
+                    "semantic_anchors": ai_anchors,
+                    "reasons": {
+                        "saturation": "Rich natural daylight chroma",
+                        "semantic_anchors": "Locked crimson hue for ambiguous foreground subject"
+                    },
+                    "critic_notes": ["Foreground subject hue disambiguated via crimson anchor"],
+                    "rationale": "Proposed daylight balance with localized crimson subject anchor"
+                })
+            } else {
+                json!({
+                    "saturation": 1.35,
+                    "color_temperature": 0.12,
+                    "semantic_strength": 1.25,
+                    "refinement_passes": 3,
+                    "reasons": {"saturation": "Rich natural daylight chroma"},
+                    "critic_notes": ["Foreground subject hue disambiguated via crimson anchor"],
+                    "rationale": "Proposed daylight balance with localized crimson subject anchor"
+                })
+            };
             let body = json!({
                 "choices": [{
                     "message": { "content": ai_json.to_string() }
@@ -957,7 +1117,12 @@ fn ai_proposer_critic_refiner_and_parameter_diff_work_offline_and_with_provider(
     assert_eq!(ai_prop["decision_source"], "ai_refined");
     assert_eq!(ai_prop["provider_id"], "local-advisor");
     assert_eq!(ai_prop["status"], "pending_acceptance");
-    assert_eq!(ai_prop["proposed_settings"]["saturation"], 1.35);
+    assert_eq!(ai_prop["proposed_settings"]["saturation"], 7.25);
+    assert_eq!(ai_prop["proposed_settings"]["tolerance"], 0.75);
+    assert_eq!(ai_prop["proposed_settings"]["search_radius"], 80);
+    assert_eq!(ai_prop["proposed_settings"]["patch_radius"], 20);
+    assert_eq!(ai_prop["proposed_settings"]["refinement_passes"], 10);
+    assert_eq!(ai_prop["proposed_settings"]["semantic_anchors"].as_array().unwrap().len(), 40);
     assert!(ai_prop["parameter_diff"]
         .as_array()
         .unwrap()

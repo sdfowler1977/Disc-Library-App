@@ -5360,6 +5360,9 @@ pub fn colorization_vector_backend(allow_simd: bool) -> &'static str {
     }
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
@@ -5371,6 +5374,16 @@ pub fn colorization_vector_backend(allow_simd: bool) -> &'static str {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        let (_, has_sme2) = detect_arm_sme_os();
+        if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
+            return "cpu_sme2_sve2";
+        }
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            return "cpu_sve2";
+        }
+        if std::arch::is_aarch64_feature_detected!("sve") {
+            return "cpu_sve";
+        }
         return "cpu_neon";
     }
     "cpu_scalar"
@@ -5493,6 +5506,118 @@ unsafe fn colorize_luma_neon(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn colorize_luma_avx512f(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let inv = 1.0f32 / 65535.0f32;
+    let wr = _mm512_set1_ps(weights[0] * inv);
+    let wg = _mm512_set1_ps(weights[1] * inv);
+    let wb = _mm512_set1_ps(weights[2] * inv);
+    let n = out.len();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let r16 = _mm256_loadu_si256(red.as_ptr().add(i) as *const __m256i);
+        let g16 = _mm256_loadu_si256(green.as_ptr().add(i) as *const __m256i);
+        let b16 = _mm256_loadu_si256(blue.as_ptr().add(i) as *const __m256i);
+        let rf = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(r16));
+        let gf = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(g16));
+        let bf = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(b16));
+        let acc = _mm512_add_ps(
+            _mm512_add_ps(_mm512_mul_ps(wr, rf), _mm512_mul_ps(wg, gf)),
+            _mm512_mul_ps(wb, bf),
+        );
+        _mm512_storeu_ps(out.as_mut_ptr().add(i), acc);
+        i += 16;
+    }
+    if i < n {
+        colorize_luma_scalar(&red[i..n], &green[i..n], &blue[i..n], weights, &mut out[i..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve2")]
+unsafe fn colorize_luma_sve2(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    colorize_luma_sve(red, green, blue, weights, out);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+unsafe fn colorize_luma_sve(
+    red: &[u16],
+    green: &[u16],
+    blue: &[u16],
+    weights: [f32; 3],
+    out: &mut [f32],
+) {
+    let inv = 1.0f32 / 65535.0f32;
+    let wr = (weights[0] * inv).to_bits();
+    let wg = (weights[1] * inv).to_bits();
+    let wb = (weights[2] * inv).to_bits();
+    let n = out.len();
+    // SAFETY: SVE verified active at runtime; `whilelt p0.s, i, n` bounds every
+    // 16-bit load and 32-bit store strictly within `[0, n)`. The u16 planes are
+    // sign-extended to i32 by `ld1sh`, masked back to their true unsigned value
+    // with `and …, #0xffff`, then widened to f32 by `ucvtf` (exact, < 2^24).
+    core::arch::asm!(
+        "dup z3.s, {wr:w}",
+        "dup z4.s, {wg:w}",
+        "dup z5.s, {wb:w}",
+        "whilelt p0.s, {i}, {n}",
+        "2:",
+        "ld1sh {{z8.s}}, p0/z, [{rp}, {i}, lsl #1]",
+        "ld1sh {{z9.s}}, p0/z, [{gp}, {i}, lsl #1]",
+        "ld1sh {{z10.s}}, p0/z, [{bp}, {i}, lsl #1]",
+        "and z8.s, z8.s, #0xffff",
+        "and z9.s, z9.s, #0xffff",
+        "and z10.s, z10.s, #0xffff",
+        "ucvtf z0.s, p0/m, z8.s",
+        "ucvtf z1.s, p0/m, z9.s",
+        "ucvtf z2.s, p0/m, z10.s",
+        "fmul z0.s, z0.s, z3.s",
+        "fmul z1.s, z1.s, z4.s",
+        "fmul z2.s, z2.s, z5.s",
+        "fadd z0.s, z0.s, z1.s",
+        "fadd z0.s, z0.s, z2.s",
+        "st1w {{z0.s}}, p0, [{dst}, {i}, lsl #2]",
+        "incw {i}",
+        "whilelt p0.s, {i}, {n}",
+        "b.first 2b",
+        i = inout(reg) 0usize => _,
+        n = in(reg) n,
+        rp = in(reg) red.as_ptr(),
+        gp = in(reg) green.as_ptr(),
+        bp = in(reg) blue.as_ptr(),
+        dst = in(reg) out.as_mut_ptr(),
+        wr = in(reg) wr,
+        wg = in(reg) wg,
+        wb = in(reg) wb,
+        out("z0") _,
+        out("z1") _,
+        out("z2") _,
+        out("z3") _,
+        out("z4") _,
+        out("z5") _,
+        out("z8") _,
+        out("z9") _,
+        out("z10") _,
+        out("p0") _,
+        options(nostack),
+    );
+}
+
 /// Extract normalized luminance `Y' = (wr*R + wg*G + wb*B) / 65535.0` from planar
 /// 16-bit RGB using runtime-dispatched CPU vector SIMD or deterministic scalar fallback.
 pub fn colorize_luma_plane_f32(
@@ -5508,6 +5633,10 @@ pub fn colorize_luma_plane_f32(
     if allow_simd {
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                unsafe { colorize_luma_avx512f(r, g, b, weights, dst) };
+                return "cpu_avx512f";
+            }
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
@@ -5521,6 +5650,19 @@ pub fn colorize_luma_plane_f32(
         }
         #[cfg(target_arch = "aarch64")]
         {
+            let (_, has_sme2) = detect_arm_sme_os();
+            if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
+                unsafe { colorize_luma_sve2(r, g, b, weights, dst) };
+                return "cpu_sme2_sve2";
+            }
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                unsafe { colorize_luma_sve2(r, g, b, weights, dst) };
+                return "cpu_sve2";
+            }
+            if std::arch::is_aarch64_feature_detected!("sve") {
+                unsafe { colorize_luma_sve(r, g, b, weights, dst) };
+                return "cpu_sve";
+            }
             unsafe { colorize_luma_neon(r, g, b, weights, dst) };
             return "cpu_neon";
         }
@@ -5606,7 +5748,6 @@ unsafe fn colorize_synthesize_avx2_fma(
     let v_w0 = _mm256_set1_pd(weights[0]);
     let v_w1 = _mm256_set1_pd(weights[1]);
     let v_w2 = _mm256_set1_pd(weights[2]);
-    let v_inv_w1 = _mm256_set1_pd(1.0 / weights[1]);
     let v_sat = _mm256_set1_pd(saturation);
     let peak = if deep { 65535.0 } else { 255.0 };
     let v_peak = _mm256_set1_pd(peak);
@@ -5868,6 +6009,282 @@ unsafe fn colorize_synthesize_neon(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn colorize_synthesize_avx512f(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    use std::arch::x86_64::*;
+    let n = luma.len();
+    let v_zero = _mm512_setzero_pd();
+    let v_one = _mm512_set1_pd(1.0);
+    let v_w0 = _mm512_set1_pd(weights[0]);
+    let v_w1 = _mm512_set1_pd(weights[1]);
+    let v_w2 = _mm512_set1_pd(weights[2]);
+    let v_sat = _mm512_set1_pd(saturation);
+    let peak = if deep { 65535.0 } else { 255.0 };
+    let v_peak = _mm512_set1_pd(peak);
+    let scale = if deep { 1u16 } else { 257u16 };
+    let mut i = 0usize;
+    let mut r_arr = [0.0f64; 8];
+    let mut g_arr = [0.0f64; 8];
+    let mut b_arr = [0.0f64; 8];
+    while i + 8 <= n {
+        let vy = _mm512_loadu_pd(luma.as_ptr().add(i));
+        let vr = _mm512_cvtps_pd(_mm256_loadu_ps(chroma_r.as_ptr().add(i)));
+        let vb = _mm512_cvtps_pd(_mm256_loadu_ps(chroma_b.as_ptr().add(i)));
+        let vg = _mm512_div_pd(
+            _mm512_sub_pd(
+                v_zero,
+                _mm512_add_pd(_mm512_mul_pd(v_w0, vr), _mm512_mul_pd(v_w2, vb)),
+            ),
+            v_w1,
+        );
+        let v_one_minus_y = _mm512_sub_pd(v_one, vy);
+        let v_neg_y = _mm512_sub_pd(v_zero, vy);
+        let mut gain = v_sat;
+        for delta in [vr, vg, vb] {
+            let pos = _mm512_cmp_pd_mask(delta, v_zero, _CMP_GT_OQ);
+            let neg = _mm512_cmp_pd_mask(delta, v_zero, _CMP_LT_OQ);
+            let any = _kor_mask8(pos, neg);
+            let safe_d = _mm512_mask_blend_pd(any, v_one, delta);
+            let lim_pos = _mm512_div_pd(v_one_minus_y, safe_d);
+            let lim_neg = _mm512_div_pd(v_neg_y, safe_d);
+            let lim = _mm512_mask_blend_pd(pos, _mm512_mask_blend_pd(neg, v_sat, lim_neg), lim_pos);
+            gain = _mm512_min_pd(gain, lim);
+        }
+        let cr_raw = _mm512_mul_pd(_mm512_add_pd(vy, _mm512_mul_pd(gain, vr)), v_peak);
+        let cb_raw = _mm512_mul_pd(_mm512_add_pd(vy, _mm512_mul_pd(gain, vb)), v_peak);
+        _mm512_storeu_pd(r_arr.as_mut_ptr(), cr_raw);
+        _mm512_storeu_pd(b_arr.as_mut_ptr(), cb_raw);
+        for lane in 0..8 {
+            r_arr[lane] = r_arr[lane].round().clamp(0.0, peak);
+            b_arr[lane] = b_arr[lane].round().clamp(0.0, peak);
+        }
+        let cr_q = _mm512_loadu_pd(r_arr.as_ptr());
+        let cb_q = _mm512_loadu_pd(b_arr.as_ptr());
+        let cg_raw = _mm512_div_pd(
+            _mm512_sub_pd(
+                _mm512_sub_pd(_mm512_mul_pd(vy, v_peak), _mm512_mul_pd(v_w0, cr_q)),
+                _mm512_mul_pd(v_w2, cb_q),
+            ),
+            v_w1,
+        );
+        _mm512_storeu_pd(g_arr.as_mut_ptr(), cg_raw);
+        for lane in 0..8 {
+            let gq = g_arr[lane].round().clamp(0.0, peak);
+            out_r[i + lane] = r_arr[lane] as u16 * scale;
+            out_g[i + lane] = gq as u16 * scale;
+            out_b[i + lane] = b_arr[lane] as u16 * scale;
+        }
+        i += 8;
+    }
+    if i < n {
+        colorize_synthesize_scalar(
+            &luma[i..n],
+            &chroma_r[i..n],
+            &chroma_b[i..n],
+            weights,
+            saturation,
+            deep,
+            &mut out_r[i..n],
+            &mut out_g[i..n],
+            &mut out_b[i..n],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve2")]
+unsafe fn colorize_synthesize_sve2(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    colorize_synthesize_sve(luma, chroma_r, chroma_b, weights, saturation, deep, out_r, out_g, out_b);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sve")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn colorize_synthesize_sve(
+    luma: &[f64],
+    chroma_r: &[f32],
+    chroma_b: &[f32],
+    weights: [f64; 3],
+    saturation: f64,
+    deep: bool,
+    out_r: &mut [u16],
+    out_g: &mut [u16],
+    out_b: &mut [u16],
+) {
+    let w0 = weights[0].to_bits() as usize;
+    let w1 = weights[1].to_bits() as usize;
+    let w2 = weights[2].to_bits() as usize;
+    let sat = saturation.to_bits() as usize;
+    let peak = if deep { 65535.0f64 } else { 255.0 }.to_bits() as usize;
+    let one = 1.0f64.to_bits() as usize;
+    let zero = 0.0f64.to_bits() as usize;
+    let scale = if deep { 1u32 } else { 257u32 };
+    let n = luma.len();
+    // SAFETY: SVE verified active at runtime; `whilelt p0.d, i, n` bounds every
+    // load and store strictly within `[0, n)` across any hardware SVE vector length.
+    // The f64 datapath retires VL/64 pixels per iteration, so `incd` advances by
+    // exactly one doubleword-wide block. `fdiv`/`fmin`/`fmax`/`frinta` are predicated
+    // (this LLVM rejects the unpredicated forms), and a two-pass predicated gain
+    // replaces the unsupported predicate `orr`.
+    core::arch::asm!(
+        "dup z9.d, {one}",
+        "dup z10.d, {zero}",
+        "dup z11.d, {w0}",
+        "dup z12.d, {w1}",
+        "dup z13.d, {w2}",
+        "dup z14.d, {sat}",
+        "dup z15.d, {peak}",
+        "dup z16.s, {scale:w}",
+        "whilelt p0.d, {i}, {n}",
+        "2:",
+        "ld1d {{z0.d}}, p0/z, [{lp}, {i}, lsl #3]",
+        "ld1w {{z1.s}}, p0/z, [{crp}, {i}, lsl #2]",
+        "ld1w {{z2.s}}, p0/z, [{cbp}, {i}, lsl #2]",
+        "fcvt z1.d, p0/m, z1.s",
+        "fcvt z2.d, p0/m, z2.s",
+        // vg = (0 - (w0*vr + w2*vb)) / w1
+        "fmul z3.d, z11.d, z1.d",
+        "fmul z4.d, z13.d, z2.d",
+        "fadd z3.d, z3.d, z4.d",
+        "fsub z3.d, z10.d, z3.d",
+        "fdiv z3.d, p0/m, z3.d, z12.d",
+        // one_minus_y = 1 - y ; neg_y = 0 - y
+        "fsub z5.d, z9.d, z0.d",
+        "fsub z6.d, z10.d, z0.d",
+        // gain = saturation
+        "mov z7.d, z14.d",
+        // --- delta = vr (z1): two-pass predicated gain ---
+        "fcmgt p1.d, p0/z, z1.d, z10.d",
+        "fcmlt p2.d, p0/z, z1.d, z10.d",
+        "mov z8.d, z5.d",
+        "fdiv z8.d, p1/m, z8.d, z1.d",
+        "fmin z7.d, p1/m, z7.d, z8.d",
+        "mov z8.d, z6.d",
+        "fdiv z8.d, p2/m, z8.d, z1.d",
+        "fmin z7.d, p2/m, z7.d, z8.d",
+        // --- delta = vg (z3) ---
+        "fcmgt p1.d, p0/z, z3.d, z10.d",
+        "fcmlt p2.d, p0/z, z3.d, z10.d",
+        "mov z8.d, z5.d",
+        "fdiv z8.d, p1/m, z8.d, z3.d",
+        "fmin z7.d, p1/m, z7.d, z8.d",
+        "mov z8.d, z6.d",
+        "fdiv z8.d, p2/m, z8.d, z3.d",
+        "fmin z7.d, p2/m, z7.d, z8.d",
+        // --- delta = vb (z2) ---
+        "fcmgt p1.d, p0/z, z2.d, z10.d",
+        "fcmlt p2.d, p0/z, z2.d, z10.d",
+        "mov z8.d, z5.d",
+        "fdiv z8.d, p1/m, z8.d, z2.d",
+        "fmin z7.d, p1/m, z7.d, z8.d",
+        "mov z8.d, z6.d",
+        "fdiv z8.d, p2/m, z8.d, z2.d",
+        "fmin z7.d, p2/m, z7.d, z8.d",
+        // cr_raw = (y + gain*vr) * peak ; cb_raw = (y + gain*vb) * peak
+        "fmul z8.d, z7.d, z1.d",
+        "fadd z8.d, z0.d, z8.d",
+        "fmul z8.d, z8.d, z15.d",
+        "fmul z4.d, z7.d, z2.d",
+        "fadd z4.d, z0.d, z4.d",
+        "fmul z4.d, z4.d, z15.d",
+        // round (ties away) + clamp R and B to [0, peak]
+        "frinta z8.d, p0/m, z8.d",
+        "fmax z8.d, p0/m, z8.d, z10.d",
+        "fmin z8.d, p0/m, z8.d, z15.d",
+        "frinta z4.d, p0/m, z4.d",
+        "fmax z4.d, p0/m, z4.d, z10.d",
+        "fmin z4.d, p0/m, z4.d, z15.d",
+        // cg_raw = ((y*peak - w0*cr_q) - w2*cb_q) / w1
+        "fmul z5.d, z0.d, z15.d",
+        "fmul z6.d, z11.d, z8.d",
+        "fsub z5.d, z5.d, z6.d",
+        "fmul z6.d, z13.d, z4.d",
+        "fsub z5.d, z5.d, z6.d",
+        "fdiv z5.d, p0/m, z5.d, z12.d",
+        "frinta z5.d, p0/m, z5.d",
+        "fmax z5.d, p0/m, z5.d, z10.d",
+        "fmin z5.d, p0/m, z5.d, z15.d",
+        // store R, G, B as scaled u16; z6 (dead i32 temp) and z3 (dead temp) are
+        // recycled. codes*scale <= 65535, so each i32 code v reinterprets as the
+        // halfword pair [v, 0]; uzp1 gathers the even (low) halfwords into z3's
+        // first half, yielding exactly the u16 values to store. uzp1 replaces the
+        // uqxtn narrowing, which this LLVM does not accept for SVE.
+        "fcvtzs z6.s, p0/m, z8.d",
+        "mul z6.s, p0/m, z6.s, z16.s",
+        "uzp1 z3.h, z6.h, z6.h",
+        "st1h {{z3.h}}, p0, [{orp}, {i}, lsl #1]",
+        "fcvtzs z6.s, p0/m, z5.d",
+        "mul z6.s, p0/m, z6.s, z16.s",
+        "uzp1 z3.h, z6.h, z6.h",
+        "st1h {{z3.h}}, p0, [{ogp}, {i}, lsl #1]",
+        "fcvtzs z6.s, p0/m, z4.d",
+        "mul z6.s, p0/m, z6.s, z16.s",
+        "uzp1 z3.h, z6.h, z6.h",
+        "st1h {{z3.h}}, p0, [{obp}, {i}, lsl #1]",
+        "incd {i}",
+        "whilelt p0.d, {i}, {n}",
+        "b.first 2b",
+        i = inout(reg) 0usize => _,
+        n = in(reg) n,
+        lp = in(reg) luma.as_ptr(),
+        crp = in(reg) chroma_r.as_ptr(),
+        cbp = in(reg) chroma_b.as_ptr(),
+        orp = in(reg) out_r.as_mut_ptr(),
+        ogp = in(reg) out_g.as_mut_ptr(),
+        obp = in(reg) out_b.as_mut_ptr(),
+        w0 = in(reg) w0,
+        w1 = in(reg) w1,
+        w2 = in(reg) w2,
+        sat = in(reg) sat,
+        peak = in(reg) peak,
+        one = in(reg) one,
+        zero = in(reg) zero,
+        scale = in(reg) scale,
+        out("z0") _,
+        out("z1") _,
+        out("z2") _,
+        out("z3") _,
+        out("z4") _,
+        out("z5") _,
+        out("z6") _,
+        out("z7") _,
+        out("z8") _,
+        out("z9") _,
+        out("z10") _,
+        out("z11") _,
+        out("z12") _,
+        out("z13") _,
+        out("z14") _,
+        out("z15") _,
+        out("z16") _,
+        out("p0") _,
+        out("p1") _,
+        out("p2") _,
+        options(nostack),
+    );
+}
+
 /// Synthesize gamut-clamped, luma-preserving 16-bit RGB spans from normalized
 /// luma and `(R'-Y', B'-Y')` chroma planes using runtime-dispatched CPU SIMD
 /// or deterministic scalar fallback.
@@ -5899,6 +6316,12 @@ pub fn colorize_synthesize_rgb16_span(
     if allow_simd {
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                unsafe {
+                    colorize_synthesize_avx512f(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_avx512f";
+            }
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma")
             {
@@ -5916,6 +6339,25 @@ pub fn colorize_synthesize_rgb16_span(
         }
         #[cfg(target_arch = "aarch64")]
         {
+            let (_, has_sme2) = detect_arm_sme_os();
+            if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
+                unsafe {
+                    colorize_synthesize_sve2(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_sme2_sve2";
+            }
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                unsafe {
+                    colorize_synthesize_sve2(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_sve2";
+            }
+            if std::arch::is_aarch64_feature_detected!("sve") {
+                unsafe {
+                    colorize_synthesize_sve(ly, cr, cb, weights, saturation, deep, or, og, ob);
+                }
+                return "cpu_sve";
+            }
             unsafe {
                 colorize_synthesize_neon(ly, cr, cb, weights, saturation, deep, or, og, ob);
             }
