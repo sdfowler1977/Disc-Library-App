@@ -11457,12 +11457,12 @@ fn operation_tool_render_delay(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_source_scroll(entry: &mut V) {
-                // The source scroll tool is strict on the wire the same way:
-                // the shipped DZV3 widget injects its typed field properties
-                // into this schema and the engine refuses fields and actions
-                // it does not declare.
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+    // The source scroll tool is strict on the wire the same way:
+    // the shipped DZV3 widget injects its typed field properties
+    // into this schema and the engine refuses fields and actions
+    // it does not declare.
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
 }
 
 
