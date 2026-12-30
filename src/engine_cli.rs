@@ -7325,6 +7325,8 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
+--combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7587,6 +7589,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "combing_detection"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -8329,6 +8332,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "combing_detection" {
+        crate::combing_video::validate_defaults(&values)?;
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8643,6 +8649,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::picture::continuous::operation(&x, cancel)
         }
+        "combing_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::combing_video::operation(&x, cancel, None)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8813,6 +8824,16 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
 
 pub(crate) fn scale_panel_defaults() -> R<Value> {
     merged_operation_fields("continuous_scale_upscaling", &json!({}), true, true)
+}
+
+pub(crate) fn combing_panel_defaults() -> R<Value> {
+    merged_operation_fields("combing_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("combing_detection", input, true)?;
+    crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
 }
 
 pub(crate) fn gui_target_quality(
@@ -9225,6 +9246,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "combing_detection"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9549,6 +9571,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -10543,6 +10566,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10830,7 +10854,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {

@@ -3631,3 +3631,38 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn combing_detection_defaults_match_the_live_settings_and_preserve_worker_counts() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == "combing_detection")
+            .unwrap()
+            .2,
+    )
+    .unwrap();
+    let fields = defaults.as_object().unwrap();
+    for (field, value) in fields {
+        let key = format!("combing_detection.{field}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for (key, value) in [
+        ("sensitivity", SettingValue::Float(-0.001)),
+        ("motion_threshold", SettingValue::Float(1.001)),
+        ("min_duration_ms", SettingValue::Int(-1)),
+        ("min_pixels", SettingValue::Int(0)),
+        ("outline_width", SettingValue::Int(0)),
+        ("region_width", SettingValue::Int(-1)),
+        ("artifacts", SettingValue::Text("unknown".into())),
+    ] {
+        assert!(registry
+            .set_user(&format!("combing_detection.{key}"), value)
+            .is_err());
+    }
+    registry
+        .set_user("combing_detection.workers", SettingValue::Int(513))
+        .unwrap();
+    assert_eq!(registry.get_int("combing_detection.workers").unwrap(), 513);
+}
