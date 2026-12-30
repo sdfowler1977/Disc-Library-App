@@ -194,10 +194,11 @@ pub fn render(
             let shaped = settings.high_width * wet[i]
                 + low * lo.get(i).copied().unwrap_or(0.0)
                 + high * hi.get(i).copied().unwrap_or(0.0);
-            let target = if settings.mix == 0.0 {
+            let processed = settings.width * shaped;
+            let target = if settings.mix == 0.0 || dry == processed {
                 dry
             } else {
-                (1.0 - settings.mix) * dry + settings.mix * settings.width * shaped
+                (1.0 - settings.mix) * dry + settings.mix * processed
             };
             let mid = (l + r) * 0.5;
             if !target.is_finite() || !mid.is_finite() {
@@ -393,6 +394,20 @@ mod tests {
             .frames
             .iter()
             .all(|[l, r]| l == r));
+    }
+
+    #[test]
+    fn neutral_width_is_exact_even_at_fractional_mix() {
+        let input = tone(1700.);
+        let result = run(
+            &input,
+            Controls {
+                mix: 0.37,
+                ..controls()
+            },
+            3,
+        );
+        assert_eq!(result.frames, input);
     }
 
     #[test]

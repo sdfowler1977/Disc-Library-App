@@ -11,6 +11,7 @@ pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
+pub(crate) mod matroska_sound;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {

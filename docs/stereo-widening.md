@@ -67,6 +67,13 @@ lossless ALAC. A positive bitrate selects AAC. Other movie tracks retain
 their packets, clocks and edit lists. Standalone format conversion uses
 the shared audio codecs. Choose a lossless format to avoid codec loss.
 
+For AAC-LC, AC-3, ALAC or FLAC in Matroska, a changed track is stored as
+32-bit floating-point PCM. This can increase file size. Its packet boundaries,
+timecodes and lacing remain aligned with the source. The other tracks, tags,
+captions and chapters stay in place. Existing checksums covering changed
+data are verified and updated. Fragmented MP4 and compressed AVI audio
+require a continuous movie sample table or a PCM soundtrack respectively.
+
 ## Research references
 
 [Audials One Stereo Enhancer](https://audials.com/how-to/en/how-to-improve-music-quality-with-ai-enhancer/)
@@ -75,3 +82,4 @@ describes adjusting effect strength, previewing and saving. The reference
 does not specify a filter design. The independent mid/side design above also
 uses the per-band width and phase correlation concepts described in the
 [stereo imaging guide](https://downloads.izotope.com/docs/ozone8/imager/index.html).
+Matroska checksum handling follows [RFC 8794, section 11.3.1](https://www.rfc-editor.org/rfc/rfc8794.html#section-11.3.1).

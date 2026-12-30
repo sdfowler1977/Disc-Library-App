@@ -8,6 +8,7 @@ pub(super) struct Layout {
     pub spans: Vec<(u64, usize)>,
     pub channels: usize,
     pub bits: u16,
+    pub padding: u16,
     pub floating: bool,
     pub big_endian: bool,
 }
@@ -31,11 +32,22 @@ fn riff(
     if usize::from(u16::from_le_bytes([body[12], body[13]])) != channels * usize::from(bits / 8) {
         return Err("Invalid PCM block alignment".into());
     }
+    let mut padding = 0;
+    if body.starts_with(&[0xfe, 0xff]) {
+        let valid = u16::from_le_bytes([body[18], body[19]]);
+        if valid > bits || (code == 3 && valid != 0 && valid != bits) {
+            return Err("Invalid number of significant bits in PCM samples".into());
+        }
+        if valid != 0 {
+            padding = bits - valid;
+        }
+    }
     Layout {
         format,
         spans,
         channels,
         bits,
+        padding,
         floating: code == 3,
         big_endian: false,
     }
@@ -208,10 +220,14 @@ impl Layout {
             // remain representable and their sum never changes by even a bit.
             let scale = (1u64 << (self.bits - 1)) as f64;
             let [l, r] = self.decode(raw).map(|v| v * scale);
-            let delta = (pair[0] * scale - l).round().clamp(
-                (-scale - l).max(r - scale + 1.),
-                (scale - 1. - l).min(r + scale),
-            );
+            // Extensible PCM stores valid bits left-aligned. Keep every
+            // increment on that grid, including at either sample limit.
+            let step = (1u64 << self.padding) as f64;
+            let delta = step
+                * ((pair[0] * scale - l) / step).round().clamp(
+                    ((-scale - l).max(r - scale + 1.) / step).ceil(),
+                    ((scale - 1. - l).min(r + scale) / step).floor(),
+                );
             values = [l + delta, r - delta];
         }
         for (channel, v) in values.into_iter().enumerate() {
@@ -236,6 +252,11 @@ impl Layout {
         cancel: &AtomicBool,
     ) -> R<()> {
         let mut file = copy_media(source, stage, cancel)?;
+        let checks = if self.format == "mkv" {
+            crate::legacy_footage::matroska_sound::pcm_checksums(&mut file, &self.spans, cancel)?
+        } else {
+            Vec::new()
+        };
         let mut cursor = 0;
         self.visit(&mut file, cancel, true, |chunk| {
             for raw in chunk.chunks_exact_mut(self.stride()) {
@@ -246,6 +267,9 @@ impl Layout {
         })?;
         if cursor != frames.len() {
             return Err("Incomplete PCM edit".into());
+        }
+        for check in checks {
+            check.update(&mut file, cancel)?;
         }
         Ok(())
     }

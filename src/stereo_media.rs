@@ -228,6 +228,7 @@ fn readings(m: Meter, rate: u32) -> Value {
 enum Source {
     Pcm(pcm::Layout),
     Movie(iso::Movie),
+    Matroska(crate::legacy_footage::matroska_sound::Sound),
     Encoded(MediaProgram, Vec<bool>),
 }
 
@@ -305,13 +306,18 @@ fn load(source: &Path, output: Option<&Path>, index: usize, cancel: &AtomicBool)
             return Ok(movie);
         }
     }
-    if head[..4] == [0x1a, 0x45, 0xdf, 0xa3] && (output.is_none() || fmt == Some(AudioFormat::Mkv))
-    {
+    if head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
         let mut stream = crate::legacy_footage::matroska_stream::Stream::open(
             source,
             memory_budget::effective_config().mode.is_yolo(),
         )?;
-        if let Some((bits, spans)) = stream.pcm_spans(index)? {
+        let video = stream.video().is_ok();
+        let tracks = stream.audio().count();
+        if output.is_some() && fmt != Some(AudioFormat::Mkv) {
+            if video || tracks > 1 {
+                return Err("Use Matroska output to preserve the other tracks and timing".into());
+            }
+        } else if let Some((bits, spans)) = stream.pcm_spans(index)? {
             let audio = stream
                 .audio()
                 .nth(index)
@@ -320,17 +326,26 @@ fn load(source: &Path, output: Option<&Path>, index: usize, cancel: &AtomicBool)
                 format: "mkv",
                 channels: audio.channels,
                 bits,
+                padding: 0,
                 floating: audio.codec == "A_PCM/FLOAT/IEEE",
                 big_endian: audio.codec == "A_PCM/INT/BIG",
                 spans,
             };
-            return layout.load(
-                &mut file,
-                audio.rate,
-                stream.audio().count(),
-                stream.video().is_ok(),
-                cancel,
-            );
+            return layout.load(&mut file, audio.rate, tracks, video, cancel);
+        } else if let Some(sound) =
+            crate::legacy_footage::matroska_sound::Sound::read(&mut stream, index, cancel)?
+        {
+            let t = &sound.samples;
+            let lease = reserve(t.frames(), (t.samples.capacity() as u64).saturating_mul(4))?;
+            return Ok(Input {
+                frames: pairs(t)?,
+                rate: t.sample_rate,
+                channels: t.channels,
+                tracks,
+                video,
+                kind: Source::Matroska(sound),
+                _lease: lease,
+            });
         }
     }
     let (program, flags) = audio_io::read_media_container_order(source)?;
@@ -400,7 +415,23 @@ pub fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         }
         None
     };
-    let mut input = load(source, output, track, cancel)?;
+    // Carry this request's CPU team and budget across shared codec calls.
+    // Otherwise the writer starts a separate conversion in the saved mode.
+    let policy = memory_budget::shared_system_policy();
+    let workers = if workers == 0 {
+        memory_budget::host_cpu_cores()
+    } else {
+        workers
+    };
+    let mut schedule = crate::media_pipeline::compute::ConversionSchedule::new(
+        workers,
+        memory_budget::delivery_chunk_bytes(
+            &policy,
+            memory_budget::shared_io_chunk_bytes().unwrap_or(1 << 20),
+        ),
+    );
+    schedule.memory_bytes = policy.system_ceiling();
+    let mut input = schedule.run(|| load(source, output, track, cancel))?;
     let rate = input.rate;
     let mut rendered = render(&input.frames, rate, settings, workers, cancel)?;
     let window = ((settings.meter_window_ms * f64::from(rate) / 1000.0).round() as usize).max(1);
@@ -436,6 +467,26 @@ pub fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
                     .ok_or("Unknown movie format")?
                     .extension()
             }
+            Source::Matroska(sound) => {
+                if bitrate != 0 {
+                    return Err("Lossless Matroska output has no bitrate_kbps setting".into());
+                }
+                if unchanged {
+                    copy_media(source, &stage.0, cancel)?;
+                } else {
+                    for (chunk, frame) in sound
+                        .samples
+                        .samples
+                        .chunks_exact_mut(input.channels)
+                        .zip(&rendered.frames)
+                    {
+                        chunk[0] = frame[0] as f32;
+                        chunk[1] = frame[1] as f32;
+                    }
+                    sound.write(source, &stage.0, cancel)?;
+                }
+                "mkv"
+            }
             Source::Encoded(program, defaults) => {
                 let fmt = AudioFormat::resolve_output(output, None)?;
                 if bitrate != 0 {
@@ -454,9 +505,11 @@ pub fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
                 if unchanged && bitrate == 0 && AudioFormat::from_path(source) == Some(fmt) {
                     copy_media(source, &stage.0, cancel)?;
                 } else {
-                    audio_io::write_media_preserving_order(
-                        &stage.0, program, defaults, None, bitrate,
-                    )?;
+                    schedule.run(|| {
+                        audio_io::write_media_preserving_order(
+                            &stage.0, program, defaults, None, bitrate,
+                        )
+                    })?;
                 }
                 fmt.extension()
             }

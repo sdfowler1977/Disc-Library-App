@@ -98,6 +98,7 @@ pub(super) fn load(
             format: format.map_or("mov", |f| f.extension()),
             channels: t.channels as usize,
             bits: pcm.depth.bits(),
+            padding: 0,
             floating: matches!(pcm.depth, mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64),
             big_endian: pcm.order == mp4::PcmOrder::Big,
             spans: ranges,

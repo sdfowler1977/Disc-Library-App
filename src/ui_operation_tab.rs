@@ -5143,6 +5143,10 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn stereo_filename(path: &str) -> &str {
+    std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path)
+}
+
 fn stereo_readout(response: &OperationValue) -> Vec<String> {
     let correlation = |phase: &str, key: &str| response[phase][key].as_f64()
         .map_or_else(|| "undefined".into(), |v| format!("{v:+.3}"));
@@ -5158,7 +5162,7 @@ fn stereo_readout(response: &OperationValue) -> Vec<String> {
             response["sample_rate"], response["frames"], response["workers"]),
     ];
     if let Some(output) = response["output"].as_str() {
-        push_wrapped(&mut lines, format!("Saved {output}"));
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
     } else if let Some(backend) = response["monitor"]["backend"].as_str() {
         let mix = if response["monitor"]["mono"] == true { "Mono" } else { "Stereo" };
         let device = if response["monitor"]["hardware_active"] == true { "Playback" } else { "Meter only" };
@@ -10920,7 +10924,7 @@ fn operation_result_lines(
             }
         }
         if kind == "audio_stereo_widening" {
-            return Some((stereo_readout(resp), "Mono compatibility"));
+            return Some((stereo_readout(resp), "Page"));
         }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
@@ -17291,6 +17295,10 @@ impl App {
                 }
             } else if value.is_empty() {
                 &hint
+            } else if self.operation.kind == "audio_stereo_widening" && path_field && !active
+                && value.chars().count() as i32 * 10 > entry_width - 16
+            {
+                stereo_filename(&value)
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -18430,7 +18438,9 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if self.operation.kind == "dvd_nav" {
+            if self.operation.kind == "audio_stereo_widening" {
+                (3usize, 168, 36, 176, 44)
+            } else if self.operation.kind == "dvd_nav" {
                 let cols = 4usize;
                 let gap = 8;
                 let usable = (width - 48).max(560);
@@ -19551,8 +19561,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let short_nav = matches!(self.operation.kind, "target_quality_encoding" | "audio_stereo_widening");
+            if short_nav {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19571,7 +19581,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if short_nav { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19585,7 +19595,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if short_nav { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -31213,6 +31223,10 @@ mod operation_tests {
     fn audio_stereo_widening_panel_renders_previews_cancels_and_recovers() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("stereo-panel");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            r#"audio_stereo_widening={"width":1.9,"mix":0.4,"high_width":1.1,"workers":1}"#.into(),
+        ]).unwrap();
         let source = data.path.join("test.flac");
         let out = data.path.join("stereo.wav");
         let track = disc_library::audio_codecs::PcmTrack::new(48_000, 2,
@@ -31227,6 +31241,7 @@ mod operation_tests {
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
         app.action("op:kind:audio_stereo_widening").unwrap();
+        assert_eq!(app.operation.remap_defaults["width"], 1.9);
         let snapshot = |c: &mut Canvas, name: &str| {
             if let Some(root) = std::env::var_os("DISC_STEREO_PANEL_SNAPSHOTS") {
                 fs::write(PathBuf::from(root).join(name),
@@ -31259,6 +31274,10 @@ mod operation_tests {
         app.action("op:field:workers").unwrap();
         app.input("3");
         app.draw(&mut canvas);
+        for action in ["op:action:preview", "op:action:mono"] {
+            let button = app.hits.iter().find(|hit| hit.action == action).unwrap();
+            assert!(button.w >= 150 && button.x + button.w <= 1200);
+        }
         snapshot(&mut canvas,"stereo-settings.png");
         app.action("op:fields:0").unwrap();
         execute(&mut app, &mut canvas);
@@ -31266,8 +31285,11 @@ mod operation_tests {
         let result = app.operation.last_response.as_ref().unwrap();
         assert_eq!(result["workers"], 3);
         assert_eq!(result["settings"]["mix"], 0.75);
+        assert_eq!(result["settings"]["width"], 1.4);
+        assert_eq!(result["settings"]["high_width"], 1.1);
         assert!(result["after"]["correlation"].as_f64().unwrap() < result["before"]["correlation"].as_f64().unwrap());
         assert!(stereo_readout(result)[0].contains("energy in mono"));
+        assert_eq!(stereo_readout(result).last().unwrap(), "Saved stereo.wav");
         app.draw(&mut canvas);
         snapshot(&mut canvas,"stereo-result.png");
         let original = fs::read(&out).unwrap();

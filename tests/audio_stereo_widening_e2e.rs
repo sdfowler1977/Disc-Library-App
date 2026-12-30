@@ -635,3 +635,314 @@ fn aac_output_has_no_extra_block_of_delay_or_truncated_tail() {
         );
     }
 }
+
+#[test]
+fn compressed_matroska_keeps_chapters_captions_other_track_and_block_times() {
+    use disc_library::media_pipeline::mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter};
+    let f = Files::new();
+    let source = f.file("source.mkv");
+    let out = f.file("out.mkv");
+    let clip = f.file("video.mp4");
+    movie(&clip);
+    let video = mp4::read_tracks(&clip).unwrap().remove(0);
+    let track = tones(10001);
+    let (private, blocks) = flac::encode_flac_packets(&track).unwrap();
+    let specs = [
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: video.avcc_record.clone(),
+            language: *b"und",
+            name: "Picture".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: 64,
+                height: 48,
+                default_duration_ns: 41708333,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_FLAC".into(),
+            codec_private: private.clone(),
+            language: *b"ita",
+            name: "Commentary".into(),
+            default_track: false,
+            kind: MkvTrackKind::Audio {
+                sample_rate: RATE,
+                channels: 2,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 3,
+            codec_id: "A_FLAC".into(),
+            codec_private: private,
+            language: *b"eng",
+            name: "Main".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: RATE,
+                channels: 2,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 4,
+            codec_id: "S_TEXT/UTF8".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "Captions".into(),
+            default_track: true,
+            kind: MkvTrackKind::Subtitle,
+        },
+    ];
+    let mut writer = MkvWriter::create(&source, "Movie title", &specs).unwrap();
+    let mut events = vec![];
+    for (i, data) in packets(&clip, &video).into_iter().enumerate() {
+        events.push((i as u64 * 42, 1, None, i == 0, data));
+    }
+    let mut frame = 0;
+    for (data, n) in blocks {
+        for number in [2, 3] {
+            events.push((
+                29 + frame / 48,
+                number,
+                Some(u64::from(n) / 48),
+                true,
+                data.clone(),
+            ));
+        }
+        frame += u64::from(n);
+    }
+    events.push((47, 4, Some(99), true, b"Caption".to_vec()));
+    events.sort_by_key(|e| e.0);
+    for (pts, number, length, key, bytes) in events {
+        writer
+            .write_block_with_duration(number, pts, length, key, &bytes)
+            .unwrap();
+    }
+    writer
+        .finish_with_chapters(
+            Some(251),
+            &[MarkerSpan {
+                start_ms: 0,
+                end_ms: 250,
+                kind: MarkerKind::Chapter,
+                label: "Start".into(),
+            }],
+        )
+        .unwrap();
+    let r = f.run(json!({"source":source,"output":out,"track":1,"width":0.0}));
+    assert_eq!(r["frames"], 10001);
+    let a = mkv::read_mkv_media(&source).unwrap();
+    let b = mkv::read_mkv_media(&out).unwrap();
+    assert_eq!(a.title, b.title);
+    assert_eq!(a.duration_ms, b.duration_ms);
+    assert_eq!(a.chapters, b.chapters);
+    assert_eq!(b.tracks.len(), 4);
+    assert_eq!(b.tracks[2].codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(b.tracks[2].bit_depth, 32);
+    assert_eq!(a.blocks.len(), b.blocks.len());
+    let mut index = 0;
+    for (x, y) in a.blocks.iter().zip(&b.blocks) {
+        assert_eq!(
+            (x.track_number, x.pts_ms, x.duration_ms, x.keyframe),
+            (y.track_number, y.pts_ms, y.duration_ms, y.keyframe)
+        );
+        if x.track_number != 3 {
+            assert_eq!(x.data, y.data);
+        } else {
+            for pair in y.data.chunks_exact(8) {
+                assert_eq!(pair[..4], pair[4..]);
+                let mid = f32::from_le_bytes(pair[..4].try_into().unwrap());
+                assert!(
+                    (mid - (track.samples[index] + track.samples[index + 1]) * 0.5).abs() < 1e-6
+                );
+                index += 2;
+            }
+        }
+    }
+    assert_eq!(index, track.samples.len());
+    let p = f.run(json!({"source":out,"action":"preview","hardware":false,"track":1}));
+    assert_eq!(p["frames"], 10001);
+    assert_eq!(p["after"]["side_rms"], 0.);
+}
+
+#[test]
+fn extensible_wave_keeps_valid_bits_and_rejects_an_absent_front_pair() {
+    let f = Files::new();
+    let source = f.file("aligned.wav");
+    let output = f.file("edited.wav");
+    let mut wave = b"RIFF\0\0\0\0WAVEfmt \x28\0\0\0\xfe\xff\x02\0".to_vec();
+    wave.extend(RATE.to_le_bytes());
+    wave.extend((RATE * 8).to_le_bytes());
+    wave.extend(b"\x08\0\x20\0\x16\0\x18\0");
+    wave.extend(3u32.to_le_bytes());
+    wave.extend(b"\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71data");
+    wave.extend((4096u32 * 8).to_le_bytes());
+    for s in tones(4096).samples {
+        wave.extend((((s * 8388608.) as i32) << 8).to_le_bytes());
+    }
+    let len = (wave.len() - 8) as u32;
+    wave[4..8].copy_from_slice(&len.to_le_bytes());
+    fs::write(&source, &wave).unwrap();
+    let input = json!({"source":source,"output":output,"width":1.373,"overwrite":true});
+    f.run(input.clone());
+    let edited = fs::read(&output).unwrap();
+    assert_eq!(&edited[..68], &wave[..68]);
+    assert_ne!(edited, wave);
+    let sum = |f: &[u8]| {
+        f.chunks_exact(4)
+            .map(|s| i64::from(i32::from_le_bytes(s.try_into().unwrap())))
+            .sum::<i64>()
+    };
+    for (a, b) in wave[68..].chunks_exact(8).zip(edited[68..].chunks_exact(8)) {
+        assert_eq!(sum(a), sum(b));
+        assert_eq!((b[0], b[4]), (0, 0));
+    }
+    for (valid, mask) in [(24u16, 12u32), (33, 3)] {
+        wave[38..40].copy_from_slice(&valid.to_le_bytes());
+        wave[40..44].copy_from_slice(&mask.to_le_bytes());
+        fs::write(&source, &wave).unwrap();
+        assert!(!f.cli(&[FLAG, &input.to_string()]).status.success());
+        assert_eq!(fs::read(&output).unwrap(), edited);
+    }
+}
+
+#[test]
+fn matroska_checksums_follow_the_new_audio_and_bad_crc_cannot_replace_output() {
+    use disc_library::iso_archive::crc::crc32;
+    use disc_library::media_pipeline::mkv::{self, MkvAudioTrack, MkvPacket};
+    let f = Files::new();
+    let src = f.file("checked.mka");
+    let out = f.file("wide.mka");
+    let track = MkvAudioTrack {
+        codec_id: "A_PCM/INT/LIT".into(),
+        codec_private: vec![],
+        sample_rate: RATE,
+        channels: 2,
+        bit_depth: 16,
+        language: *b"und",
+        name: "Stereo".into(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: vec![MkvPacket {
+            timestamp_ms: 0,
+            duration_ms: 20,
+            keyframe: true,
+            data: tones(960)
+                .samples
+                .iter()
+                .flat_map(|s| ((*s * 32768.) as i16).to_le_bytes())
+                .collect(),
+        }],
+    };
+    let mut raw = mkv::encode_mkv_bytes(None, &[track]).unwrap();
+    let mut locations = vec![];
+    for (id, added) in [(0x1F43_B675u32, 6u64), (0x1853_8067, 12)] {
+        let at = raw.windows(4).position(|v| v == id.to_be_bytes()).unwrap() + 4;
+        let (size, width) = mkv::read_vint_size(&raw, at).unwrap();
+        let size = size.unwrap() + added;
+        let start = at + width;
+        assert_eq!(start + size as usize, raw.len() + 6);
+        let bytes = ((1u64 << (7 * width)) | size).to_be_bytes();
+        raw[at..start].copy_from_slice(&bytes[8 - width..]);
+        let digest = crc32(&raw[start..]);
+        raw.splice(
+            start..start,
+            [0xbf, 0x84].into_iter().chain(digest.to_le_bytes()),
+        );
+        for pos in &mut locations {
+            *pos += 6;
+        }
+        locations.push(start + 2);
+    }
+    fs::write(&src, &raw).unwrap();
+    let req = json!({"source":src,"output":out,"width":1.5,"overwrite":true});
+    f.run(req.clone());
+    let saved = fs::read(&out).unwrap();
+    assert_ne!(saved, raw);
+    for pos in locations {
+        assert_eq!(
+            &saved[pos..pos + 4],
+            &crc32(&saved[pos + 4..]).to_le_bytes()
+        );
+    }
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&src, raw).unwrap();
+    let bad = f.cli(&[FLAG, &req.to_string()]);
+    assert!(
+        !bad.status.success() && message(&bad).contains("checksum"),
+        "{}",
+        message(&bad)
+    );
+    assert_eq!(fs::read(out).unwrap(), saved);
+}
+
+#[test]
+fn served_cancel_during_output_keeps_the_old_file_and_the_server_available() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+    let f = Files::new();
+    let src = f.wave();
+    let out = f.file("prior.wav");
+    let wave = fs::read(&src).unwrap();
+    let mut long = wave[..44].to_vec();
+    for _ in 0..24 {
+        long.extend(&wave[44..44 + RATE as usize * 4]);
+    }
+    let size = long.len() as u32;
+    long[4..8].copy_from_slice(&(size - 8).to_le_bytes());
+    long[40..44].copy_from_slice(&(size - 44).to_le_bytes());
+    fs::write(&src, long).unwrap();
+    fs::write(&out, &wave).unwrap();
+    movie_rpc::enable_mcp_settings(&f.0);
+    let (_guard, port, key) = movie_rpc::start_serve(&f.0);
+    let request =
+        json!({"name":OP,"arguments":{"source":src,"output":out,"workers":2,"overwrite":true}});
+    let staged = || {
+        fs::read_dir(&f.0).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".stereo-")
+        })
+    };
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| movie_rpc::rpc_reply(port, &key, "tools/call", request));
+        let start = Instant::now();
+        while !staged() && !job.is_finished() && start.elapsed() < Duration::from_secs(45) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(staged(), "render did not reach the output stage");
+        // movie_rpc::rpc_reply uses request id 1. A notification has no id
+        // and returns an empty HTTP response instead of a JSON result.
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+                .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(socket,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{cancel}",cancel.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let result = job.join().unwrap();
+        assert!(
+            result.to_string().to_lowercase().contains("cancel"),
+            "{result}"
+        );
+    });
+    assert_eq!(fs::read(&out).unwrap(), wave);
+    assert!(!staged());
+    let r = movie_rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"source":out,"action":"mono","hardware":false}),
+    );
+    assert_eq!(r["frames"], RATE);
+}
