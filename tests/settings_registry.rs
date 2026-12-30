@@ -57,6 +57,16 @@ fn video_outpainting_settings_round_trip_without_export_paths_or_consent() {
     assert_eq!(defaults["scene_cut_threshold"], options.scene_cut_threshold);
     assert_eq!(defaults["horizontal"], "both");
     assert_eq!(defaults["vertical"], "both");
+    assert_eq!(defaults["long_range"], options.long_range);
+    assert_eq!(defaults["long_range_stride"], options.long_range_stride);
+    assert_eq!(defaults["coarse_to_fine"], options.coarse_to_fine);
+    assert_eq!(defaults["accelerator"], options.accelerator.key());
+    // The whole-clip, accelerator and AI controls hold their documented
+    // defaults in the registry and in the engine alike.
+    assert_eq!(defaults["long_range"], true);
+    assert_eq!(defaults["long_range_stride"], 4);
+    assert_eq!(defaults["coarse_to_fine"], true);
+    assert_eq!(defaults["accelerator"], "auto");
     for field in ["source", "output", "overwrite"] {
         assert!(defaults.get(field).is_none());
     }

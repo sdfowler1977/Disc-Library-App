@@ -1074,7 +1074,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
-                "sources" if name == "legacy_intake" => {
+                "sources" if matches!(name.as_str(), "legacy_intake" | "video_outpainting") => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
                 _ => props[key] = match kind {

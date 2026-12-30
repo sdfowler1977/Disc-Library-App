@@ -51,7 +51,7 @@ fn properties_video_outpainting(_name: &str, props: &mut Value) {
     for key in ["blend", "temporal_strength", "scene_cut_threshold"] {
         props[key] = json!({"type":"number","minimum":0,"maximum":1});
     }
-    for key in ["width", "height", "patch_size", "candidates"] {
+    for key in ["width", "height", "patch_size", "candidates", "long_range_stride"] {
         props[key]["minimum"] = json!(1);
     }
     props["aspect_ratio"]["description"] =
@@ -61,6 +61,17 @@ fn properties_video_outpainting(_name: &str, props: &mut Value) {
     props["temporal_radius"]["description"] =
         json!("Frames before and after each picture. Zero uses spatial synthesis only.");
     props["workers"]["description"] = json!("Zero uses all available CPU cores.");
+    props["text"]["description"] = json!("Keyword guidance: left, right, up, top, sky, down, bottom, ground, floor, pan, wider, expand, environment and surround fill the side choices the request leaves open.");
+    props["sources"]["description"] =
+        json!("One picture per timeline frame. Point source at a directory to scan it instead.");
+    props["long_range"]["description"] = json!("Keep whole-clip reference frames so late frames stay consistent with the entire timeline.");
+    props["long_range_stride"]["description"] =
+        json!("Reference every stride-th frame when long_range is on.");
+    props["coarse_to_fine"]["description"] =
+        json!("Fit the global guidance field coarse to fine on large canvases.");
+    props["accelerator"]["description"] = json!("Compute dispatch for temporal history smoothing. Every route verifies and falls back to CPU.");
+    props["ai_route"]["description"] =
+        json!("Optional AI proposer (fills gaps) or refiner (tunes settings). Never gates the render.");
 }
 
 #[inline(never)]

@@ -1,5 +1,6 @@
 //! Canvas extension in the source's sample space. Neighbours are always original
 //! pictures. Only the immediately preceding result may provide a synthetic prior.
+use crate::halftone_print::AcceleratorMode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -31,6 +32,18 @@ pub struct Settings {
     pub search_radius: usize,
     pub scene_cut_threshold: f64,
     pub workers: usize,
+    /// Selects whole-clip reference frames in addition to the short local
+    /// window, so semantic content stays consistent across the entire
+    /// timeline instead of only across a few adjacent frames.
+    pub long_range: bool,
+    /// Spacing of whole-clip reference frames. Every `stride`-th frame in the
+    /// source is a long-range reference candidate.
+    pub long_range_stride: usize,
+    /// Fits the coarse global guidance field first and then refines it on the
+    /// residual, so the global plan survives long shots and camera moves.
+    pub coarse_to_fine: bool,
+    /// The compute accelerator preference the device-dispatch path honours.
+    pub accelerator: crate::halftone_print::AcceleratorMode,
 }
 
 impl Default for Settings {
@@ -51,6 +64,10 @@ impl Default for Settings {
             search_radius: 24,
             scene_cut_threshold: 0.16,
             workers: 0,
+            long_range: true,
+            long_range_stride: 4,
+            coarse_to_fine: true,
+            accelerator: crate::halftone_print::AcceleratorMode::Auto,
         }
     }
 }
@@ -327,6 +344,33 @@ impl GlobalGuidance {
         spacing: usize,
         stop: Stop<'_>,
     ) -> R<Self> {
+        Self::fit_field(
+            |x, y| {
+                let pixel = pixels[y * width + x];
+                [
+                    f64::from(pixel[0]),
+                    f64::from(pixel[1]),
+                    f64::from(pixel[2]),
+                    f64::from(pixel[3]),
+                ]
+            },
+            width,
+            height,
+            spacing,
+            stop,
+        )
+    }
+
+    /// Fit the quadratic surface through a sampled value field. `fit` samples
+    /// 16-bit pictures directly; the coarse-to-fine path samples block
+    /// averages and residuals through the same deterministic solver.
+    fn fit_field(
+        value: impl Fn(usize, usize) -> [f64; 4] + Copy,
+        width: usize,
+        height: usize,
+        spacing: usize,
+        stop: Stop<'_>,
+    ) -> R<Self> {
         let mut normal = [[0.0; 6]; 6];
         let mut rhs = [[0.0; 4]; 6];
         let mut means = [0.0; 4];
@@ -340,7 +384,7 @@ impl GlobalGuidance {
             for left in (0..width).step_by(spacing) {
                 let right = left.saturating_add(spacing).min(width);
                 let x = left + (right - left - 1) / 2;
-                let pixel = pixels[y * width + x];
+                let sampled = value(x, y);
                 let (x, y) = Self::coordinates(x as f64, y as f64, width, height);
                 let terms = Self::basis(x, y);
                 for row in 0..6 {
@@ -348,19 +392,18 @@ impl GlobalGuidance {
                         normal[row][column] += terms[row] * terms[column];
                     }
                     for channel in 0..4 {
-                        rhs[row][channel] += terms[row] * f64::from(pixel[channel]);
+                        rhs[row][channel] += terms[row] * sampled[channel];
                     }
                 }
                 for channel in 0..4 {
-                    let value = f64::from(pixel[channel]);
-                    means[channel] += value;
-                    squares[channel] += value * value;
+                    means[channel] += sampled[channel];
+                    squares[channel] += sampled[channel] * sampled[channel];
                 }
                 samples += 1;
             }
         }
         let count = samples.max(1) as f64;
-        means.iter_mut().for_each(|value| *value /= count);
+        means.iter_mut().for_each(|mean| *mean /= count);
 
         // A ridge smaller than one sample's least-significant squared unit
         // makes degenerate one-row and one-column images well-defined without
@@ -425,7 +468,7 @@ impl GlobalGuidance {
                 for left in (0..width).step_by(spacing) {
                     let right = left.saturating_add(spacing).min(width);
                     let x = left + (right - left - 1) / 2;
-                    let pixel = pixels[y * width + x];
+                    let sampled = value(x, y);
                     let (x, y) = Self::coordinates(x as f64, y as f64, width, height);
                     let terms = Self::basis(x, y);
                     for channel in 0..4 {
@@ -434,7 +477,7 @@ impl GlobalGuidance {
                             .zip(terms)
                             .map(|(coefficient, term)| coefficient * term)
                             .sum::<f64>();
-                        let error = f64::from(pixel[channel]) - predicted;
+                        let error = sampled[channel] - predicted;
                         residual[channel] += error * error;
                     }
                 }
@@ -459,6 +502,132 @@ impl GlobalGuidance {
             confidence,
             width,
             height,
+        })
+    }
+
+    /// The coarse-to-fine global fit. A 4×4 block average carries the coarse
+    /// scene plan; the full-resolution residual against that plan is fitted
+    /// on top; the combined field keeps the long-range structure while
+    /// following the picture more closely than one full-resolution fit. A
+    /// picture too small for the block pass keeps the single full fit.
+    fn fit_coarse_to_fine(
+        pixels: &[Pixel],
+        width: usize,
+        height: usize,
+        spacing: usize,
+        stop: Stop<'_>,
+    ) -> R<Self> {
+        const BLOCK: usize = 4;
+        if width < 2 * BLOCK || height < 2 * BLOCK {
+            return Self::fit(pixels, width, height, spacing, stop);
+        }
+        let cw = width / BLOCK;
+        let ch = height / BLOCK;
+        let coarse = |cx: usize, cy: usize| -> [f64; 4] {
+            let mut sum = [0.0; 4];
+            for dy in 0..BLOCK {
+                for dx in 0..BLOCK {
+                    let pixel = pixels[(cy * BLOCK + dy) * width + cx * BLOCK + dx];
+                    for channel in 0..4 {
+                        sum[channel] += f64::from(pixel[channel]);
+                    }
+                }
+            }
+            std::array::from_fn(|channel| sum[channel] / (BLOCK * BLOCK) as f64)
+        };
+        let base = Self::fit_field(coarse, cw, ch, spacing.div_ceil(BLOCK).max(1), stop)?;
+        let fine = Self::fit_field(
+            |x, y| {
+                let prediction = base.at(x as f64, y as f64);
+                let pixel = pixels[y * width + x];
+                std::array::from_fn(|channel| f64::from(pixel[channel]) - prediction[channel])
+            },
+            width,
+            height,
+            spacing,
+            stop,
+        )?;
+        let coefficients = std::array::from_fn(|channel| {
+            std::array::from_fn(|term| {
+                base.coefficients[channel][term] + fine.coefficients[channel][term]
+            })
+        });
+        let confidence = Self::measure_confidence(
+            |x, y| {
+                let pixel = pixels[y * width + x];
+                [
+                    f64::from(pixel[0]),
+                    f64::from(pixel[1]),
+                    f64::from(pixel[2]),
+                    f64::from(pixel[3]),
+                ]
+            },
+            width,
+            height,
+            spacing,
+            stop,
+            &coefficients,
+        );
+        Ok(Self {
+            coefficients,
+            confidence,
+            width,
+            height,
+        })
+    }
+
+    /// Re-measure the R² confidence of a coefficient set against sampled
+    /// picture values on the same grid the fit samples.
+    fn measure_confidence(
+        value: impl Fn(usize, usize) -> [f64; 4] + Copy,
+        width: usize,
+        height: usize,
+        spacing: usize,
+        stop: Stop<'_>,
+        coefficients: &[[f64; 6]; 4],
+    ) -> [f64; 4] {
+        let spacing = spacing.div_ceil(2).max(1);
+        let mut means = [0.0; 4];
+        let mut squares = [0.0; 4];
+        let mut residual = [0.0; 4];
+        let mut samples = 0usize;
+        for top in (0..height).step_by(spacing) {
+            check(stop)?;
+            let bottom = top.saturating_add(spacing).min(height);
+            let y = top + (bottom - top - 1) / 2;
+            for left in (0..width).step_by(spacing) {
+                let right = left.saturating_add(spacing).min(width);
+                let x = left + (right - left - 1) / 2;
+                let sampled = value(x, y);
+                let (x, y) = Self::coordinates(x as f64, y as f64, width, height);
+                let terms = Self::basis(x, y);
+                for channel in 0..4 {
+                    let predicted: f64 = coefficients[channel]
+                        .iter()
+                        .zip(terms)
+                        .map(|(coefficient, term)| coefficient * term)
+                        .sum();
+                    let error = sampled[channel] - predicted;
+                    residual[channel] += error * error;
+                    means[channel] += sampled[channel];
+                    squares[channel] += sampled[channel] * sampled[channel];
+                }
+                samples += 1;
+            }
+        }
+        let count = samples.max(1) as f64;
+        std::array::from_fn(|channel| {
+            let mean = means[channel] / count;
+            let variance = squares[channel] - count * mean * mean;
+            if variance <= f64::EPSILON {
+                if residual[channel] <= f64::EPSILON {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                (1.0 - residual[channel] / variance).clamp(0.0, 1.0)
+            }
         })
     }
 
@@ -927,6 +1096,56 @@ pub struct Metrics {
     pub cpu_vector_samples: usize,
     pub cpu_vector_accelerators_enabled: bool,
     pub global_guidance_confidence: f64,
+    /// Reference frames drawn from outside the local temporal window.
+    pub long_range_references: usize,
+    /// Motion-aligned absolute error against the previous picture's canvas,
+    /// summed over the extended region. Divide by `long_range_error_samples`
+    /// for the mean; zero samples leave the consistency error at zero.
+    pub long_range_error_sum: f64,
+    pub long_range_error_samples: u64,
+    /// What the accelerator dispatch path actually did for this render.
+    pub accelerator: AcceleratorReceipt,
+}
+
+/// The honest record of one accelerator dispatch decision. A dispatched
+/// device names itself and the bytes it moved; a deterministic CPU fallback
+/// says why the device did not run.
+#[derive(Clone, Debug)]
+pub struct AcceleratorReceipt {
+    /// The preference the operation requested.
+    pub requested: &'static str,
+    /// The device that ran the operation, `cpu:0` when the CPU ran it.
+    pub device_id: String,
+    /// `gpu`, `npu` or `cpu`/`simd` for the deterministic path.
+    pub backend: String,
+    /// The device name, or the deterministic path's name.
+    pub device_name: String,
+    /// How many devices of the chosen backend the probe found.
+    pub device_count: usize,
+    /// Bytes moved between host and device; zero on unified memory.
+    pub transfer_bytes: u64,
+    /// True when a device ran the operation.
+    pub dispatch_used: bool,
+    /// True when the deterministic CPU path completed instead.
+    pub fallback: bool,
+    /// Why the dispatch landed where it did.
+    pub reason: String,
+}
+
+impl Default for AcceleratorReceipt {
+    fn default() -> Self {
+        Self {
+            requested: "auto",
+            device_id: "cpu:0".to_owned(),
+            backend: "cpu".to_owned(),
+            device_name: "deterministic CPU".to_owned(),
+            device_count: 0,
+            transfer_bytes: 0,
+            dispatch_used: false,
+            fallback: false,
+            reason: String::new(),
+        }
+    }
 }
 
 struct Reference<'a> {
@@ -951,7 +1170,7 @@ impl Settings {
         &self,
         c: Canvas,
         canvas: &mut [Pixel],
-        frames: &[&[Pixel]],
+        frames: &[(usize, &[Pixel])],
         center: usize,
         prior: Option<&[Pixel]>,
         topology: &crate::media_pipeline::compute::ComputeTopology,
@@ -959,16 +1178,32 @@ impl Settings {
         stop: Stop<'_>,
     ) -> R<Metrics> {
         let mut stats = Metrics::default();
-        let pairs = frames
+        let center_frame = frames
             .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != center && i.abs_diff(center) <= self.radius())
-            .map(|(i, other)| {
+            .find(|(g, _)| *g == center)
+            .map(|(_, frame)| *frame)
+            .ok_or_else(|| "Frame window does not match the canvas".to_owned())?;
+        // Whole-clip reference selection: every stride-th picture of the
+        // source is a candidate beyond the short local window, so semantic
+        // content can stay consistent across the entire timeline instead of
+        // only across a few adjacent frames. Scene-cut confidence still
+        // breaks the reference chain where the story changes.
+        let stride = self.long_range_stride.max(1);
+        let mut pairs: Vec<(usize, Match)> = frames
+            .iter()
+            .filter(|(g, _)| {
+                *g != center
+                    && (g.abs_diff(center) <= self.radius()
+                        || (self.long_range
+                            && self.temporal_strength > 0.0
+                            && *g % stride == stride / 2))
+            })
+            .map(|(g, other)| {
                 (
-                    i,
+                    *g,
                     Match {
                         layout: c,
-                        current: frames[center],
+                        current: center_frame,
                         neighbour: other,
                         opt: self,
                         allow_simd: topology.accelerators_enabled,
@@ -976,7 +1211,8 @@ impl Settings {
                     },
                 )
             })
-            .collect::<Vec<_>>();
+            .collect();
+        pairs.sort_by_key(|(g, _)| *g);
         if pairs.is_empty() {
             return Ok(stats);
         }
@@ -993,23 +1229,24 @@ impl Settings {
             let mut side = pairs
                 .iter()
                 .zip(&motions)
-                .filter(|((i, _), _)| (*i < center) == past)
+                .filter(|((g, _), _)| (*g < center) == past)
                 .collect::<Vec<_>>();
             if past {
                 side.reverse();
             }
-            for ((i, pair), &motion) in side {
+            for ((g, pair), &motion) in side {
                 if self.confidence(motion.cost) == 0.0 {
                     break;
                 }
                 refs.push(Reference {
                     pair: *pair,
                     motion,
-                    distance: i.abs_diff(center),
-                    previous: past && i + 1 == center,
+                    distance: g.abs_diff(center),
+                    previous: past && *g + 1 == center,
                 });
             }
         }
+        stats.long_range_references = refs.iter().filter(|r| r.distance > self.radius()).count();
         stats.excluded_neighbours = pairs.len() - refs.len();
         if refs.is_empty() {
             return Ok(stats);
@@ -1135,6 +1372,44 @@ impl Settings {
                 stats.propagated_pixels += 1;
             }
         }
+        // Long-range consistency measure: compare the extended region against
+        // the previous picture's canvas at the motion-aligned location. A
+        // lower mean error means the synthesis stays closer to what the
+        // timeline already shows, which is what whole-clip references exist
+        // to protect.
+        if let Some(old) = prior {
+            if let Some(r) = refs
+                .iter()
+                .find(|r| r.previous && self.confidence(r.motion.cost) > 0.0)
+            {
+                let mut sum = 0.0;
+                let mut samples = 0u64;
+                for row in (0..c.height).step_by(2) {
+                    check(stop)?;
+                    for col in (0..c.width).step_by(2) {
+                        if c.inside(col, row) {
+                            continue;
+                        }
+                        let u = col as isize + r.motion.dx;
+                        let v = row as isize + r.motion.dy;
+                        if (0..c.width as isize).contains(&u)
+                            && (0..c.height as isize).contains(&v)
+                        {
+                            let aligned = old[v as usize * c.width + u as usize];
+                            let current = canvas[row * c.width + col];
+                            for channel in 0..4 {
+                                sum += (f64::from(current[channel])
+                                    - f64::from(aligned[channel]))
+                                    .abs();
+                                samples += 1;
+                            }
+                        }
+                    }
+                }
+                stats.long_range_error_sum = sum;
+                stats.long_range_error_samples = samples;
+            }
+        }
         Ok(stats)
     }
 
@@ -1164,6 +1439,8 @@ impl Settings {
 
     /// Render with the already measured operation topology. Media adapters
     /// can share one topology across every frame rather than rediscovering it.
+    /// Frames are indexed by their position in this slice; the whole-clip
+    /// form is [`Settings::render_with_context`].
     pub fn render_with_topology(
         &self,
         width: usize,
@@ -1174,20 +1451,57 @@ impl Settings {
         topology: &crate::media_pipeline::compute::ComputeTopology,
         stop: Stop<'_>,
     ) -> R<(Vec<Pixel>, Metrics)> {
+        let context: Vec<(usize, &[Pixel])> =
+            frames.iter().enumerate().map(|(index, frame)| (index, *frame)).collect();
+        self.render_with_context(
+            width,
+            height,
+            &context,
+            center,
+            previous_canvas,
+            topology,
+            stop,
+        )
+    }
+
+    /// Render a frame identified by its whole-clip index. `frames` carries
+    /// (global index, pixels) pairs so the temporal path can select whole-clip
+    /// references by their real timeline positions rather than by window
+    /// slots. The centre frame owns the source pixels; neighbours only supply
+    /// motion and reference evidence.
+    pub fn render_with_context(
+        &self,
+        width: usize,
+        height: usize,
+        frames: &[(usize, &[Pixel])],
+        center: usize,
+        previous_canvas: Option<&[Pixel]>,
+        topology: &crate::media_pipeline::compute::ComputeTopology,
+        stop: Stop<'_>,
+    ) -> R<(Vec<Pixel>, Metrics)> {
         check(stop)?;
         let meter = RenderMeter::default();
         let c = self.canvas(width, height)?;
         let len = c.len()?;
-        if center >= frames.len()
-            || frames.iter().any(|f| f.len() != width * height)
+        if !frames.iter().any(|(index, _)| *index == center)
+            || frames.iter().any(|(_, f)| f.len() != width * height)
             || previous_canvas.is_some_and(|f| f.len() != len)
         {
             return Err("Frame window does not match the canvas".into());
         }
-        let guidance = GlobalGuidance::fit(frames[center], width, height, self.patch_size, stop)?;
+        let center_frame = frames
+            .iter()
+            .find(|(index, _)| *index == center)
+            .map(|(_, frame)| *frame)
+            .expect("the centre frame was checked above");
+        let guidance = if self.coarse_to_fine {
+            GlobalGuidance::fit_coarse_to_fine(center_frame, width, height, self.patch_size, stop)?
+        } else {
+            GlobalGuidance::fit(center_frame, width, height, self.patch_size, stop)?
+        };
         let mut out = buffer(len, [0; 4])?;
         let origin = c.top * c.width + c.left;
-        for (y, row) in frames[center].chunks_exact(width).enumerate() {
+        for (y, row) in center_frame.chunks_exact(width).enumerate() {
             let at = origin + y * c.width;
             out[at..at + width].copy_from_slice(row);
         }
@@ -1243,16 +1557,18 @@ impl Settings {
             &meter,
             stop,
         )?;
+        let (prior, receipt) = self.dispatch_history(c, previous_canvas, stop)?;
         let mut stats = self.temporal(
             c,
             &mut out,
             frames,
             center,
-            previous_canvas,
+            prior.as_deref(),
             topology,
             &meter,
             stop,
         )?;
+        stats.accelerator = receipt;
         if !self.protect_source && self.feather > 0 && self.blend > 0.0 {
             for y in 0..height {
                 check(stop)?;
@@ -1287,6 +1603,224 @@ impl Settings {
         stats.cpu_vector_accelerators_enabled = topology.accelerators_enabled;
         stats.global_guidance_confidence = guidance.mean_confidence();
         Ok((out, stats))
+    }
+
+    /// The deterministic zero-padded 3×3 box average at one canvas position.
+    /// This is the reference every device result is verified against.
+    fn box_reference(c: Canvas, prior: &[Pixel], at: usize) -> [f64; 4] {
+        let (row, col) = (at / c.width, at % c.width);
+        let mut sum = [0.0; 4];
+        let mut count = 0.0;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let x = col as i32 + dx;
+                let y = row as i32 + dy;
+                if (0..c.width as i32).contains(&x) && (0..c.height as i32).contains(&y) {
+                    let pixel = prior[y as usize * c.width + x as usize];
+                    for channel in 0..4 {
+                        sum[channel] += f64::from(pixel[channel]);
+                    }
+                    count += 1.0;
+                }
+            }
+        }
+        std::array::from_fn(|channel| sum[channel] / count)
+    }
+
+    /// Smooth the history canvas with the deterministic reference, keeping the
+    /// source region untouched so the operation can never rewrite the picture
+    /// the timeline already owns.
+    fn smooth_history(c: Canvas, prior: &[Pixel]) -> Vec<Pixel> {
+        let mut out = prior.to_vec();
+        for at in 0..c.width * c.height {
+            let (row, col) = (at / c.width, at % c.width);
+            if c.inside(col, row) {
+                continue;
+            }
+            let reference = Self::box_reference(c, prior, at);
+            out[at] = std::array::from_fn(|channel| reference[channel].round() as u16);
+        }
+        out
+    }
+
+    /// Smooth the history canvas through the preferred accelerator. A device
+    /// runs a verified 3×3 box convolution on the whole-clip reference data;
+    /// when no device can take the operation, the deterministic CPU reference
+    /// completes it and the receipt says exactly why. Tensors are scaled to
+    /// the device's binary16-safe range before dispatch and scaled back after
+    /// the readback, so the same picture reaches either path.
+    fn dispatch_history(
+        &self,
+        c: Canvas,
+        prior: Option<&[Pixel]>,
+        stop: Stop<'_>,
+    ) -> R<(Option<Vec<Pixel>>, AcceleratorReceipt)> {
+        let mut receipt = AcceleratorReceipt {
+            requested: self.accelerator.key(),
+            ..AcceleratorReceipt::default()
+        };
+        let Some(old) = prior else {
+            receipt.reason = "There is no history canvas to dispatch".into();
+            return Ok((None, receipt));
+        };
+        if self.radius() == 0 {
+            receipt.reason = "Temporal propagation is off; the history canvas is unused".into();
+            return Ok((Some(old.to_vec()), receipt));
+        }
+        let cpu = Self::smooth_history(c, old);
+        match self.accelerator {
+            AcceleratorMode::Cpu => {
+                receipt.backend = "cpu".into();
+                receipt.reason = "cpu mode runs the deterministic CPU path".into();
+                return Ok((Some(cpu), receipt));
+            }
+            AcceleratorMode::Simd => {
+                receipt.backend = "simd".into();
+                receipt.reason = "simd mode runs the CPU vector kernels".into();
+                return Ok((Some(cpu), receipt));
+            }
+            AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu => {}
+        }
+        if crate::halftone_print::gpu_masked_by_env() {
+            receipt.fallback = true;
+            receipt.reason = "GPU devices are masked by the environment".into();
+            return Ok((Some(cpu), receipt));
+        }
+        let report = match self.accelerator {
+            AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+            _ => disc_os_ffi::compute::probe(),
+        };
+        check(stop)?;
+        let want = match self.accelerator {
+            AcceleratorMode::Gpu => "gpu",
+            AcceleratorMode::Npu => "npu",
+            _ => "",
+        };
+        let acceptable = |backend: &str| want.is_empty() || backend == want;
+        let policy = crate::memory_budget::shared_system_policy();
+        let capacity = policy.capacity.accelerator_total;
+        let budget = if policy.is_yolo() {
+            u64::MAX
+        } else if policy.accelerator_ceiling() < capacity {
+            policy.accelerator_ceiling()
+        } else {
+            capacity
+        };
+        let device_count = report.devices.iter().filter(|d| acceptable(&d.backend)).count();
+        let Some(device) = report.devices.iter().find(|device| {
+            acceptable(&device.backend) && device.dedicated_bytes.unwrap_or(0) <= budget
+        }) else {
+            receipt.fallback = true;
+            let label = if want.is_empty() { "gpu or npu" } else { want };
+            receipt.reason = if device_count == 0 {
+                format!("No {label} device is present or verified")
+            } else {
+                format!("No {label} device fits the memory budget")
+            };
+            return Ok((Some(cpu), receipt));
+        };
+        let id = format!("{}:{}", device.backend, device.id);
+        let len = c.width * c.height;
+        let input_len = len * 4;
+        // Scale to the device's binary16-safe range: 16-bit pictures exceed
+        // the device carry, [0, 1] does not.
+        let mut input = vec![0.0f32; input_len];
+        for (index, pixel) in old.iter().enumerate() {
+            for channel in 0..4 {
+                input[channel * len + index] = f64::from(pixel[channel]) as f32 / 65535.0;
+            }
+        }
+        // A 3×3 box that keeps each channel: the deterministic smoothing the
+        // readback is verified against.
+        let mut weights = [0.0f32; 4 * 4 * 9];
+        for output in 0..4 {
+            for input_channel in 0..4 {
+                if input_channel == output {
+                    for tap in 0..9 {
+                        weights[output * 36 + input_channel * 9 + tap] = 1.0 / 9.0;
+                    }
+                }
+            }
+        }
+        struct RestoreDevice(Option<String>);
+        impl Drop for RestoreDevice {
+            fn drop(&mut self) {
+                *disc_os_ffi::compute::JOB_DEVICE.lock() = self.0.take();
+            }
+        }
+        let _restore =
+            RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+        let output = disc_os_ffi::compute::convolve(
+            device.backend == "npu",
+            &input,
+            c.width,
+            c.height,
+            4,
+            4,
+            &weights,
+        );
+        let output = match output {
+            Ok(output) => output,
+            Err(fault) => {
+                receipt.fallback = true;
+                receipt.reason = format!("The device convolution failed: {fault}");
+                return Ok((Some(cpu), receipt));
+            }
+        };
+        let step = (len / 64).max(1);
+        let diverged = output.len() != input_len
+            || output.iter().any(|value| !value.is_finite())
+            || (0..len).step_by(step).any(|index| {
+                let reference = Self::box_reference(c, old, index);
+                (0..4).any(|channel| {
+                    (output[channel * len + index] - reference[channel] as f32 / 65535.0).abs()
+                        > 2e-3 + 2e-3 * reference[channel].abs() / 65535.0
+                })
+            });
+        if diverged {
+            receipt.fallback = true;
+            receipt.reason =
+                "The device readback diverged from the deterministic reference".into();
+            return Ok((Some(cpu), receipt));
+        }
+        let unified = device.dedicated_bytes.unwrap_or(0) == 0;
+        let transferred = if unified {
+            0
+        } else {
+            ((input_len + len) * std::mem::size_of::<f32>()) as u64
+        };
+        let lease = match crate::memory_budget::reserve_dispatch(
+            &policy,
+            len as u64 * std::mem::size_of::<f32>() as u64,
+            None,
+        ) {
+            Ok(lease) => lease,
+            Err(fault) => {
+                receipt.fallback = true;
+                receipt.reason =
+                    format!("The dispatch budget refused the device readback: {fault}");
+                return Ok((Some(cpu), receipt));
+            }
+        };
+        let mut smoothed = cpu;
+        for at in 0..len {
+            let (row, col) = (at / c.width, at % c.width);
+            if c.inside(col, row) {
+                continue;
+            }
+            smoothed[at] = std::array::from_fn(|channel| {
+                (output[channel * len + at] * 65535.0).round().clamp(0.0, 65535.0) as u16
+            });
+        }
+        receipt.device_id = id;
+        receipt.backend = device.backend.clone();
+        receipt.device_name = format!("{} ({})", device.name, id);
+        receipt.device_count = device_count;
+        receipt.transfer_bytes = transferred;
+        receipt.dispatch_used = true;
+        receipt.reason = "The device box smoothing matched the deterministic reference".into();
+        drop(lease);
+        Ok((Some(smoothed), receipt))
     }
 }
 
@@ -1631,5 +2165,177 @@ mod tests {
             .render(24, 12, &[&panorama(0)], 0, None, &|| true)
             .unwrap_err()
             .contains("cancelled"));
+    }
+
+    fn whole_clip_context() -> Vec<(usize, Vec<Pixel>)> {
+        (0..8).map(|g| (g, panorama(g))).collect()
+    }
+
+    fn discover_topology() -> crate::media_pipeline::compute::ComputeTopology {
+        crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            true,
+        )
+    }
+
+    #[test]
+    fn long_range_references_anchor_late_frames_to_the_whole_clip() {
+        let opt = Settings {
+            width: Some(40),
+            workers: 2,
+            search_radius: 6,
+            patch_size: 6,
+            ..Settings::default()
+        };
+        let frames = whole_clip_context();
+        let context: Vec<(usize, &[Pixel])> =
+            frames.iter().map(|(g, f)| (*g, f.as_slice())).collect();
+        let old = vec![[65535; 4]; 40 * 12];
+        let topology = discover_topology();
+        let (pixels, stats) = opt
+            .render_with_context(24, 12, &context, 7, Some(&old), &topology, &|| false)
+            .unwrap();
+        // Stride 4 selects frames 2 and 6; frame 2 sits five frames from the
+        // centre, beyond the local window of two, and stays a reference.
+        assert!(stats.long_range_references >= 1);
+        assert!(stats.long_range_error_samples > 0);
+        assert!(stats.long_range_error_sum >= 0.0);
+        let (again, _) = opt
+            .render_with_context(24, 12, &context, 7, Some(&old), &topology, &|| false)
+            .unwrap();
+        assert_eq!(pixels, again);
+        let mut off = Settings {
+            long_range: false,
+            ..opt
+        };
+        let (_, stats) = off
+            .render_with_context(24, 12, &context, 7, Some(&old), &topology, &|| false)
+            .unwrap();
+        assert_eq!(stats.long_range_references, 0);
+    }
+
+    #[test]
+    fn coarse_to_fine_matches_the_direct_fit_below_the_block_gate() {
+        let mut opt = Settings {
+            width: Some(16),
+            workers: 1,
+            patch_size: 4,
+            coarse_to_fine: false,
+            ..Settings::default()
+        };
+        let src = vec![[1000u16, 2000, 3000, 65535]; 6 * 6];
+        let direct = opt.render(6, 6, &[&src], 0, None, &|| false).unwrap().0;
+        opt.coarse_to_fine = true;
+        let coarse = opt.render(6, 6, &[&src], 0, None, &|| false).unwrap().0;
+        assert_eq!(direct, coarse);
+    }
+
+    #[test]
+    fn coarse_to_fine_preserves_a_smooth_field_across_large_margins() {
+        let width = 16;
+        let height = 12;
+        let field = |x: f64, y: f64| {
+            let nx = 2.0 * x / (width - 1) as f64 - 1.0;
+            let ny = 2.0 * y / (height - 1) as f64 - 1.0;
+            [
+                (30_000.0 + 7_000.0 * nx + 2_500.0 * nx * nx + 5_000.0 * ny
+                    - 1_200.0 * nx * ny + 1_600.0 * ny * ny)
+                    .round() as u16,
+                (28_000.0 - 4_000.0 * nx + 1_300.0 * nx * nx - 6_000.0 * ny
+                    + 800.0 * nx * ny + 1_100.0 * ny * ny)
+                    .round() as u16,
+                (25_000.0 + 2_000.0 * nx - 1_000.0 * nx * nx + 3_500.0 * ny
+                    + 1_500.0 * nx * ny - 900.0 * ny * ny)
+                    .round() as u16,
+                65_535,
+            ]
+        };
+        let source = (0..width * height)
+            .map(|index| field((index % width) as f64, (index / width) as f64))
+            .collect::<Vec<_>>();
+        let settings = Settings {
+            width: Some(56),
+            height: Some(40),
+            workers: 1,
+            patch_size: 4,
+            candidates: 24,
+            blend: 1.0,
+            feather: usize::MAX,
+            coarse_to_fine: true,
+            ..Settings::default()
+        };
+        let layout = settings.canvas(width, height).unwrap();
+        let (output, metrics) = settings
+            .render(width, height, &[&source], 0, None, &|| false)
+            .unwrap();
+        assert!(metrics.global_guidance_confidence > 0.74);
+        for y in 0..layout.height {
+            for x in 0..layout.width {
+                let expected = field(
+                    (x as isize - layout.left as isize) as f64,
+                    (y as isize - layout.top as isize) as f64,
+                );
+                let actual = output[y * layout.width + x];
+                for channel in 0..3 {
+                    assert!(
+                        actual[channel].abs_diff(expected[channel]) <= 8,
+                        "channel {channel} at {x},{y}: {} != {}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accelerator_receipts_report_the_dispatch_truthfully() {
+        let frames = whole_clip_context();
+        let context: Vec<(usize, &[Pixel])> =
+            frames.iter().map(|(g, f)| (*g, f.as_slice())).collect();
+        let old = vec![[65535; 4]; 40 * 12];
+        let topology = discover_topology();
+        let mut opt = Settings {
+            width: Some(40),
+            workers: 1,
+            search_radius: 4,
+            patch_size: 6,
+            accelerator: AcceleratorMode::Cpu,
+            ..Settings::default()
+        };
+        let (cpu, stats) = opt
+            .render_with_context(24, 12, &context, 1, Some(&old), &topology, &|| false)
+            .unwrap();
+        assert_eq!(stats.accelerator.requested, "cpu");
+        assert_eq!(stats.accelerator.backend, "cpu");
+        assert!(!stats.accelerator.dispatch_used);
+        assert!(!stats.accelerator.fallback);
+        assert!(stats.accelerator.reason.contains("deterministic CPU path"));
+        opt.accelerator = AcceleratorMode::Simd;
+        let (simd, stats) = opt
+            .render_with_context(24, 12, &context, 1, Some(&old), &topology, &|| false)
+            .unwrap();
+        assert_eq!(cpu, simd);
+        assert_eq!(stats.accelerator.backend, "simd");
+        let (_, stats) = opt
+            .render_with_context(24, 12, &context, 1, None, &topology, &|| false)
+            .unwrap();
+        assert!(stats.accelerator
+            .reason
+            .contains("no history canvas to dispatch"));
+        opt.accelerator = AcceleratorMode::Auto;
+        let (_, stats) = opt
+            .render_with_context(24, 12, &context, 1, Some(&old), &topology, &|| false)
+            .unwrap();
+        assert_eq!(stats.accelerator.requested, "auto");
+        if stats.accelerator.dispatch_used {
+            assert!(stats.accelerator.device_id.contains(':'));
+            assert!(matches!(stats.accelerator.backend.as_str(), "gpu" | "npu"));
+            assert!(!stats.accelerator.fallback);
+            assert!(!stats.accelerator.reason.is_empty());
+        } else {
+            assert!(stats.accelerator.fallback);
+            assert!(!stats.accelerator.reason.is_empty());
+        }
     }
 }

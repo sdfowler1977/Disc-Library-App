@@ -14710,6 +14710,18 @@ impl OperationPanel {
                     }
                     OperationValue::Array(inputs)
                 }
+                "text" if self.kind == "video_outpainting" && key == "sources" => {
+                    let inputs: Vec<_> = raw
+                        .split([',', ';', '\n'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| OperationValue::String(s.to_owned()))
+                        .collect();
+                    if inputs.is_empty() {
+                        return Err("Enter source paths separated by commas.".into());
+                    }
+                    OperationValue::Array(inputs)
+                }
                 "text" if self.kind == "audio_fingerprint" && key == "pair_frame_distances" => {
                     let parsed = crate::audio_fingerprint::parse_pair_frame_distances(
                         &OperationValue::String(raw.to_owned()),
@@ -27140,6 +27152,61 @@ mod operation_tests {
         assert_eq!((clip.width, clip.height, clip.frames.len()), (88, 56, 4));
         app.draw(&mut canvas);
         snapshot(&mut canvas, "result");
+    }
+
+    #[test]
+    fn video_outpainting_panel_offers_timeline_sources_and_new_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("outpainting-new-controls");
+        let _ = &data;
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "video_outpainting").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_outpainting"));
+        app.action("op:kind:video_outpainting").unwrap();
+        app.draw(&mut canvas);
+        // The first two pages keep their original controls.
+        assert!(app.hits.iter().any(|h| h.action == "op:fields:1"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:sources"));
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:sources"));
+        assert!(app.hits.iter().any(|h| h.action == "op:fields:2"));
+        // The third page offers the timeline sources, keyword guidance, the
+        // long-range controls, the accelerator and the AI route.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "field:sources",
+            "field:text",
+            "toggle:long_range",
+            "field:long_range_stride",
+            "toggle:coarse_to_fine",
+            "choice:accelerator:cpu",
+            "choice:ai_route:off",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:{action}")),
+                "{action}"
+            );
+        }
+        app.action("op:field:sources").unwrap();
+        app.input("alpha.ppm,beta.ppm");
+        app.action("op:field:text").unwrap();
+        app.input("extend left");
+        app.action("op:choice:accelerator:cpu").unwrap();
+        app.action("op:choice:ai_route:off").unwrap();
+        app.action("op:toggle:long_range").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["sources"], json!(["alpha.ppm", "beta.ppm"]));
+        assert_eq!(payload["text"], "extend left");
+        assert_eq!(payload["accelerator"], "cpu");
+        assert_eq!(payload["ai_route"], "off");
+        assert_eq!(payload["long_range"], false);
     }
 
     #[test]

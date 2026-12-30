@@ -1273,7 +1273,7 @@ fn build_kernel_params(
 }
 
 /// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
-fn gpu_masked_by_env() -> bool {
+pub(crate) fn gpu_masked_by_env() -> bool {
     std::env::var_os("CUDA_VISIBLE_DEVICES")
         .is_some_and(|value| value.is_empty() || value == "-1")
 }

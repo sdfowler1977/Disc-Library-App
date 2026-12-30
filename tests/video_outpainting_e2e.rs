@@ -456,6 +456,25 @@ fn still(path: &Path) -> Vec<u8> {
     data
 }
 
+// A 64×48 picture whose content shifts with the frame index, mirroring the
+// movie pan for the multi-source timeline tests.
+fn frame_still(path: &Path, shift: usize) {
+    let mut data = b"P6\n64 48\n65535\n".to_vec();
+    for y in 0..H {
+        for x in 0..W {
+            let base = (luma(x + shift, y) as u16) * 257;
+            for v in [
+                base.min(65535),
+                (base / 2 + 4000).min(65535),
+                (base / 3 + 8000).min(65535),
+            ] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+    fs::write(path, &data).unwrap();
+}
+
 #[test]
 fn image_round_trip_keeps_low_bits_and_resolves_saved_geometry_and_workers() {
     let work = Work::new("photo");
@@ -626,10 +645,19 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
         "search_radius",
         "scene_cut_threshold",
         "overwrite",
+        "sources",
+        "text",
+        "long_range",
+        "long_range_stride",
+        "coarse_to_fine",
+        "accelerator",
+        "ai_route",
     ] {
         assert!(schema["properties"][field].is_object(), "{field}");
     }
     assert!(schema["properties"]["workers"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["sources"]["type"], "array");
+    assert_eq!(schema["properties"]["sources"]["items"]["type"], "string");
     let call = |args: Value| {
         movie_rpc::rpc_call(
             port,
@@ -678,9 +706,350 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
     assert_eq!(result["frames"], 5);
     assert!(result["execution"]["worker_threads"].as_u64().unwrap() > 0);
     verify_movie(&src, &dst);
+    // A served call using the timeline sources, keyword guidance, the
+    // long-range stride and the AI route runs the same operation.
+    let guided_out = work.0.join("rpc-guided.mp4");
+    let guided = movie_rpc::tool_call(
+        port,
+        &key,
+        "video_outpainting",
+        json!({"input":{
+            "source":src,"output":guided_out,"text":"extend left",
+            "aspect_ratio":"5:3","long_range_stride":2,"workers":2
+        }}),
+    );
+    assert_eq!(guided["width"], 80);
+    assert_eq!(guided["left"], 8);
+    assert_eq!(guided["right"], 0);
+    assert_eq!(
+        guided["execution"]["text_guidance"]["applied"],
+        json!(["horizontal"])
+    );
+    assert!(guided["long_range_references"].as_u64().unwrap_or_default() >= 1);
+    assert_eq!(guided["execution"]["ai"]["decision"], "deterministic");
+    assert!(guided["execution"]["ai"]["note"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("AI unavailable"));
+    assert_eq!(mp4::read_tracks(&guided_out).unwrap().len(), 3);
     let next = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
     assert_eq!(
         next["tools"].as_array().unwrap().len(),
         tools["tools"].as_array().unwrap().len()
     );
+}
+
+#[test]
+fn long_range_stride_anchors_late_frames_to_the_whole_clip() {
+    let work = Work::new("video-outpainting-long-range");
+    let source = work.0.join("pan.mp4");
+    movie(&source);
+    let destination = work.0.join("wide.mp4");
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": destination.to_str().unwrap(),
+        "aspect_ratio": "5:3",
+        "long_range_stride": 2,
+        "workers": 2
+    }));
+    // A stride-2 timeline keeps frame 1 as a whole-clip reference for the
+    // last frame, which the local window of two frames cannot reach.
+    assert!(
+        result["long_range_references"].as_u64().unwrap_or_default() >= 1,
+        "{result}"
+    );
+    let error = result["long_range_temporal_error"]
+        .as_f64()
+        .expect("the long-range error reads");
+    assert!(error.is_finite() && error >= 0.0, "{result}");
+    // The accelerator receipt reports the dispatch truthfully in both
+    // directions: a verified device, or a named CPU fallback with a reason.
+    let accelerator = &result["execution"]["accelerator"];
+    assert_eq!(accelerator["requested"], "auto");
+    assert!(accelerator["backend"].as_str().is_some_and(|backend| !backend.is_empty()));
+    assert_eq!(result["execution"]["device_id"], accelerator["device_id"]);
+    assert_eq!(result["execution"]["device_name"], accelerator["device_name"]);
+    assert!(accelerator["device_count"].is_number());
+    assert!(accelerator["transfer_bytes"].is_number());
+    if accelerator["dispatch_used"].as_bool().unwrap_or(false) {
+        assert!(accelerator["device_id"].as_str().unwrap_or_default().contains(':'));
+        assert!(!accelerator["fallback"].as_bool().unwrap_or(true));
+        assert!(matches!(accelerator["backend"].as_str(), Some("gpu") | Some("npu")));
+    } else {
+        assert!(accelerator["fallback"].as_bool().unwrap_or(false));
+        assert!(!accelerator["reason"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(accelerator["backend"], "cpu");
+    }
+    verify_movie(&source, &destination);
+}
+
+#[test]
+fn ai_route_reports_unavailability_and_never_gates_the_render() {
+    let work = Work::new("video-outpainting-ai-route");
+    let source = work.0.join("photo.ppm");
+    still(&source);
+
+    // Without a provider the route reports that AI is unavailable and the
+    // deterministic render proceeds anyway.
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("propose.png").to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "ai_route": "propose",
+        "workers": 2
+    }));
+    let ai = &result["execution"]["ai"];
+    assert_eq!(ai["decision"], "deterministic");
+    assert_eq!(ai["mode"], "propose");
+    assert!(ai["provider"].is_null());
+    assert!(ai["proposal"].is_null());
+    assert!(
+        ai["note"].as_str().unwrap_or_default().contains("AI unavailable"),
+        "{ai}"
+    );
+    assert_eq!(result["width"], 32);
+
+    // A configured peer that cannot be reached fails the call, and the
+    // report names the provider instead of gating the render.
+    fs::write(
+        work.0.join("providers.json"),
+        r#"{"enabled":true,"providers":[{"id":"missing-peer","kind":"acp","program":"/nonexistent/acp-peer-7fa20f51","capabilities":["plan"]}]}"#,
+    )
+    .unwrap();
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("refine.png").to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "ai_route": "refine",
+        "workers": 2
+    }));
+    let ai = &result["execution"]["ai"];
+    assert_eq!(ai["decision"], "deterministic");
+    assert_eq!(ai["mode"], "refine");
+    assert_eq!(ai["provider"], "missing-peer");
+    assert!(
+        ai["note"].as_str().unwrap_or_default().contains("The peer call failed"),
+        "{ai}"
+    );
+    assert_eq!(result["width"], 32);
+
+    // Off skips the route entirely.
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("skipped.png").to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "ai_route": "off",
+        "workers": 2
+    }));
+    assert_eq!(result["execution"]["ai"]["decision"], "off");
+    assert!(result["execution"]["ai"]["note"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("switched off"));
+
+    // An unknown mode is refused before any render.
+    let error = work.failed(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("invalid.png").to_str().unwrap(),
+        "ai_route": "magic"
+    }));
+    assert!(error.contains("propose or refine"), "{error}");
+}
+
+#[test]
+fn text_guidance_fills_open_sides_and_keeps_explicit_choices() {
+    let work = Work::new("video-outpainting-text-guidance");
+    let source = work.0.join("photo.ppm");
+    still(&source);
+
+    // Keyword guidance fills the side the request leaves open.
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("left.png").to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "text": "extend left",
+        "workers": 2
+    }));
+    let guidance = &result["execution"]["text_guidance"];
+    assert_eq!(guidance["source"], "keyword guidance");
+    assert_eq!(guidance["applied"], json!(["horizontal"]));
+    assert_eq!(result["left"], 8);
+    assert_eq!(result["right"], 0);
+
+    // An explicit direction always wins over the text.
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("right.png").to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "horizontal": "right",
+        "text": "extend left",
+        "workers": 2
+    }));
+    assert_eq!(result["execution"]["text_guidance"]["applied"], json!([]));
+    assert_eq!(result["left"], 0);
+    assert_eq!(result["right"], 8);
+
+    // Environment keywords extend every open side.
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": work.0.join("wide.png").to_str().unwrap(),
+        "width": 48,
+        "height": 48,
+        "text": "pan to reveal the wider environment",
+        "workers": 2
+    }));
+    assert_eq!(
+        result["execution"]["text_guidance"]["applied"],
+        json!(["horizontal", "vertical"])
+    );
+    assert_eq!(result["left"], 12);
+    assert_eq!(result["right"], 12);
+    assert_eq!(result["top"], 16);
+    assert_eq!(result["bottom"], 16);
+}
+
+#[test]
+fn multi_source_and_directory_scan_deliver_one_timeline() {
+    let work = Work::new("video-outpainting-multi-source");
+    let first = work.0.join("frame0.ppm");
+    let second = work.0.join("frame1.ppm");
+    let third = work.0.join("frame2.ppm");
+    frame_still(&first, 0);
+    frame_still(&second, 4);
+    frame_still(&third, 8);
+
+    // A sources array is one timeline: every picture renders with every
+    // other picture as context, and the clip is delivered as one movie.
+    let timeline = work.0.join("timeline.mp4");
+    let result = work.run(&json!({
+        "sources": [first.to_str().unwrap(), second.to_str().unwrap(), third.to_str().unwrap()],
+        "output": timeline.to_str().unwrap(),
+        "aspect_ratio": "5:3",
+        "workers": 2
+    }));
+    assert_eq!(result["frames"], 3);
+    assert_eq!(result["audio_tracks"], 0);
+    assert_eq!(result["audio"], "none");
+    assert_eq!(result["fps"], json!([30, 1]));
+    let tracks = mp4::read_tracks(&timeline).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert!(!tracks[0].is_audio());
+    assert_eq!((tracks[0].width, tracks[0].height), (80, 48));
+    assert_eq!(tracks[0].sizes.len(), 3);
+    let decoded = decode_video_software(&timeline).unwrap();
+    assert_eq!((decoded.width, decoded.height, decoded.frames.len()), (80, 48, 3));
+    let bytes = fs::read(&timeline).unwrap();
+
+    // The same timeline renders identically on a second run.
+    let redone = work.run(&json!({
+        "sources": [first.to_str().unwrap(), second.to_str().unwrap(), third.to_str().unwrap()],
+        "output": timeline.to_str().unwrap(),
+        "aspect_ratio": "5:3",
+        "overwrite": true,
+        "workers": 2
+    }));
+    assert_eq!(redone["output_bytes"], result["output_bytes"]);
+    assert_eq!(fs::read(&timeline).unwrap(), bytes);
+
+    // A source directory scans for stills in stable order and ignores other
+    // files and folders.
+    let scanned = work.0.join("stills");
+    fs::create_dir(&scanned).unwrap();
+    frame_still(&scanned.join("a.ppm"), 0);
+    frame_still(&scanned.join("b.ppm"), 4);
+    fs::write(scanned.join("notes.txt"), b"not a picture").unwrap();
+    fs::create_dir(scanned.join("nested")).unwrap();
+    let scanned_movie = work.0.join("scanned.mp4");
+    let result = work.run(&json!({
+        "source": scanned.to_str().unwrap(),
+        "output": scanned_movie.to_str().unwrap(),
+        "aspect_ratio": "5:3",
+        "workers": 2
+    }));
+    assert_eq!(result["frames"], 2);
+    assert_eq!(mp4::read_tracks(&scanned_movie).unwrap()[0].sizes.len(), 2);
+
+    // A single-entry sources array behaves like a single source.
+    let single = work.0.join("single.png");
+    let result = work.run(&json!({
+        "sources": [first.to_str().unwrap()],
+        "output": single.to_str().unwrap(),
+        "aspect_ratio": "2:1",
+        "workers": 2
+    }));
+    assert_eq!(
+        (result["width"].as_u64().unwrap(), result["height"].as_u64().unwrap()),
+        (32, 16)
+    );
+    assert_eq!(&fs::read(&single).unwrap()[..4], b"\x89PNG");
+
+    // Mixed dimensions are refused before anything is written.
+    let small = work.0.join("small.ppm");
+    still(&small);
+    let error = work.failed(&json!({
+        "sources": [first.to_str().unwrap(), small.to_str().unwrap()],
+        "output": work.0.join("mixed.mp4").to_str().unwrap()
+    }));
+    assert!(error.contains("share the source dimensions"), "{error}");
+}
+
+#[test]
+fn png_sequence_delivers_directory_and_environment_scale_canvases() {
+    let work = Work::new("video-outpainting-png-sequence");
+    let source = work.0.join("pan.mp4");
+    movie(&source);
+
+    // An extensionless output names a sequence directory.
+    let sequence = work.0.join("sequence");
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": sequence.to_str().unwrap(),
+        "aspect_ratio": "5:3",
+        "workers": 2
+    }));
+    assert_eq!(result["container"], "png_sequence");
+    assert_eq!(result["format"], "png_sequence");
+    assert_eq!(result["frames_written"], 5);
+    assert_eq!(result["video_codec"], "png");
+    assert_eq!(result["audio"], "none");
+    assert!(result["output_bytes"].as_u64().unwrap_or_default() > 0);
+    let mut names = Vec::new();
+    for index in 0..5 {
+        let name = format!("frame_{index:06}.png");
+        let data = fs::read(sequence.join(&name))
+            .unwrap_or_else(|e| panic!("missing {name}: {e}"));
+        assert_eq!(&data[..4], b"\x89PNG");
+        names.push(name);
+    }
+    let manifest: Value =
+        serde_json::from_str(&fs::read(sequence.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["operation"], "video_outpainting");
+    assert_eq!(manifest["container"], "png_sequence");
+    assert_eq!(
+        (manifest["width"].as_u64().unwrap(), manifest["height"].as_u64().unwrap()),
+        (80, 48)
+    );
+    assert_eq!(manifest["frames"], 5);
+    assert_eq!(manifest["bit_depth"], 16);
+    assert_eq!(manifest["fps"], json!([30000, 1001]));
+    assert_eq!(manifest["files"], json!(names));
+
+    // A canvas wider than the movie sample entry diverts to the same
+    // delivery, even when the output names a movie file.
+    let huge = work.0.join("huge.mp4");
+    let result = work.run(&json!({
+        "source": source.to_str().unwrap(),
+        "output": huge.to_str().unwrap(),
+        "width": 70000,
+        "candidates": 1,
+        "search_radius": 0,
+        "workers": 4
+    }));
+    assert_eq!(result["container"], "png_sequence");
+    assert_eq!(result["frames_written"], 5);
+    let manifest: Value = serde_json::from_str(&fs::read(huge.join("manifest.json")).unwrap())
+        .unwrap();
+    assert_eq!(manifest["width"], 70000);
+    assert_eq!(manifest["frames"], 5);
+    assert_eq!(manifest["fps"], json!([30000, 1001]));
 }

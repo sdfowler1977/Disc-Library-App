@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6782392bf482faa67a2c03d4aa304062480672f73fcc0db6563295e78d975531",
+  "content_digest": "sha256:a6ab37e13c016451e7563b1a030708f5f528e70f0999f745d82730a08a7001cf",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -4295,7 +4295,14 @@
         "search_radius:uint",
         "temporal_radius:uint",
         "temporal_strength:float",
-        "scene_cut_threshold:float"
+        "scene_cut_threshold:float",
+        "sources:text",
+        "text:text",
+        "long_range:bool",
+        "long_range_stride:uint",
+        "coarse_to_fine:bool",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "ai_route:choice:propose|refine|off"
       ]
     }
   }
