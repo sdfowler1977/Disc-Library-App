@@ -5893,6 +5893,44 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_subtitle_image_recognition_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let cues = response["cues"].as_u64().unwrap_or(0);
+    let words = response["words"].as_u64().unwrap_or(0);
+    let repaired = response["repaired"].as_u64().unwrap_or(0);
+    let confidence = response["confidence"].as_f64().unwrap_or(0.0);
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let kind = response["kind"].as_str().unwrap_or("unknown");
+    let language = response["language"].as_str().unwrap_or("");
+    let format = response["format"].as_str().unwrap_or("unknown");
+    let mode = response["mode"].as_str().unwrap_or("convert");
+    lines.push(format!(
+        "{cues} subtitles from {frames} frames   ·   {words} words   ·   confidence {:.0}%",
+        confidence * 100.0
+    ));
+    lines.push(format!(
+        "Source: {kind} · {language} · written as {format} · {mode}"
+    ));
+    if repaired > 0 {
+        lines.push(format!("{repaired} words repaired"));
+    }
+    lines.push(format!("Read with {workers} worker(s)"));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if let Some(review) = response["review"].as_array() {
+        if !review.is_empty() {
+            lines.push(format!("{} subtitles held for review", review.len()));
+            for cue in review {
+                let text = cue["text"].as_str().unwrap_or("");
+                push_wrapped(&mut lines, format!("  {text}"));
+            }
+        }
+    }
+    lines
+}
+
 fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -10584,6 +10622,12 @@ fn operation_result_lines(
         }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "subtitle_image_recognition" {
+            let lines = format_subtitle_image_recognition_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -37683,6 +37727,82 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn subtitle_image_recognition_gui_shows_all_review_cues_and_wires_controls() {
+        // Verify operations widget declaration digest is up to date after merge.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        // Build a response with 8 review cues (>5) and verify every single cue renders.
+        let review: Vec<OperationValue> = (1..=8)
+            .map(|n| {
+                serde_json::json!({
+                    "start_ms": n * 1000,
+                    "end_ms": n * 1000 + 800,
+                    "text": format!("Review cue number {n}"),
+                    "confidence": 0.42,
+                    "forced": false,
+                })
+            })
+            .collect();
+        let response = serde_json::json!({
+            "source": "sample.mkv",
+            "output": "sample.srt",
+            "kind": "matroska-subtitle-track",
+            "language": "eng",
+            "format": "subrip",
+            "mode": "convert",
+            "frames": 8,
+            "cues": 8,
+            "words": 24,
+            "repaired": 2,
+            "confidence": 0.42,
+            "workers": 4,
+            "review": review,
+        });
+        let (lines, label) =
+            operation_result_lines("subtitle_image_recognition", Some(&response), "")
+                .expect("subtitle_image_recognition formats details");
+        assert_eq!(label, "Details");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("8 subtitles held for review"),
+            "missing review header: {joined}"
+        );
+        for n in 1..=8 {
+            let expected = format!("Review cue number {n}");
+            assert!(
+                joined.contains(&expected),
+                "missing review cue {n} (must show all review cues without a 5-cue cap): {joined}"
+            );
+        }
+
+        // Open the native operations panel on subtitle_image_recognition and verify controls render.
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_image_recognition").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "subtitle_image_recognition");
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "subtitle_image_recognition panel exposes source control"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "subtitle_image_recognition panel exposes output control"
         );
     }
 
