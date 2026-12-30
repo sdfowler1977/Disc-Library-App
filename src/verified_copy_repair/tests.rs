@@ -2,9 +2,7 @@
 //! real MPEG-2 clip written by the product's own encoder.
 
 use super::*;
-use crate::media_pipeline::mpeg2::{
-    decode_mpeg2, generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
-};
+use crate::media_pipeline::mpeg2::{decode_mpeg2, generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -51,7 +49,10 @@ impl Drop for Scratch {
 
 /// A deterministic pseudo-random byte pattern.
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407)
+        | 1;
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
         state = state
@@ -107,8 +108,10 @@ fn copies_accept_text_list_and_gui_rows() {
         list,
         vec![PathBuf::from("/tmp/one.mpg"), PathBuf::from("/tmp/two.mpg")]
     );
-    let rows = parse_copies(Some(&json!([{"copies": "/tmp/one.mpg"}, {"copies": "/tmp/two.mpg"}])))
-        .unwrap();
+    let rows = parse_copies(Some(
+        &json!([{"copies": "/tmp/one.mpg"}, {"copies": "/tmp/two.mpg"}]),
+    ))
+    .unwrap();
     assert_eq!(
         rows,
         vec![PathBuf::from("/tmp/one.mpg"), PathBuf::from("/tmp/two.mpg")]
@@ -152,8 +155,10 @@ fn options_parse_and_validate() {
 
     assert!(Options::parse(&json!({"copies": []})).is_err());
     assert!(Options::parse(&json!({"source": "/tmp/x", "copies": []})).is_err());
-    assert!(Options::parse(&json!({"source": "/tmp/x", "copies": ["/tmp/a"], "action": "nope"}))
-        .is_err());
+    assert!(
+        Options::parse(&json!({"source": "/tmp/x", "copies": ["/tmp/a"], "action": "nope"}))
+            .is_err()
+    );
     assert!(Options::parse(&json!({
         "source": "/tmp/x", "copies": ["/tmp/a"], "block_size": 64
     }))
@@ -209,7 +214,10 @@ fn resolve_workers_follows_the_resource_mode() {
         resource_mode: ResourceMode::Performance,
         ..Options::default()
     };
-    assert_eq!(performance.resolve_workers(), cores.saturating_sub(1).max(1));
+    assert_eq!(
+        performance.resolve_workers(),
+        cores.saturating_sub(1).max(1)
+    );
     let yolo_auto = Options {
         resource_mode: ResourceMode::Yolo,
         ..Options::default()
@@ -228,7 +236,9 @@ fn a_matching_copy_is_verified_and_repairs_damaged_regions() {
     let mut damaged = intact.clone();
     // Zero two whole regions: sectors 3 and 9.
     for block in [3usize, 9] {
-        damaged[block * 2048..(block + 1) * 2048].iter_mut().for_each(|byte| *byte = 0);
+        damaged[block * 2048..(block + 1) * 2048]
+            .iter_mut()
+            .for_each(|byte| *byte = 0);
     }
     let source = scratch.write("source.mpg", &damaged);
     let copy = scratch.write("copy.mpg", &intact);
@@ -250,7 +260,11 @@ fn a_matching_copy_is_verified_and_repairs_damaged_regions() {
         .iter()
         .filter(|region| region["state"] == json!("repaired"))
         .collect();
-    assert_eq!(repaired.len(), 2, "the two damaged runs are reported separately");
+    assert_eq!(
+        repaired.len(),
+        2,
+        "the two damaged runs are reported separately"
+    );
     assert_eq!(repaired[0]["start"], json!(3 * 2048));
     assert_eq!(repaired[0]["length"], json!(2048));
     assert_eq!(repaired[0]["proof"], json!("single"));
@@ -268,10 +282,7 @@ fn a_matching_copy_is_verified_and_repairs_damaged_regions() {
 
     // The original is preserved and the repaired copy restores every region.
     assert_eq!(scratch.read(&source), damaged);
-    assert_eq!(
-        scratch.read(&scratch.0.join("source-repaired.mpg")),
-        intact
-    );
+    assert_eq!(scratch.read(&scratch.0.join("source-repaired.mpg")), intact);
 }
 
 #[test]
@@ -279,7 +290,9 @@ fn a_different_copy_is_refused() {
     let scratch = Scratch::new("different");
     let intact = pattern(8 * 2048, 11);
     let mut damaged = intact.clone();
-    damaged[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let other = pattern(8 * 2048, 99);
     let source = scratch.write("source.mpg", &damaged);
     let copy = scratch.write("other.mpg", &other);
@@ -325,7 +338,11 @@ fn a_truncated_copy_leaves_the_tail_unrecoverable() {
         .unwrap()
         .contains("truncated"));
     assert_eq!(preview["blocks"]["repaired"], json!(2), "sectors 1 and 5");
-    assert_eq!(preview["blocks"]["unrecoverable"], json!(4), "sectors 8 to 11");
+    assert_eq!(
+        preview["blocks"]["unrecoverable"],
+        json!(4),
+        "sectors 8 to 11"
+    );
     let unrecoverable: Vec<_> = preview["regions"]
         .as_array()
         .unwrap()
@@ -333,12 +350,10 @@ fn a_truncated_copy_leaves_the_tail_unrecoverable() {
         .filter(|region| region["state"] == json!("unrecoverable"))
         .collect();
     assert!(!unrecoverable.is_empty());
-    assert!(unrecoverable
-        .iter()
-        .all(|region| region["reason"]
-            .as_str()
-            .unwrap()
-            .contains("no verified copy covers")));
+    assert!(unrecoverable.iter().all(|region| region["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no verified copy covers")));
 
     let mut repair = options.clone();
     repair.action = Action::Repair;
@@ -347,7 +362,10 @@ fn a_truncated_copy_leaves_the_tail_unrecoverable() {
     // The covered damaged sectors are restored; the uncovered tail keeps the
     // original bytes and is reported honestly.
     assert_eq!(&repaired[2048..4096], &intact[2048..4096]);
-    assert_eq!(&repaired[10 * 2048..11 * 2048], &damaged[10 * 2048..11 * 2048]);
+    assert_eq!(
+        &repaired[10 * 2048..11 * 2048],
+        &damaged[10 * 2048..11 * 2048]
+    );
     assert_eq!(answer["blocks"]["unrecoverable"], json!(4));
 }
 
@@ -356,7 +374,9 @@ fn consensus_proves_a_region_when_two_copies_agree() {
     let scratch = Scratch::new("consensus");
     let intact = pattern(6 * 2048, 17);
     let mut damaged = intact.clone();
-    damaged[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.write("source.mpg", &damaged);
     let copy_a = scratch.write("copy-a.mpg", &intact);
     let copy_b = scratch.write("copy-b.mpg", &intact);
@@ -378,13 +398,19 @@ fn disagreeing_copies_leave_a_region_unrecoverable() {
     let scratch = Scratch::new("disagree");
     let intact = pattern(6 * 2048, 19);
     let mut damaged = intact.clone();
-    damaged[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let mut copy_a = intact.clone();
     let mut copy_b = intact.clone();
     // Both copies carry the same content overall, but they disagree about
     // the damaged region, so no verified value exists for it.
-    copy_a[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 1);
-    copy_b[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 2);
+    copy_a[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 1);
+    copy_b[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 2);
     let source = scratch.write("source.mpg", &damaged);
     let path_a = scratch.write("copy-a.mpg", &copy_a);
     let path_b = scratch.write("copy-b.mpg", &copy_b);
@@ -411,7 +437,9 @@ fn a_sidecar_copy_is_verified_by_its_checksum() {
     let scratch = Scratch::new("sidecar");
     let intact = pattern(4 * 2048, 23);
     let mut damaged = intact.clone();
-    damaged[1 * 2048..2 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[1 * 2048..2 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.write("source.mpg", &damaged);
     let copy = scratch.write("copy.mpg", &intact);
     fs::write(
@@ -431,6 +459,66 @@ fn a_sidecar_copy_is_verified_by_its_checksum() {
         .collect();
     assert_eq!(repaired.len(), 1);
     assert_eq!(repaired[0]["proof"], json!("sidecar"));
+
+    fs::write(scratch.path().join("copy.mpg.sha256"), [0xff, 0xfe]).unwrap();
+    let invalid_sidecar = run(&options).unwrap();
+    assert_eq!(
+        invalid_sidecar["copies"][0]["sidecar_verified"],
+        json!(false)
+    );
+    assert_eq!(
+        invalid_sidecar["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|region| region["state"] == json!("repaired"))
+            .count(),
+        1,
+        "an invalid optional sidecar does not block current copy verification"
+    );
+}
+
+#[test]
+fn sidecar_digest_parsing_streams_past_large_valid_trailing_content() {
+    struct RepeatedSidecar {
+        digest: [u8; 64],
+        offset: u64,
+        length: u64,
+    }
+
+    impl std::io::Read for RepeatedSidecar {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.length.saturating_sub(self.offset);
+            let count = output
+                .len()
+                .min(remaining.min(output.len() as u64) as usize);
+            for (index, byte) in output[..count].iter_mut().enumerate() {
+                let position = self.offset + index as u64;
+                *byte = if position < self.digest.len() as u64 {
+                    self.digest[position as usize]
+                } else {
+                    b'x'
+                };
+            }
+            self.offset += count as u64;
+            Ok(count)
+        }
+    }
+
+    let expected = sha256(b"streamed sidecar checksum");
+    let digest: [u8; 64] = hex_digest(&expected)
+        .as_bytes()
+        .try_into()
+        .expect("a SHA-256 digest has 64 hexadecimal digits");
+    let total = 64 * 1024 * 1024 + digest.len() as u64;
+    let mut sidecar = RepeatedSidecar {
+        digest,
+        offset: 0,
+        length: total,
+    };
+
+    assert_eq!(parse_sidecar_stream(&mut sidecar), Some(expected));
+    assert_eq!(sidecar.offset, total, "the reader validates through EOF");
 }
 
 #[test]
@@ -468,7 +556,9 @@ fn in_place_repair_requires_the_explicit_choice() {
     let scratch = Scratch::new("in-place");
     let intact = pattern(4 * 2048, 37);
     let mut damaged = intact.clone();
-    damaged[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[2 * 2048..3 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.write("source.mpg", &damaged);
     let copy = scratch.write("copy.mpg", &intact);
 
@@ -500,7 +590,9 @@ fn a_disc_folder_is_repaired_file_by_file() {
     let second = pattern(5 * 2048, 43);
     let audio = pattern(3 * 2048, 47);
     let mut damaged_first = first.clone();
-    damaged_first[4 * 2048..5 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged_first[4 * 2048..5 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.path().join("VIDEO_TS");
     scratch.write("VIDEO_TS/VTS_01_1.VOB", &damaged_first);
     scratch.write("VIDEO_TS/VTS_01_2.VOB", &second);
@@ -541,7 +633,9 @@ fn a_file_candidate_supplies_only_the_file_it_is_named_after() {
     let first = pattern(4 * 2048, 53);
     let second = pattern(4 * 2048, 59);
     let mut damaged_first = first.clone();
-    damaged_first[1 * 2048..2 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged_first[1 * 2048..2 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.path().join("disc");
     scratch.write("disc/one.mpg", &damaged_first);
     scratch.write("disc/two.mpg", &second);
@@ -681,10 +775,16 @@ fn a_real_mpeg2_clip_is_repaired_and_still_plays() {
     let answer = run(&repair).unwrap();
     assert_eq!(answer["written"], json!(true));
     let media = &answer["media"];
-    assert_eq!(media["playable"], json!(true), "the repaired clip plays: {media}");
+    assert_eq!(
+        media["playable"],
+        json!(true),
+        "the repaired clip plays: {media}"
+    );
     assert_eq!(
         media["frames"],
-        json!(decode_mpeg2(&intact).expect("the intact clip decodes").len())
+        json!(decode_mpeg2(&intact)
+            .expect("the intact clip decodes")
+            .len())
     );
     assert_eq!(media["concealed_macroblocks"], json!(0));
     assert_eq!(media["skipped_packets"], json!(0));
@@ -723,7 +823,9 @@ fn operation_answers_preview_and_repair() {
     let scratch = Scratch::new("operation");
     let intact = pattern(6 * 2048, 71);
     let mut damaged = intact.clone();
-    damaged[5 * 2048..6 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    damaged[5 * 2048..6 * 2048]
+        .iter_mut()
+        .for_each(|byte| *byte = 0);
     let source = scratch.write("source.mpg", &damaged);
     let copy = scratch.write("copy.mpg", &intact);
 

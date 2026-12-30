@@ -93,9 +93,7 @@ fn clip_at(luma: u8, frames: u32) -> Vec<u8> {
 fn zeroed(bytes: &[u8], ranges: &[(usize, usize)]) -> Vec<u8> {
     let mut out = bytes.to_vec();
     for (start, end) in ranges {
-        out[*start..*end]
-            .iter_mut()
-            .for_each(|byte| *byte = 0);
+        out[*start..*end].iter_mut().for_each(|byte| *byte = 0);
     }
     out
 }
@@ -137,7 +135,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -149,7 +149,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -188,7 +190,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -210,7 +213,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -230,7 +235,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -240,8 +246,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -258,8 +268,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -283,7 +297,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -370,9 +387,13 @@ fn the_command_line_previews_a_repair_and_writes_nothing() {
         json!(false),
         "the damaged source does not play cleanly"
     );
-    let regions = answer["regions"].as_array().expect("the regions are listed");
+    let regions = answer["regions"]
+        .as_array()
+        .expect("the regions are listed");
     assert!(
-        regions.iter().any(|region| region["state"] == json!("repaired")),
+        regions
+            .iter()
+            .any(|region| region["state"] == json!("repaired")),
         "the preview shows the repairable regions"
     );
     assert!(
@@ -417,10 +438,12 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
         json!(0),
         "the whole source is covered by the verified copy"
     );
-    assert!(answer["copies"][0]["agreement_percent"]
-        .as_f64()
-        .unwrap_or(0.0)
-        > 50.0);
+    assert!(
+        answer["copies"][0]["agreement_percent"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 50.0
+    );
 
     // The written file is read back by this test's own read: every byte the
     // verified copy proves is restored, and the original is untouched.
@@ -432,7 +455,9 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
         "the original is preserved untouched"
     );
 
-    let frames = decode_mpeg2(&intact).expect("the intact clip decodes").len();
+    let frames = decode_mpeg2(&intact)
+        .expect("the intact clip decodes")
+        .len();
     assert_eq!(answer["media"]["written"], json!(true));
     assert_eq!(answer["media"]["playable"], json!(true));
     assert_eq!(answer["media"]["frames"], json!(frames as u64));
@@ -446,12 +471,16 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
     write(&clash, b"an unrelated file");
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
-            "source": source.to_string_lossy(),
-            "copies": [copy.to_string_lossy()],
-            "action": "repair",
-            "output": clash.to_string_lossy(),
-        }).to_string()],
+        &[
+            "--verified-copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [copy.to_string_lossy()],
+                "action": "repair",
+                "output": clash.to_string_lossy(),
+            })
+            .to_string(),
+        ],
     );
     assert!(
         refused.contains("already exists as a different file"),
@@ -476,12 +505,16 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
 
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
-            "source": source.to_string_lossy(),
-            "copies": [copy.to_string_lossy()],
-            "action": "repair",
-            "output": source.to_string_lossy(),
-        }).to_string()],
+        &[
+            "--verified-copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [copy.to_string_lossy()],
+                "action": "repair",
+                "output": source.to_string_lossy(),
+            })
+            .to_string(),
+        ],
     );
     assert!(
         refused.contains("repairing in place replaces the original"),
@@ -597,11 +630,15 @@ fn a_different_copy_is_refused_before_anything_is_written() {
 
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
-            "source": source.to_string_lossy(),
-            "copies": [other.to_string_lossy()],
-            "action": "repair",
-        }).to_string()],
+        &[
+            "--verified-copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [other.to_string_lossy()],
+                "action": "repair",
+            })
+            .to_string(),
+        ],
     );
     assert!(
         refused.contains("same source content"),
@@ -630,7 +667,10 @@ fn a_different_copy_is_refused_before_anything_is_written() {
         .as_str()
         .unwrap()
         .contains("no candidate copy carries the same source content"));
-    assert_eq!(answer["blocks"]["unrecoverable"].as_u64().unwrap_or(0), (intact.len() as u64 + BLOCK - 1) / BLOCK);
+    assert_eq!(
+        answer["blocks"]["unrecoverable"].as_u64().unwrap_or(0),
+        (intact.len() as u64 + BLOCK - 1) / BLOCK
+    );
 }
 
 #[test]
@@ -726,7 +766,11 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
             .to_string(),
         }),
     );
-    assert_ne!(preview["isError"], json!(true), "the preview is answered: {preview}");
+    assert_ne!(
+        preview["isError"],
+        json!(true),
+        "the preview is answered: {preview}"
+    );
     let preview = answer(&preview);
     assert_eq!(preview["action"], json!("preview"));
     assert_eq!(preview["written"], json!(false));
@@ -743,7 +787,11 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
             "output": output.to_string_lossy(),
         }),
     );
-    assert_ne!(repair["isError"], json!(true), "the repair is answered: {repair}");
+    assert_ne!(
+        repair["isError"],
+        json!(true),
+        "the repair is answered: {repair}"
+    );
     let repair = answer(&repair);
     assert_eq!(repair["written"], json!(true));
     assert_eq!(repair["preserved_original"], json!(true));
@@ -752,7 +800,9 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         intact,
         "the served repair restores every verified byte"
     );
-    let frames = decode_mpeg2(&intact).expect("the intact clip decodes").len();
+    let frames = decode_mpeg2(&intact)
+        .expect("the intact clip decodes")
+        .len();
     assert_eq!(repair["media"]["playable"], json!(true));
     assert_eq!(repair["media"]["frames"], json!(frames as u64));
 
@@ -766,7 +816,11 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
             "output": root.join("never.mpg").to_string_lossy(),
         }),
     );
-    assert_eq!(refused["isError"], json!(true), "the refusal is honest: {refused}");
+    assert_eq!(
+        refused["isError"],
+        json!(true),
+        "the refusal is honest: {refused}"
+    );
     let text = refused["content"]
         .as_array()
         .expect("the refusal carries content")
@@ -778,6 +832,28 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         "the refusal names the honest cause: {text}"
     );
     assert!(!root.join("never.mpg").exists());
+
+    let unrelated = server.call("layout_scaling", json!({ "action": "profile" }));
+    assert_ne!(
+        unrelated["isError"],
+        json!(true),
+        "the scoped refusal leaves an unrelated served workflow available: {unrelated}"
+    );
+    let retry = server.call(
+        "verified_copy_repair",
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "repair",
+            "output": root.join("never.mpg").to_string_lossy(),
+        }),
+    );
+    assert_ne!(
+        retry["isError"],
+        json!(true),
+        "the same live server accepts a valid repair after the scoped refusal: {retry}"
+    );
+    assert_eq!(answer(&retry)["written"], json!(true));
 }
 
 #[test]
@@ -834,7 +910,10 @@ fn a_disc_folder_is_repaired_file_by_file() {
     assert_eq!(files[1]["path"], json!("VTS_01_2.VOB"));
     assert_eq!(files[1]["blocks"]["repaired"], json!(0));
     assert_eq!(files[1]["blocks"]["unrecoverable"], json!(0));
-    assert_eq!(files[1]["blocks"]["intact"].as_u64().unwrap_or(0), (intact_two.len() as u64 + BLOCK - 1) / BLOCK);
+    assert_eq!(
+        files[1]["blocks"]["intact"].as_u64().unwrap_or(0),
+        (intact_two.len() as u64 + BLOCK - 1) / BLOCK
+    );
 
     // Every written file is read back by this test's own read.
     assert_eq!(
@@ -859,7 +938,9 @@ fn a_disc_folder_is_repaired_file_by_file() {
         json!(false),
         "the source media does not play cleanly"
     );
-    let frames = decode_mpeg2(&intact_one).expect("the intact clip decodes").len();
+    let frames = decode_mpeg2(&intact_one)
+        .expect("the intact clip decodes")
+        .len();
     assert_eq!(answer["media"]["repaired_playable"], json!(true));
     assert_eq!(answer["media"]["repaired_frames"], json!(frames as u64));
 }

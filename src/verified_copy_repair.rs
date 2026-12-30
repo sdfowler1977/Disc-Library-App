@@ -204,9 +204,10 @@ fn optional_text(request: &Value, key: &str) -> R<Option<String>> {
 
 fn optional_u64(request: &Value, key: &str) -> R<Option<u64>> {
     match request.get(key) {
-        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
-            format!("{key} must be a non-negative whole number, got {number}")
-        }),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative whole number, got {number}")),
         Some(Value::String(text)) if !text.trim().is_empty() => text
             .trim()
             .parse::<u64>()
@@ -257,7 +258,11 @@ fn parse_copies(value: Option<&Value>) -> R<Vec<PathBuf>> {
                 }
             }
         }
-        other => return Err(format!("copies must be a path or a list of paths, got {other}")),
+        other => {
+            return Err(format!(
+                "copies must be a path or a list of paths, got {other}"
+            ))
+        }
     }
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::new();
@@ -276,7 +281,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn hex_to_digest(text: &str) -> Option<[u8; 32]> {
-    let text = text.trim().to_ascii_lowercase();
+    let text = text.trim();
     if !text.chars().all(|c| c.is_ascii_hexdigit()) || text.len() != 64 {
         return None;
     }
@@ -329,17 +334,64 @@ fn scan_file(path: &Path, block_size: usize) -> std::io::Result<(Vec<[u8; 32]>, 
 /// optionally in `sha256sum` form (`HASH  name`).
 fn read_sidecar(path: &Path) -> Option<[u8; 32]> {
     let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
-    let text = fs::read_to_string(sidecar).ok()?;
-    let digits: String = text
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(64)
-        .collect();
-    if digits.len() == 64 {
-        hex_to_digest(&digits)
-    } else {
-        None
+    let file = File::open(sidecar).ok()?;
+    parse_sidecar_stream(file)
+}
+
+/// Parse a sidecar without retaining its contents. The digest occupies fixed
+/// storage while UTF-8 validation continues through EOF to preserve the
+/// previous `read_to_string` behavior for malformed optional sidecars.
+fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; 32]> {
+    const BUFFER_BYTES: usize = 8 * 1024;
+    let mut buffer = [0u8; BUFFER_BYTES + 4];
+    let mut pending_bytes = 0usize;
+    let mut digits = [0u8; 64];
+    let mut digit_count = 0usize;
+
+    loop {
+        let read = loop {
+            match reader.read(&mut buffer[pending_bytes..pending_bytes + BUFFER_BYTES]) {
+                Ok(read) => break read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        };
+        if read == 0 {
+            if pending_bytes != 0 || digit_count != digits.len() {
+                return None;
+            }
+            return hex_to_digest(std::str::from_utf8(&digits).ok()?);
+        }
+
+        let available = pending_bytes + read;
+        match std::str::from_utf8(&buffer[..available]) {
+            Ok(text) => {
+                collect_sidecar_digits(text, &mut digits, &mut digit_count);
+                pending_bytes = 0;
+            }
+            Err(error) => {
+                let valid_bytes = error.valid_up_to();
+                let valid_text = std::str::from_utf8(&buffer[..valid_bytes]).ok()?;
+                collect_sidecar_digits(valid_text, &mut digits, &mut digit_count);
+                if error.error_len().is_some() {
+                    return None;
+                }
+                pending_bytes = available - valid_bytes;
+                if pending_bytes > 3 {
+                    return None;
+                }
+                buffer.copy_within(valid_bytes..available, 0);
+            }
+        }
+    }
+}
+
+fn collect_sidecar_digits(text: &str, digits: &mut [u8; 64], digit_count: &mut usize) {
+    for byte in text.bytes() {
+        if *digit_count < digits.len() && byte.is_ascii_hexdigit() {
+            digits[*digit_count] = byte;
+            *digit_count += 1;
+        }
     }
 }
 
@@ -366,7 +418,10 @@ fn parallel_scan_files(
     });
     slots
         .into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
         .collect()
 }
 
@@ -537,7 +592,8 @@ fn scan_candidates(
     min_match_percent: u64,
     workers: usize,
 ) -> Vec<Candidate> {
-    let slots: Vec<Mutex<Option<Candidate>>> = (0..copies.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<Candidate>>> =
+        (0..copies.len()).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         for _ in 0..workers.max(1).min(copies.len().max(1)) {
@@ -664,8 +720,9 @@ fn plan_verdicts(
             });
             continue;
         }
-        if let Some((_, candidate)) =
-            covering.iter().find(|(_, candidate)| candidate.hashes[index] == *source_hash)
+        if let Some((_, candidate)) = covering
+            .iter()
+            .find(|(_, candidate)| candidate.hashes[index] == *source_hash)
         {
             verdicts.push(Verdict {
                 state: BlockState::Intact,
@@ -681,7 +738,10 @@ fn plan_verdicts(
         // by the user's copy order, so the choice is deterministic.
         let mut best: Option<(u8, usize, &Candidate, Proof)> = None;
         let mut groups: BTreeMap<[u8; 32], Vec<(usize, &Candidate)>> = BTreeMap::new();
-        for (order, candidate) in covering.iter().filter(|(_, c)| c.hashes[index] != *source_hash) {
+        for (order, candidate) in covering
+            .iter()
+            .filter(|(_, c)| c.hashes[index] != *source_hash)
+        {
             groups
                 .entry(candidate.hashes[index])
                 .or_default()
@@ -701,7 +761,13 @@ fn plan_verdicts(
         }
         for (order, donor) in &covering {
             if donor.sidecar && donor.hashes[index] != *source_hash {
-                consider_best(&mut best, Proof::Sidecar.rank(), *order, donor, Proof::Sidecar);
+                consider_best(
+                    &mut best,
+                    Proof::Sidecar.rank(),
+                    *order,
+                    donor,
+                    Proof::Sidecar,
+                );
             }
         }
         if covering.len() == 1 {
@@ -902,7 +968,10 @@ fn run_file(
             options.source.display()
         )
     })?;
-    let source_hashes = source.chunks(block_size).map(sha256).collect::<Vec<[u8; 32]>>();
+    let source_hashes = source
+        .chunks(block_size)
+        .map(sha256)
+        .collect::<Vec<[u8; 32]>>();
     if source_hashes.is_empty() {
         warnings.push("the source is empty; there is nothing to repair".into());
     }
@@ -915,10 +984,7 @@ fn run_file(
         options.min_match_percent,
         workers,
     );
-    if scanned
-        .iter()
-        .any(|candidate| candidate.resolved.is_some())
-    {
+    if scanned.iter().any(|candidate| candidate.resolved.is_some()) {
         warnings.push("a folder candidate was resolved to the file it is named after".into());
     }
 
@@ -941,7 +1007,12 @@ fn run_file(
         ));
     }
     let media = if options.action == Action::Repair {
-        let written = write_file(output, &repaired, options.overwrite, output == &options.source)?;
+        let written = write_file(
+            output,
+            &repaired,
+            options.overwrite,
+            output == &options.source,
+        )?;
         let mut media = verify_media(output, &fs::read(output).unwrap_or_default());
         media["written"] = json!(written);
         media
@@ -1002,7 +1073,10 @@ fn run_folder(
                 source_path.display()
             )
         })?;
-        let source_hashes = source.chunks(block_size).map(sha256).collect::<Vec<[u8; 32]>>();
+        let source_hashes = source
+            .chunks(block_size)
+            .map(sha256)
+            .collect::<Vec<[u8; 32]>>();
 
         // Resolve this file's copies, then hash every resolved file in
         // parallel. A folder candidate supplies its same-named relative; a
@@ -1013,11 +1087,7 @@ fn run_folder(
             named_paths.push(candidate.clone());
             resolved_paths.push(resolve_copy_file(file, candidate));
         }
-        let to_scan: Vec<PathBuf> = resolved_paths
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let to_scan: Vec<PathBuf> = resolved_paths.iter().flatten().cloned().collect();
         let scans = parallel_scan_files(&to_scan, block_size, workers);
         let mut scan_cursor = 0usize;
         let mut candidates = Vec::new();
