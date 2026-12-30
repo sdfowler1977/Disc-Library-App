@@ -288,6 +288,32 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "kaleidoscope" => {
+            props["segments"] = json!({"type":"integer","minimum":1});
+            props["center_x"] = json!({"type":"number"});
+            props["center_y"] = json!({"type":"number"});
+            props["rotation"] = json!({"type":"number"});
+            props["source_rotation"] = json!({"type":"number"});
+            props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_mode"] = json!({"type":"string","enum":["mirror","clamp","wrap","transparent","color"]});
+            props["edge_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["sampling"] = json!({"type":"string","enum":["bicubic","bilinear","lanczos"]});
+            props["keyframes"] = json!({
+                "type": "array",
+                "items": record(json!({
+                    "time_ms": uint,
+                    "frame": uint,
+                    "center_x": {"type":"number"},
+                    "center_y": {"type":"number"},
+                    "rotation": {"type":"number"},
+                    "zoom": {"type":"number","exclusiveMinimum":0},
+                    "easing": {"type":"string","enum":["linear","hold","ease_in","ease_out","ease_in_out"]}
+                }))
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        }
         "tilt_shift" => {
             props["position"] = json!({"type":"number"});
             props["angle"] = json!({"type":"number"});
@@ -906,6 +932,54 @@ mod tests {
             .is_err(),
             "contract must still refuse cell_size == 0"
         );
+    }
+
+    #[test]
+    fn kaleidoscope_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("kaleidoscope", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(props["segments"].get("maximum").is_none(), "{}", props["segments"]);
+        assert!(props["zoom"].get("maximum").is_none(), "{}", props["zoom"]);
+        assert!(props["workers"].get("maximum").is_none(), "{}", props["workers"]);
+        check(
+            "kaleidoscope",
+            &json!({
+                "source": "in.mp4",
+                "output": "out.mov",
+                "segments": 128,
+                "zoom": 12.5,
+                "workers": 96,
+                "keyframes": [
+                    {"time_ms": 0, "center_x": 0.25, "center_y": 0.25, "rotation": 0.0, "zoom": 1.0, "easing": "ease_in_out"},
+                    {"time_ms": 1000, "center_x": 0.75, "center_y": 0.75, "rotation": 360.0, "zoom": 2.5}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts uncapped segments, zoom, workers and valid keyframes");
+        let wide = "340282366920938463463374607431768211457";
+        let request = json!({
+            "source": "in.ppm", "output": "out.ppm",
+            "segments": wide.parse::<serde_json::Number>().unwrap(),
+        });
+        for args in [
+            request.clone(),
+            json!({"input": request}),
+            json!({"input": request.to_string()}),
+        ] {
+            let normalized = normalize_operation("kaleidoscope", &args).unwrap();
+            assert_eq!(normalized["segments"].to_string(), wide);
+            check("kaleidoscope", &normalized, false).unwrap();
+        }
+        for bad in [json!(0), json!(-1), json!(1.5), json!(wide)] {
+            let mut invalid = request.clone();
+            invalid["segments"] = bad;
+            let error = check("kaleidoscope", &invalid, false).unwrap_err();
+            assert!(error.contains("segments"), "{error}");
+        }
+        assert!(check("kaleidoscope", &json!({"segments": 0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"zoom": 0.0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"blend": 1.5}), false).is_err());
     }
 
     #[test]

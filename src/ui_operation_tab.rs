@@ -77,6 +77,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type KaleidoscopeFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
@@ -113,6 +114,24 @@ fn paint_frame_for_canvas(
         height,
         rgba,
         _preview_lease: Some(lease),
+    })
+}
+fn kaleidoscope_frame_for_canvas(
+    preview: crate::kaleidoscope::Preview,
+) -> Result<KaleidoscopeFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
     })
 }
 fn tilt_shift_frame_for_canvas(
@@ -7444,6 +7463,61 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format a kaleidoscope operation receipt as readable summary lines.
+fn format_kaleidoscope_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("kaleidoscope") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let segments = &report["segments"];
+    let sampling = report["sampling"].as_str().unwrap_or("bicubic");
+    let edge_mode = report["edge_mode"].as_str().unwrap_or("mirror");
+    push_wrapped(
+        &mut lines,
+        format!("Kaleidoscope  ·  {segments} segments  ·  {sampling}  ·  edge {edge_mode}"),
+    );
+    let cx = report["center_x"].as_f64().unwrap_or(0.5);
+    let cy = report["center_y"].as_f64().unwrap_or(0.5);
+    let rot = report["rotation"].as_f64().unwrap_or(0.0);
+    let zoom = report["zoom"].as_f64().unwrap_or(1.0);
+    let blend = report["blend"].as_f64().unwrap_or(1.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Geometry  ·  center ({cx:.2}, {cy:.2})  ·  rotation {rot:.1}°  ·  zoom {zoom:.2}x  ·  blend {:.0}%",
+            blend * 100.0
+        ),
+    );
+    let kf_count = report["keyframe_count"].as_u64().unwrap_or(0);
+    if kf_count > 0 {
+        push_wrapped(&mut lines, format!("Keyframes  ·  {kf_count} active across clip"));
+    }
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(1);
+    let alpha = response["alpha"].as_bool().unwrap_or(false);
+    let audio = response["audio_preserved"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Output media  ·  {width}x{height}  ·  {frames} frames  ·  alpha {}  ·  audio {}",
+            if alpha { "preserved" } else { "opaque" },
+            if audio { "preserved" } else { "none" }
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    let precision = report["precision"].as_str().unwrap_or("rgba8_f64");
+    push_wrapped(
+        &mut lines,
+        format!("Workers  ·  {workers}  ·  {elapsed} ms  ·  {precision}"),
+    );
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 /// Human-readable summary lines for a completed `tilt_shift` operation.
 fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
     let Some(report) = response.get("tilt_shift") else {
@@ -11515,6 +11589,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "kaleidoscope" {
+            let lines = format_kaleidoscope_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Kaleidoscope"));
+            }
+        }
         if kind == "tilt_shift" {
             let lines = format_tilt_shift_lines(resp);
             if !lines.is_empty() {
@@ -11841,6 +11921,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "kaleidoscope"
                 | "tilt_shift"
                 | "watercolor_effect"
         ) {
@@ -12401,6 +12482,12 @@ struct OperationPanel {
     paint_preview_key: String,
     paint_preview_pending: String,
     paint_preview_error: String,
+    kaleidoscope_frame: Option<KaleidoscopeFrame>,
+    kaleidoscope_view: bool,
+    kaleidoscope_preview_rx: Option<Receiver<Result<KaleidoscopeFrame, String>>>,
+    kaleidoscope_preview_key: String,
+    kaleidoscope_preview_pending: String,
+    kaleidoscope_preview_error: String,
     tilt_shift_frame: Option<TiltShiftFrame>,
     tilt_shift_view: bool,
     tilt_shift_preview_rx: Option<Receiver<Result<TiltShiftFrame, String>>>,
@@ -12516,6 +12603,12 @@ impl Default for OperationPanel {
             paint_preview_key: String::new(),
             paint_preview_pending: String::new(),
             paint_preview_error: String::new(),
+            kaleidoscope_frame: None,
+            kaleidoscope_view: false,
+            kaleidoscope_preview_rx: None,
+            kaleidoscope_preview_key: String::new(),
+            kaleidoscope_preview_pending: String::new(),
+            kaleidoscope_preview_error: String::new(),
             tilt_shift_frame: None,
             tilt_shift_view: false,
             tilt_shift_preview_rx: None,
@@ -14095,6 +14188,15 @@ impl OperationPanel {
                     raw.parse::<i64>()
                         .map_err(|_| format!("{key} must be an integer"))?,
                 ),
+                "uint" if self.kind == "kaleidoscope" && key == "segments" => {
+                    let digits = raw.strip_prefix('+').unwrap_or(raw).trim_start_matches('0');
+                    let count = digits
+                        .parse::<serde_json::Number>()
+                        .ok()
+                        .filter(crate::kaleidoscope::is_segment_count)
+                        .ok_or("segments must be a positive whole number")?;
+                    OperationValue::Number(count)
+                }
                 "uint" => OperationValue::from(
                     raw.parse::<u64>()
                         .map_err(|_| format!("{key} must be a non-negative integer"))?,
@@ -15295,6 +15397,11 @@ impl App {
         if key == "op:paint-close" || key == "op:paint-view" {
             self.operation.paint_view =
                 key == "op:paint-view" && self.operation.paint_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:kaleidoscope-close" || key == "op:kaleidoscope-view" {
+            self.operation.kaleidoscope_view =
+                key == "op:kaleidoscope-view" && self.operation.kaleidoscope_frame.is_some();
             return Ok(());
         }
         if key == "op:tilt-shift-close" || key == "op:tilt-shift-view" {
@@ -18244,6 +18351,71 @@ impl App {
             self.operation.paint_frame = None;
             self.operation.paint_view = false;
         }
+        if let Some(rx) = &self.operation.kaleidoscope_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.kaleidoscope_preview_rx = None;
+                if self.operation.kaleidoscope_preview_key
+                    == self.operation.kaleidoscope_preview_pending
+                {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.kaleidoscope_frame = Some(frame);
+                            self.operation.kaleidoscope_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.kaleidoscope_frame = None;
+                            self.operation.kaleidoscope_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.kaleidoscope_preview_key.clear();
+                }
+            }
+        }
+        let kal_request = (self.operation.kind == "kaleidoscope")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = kal_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.kaleidoscope_preview_pending {
+                self.operation.kaleidoscope_frame = None;
+                self.operation.kaleidoscope_view = false;
+                self.operation.kaleidoscope_preview_error.clear();
+                self.operation.kaleidoscope_preview_pending = key.clone();
+            }
+            if self.operation.kaleidoscope_preview_rx.is_none()
+                && key != self.operation.kaleidoscope_preview_key
+            {
+                self.operation.kaleidoscope_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::kaleidoscope_preview(&value)
+                        .and_then(kaleidoscope_frame_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.kaleidoscope_preview_rx = Some(rx),
+                    Err(e) => self.operation.kaleidoscope_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.kaleidoscope_preview_pending.clear();
+            self.operation.kaleidoscope_preview_key.clear();
+            self.operation.kaleidoscope_preview_error.clear();
+            self.operation.kaleidoscope_frame = None;
+            self.operation.kaleidoscope_view = false;
+        }
         if let Some(rx) = &self.operation.tilt_shift_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -18741,6 +18913,14 @@ impl App {
                 c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:paint-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.kaleidoscope_view && self.operation.kind == "kaleidoscope" {
+            if let Some(frame) = &self.operation.kaleidoscope_frame {
+                c.txt(x + 24, 107, width - 200, "Kaleidoscope", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:kaleidoscope-close", "Back", 0);
                 return;
             }
         }
@@ -20601,6 +20781,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "kaleidoscope" {
+            let label = if self.operation.kaleidoscope_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.kaleidoscope_frame.is_some() { "View kaleidoscope" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.kaleidoscope_frame.is_some() { "op:kaleidoscope-view" } else { "" }, label, 0);
         } else if self.operation.kind == "tilt_shift" {
             let label = if self.operation.tilt_shift_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.tilt_shift_frame.is_some() { "View focus preview" }
@@ -20886,6 +21072,9 @@ impl App {
                 && !self.operation.paint_preview_error.is_empty()
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "kaleidoscope" && !self.operation.kaleidoscope_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.kaleidoscope_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "tilt_shift" && !self.operation.tilt_shift_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.tilt_shift_preview_error), 13, false, AMBER);
@@ -33702,6 +33891,233 @@ mod operation_tests {
     }
 
     #[test]
+    fn kaleidoscope_preview_charges_samples_and_retains_the_display_buffer() {
+        use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("kaleidoscope-preview-budget");
+        let source = data.path.join("source.ppm");
+        let mut ppm = b"P6\n64 64\n255\n".to_vec();
+        const PIXELS: u64 = 64 * 64;
+        ppm.extend(vec![128; PIXELS as usize * 3]);
+        fs::write(&source, ppm).unwrap();
+        let request = serde_json::json!({"source": source, "segments": 6, "workers": 1});
+        let preview = crate::engine_cli::kaleidoscope_preview(&request).unwrap();
+        let mut policy = crate::memory_budget::shared_system_policy();
+        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
+        let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
+        let frame = kaleidoscope_frame_for_canvas(preview).unwrap();
+        assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
+        assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
+        let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
+        drop(frame);
+        {
+            let _limited = enter_local_config(BudgetConfig {
+                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ..BudgetConfig::default()
+            });
+            let err = crate::engine_cli::kaleidoscope_preview(&request).err();
+            assert!(
+                held_on_return && held_on_canvas && err.is_some(),
+                "RGBA reserved on return={held_on_return}, on canvas={held_on_canvas}, sample refusal={err:?}"
+            );
+        }
+        let retry = crate::engine_cli::kaleidoscope_preview(&request).unwrap();
+        assert_eq!((retry.width, retry.height), (64, 64));
+    }
+
+    #[test]
+    fn kaleidoscope_preview_and_export_use_the_same_exact_saved_count() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("kaleidoscope-defaults");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("result.ppm");
+        let mut ppm = b"P6\n3 3\n255\n".to_vec();
+        ppm.extend(0u8..27);
+        fs::write(&source, ppm).unwrap();
+        let digits = "340282366920938463463374607431768211457";
+        let saved = format!(r#"{{"segments":{digits}}}"#);
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides": {"kaleidoscope": saved}}).to_string(),
+        )
+        .unwrap();
+        let preview = crate::engine_cli::kaleidoscope_preview(&json!({"source": source})).unwrap();
+        let request = json!({"source": source, "output": output});
+        let result = crate::engine_cli::gui_operation("kaleidoscope", &request.to_string()).unwrap();
+        assert_eq!(result["kaleidoscope"]["segments"].to_string(), digits);
+        let written = fs::read(output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n3 3\n255\n").unwrap();
+        assert_eq!(&pixels[3..6], &[15, 16, 17]);
+        for (preview, written) in preview.rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+    }
+
+    #[test]
+    fn the_kaleidoscope_panel_exposes_controls_previews_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("kaleidoscope-panel");
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides": {"kaleidoscope": r#"{"segments":7}"#}}).to_string(),
+        )
+        .unwrap();
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("kaleidoscope.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for y in 0..8usize {
+            for x in 0..8usize {
+                ppm.extend_from_slice(&[(x * 32) as u8, (y * 32) as u8, 128]);
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:kaleidoscope").unwrap();
+        app.draw(&mut canvas);
+
+        let mut controls = std::collections::BTreeSet::new();
+        for page in 0..6 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                controls.insert(hit.action.clone());
+            }
+        }
+        for required in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:segments",
+            "op:field:center_x",
+            "op:field:center_y",
+            "op:field:rotation",
+            "op:field:source_rotation",
+            "op:field:zoom",
+            "op:field:blend",
+            "op:choice:edge_mode:mirror",
+            "op:field:edge_color",
+            "op:choice:sampling:bicubic",
+            "op:choice:sampling:bilinear",
+            "op:choice:sampling:lanczos",
+            "op:list:keyframes",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.contains(required),
+                "kaleidoscope UI panel missing {required}; saw {controls:?}"
+            );
+        }
+
+        // Verify keyframes list editor builds a valid keyframed request payload.
+        app.action("op:list:keyframes").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:cell:time_ms").unwrap();
+        app.input("0");
+        app.action("op:cell:center_x").unwrap();
+        app.input("0.4");
+        app.action("op:cell:rotation").unwrap();
+        app.input("15");
+        app.action("op:cell:zoom").unwrap();
+        app.input("1.2");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.draw(&mut canvas);
+        let kf_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(kf_payload["keyframes"][0]["time_ms"], 0);
+        assert_eq!(kf_payload["keyframes"][0]["rotation"], 15.0);
+        app.operation.rows.clear();
+
+        // Cycle edge_mode and sampling choices.
+        for mode in ["mirror", "clamp", "wrap", "transparent", "color", "mirror"] {
+            app.action(&format!("op:choice:edge_mode:{mode}")).unwrap();
+            assert_eq!(app.operation.field("edge_mode"), mode);
+        }
+        for samp in ["bicubic", "bilinear", "lanczos", "bicubic"] {
+            app.action(&format!("op:choice:sampling:{samp}")).unwrap();
+            assert_eq!(app.operation.field("sampling"), samp);
+        }
+
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        let segments = "18446744073709551617";
+        app.action("op:field:segments").unwrap();
+        app.input(segments);
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["segments"].to_string(), segments);
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.kaleidoscope_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (fw, fh, frame_rgba) = {
+            let frame = app
+                .operation
+                .kaleidoscope_frame
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "kaleidoscope preview failed: {}",
+                        app.operation.kaleidoscope_preview_error
+                    )
+                });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((fw, fh), (8, 8));
+
+        // Open and close the preview view.
+        app.action("op:kaleidoscope-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:kaleidoscope-close"),
+            "kaleidoscope preview view must offer close action"
+        );
+        app.action("op:kaleidoscope-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.kaleidoscope_view);
+
+        // Execute and verify written picture matches live preview.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "kaleidoscope did not finish");
+        assert!(output.is_file(), "kaleidoscope wrote no picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n8 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        let (lines, _) = operation_result_lines(
+            "kaleidoscope",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("kaleidoscope receipt formats readable lines");
+        assert!(lines[0].starts_with("Kaleidoscope"), "{lines:?}");
+        assert!(lines[0].contains(&format!("{segments} segments")), "{lines:?}");
+        if let Ok(path) = std::env::var("DISC_KALEIDOSCOPE_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            canvas.save_snapshot(&path, "Kaleidoscope");
+        }
+        assert!(lines.iter().any(|l| l.starts_with("Geometry")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
+    }
+
+    #[test]
     fn tilt_shift_ui_controls_focus_preview_keyframes_and_execution() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("tilt-shift-ui");
@@ -36685,11 +37101,11 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         let files = response["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
-        let first = crate::cineon_sequence::read(std::path::Path::new(
+        let first = crate::film_log_sequence::read(std::path::Path::new(
             files[0].as_str().unwrap(),
         ))
         .unwrap();
-        let second = crate::cineon_sequence::read(std::path::Path::new(
+        let second = crate::film_log_sequence::read(std::path::Path::new(
             files[1].as_str().unwrap(),
         ))
         .unwrap();
