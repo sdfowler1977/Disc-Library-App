@@ -162,35 +162,149 @@ impl Default for StudioVideoProcessing {
     }
 }
 
-impl StudioVideoProcessing {
-    pub fn planned_output_size(&self, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
-        let (target_w, target_h) = self.output_size?;
-        let even = |v: u32| (v.max(16) / 2) * 2;
-        let mode = self.scaling_mode.trim().to_ascii_lowercase();
-        let dims = if mode == "source" || target_w == 0 || target_h == 0 {
-            (even(src_w), even(src_h))
-        } else {
-            match mode.as_str() {
-                "fit" => {
-                    let sx = f64::from(target_w) / f64::from(src_w.max(1));
-                    let sy = f64::from(target_h) / f64::from(src_h.max(1));
-                    let scale = sx.min(sy);
-                    let w = ((f64::from(src_w) * scale) * 0.5).round() as u32 * 2;
-                    let h = ((f64::from(src_h) * scale) * 0.5).round() as u32 * 2;
-                    (w.max(16), h.max(16))
-                }
-                "upscale" => {
-                    if src_h >= target_h && src_w >= target_w {
-                        (even(src_w), even(src_h))
-                    } else {
-                        (even(target_w), even(target_h))
-                    }
-                }
-                // "stretch" | "fill"
-                _ => (even(target_w), even(target_h)),
-            }
+/// Complete planned output scaling geometry distinguishing aspect-preserving
+/// `fit`, aspect-preserving cover + center-crop `fill`, `upscale`, `source`,
+/// and non-uniform `stretch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedScaleGeometry {
+    /// Final encoded frame width (even, >= 16).
+    pub output_width: u32,
+    /// Final encoded frame height (even, >= 16).
+    pub output_height: u32,
+    /// Intermediate aspect-preserving resize width before center-cropping (`fill`),
+    /// equal to `output_width` for non-cropping modes.
+    pub scaled_width: u32,
+    /// Intermediate aspect-preserving resize height before center-cropping (`fill`),
+    /// equal to `output_height` for non-cropping modes.
+    pub scaled_height: u32,
+    /// Horizontal center-crop offset inside `(scaled_width, scaled_height)`.
+    pub crop_x: u32,
+    /// Vertical center-crop offset inside `(scaled_width, scaled_height)`.
+    pub crop_y: u32,
+    /// True when the planned transform preserves source aspect ratio.
+    pub preserves_aspect_ratio: bool,
+}
+
+/// Plan complete output scaling and optional center-crop geometry for
+/// `(src_w, src_h)` targeting `(target_w, target_h)` under `scaling_mode`.
+pub fn plan_scale_geometry(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    scaling_mode: &str,
+) -> PlannedScaleGeometry {
+    let even = |v: u32| (v.max(16) / 2) * 2;
+    let mode = scaling_mode.trim().to_ascii_lowercase();
+    if mode == "source" || target_w == 0 || target_h == 0 {
+        let (w, h) = (even(src_w), even(src_h));
+        return PlannedScaleGeometry {
+            output_width: w,
+            output_height: h,
+            scaled_width: w,
+            scaled_height: h,
+            crop_x: 0,
+            crop_y: 0,
+            preserves_aspect_ratio: true,
         };
-        Some(dims)
+    }
+    match mode.as_str() {
+        "fit" => {
+            let sx = f64::from(target_w) / f64::from(src_w.max(1));
+            let sy = f64::from(target_h) / f64::from(src_h.max(1));
+            let scale = sx.min(sy);
+            let w = (((f64::from(src_w) * scale) * 0.5).round() as u32 * 2).max(16);
+            let h = (((f64::from(src_h) * scale) * 0.5).round() as u32 * 2).max(16);
+            PlannedScaleGeometry {
+                output_width: w,
+                output_height: h,
+                scaled_width: w,
+                scaled_height: h,
+                crop_x: 0,
+                crop_y: 0,
+                preserves_aspect_ratio: true,
+            }
+        }
+        "fill" => {
+            let dst_w = even(target_w);
+            let dst_h = even(target_h);
+            let sx = f64::from(dst_w) / f64::from(src_w.max(1));
+            let sy = f64::from(dst_h) / f64::from(src_h.max(1));
+            let (scaled_w, scaled_h) = if sx >= sy {
+                let ch = ((f64::from(src_h) * sx).round() as u32).max(dst_h);
+                (dst_w, ch)
+            } else {
+                let cw = ((f64::from(src_w) * sy).round() as u32).max(dst_w);
+                (cw, dst_h)
+            };
+            PlannedScaleGeometry {
+                output_width: dst_w,
+                output_height: dst_h,
+                scaled_width: scaled_w,
+                scaled_height: scaled_h,
+                crop_x: (scaled_w.saturating_sub(dst_w)) / 2,
+                crop_y: (scaled_h.saturating_sub(dst_h)) / 2,
+                preserves_aspect_ratio: true,
+            }
+        }
+        "upscale" => {
+            if src_h >= target_h && src_w >= target_w {
+                let (w, h) = (even(src_w), even(src_h));
+                PlannedScaleGeometry {
+                    output_width: w,
+                    output_height: h,
+                    scaled_width: w,
+                    scaled_height: h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    preserves_aspect_ratio: true,
+                }
+            } else {
+                let (w, h) = (even(target_w), even(target_h));
+                PlannedScaleGeometry {
+                    output_width: w,
+                    output_height: h,
+                    scaled_width: w,
+                    scaled_height: h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    preserves_aspect_ratio: u64::from(w) * u64::from(src_h)
+                        == u64::from(h) * u64::from(src_w),
+                }
+            }
+        }
+        // "stretch" and any unrecognized mode
+        _ => {
+            let (w, h) = (even(target_w), even(target_h));
+            PlannedScaleGeometry {
+                output_width: w,
+                output_height: h,
+                scaled_width: w,
+                scaled_height: h,
+                crop_x: 0,
+                crop_y: 0,
+                preserves_aspect_ratio: u64::from(w) * u64::from(src_h)
+                    == u64::from(h) * u64::from(src_w),
+            }
+        }
+    }
+}
+
+impl StudioVideoProcessing {
+    pub fn planned_scale_geometry(&self, src_w: u32, src_h: u32) -> Option<PlannedScaleGeometry> {
+        let (target_w, target_h) = self.output_size?;
+        Some(plan_scale_geometry(
+            src_w,
+            src_h,
+            target_w,
+            target_h,
+            &self.scaling_mode,
+        ))
+    }
+
+    pub fn planned_output_size(&self, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+        self.planned_scale_geometry(src_w, src_h)
+            .map(|plan| (plan.output_width, plan.output_height))
     }
 
     pub fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
@@ -627,11 +741,19 @@ impl StudioSession {
 
         // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.scaling_mode` + `video.downscale_filter`)
         // or the shared unified multi-architecture Live VSR hook.
-        let mut canvas = if let Some((ow, oh)) =
-            self.video_processing.planned_output_size(canvas.width, canvas.height)
+        let mut canvas = if let Some(plan) =
+            self.video_processing.planned_scale_geometry(canvas.width, canvas.height)
         {
-            if ow != canvas.width || oh != canvas.height {
-                resize_bgra_frame(&canvas, ow, oh, &self.video_processing.downscale_filter)?
+            if plan.output_width != canvas.width
+                || plan.output_height != canvas.height
+                || plan.scaled_width != plan.output_width
+                || plan.scaled_height != plan.output_height
+            {
+                scale_bgra_frame_with_plan(
+                    &canvas,
+                    plan,
+                    &self.video_processing.downscale_filter,
+                )?
             } else {
                 canvas
             }
@@ -1365,6 +1487,55 @@ pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R
     Frame::from_bgra(dst_w, dst_h, src.pts_ms, out)
 }
 
+/// Resize (and for `fill`, aspect-preservingly scale then center-crop) a BGRA
+/// frame according to `plan` and resampling `filter`.
+pub fn scale_bgra_frame_with_plan(
+    src: &Frame,
+    plan: PlannedScaleGeometry,
+    filter: &str,
+) -> R<Frame> {
+    if src.width == plan.output_width
+        && src.height == plan.output_height
+        && plan.scaled_width == plan.output_width
+        && plan.scaled_height == plan.output_height
+        && plan.crop_x == 0
+        && plan.crop_y == 0
+    {
+        return Ok(src.clone());
+    }
+    let resized = if src.width == plan.scaled_width && src.height == plan.scaled_height {
+        src.clone()
+    } else {
+        resize_bgra_frame(src, plan.scaled_width, plan.scaled_height, filter)?
+    };
+    if plan.scaled_width == plan.output_width
+        && plan.scaled_height == plan.output_height
+        && plan.crop_x == 0
+        && plan.crop_y == 0
+    {
+        return Ok(resized);
+    }
+    resized.crop(super::frame::Rect::new(
+        plan.crop_x as i32,
+        plan.crop_y as i32,
+        plan.output_width,
+        plan.output_height,
+    ))
+}
+
+/// Convenience wrapper planning and executing `scaling_mode` (`source`, `fit`,
+/// `fill`, `stretch`, `upscale`) on a BGRA frame.
+pub fn scale_bgra_frame_with_mode(
+    src: &Frame,
+    target_w: u32,
+    target_h: u32,
+    scaling_mode: &str,
+    filter: &str,
+) -> R<Frame> {
+    let plan = plan_scale_geometry(src.width, src.height, target_w, target_h, scaling_mode);
+    scale_bgra_frame_with_plan(src, plan, filter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,5 +1978,47 @@ mod tests {
             cyan_accent_pixels > 16,
             "motion_graphics lower-third cyan accent bar must composite onto program canvas, got {cyan_accent_pixels} px"
         );
+    }
+
+    #[test]
+    fn studio_video_processing_fill_preserves_aspect_and_crops_unlike_stretch() {
+        // 96x64 (3:2) source with left 16px red, middle 64px green, right 16px blue.
+        let mut src = Frame::new(96, 64, 0);
+        for y in 0..64u32 {
+            for x in 0..96u32 {
+                let bgra = if x < 16 {
+                    [0, 0, 255, 255]
+                } else if x < 80 {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                src.set_pixel(x, y, bgra);
+            }
+        }
+
+        let mut proc_fill = StudioVideoProcessing::default();
+        proc_fill.output_size = Some((64, 64));
+        proc_fill.scaling_mode = "fill".into();
+        let fill_plan = proc_fill.planned_scale_geometry(96, 64).unwrap();
+        assert_eq!((fill_plan.output_width, fill_plan.output_height), (64, 64));
+        assert_eq!((fill_plan.scaled_width, fill_plan.scaled_height), (96, 64));
+        assert_eq!((fill_plan.crop_x, fill_plan.crop_y), (16, 0));
+        assert!(fill_plan.preserves_aspect_ratio);
+
+        let filled = scale_bgra_frame_with_plan(&src, fill_plan, "lanczos").unwrap();
+        assert_eq!(filled.pixel(2, 32), [0, 255, 0, 255]);
+        assert_eq!(filled.pixel(61, 32), [0, 255, 0, 255]);
+
+        let mut proc_stretch = StudioVideoProcessing::default();
+        proc_stretch.output_size = Some((64, 64));
+        proc_stretch.scaling_mode = "stretch".into();
+        let stretch_plan = proc_stretch.planned_scale_geometry(96, 64).unwrap();
+        assert_eq!((stretch_plan.crop_x, stretch_plan.crop_y), (0, 0));
+        assert!(!stretch_plan.preserves_aspect_ratio);
+
+        let stretched = scale_bgra_frame_with_plan(&src, stretch_plan, "lanczos").unwrap();
+        assert!(stretched.pixel(2, 32)[2] > 200);
+        assert!(stretched.pixel(61, 32)[0] > 200);
     }
 }

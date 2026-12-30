@@ -5640,7 +5640,18 @@ fn format_custom_capture_profiles_lines(response: &OperationValue) -> Vec<String
                 let out = exec.get("output").and_then(OperationValue::as_str).unwrap_or("");
                 let frames = exec.get("frames_encoded").and_then(OperationValue::as_u64).unwrap_or(0);
                 let bytes = exec.get("bytes").and_then(OperationValue::as_u64).unwrap_or(0);
-                push_wrapped(&mut lines, format!("Recorded {frames} frames to {out} ({bytes} bytes)"));
+                if let Some(tx) = exec.get("transport").and_then(OperationValue::as_object) {
+                    let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                    let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                    let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Streamed {frames} frames via {proto} to {ep} ({wire} wire bytes)"),
+                    );
+                }
+                if !out.is_empty() {
+                    push_wrapped(&mut lines, format!("Recorded {frames} frames to {out} ({bytes} bytes)"));
+                }
             }
         }
         "record" => {
@@ -5653,10 +5664,20 @@ fn format_custom_capture_profiles_lines(response: &OperationValue) -> Vec<String
             let vc = response["video_codec"].as_str().unwrap_or("");
             let ac = response["audio_codec"].as_str().unwrap_or("");
             let bytes = response["bytes"].as_u64().unwrap_or(0);
-            push_wrapped(
-                &mut lines,
-                format!("Recorded {frames} frames with {name} ({target}): {w}x{h} {vc}+{ac} -> {out} ({bytes} bytes)"),
-            );
+            if let Some(tx) = response["transport"].as_object() {
+                let proto = tx.get("protocol").and_then(OperationValue::as_str).unwrap_or("");
+                let ep = tx.get("endpoint").and_then(OperationValue::as_str).unwrap_or("");
+                let wire = tx.get("wire_bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Streamed {frames} frames with {name} ({proto}): {w}x{h} {vc}+{ac} -> {ep} ({wire} wire bytes)"),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Recorded {frames} frames with {name} ({target}): {w}x{h} {vc}+{ac} -> {out} ({bytes} bytes)"),
+                );
+            }
         }
         _ => {
             push_wrapped(&mut lines, format!("Capture profiles action {action} completed"));
