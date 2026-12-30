@@ -5612,6 +5612,40 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn vibrato_lines(response: &OperationValue) -> Vec<String> {
+    let waveform = match response["waveform"].as_str() {
+        Some("smoothed_square") => "Smoothed square",
+        Some("triangle") => "Triangle",
+        _ => "Sine",
+    };
+    let mut lines = Vec::new();
+    push_wrapped(&mut lines, format!(
+        "{waveform}  ·  {} Hz  ·  {} cents  ·  {:.1}% wet",
+        response["rate_hz"], response["depth_cents"], response["mix"].as_f64().unwrap_or_default() * 100.0,
+    ));
+    push_wrapped(&mut lines, format!(
+        "Phase {}°  ·  Right offset {}°  ·  Fade-in {} ms",
+        response["phase_deg"], response["stereo_offset_deg"], response["fade_in_ms"],
+    ));
+    for track in response["tracks"].as_array().into_iter().flatten() {
+        let effect = if track["processed"] == true {
+            format!("Latency compensated  ·  {} frames ({:.3} ms)",
+                track["latency_frames"], track["latency_ms"].as_f64().unwrap_or_default())
+        } else {
+            "Unmodulated".to_owned()
+        };
+        push_wrapped(&mut lines, format!("Track {}  ·  {} Hz  ·  {} ch  ·  {} frames",
+            track["track"], track["sample_rate"], track["channels"], track["frames"]));
+        push_wrapped(&mut lines, effect);
+    }
+    push_wrapped(&mut lines, format!("{} workers  ·  {}  ·  {} bytes",
+        response["workers_used"], response["resource_mode"].as_str().unwrap_or_default(), response["output_bytes"]));
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved to {path}"));
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" { "Stereo pan" } else { "Tremolo" };
@@ -6438,14 +6472,39 @@ fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let width = response["width"].as_u64().unwrap_or(0);
     let height = response["height"].as_u64().unwrap_or(0);
     let frames = response["frames"].as_u64().unwrap_or(0);
-    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let bit_depth = response["sample_bit_depth"].as_u64()
+        .or_else(|| response["bit_depth"].as_u64()).unwrap_or(0);
     let endianness = response["endianness"].as_str().unwrap_or("unknown");
     let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
     let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    let version = response["version"].as_str().unwrap_or("v2");
+    let sample_format = response["sample_format"].as_str().unwrap_or("unknown");
     lines.push(format!(
         "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
     ));
-    lines.push(format!("Transfer: {transfer}"));
+    let header = response["header_version"].as_str().unwrap_or(version);
+    lines.push(format!("Format: DPX {header} · {sample_format} samples"));
+    let colorimetric = response["colorimetric"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "Transfer: {transfer} · colorimetric {colorimetric}"
+    ));
+    if let Some(mode) = response["hdr_metadata"].as_str() {
+        let mut hdr = format!("HDR metadata: {mode}");
+        if response["hdr_extended"].as_bool() == Some(true) {
+            hdr.push_str(" · static metadata");
+            if let Some(max_cll) = response["max_content_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxCLL {max_cll} nits"));
+            }
+            if let Some(max_fall) = response["max_frame_average_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxFALL {max_fall} nits"));
+            }
+            if let Some(luminance) = response["mastering_luminance"].as_f64() {
+                let min = response["mastering_min_luminance"].as_f64().unwrap_or(0.0);
+                hdr.push_str(&format!(" · mastering {min}–{luminance} nits"));
+            }
+        }
+        lines.push(hdr);
+    }
     let first = response["first"].as_u64().unwrap_or(0);
     let last = response["last"].as_u64().unwrap_or(0);
     let name_start = response["name_start"].as_i64().unwrap_or(0);
@@ -11304,6 +11363,38 @@ fn operation_result_lines(
             }
             return Some((lines, "Page"));
         }
+        if kind == "library_playlists" {
+            let mut lines = Vec::new();
+            if let Some(lists) = resp["playlists"].as_array() {
+                for (i, list) in lists.iter().enumerate() {
+                    let name = list["name"].as_str().unwrap_or_default();
+                    let state = if list["playing"] == true { "  ·  Playing" } else { "" };
+                    push_wrapped(&mut lines, format!("{i}   {name}  ·  {} items{state}", list["item_count"]));
+                    for (index, path) in list["items"].as_array().into_iter().flatten().enumerate() {
+                        push_wrapped(&mut lines, format!("     {index}   {}", path.as_str().unwrap_or_default()));
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push("No playlists found. Choose New list to create one.".into());
+                }
+            } else {
+                let name = resp["playlist"].as_str().or_else(|| resp["playlist"]["name"].as_str())
+                    .or_else(|| resp["name"].as_str()).unwrap_or_default();
+                let message = match resp["action"].as_str() {
+                    Some("create") => format!("Created {name}"),
+                    Some("duplicate") => format!("Copied to {name}"),
+                    Some("delete") => format!("Deleted {name}"),
+                    Some("rename") => format!("Renamed to {name}"),
+                    Some("move_playlist" | "move_item") => format!("{name}  ·  Moved {} to {}", resp["from"], resp["to"]),
+                    Some("export") => format!("Saved {name} to {}", resp["export"]["output"].as_str().unwrap_or_default()),
+                    Some("stop") => "Playback stopped".into(),
+                    Some("set_mode") => format!("{name}  ·  {}", resp["mode"].as_str().unwrap_or_default()),
+                    _ => format!("{name}  ·  {} items", resp["item_count"]),
+                };
+                push_wrapped(&mut lines, message);
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "media_metadata" {
             let mut lines = vec![format!(
                 "Read {}   ·   Failed {}   ·   Workers {}",
@@ -11820,6 +11911,9 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_vibrato" {
+            return Some((vibrato_lines(resp), ""));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -12300,6 +12394,7 @@ fn operation_result_lines(
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_tremolo"
+                | "audio_vibrato"
                 | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -12908,12 +13003,16 @@ struct OperationPanel {
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    vibrato_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
         if let Some(cancel) = &self.lip_sync_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.vibrato_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
@@ -13056,6 +13155,7 @@ impl Default for OperationPanel {
             tremolo_stop: None,
             silence_stop: None,
             watch_folder_stop: None,
+            vibrato_cancel: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -13886,6 +13986,10 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "library_playlists" {
+            let allowed = crate::library_playlists::allowed_fields_for_action(self.action)
+                .unwrap_or_default();
+            fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -14307,6 +14411,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_phaser" {
             self.remap_defaults[key].as_str().unwrap_or("auto")
+        } else if raw.is_empty() && self.kind == "audio_vibrato" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -14345,7 +14451,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "lip_sync_correction" | "audio_tremolo" | "audio_phaser") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "lip_sync_correction" | "audio_tremolo" | "audio_phaser" | "audio_vibrato") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -14375,6 +14481,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "library_playlists"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -15053,6 +15160,9 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == "library_playlists" && (self.action != "add_item" || key != "items") {
+                continue;
+            }
             if self.kind == "ad_breaks" {
                 if self.action == "auto" || (key == "cuts" && self.action != "export") { continue; }
                 if self.review_source.as_ref().is_some_and(|s| s != &self.source) {
@@ -15993,6 +16103,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-vibrato" {
+            if let Some(cancel) = &self.operation.vibrato_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling vibrato…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.combing {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16440,6 +16557,7 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "autopilot"
+                || value == "library_playlists"
                 || value == "library_catalog"
                 || value == "per_app_audio"
                 || value == "game_capture"
@@ -16582,6 +16700,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::silence_panel_defaults()?
+            } else if value == "audio_vibrato" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::vibrato_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -18107,12 +18230,13 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
+            let vibrato = self.operation.kind == "audio_vibrato" && field == "output";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction" | "combing_detection") && field == "output";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
             let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
             let silence_output = self.operation.kind == "silence_splitting" && field == "output";
-            let folder = silence_output || color_report || timecode_report || analysis_report || movie || phaser_output || tremolo || matches!(
+            let folder = vibrato || silence_output || color_report || timecode_report || analysis_report || movie || phaser_output || tremolo || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -18121,7 +18245,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if silence_output {
+            let title = if vibrato {
+                "Choose the output folder".into()
+            } else if silence_output {
                 "Choose the output folder".into()
             } else if phaser_output {
                 "Choose the output folder".into()
@@ -18135,7 +18261,17 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if silence_output {
+                if vibrato {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let extension = match self.operation.display_choice("format") {
+                        "" | "auto" => disc_library::audio_codecs::AudioFormat::from_path(source)
+                            .map(|f| f.extension()).unwrap_or("mkv"),
+                        format => format,
+                    };
+                    path.push(format!("{stem}-vibrato.{extension}"));
+                    self.operation.fields.remove("overwrite");
+                } else if silence_output {
                     path = crate::silence_splitting::suggested_output(
                         std::path::Path::new(&self.operation.source), path, &self.operation.action,
                     );
@@ -18250,7 +18386,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "lip_sync_correction" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "lip_sync_correction" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -18264,6 +18400,12 @@ impl App {
                 self.operation.lip_sync_cancel = Some(cancel.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_lip_sync(&payload, &cancel));
+                });
+            } else if name == "audio_vibrato" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.vibrato_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "silence_splitting" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -18562,6 +18704,15 @@ impl App {
                 "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "audio_vibrato" {
+            let setting = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "New file path".into(),
+                "track" if setting == 0 => "All tracks".into(),
+                "workers" | "buffer_frames" | "bitrate_kbps" if setting == 0 => "Automatic".into(),
+                _ => format!("Default   {setting}"),
+            }
         } else if self.operation.kind == "silence_splitting" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -18716,7 +18867,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19300,6 +19451,7 @@ impl App {
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
                 self.operation.silence_stop = None;
+                self.operation.vibrato_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -19402,6 +19554,22 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "library_playlists" {
+                    if let Some(value) = self.operation.last_response.clone() {
+                        match value["action"].as_str() {
+                            Some("play" | "next" | "previous") => {
+                                self.operation.previewing = true;
+                                if value["action"] == "play" {
+                                    self.playlist_missing.clear();
+                                }
+                                self.playlist_follow(&value);
+                                return;
+                            }
+                            Some("stop") => self.playlist_end(),
+                            _ => {}
+                        }
+                    }
+                }
                 if self.operation.kind == "job_notifications" && self.operation.action == "configure"
                     && self.operation.last_response.is_some() {
                     let _ = self.reload_studio_settings_from_disk();
@@ -20072,6 +20240,9 @@ impl App {
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
             ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
+            ("library_playlists", "import") => "Choose an existing list by name. Relative paths are resolved from the M3U8 file.",
+            ("library_playlists", "play") => "Enter a list name. Leave the starting index blank to play from the beginning.",
+            ("library_playlists", _) => "Use List to see playlist names and item paths. Positions start at zero.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("silence_splitting", "analyze") => "Preview quiet intervals and track boundaries before export. Short sections stay with their neighbours.",
             ("silence_splitting", "split") => "Save a file for each segment. Adjacent tracks share short pauses without repeating audio.",
@@ -20255,6 +20426,8 @@ impl App {
                 ("output_projector", "close") => "Close",
                 ("output_projector", "close_all") => "Close all",
                 ("output_projector", "status") => "Status",
+                ("library_playlists", "status") => "List",
+                ("library_playlists", "play") => "Play",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -20297,6 +20470,20 @@ impl App {
                 ("psd_sequence", "export") => "Export frames",
                 ("psd_sequence", "export_timeline") => "Export timeline",
                 ("psd_sequence", "import") => "Read frames",
+                ("library_playlists", "create") => "New list",
+                ("library_playlists", "rename") => "Rename",
+                ("library_playlists", "delete") => "Delete",
+                ("library_playlists", "duplicate") => "Duplicate",
+                ("library_playlists", "add_item") => "Add item",
+                ("library_playlists", "remove_item") => "Remove",
+                ("library_playlists", "move_playlist") => "Move list",
+                ("library_playlists", "move_item") => "Move item",
+                ("library_playlists", "import") => "Import",
+                ("library_playlists", "export") => "Export",
+                ("library_playlists", "next") => "Next",
+                ("library_playlists", "previous") => "Previous",
+                ("library_playlists", "stop") => "Stop",
+                ("library_playlists", "set_mode") => "Set mode",
                 ("farbfeld_sequence", "export") => "Export frames",
                 ("farbfeld_sequence", "export_timeline") => "Export timeline",
                 ("farbfeld_sequence", "import") => "Import pictures",
@@ -20644,6 +20831,8 @@ impl App {
                 let enabled = self.operation.effective_bool(key);
                 let label = if self.operation.kind == "lip_sync_correction" && key == "overwrite" {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_vibrato" && key == "overwrite" {
+                    format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
                     format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
@@ -20777,6 +20966,9 @@ impl App {
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
                         ("audio_tremolo", "format") => "Output format".into(),
+                        ("audio_vibrato", "waveform") => "Pitch waveform".into(),
+                        ("audio_vibrato", "resource_mode") => "Resource mode".into(),
+                        ("audio_vibrato", "format") => "Output format".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -20937,7 +21129,7 @@ impl App {
                             "64f" => "64-bit float".to_owned(),
                             other => other.to_owned(),
                         }
-                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo") && key == "format" {
+                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo" | "audio_vibrato") && key == "format" {
                         if current.is_empty() || current == "auto" {
                             "From output file".to_owned()
                         } else {
@@ -20990,6 +21182,13 @@ impl App {
                         match *choice {
                             "analyze" => "Analyze", "constant" => "Shift", "drift" => "Drift",
                             "auto" => "Auto", "manual" => "Manual", "region" => "Region",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "audio_vibrato" {
+                        match *choice {
+                            "sine" => "Sine",
+                            "triangle" => "Triangle",
+                            "smoothed_square" => "Soft square",
                             other => other,
                         }
                     } else if self.operation.kind == "audio_tremolo" {
@@ -21160,6 +21359,17 @@ impl App {
                         "grain_ms" => "Audio grain (ms)", "search_ms" => "Waveform search (ms)",
                         "fade_ms" => "Segment fade (ms)",
                         "workers" => "CPU workers", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "audio_vibrato" {
+                    match key {
+                        "source" => "Source", "output" => "Output",
+                        "rate_hz" => "Modulation rate (Hz)", "depth_cents" => "Pitch depth (cents)",
+                        "mix" => "Mix (0 dry to 1 wet)", "phase_deg" => "Initial phase (°)",
+                        "stereo_offset_deg" => "Right channel offset (°)", "fade_in_ms" => "Fade-in (ms)",
+                        "square_smoothing" => "Square smoothing (0–1, above 0)",
+                        "track" => "Audio track (0 for all)", "buffer_frames" => "Buffer (frames)",
+                        "bitrate_kbps" => "Audio bitrate (kbps)", "workers" => "CPU workers (0 for auto)",
+                        _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
@@ -21468,6 +21678,14 @@ impl App {
                         "wishlist_remove" => "Wishlist ID",
                         _ => "ID",
                     }.to_owned()
+                } else if self.operation.kind == "dpx_sequence_export" {
+                    match key {
+                        "mastering_primaries" => "Mastering RGB primaries (x,y)",
+                        "mastering_white_point" => "Mastering white point (x,y)",
+                        "mastering_min_luminance" => "Mastering minimum (nits)",
+                        "mastering_luminance" => "Mastering peak (nits)",
+                        _ => key,
+                    }.replace('_', " ")
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -21532,7 +21750,7 @@ impl App {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(
                 self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "lip_sync_correction" | "combing_detection" | "audio_tremolo" | "audio_phaser"
+                "target_quality_encoding" | "audio_fingerprint" | "lip_sync_correction" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato"
             );
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
@@ -21676,6 +21894,8 @@ impl App {
         );
         if self.operation.lip_sync_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-lip-sync", "Cancel", 0);
+        } else if self.operation.vibrato_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
         } else if self.operation.phaser_stop.is_some() {
@@ -22271,24 +22491,33 @@ impl App {
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
+                        let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
+                        let numbered = self.operation.kind == "audio_vibrato";
+                        if numbered {
+                            c.txt(x + width - 307, result_y + 9, 125,
+                                &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
+                                13, false, SOFT);
+                        }
+                        let previous = format!("op:jobs:{}", page.saturating_sub(1));
+                        let next = format!("op:jobs:{}", page + 1);
                         self.btn(
                             c,
-                            x + width - 178,
+                            x + width - 38 - button_width * 2,
                             result_y,
-                            70,
+                            button_width,
                             32,
-                            &format!("op:jobs:{}", page.saturating_sub(1)),
-                            &format!("{label} ‹"),
+                            if numbered && page == 0 { "" } else { &previous },
+                            &if numbered { "Back".into() } else { format!("{label} ‹") },
                             0,
                         );
                         self.btn(
                             c,
-                            x + width - 100,
+                            x + width - 30 - button_width,
                             result_y,
-                            70,
+                            button_width,
                             32,
-                            &format!("op:jobs:{}", page + 1),
-                            &format!("{label} ›"),
+                            if numbered && page + 1 >= lines.len().div_ceil(per_page) { "" } else { &next },
+                            &if numbered { "Next".into() } else { format!("{label} ›") },
                             0,
                         );
                     }
@@ -34174,6 +34403,89 @@ mod operation_tests {
     }
 
     #[test]
+    fn audio_vibrato_panel_renders_saved_and_explicit_controls_and_cancels_safely() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vibrato-panel");
+        let source = data.path.join("voice.wav");
+        let output = data.path.join("mix.wav");
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1,
+            (0..48_000).map(|i| (i as f32 * 0.11).sin() * 0.35).collect());
+        crate::audio_mastering::write_wave(&source, &track, crate::audio_mastering::WaveFormat::Pcm24).unwrap();
+        let mut settings = crate::engine_cli::runtime_settings().unwrap();
+        settings.set_user("audio_vibrato", crate::settings_registry::SettingValue::Text(
+            json!({"waveform":"triangle","rate_hz":4,"mix":0.7}).to_string()
+        )).unwrap();
+        crate::engine_cli::save_studio_settings(&settings).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_vibrato").unwrap();
+        assert_eq!(app.operation.display_choice("waveform"), "triangle");
+        assert_eq!(app.operation.remap_defaults["rate_hz"], 4);
+        let mut hits = BTreeSet::new();
+        for (page, name) in ["vibrato-controls", "vibrato-delivery"].into_iter().enumerate() {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, name);
+            assert!(app.hits.iter().any(|h| h.action == format!("op:fields:{}", 1 - page)));
+            hits.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list("audio_vibrato", "fields") {
+            let mut parts = spec.split(':');
+            let key = parts.next().unwrap();
+            let kind = match parts.next().unwrap() {
+                "choice" => "choice", "bool" => "toggle", _ => "field",
+            };
+            let prefix = format!("op:{kind}:{key}");
+            assert!(hits.iter().any(|hit| hit == &prefix || hit.starts_with(&format!("{prefix}:"))), "{prefix}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output",output.to_str().unwrap()),
+            ("rate_hz","6.25"), ("depth_cents","81"), ("mix","0.85"), ("phase_deg","-30"),
+            ("stereo_offset_deg","135"), ("fade_in_ms","50"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:waveform:smoothed_square").unwrap();
+        app.action("op:fields:1").unwrap();
+        for (key, value) in [("workers","3"), ("square_smoothing","0.25"), ("buffer_frames","503"), ("track","1")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["waveform"], "smoothed_square");
+        assert_eq!(result["rate_hz"], 6.25);
+        assert_eq!(result["mix"], 0.85);
+        assert_eq!(result["workers_used"], 3);
+        assert_eq!(result["tracks"][0]["buffer_frames"], 503);
+        let lines = vibrato_lines(result);
+        assert!(lines.iter().any(|line| line.contains("Latency compensated")), "{lines:?}");
+        assert_ne!(crate::audio_mastering::read_wave(&output).unwrap().samples, track.samples);
+        audio_panel_snapshot(&mut canvas, "vibrato-result");
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:0"));
+        let good = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-vibrato").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}",app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), good);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.source = data.path.join("missing.wav").to_string_lossy().into_owned();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Missing source"), "{}", app.operation.result);
+        assert_eq!(fs::read(output).unwrap(), good);
+    }
+
+    #[test]
     fn audio_tremolo_panel_controls_render_cancel_and_recover() {
         use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
         let _lock = crate::overrides::test_env_lock();
@@ -39904,6 +40216,51 @@ mod operation_tests {
             "the dpx sequence export panel exposes the bit depth choice"
         );
 
+        // The panel pages its fields, so every page is checked for the
+        // choices and fields the extended DPX formats added.
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_DPX_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1200, 750, c.data(), &[])).unwrap();
+            }
+        };
+        let mut choices = Vec::new();
+        let mut fields = Vec::new();
+        for page in 0..3 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            snapshot(&mut canvas, &format!("fields-{page}.png"));
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    choices.push(rest.to_owned());
+                }
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    fields.push(rest.to_owned());
+                }
+            }
+        }
+        for choice in ["version", "sample_format", "transfer", "colorimetric", "hdr_metadata"] {
+            assert!(
+                choices.iter().any(|c| c.starts_with(&format!("{choice}:"))),
+                "the dpx sequence export panel exposes the {choice} choice"
+            );
+        }
+        for field in [
+            "mastering_primaries",
+            "mastering_white_point",
+            "mastering_min_luminance",
+            "mastering_luminance",
+            "max_content_light_level",
+            "max_frame_average_light_level",
+        ] {
+            assert!(
+                fields.iter().any(|f| f == field),
+                "the dpx sequence export panel exposes the {field} field"
+            );
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
         let output = data.path.join("gui-dpx");
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
@@ -39912,13 +40269,29 @@ mod operation_tests {
         app.action("op:choice:bit_depth:16").unwrap();
         app.action("op:choice:endianness:big").unwrap();
         app.action("op:choice:descriptor:rgb").unwrap();
+        app.action("op:choice:sample_format:float32").unwrap();
+        app.action("op:choice:transfer:pq").unwrap();
+        app.action("op:choice:colorimetric:bt2020").unwrap();
+        app.action("op:choice:hdr_metadata:replace").unwrap();
+        app.action("op:field:mastering_white_point").unwrap();
+        app.input("0.31,0.32");
+        app.action("op:field:mastering_min_luminance").unwrap();
+        app.input("0.005");
+        app.action("op:field:max_content_light_level").unwrap();
+        app.input("4000");
         execute(&mut app, &mut canvas);
+        snapshot(&mut canvas, "result.png");
         let first = output.with_file_name("gui-dpx_0000.dpx");
         assert!(
             first.is_file(),
             "the GUI dpx sequence export must write the first frame"
         );
         let bytes = std::fs::read(&first).unwrap();
+        assert_eq!(&bytes[8..16], b"V2.0HDR\0");
+        let hdr = disc_library::dpx_codec::read_header(&bytes).unwrap().hdr;
+        let display = hdr.extended.unwrap();
+        assert_eq!(display.mastering_white_point, [0.31, 0.32]);
+        assert_eq!(display.mastering_min_luminance, 0.005);
         let decoded = disc_library::preview_stills::decode_dpx_bytes(&bytes, 0)
             .expect("the GUI DPX export must decode cleanly");
         assert_eq!((decoded.width, decoded.height), (8, 4));
@@ -39931,6 +40304,13 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         assert_eq!(response["endianness"], "big");
         assert_eq!(response["descriptor"], "rgb");
+        assert_eq!(response["version"], "v2");
+        assert_eq!(response["sample_bit_depth"], 32);
+        assert_eq!(response["sample_format"], "float32");
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["colorimetric"], "bt2020");
+        assert_eq!(response["hdr_extended"], true);
+        assert_eq!(response["max_content_light_level"], 4000);
         assert!(
             response["workers"].as_u64().unwrap_or(0) >= 1,
             "the GUI response reports resolved CPU workers: {response}"
@@ -39946,8 +40326,20 @@ mod operation_tests {
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
+            lines.iter().any(|l| l.contains("32-bit big-endian rgb")),
             "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("DPX V2.0HDR") && l.contains("float32")),
+            "the details name the revision and the sample format: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("pq") && l.contains("bt2020")),
+            "the details name the transfer and the colorimetric: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("MaxCLL 4000 nits")),
+            "the details name the extended HDR metadata: {lines:?}"
         );
         assert!(
             lines.iter().any(|l| l.contains("Resources:")),
