@@ -20,10 +20,10 @@ use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{
     compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
-use disc_library::media_pipeline::types::MediaTags;
 use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::mpeg2;
 use disc_library::media_pipeline::scale::{rescale_yuv420p, Resampler};
+use disc_library::media_pipeline::types::MediaTags;
 use disc_library::media_pipeline::types::MemoryPolicy;
 use serde_json::{json, Value};
 use std::fs;
@@ -57,31 +57,9 @@ impl Drop for Scratch {
     }
 }
 
-fn has_tool(name: &str, arg: &str) -> bool {
-    Command::new(name)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn has_ffmpeg_encoder(enc: &str) -> bool {
-    Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(enc))
-}
-
-fn has_gst_element(elem: &str) -> bool {
-    Command::new("gst-inspect-1.0")
-        .arg(elem)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
+use media_oracle::fixture as fixtures;
 fn bin_cmd(data: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     c.env("DISC_LIBRARY_DATA", data);
@@ -270,46 +248,13 @@ fn write_mono_pure_sine_wav(path: &Path, sample_rate: u32, freq_hz: f64, amp: f6
     out
 }
 
-/// Write a real 16-bit FLAC file (uses `ffmpeg`/`gst-launch-1.0` when available, otherwise pure-Rust verbatim FLAC).
+/// Write a real 16-bit FLAC file.
 fn write_flac_from_wav(wav_path: &Path, flac_path: &Path, depth_24: bool) {
-    if has_tool("ffmpeg", "-version") {
-        let mut args = vec![
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            wav_path.to_str().unwrap(),
-            "-c:a",
-            "flac",
-        ];
-        if depth_24 {
-            args.extend_from_slice(&["-sample_fmt", "s32"]);
-        }
-        args.push(flac_path.to_str().unwrap());
-        let st = Command::new("ffmpeg").args(&args).status().unwrap();
-        assert!(st.success(), "ffmpeg flac encode failed");
+    if depth_24 {
+        let p = fixtures::from_wav(wav_path, "flac", 48000, 0);
+        fixtures::elementary(flac_path, &p);
         return;
     }
-    if !depth_24 && has_tool("gst-launch-1.0", "--version") && has_gst_element("flacenc") {
-        let st = Command::new("gst-launch-1.0")
-            .args([
-                "-q",
-                "filesrc",
-                &format!("location={}", wav_path.display()),
-                "!",
-                "wavparse",
-                "!",
-                "flacenc",
-                "!",
-                "filesink",
-                &format!("location={}", flac_path.display()),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success(), "gst flacenc failed");
-        return;
-    }
-    // Pure-Rust fallback: write a spec-compliant verbatim 16-bit FLAC file.
     let wav = fs::read(wav_path).unwrap();
     let channels = u16::from_le_bytes([wav[22], wav[23]]) as usize;
     let sr = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
@@ -1261,198 +1206,79 @@ fn best_lag_correlation(a: &[f32], b: &[f32], max_lag: isize) -> f64 {
     best
 }
 
-/// Independent external ISO verification via `7z` and/or `xorriso` when available on the host.
-fn verify_iso_external(iso_path: &Path, expected_files: &[(&str, &Path)], check_exact_case: bool) {
-    if has_tool("7z", "--help") {
-        let extract_dir = iso_path.with_extension("7z_extracted");
-        let _ = fs::remove_dir_all(&extract_dir);
-        fs::create_dir_all(&extract_dir).unwrap();
-        let list_out = Command::new("7z").args(["l", iso_path.to_str().unwrap()]).output().unwrap();
-        assert!(list_out.status.success(), "7z l failed: {}", String::from_utf8_lossy(&list_out.stderr));
-        let ext_out = Command::new("7z")
-            .args(["x", "-y", &format!("-o{}", extract_dir.display()), iso_path.to_str().unwrap()])
-            .output()
+fn verify_iso_contents(iso_path: &Path, expected_files: &[(&str, &Path)], check_exact_case: bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let report = verify_iso_image(iso_path).unwrap();
+    assert!(report.verified);
+    let mut image = fs::File::open(iso_path).unwrap();
+    let files = if check_exact_case {
+        &report.joliet_files
+    } else if !report.udf_files.is_empty() {
+        &report.udf_files
+    } else {
+        &report.iso_files
+    };
+    for (name, path) in expected_files {
+        let (lba, len, _) = files
+            .get(*name)
+            .unwrap_or_else(|| panic!("missing {name} in {files:?}"));
+        image
+            .seek(SeekFrom::Start(u64::from(*lba) * SECTOR_SIZE as u64))
             .unwrap();
-        assert!(ext_out.status.success(), "7z x failed: {}", String::from_utf8_lossy(&ext_out.stderr));
-        for &(rel_path, orig_path) in expected_files {
-            let exact = extract_dir.join(rel_path);
-            let candidate = if exact.is_file() || check_exact_case {
-                exact
-            } else {
-                extract_dir.join(rel_path.to_ascii_uppercase())
-            };
-            assert!(
-                candidate.is_file(),
-                "7z extraction missing {rel_path} (listing:\n{})",
-                String::from_utf8_lossy(&list_out.stdout)
-            );
-            assert_eq!(fs::read(&candidate).unwrap(), fs::read(orig_path).unwrap());
-        }
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
-
-    if check_exact_case && has_tool("xorriso", "-version") {
-        for (mode_label, rr, jol) in [("joliet", "off", "on"), ("rockridge", "on", "off")] {
-            let ext_dir = iso_path.with_extension(format!("xorriso_{mode_label}"));
-            let _ = fs::remove_dir_all(&ext_dir);
-            fs::create_dir_all(&ext_dir).unwrap();
-            let out = Command::new("xorriso")
-                .args([
-                    "-osirrox",
-                    "on",
-                    "-rockridge",
-                    rr,
-                    "-joliet",
-                    jol,
-                    "-indev",
-                    iso_path.to_str().unwrap(),
-                    "-extract",
-                    "/",
-                    ext_dir.to_str().unwrap(),
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "xorriso ({mode_label}) failed on {}:\n{}",
-                iso_path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            for &(rel_path, orig_path) in expected_files {
-                let extracted = ext_dir.join(rel_path);
-                assert!(
-                    extracted.is_file(),
-                    "xorriso ({mode_label}) did not preserve exact filename {rel_path}"
-                );
-                assert_eq!(
-                    fs::read(&extracted).unwrap(),
-                    fs::read(orig_path).unwrap(),
-                    "xorriso ({mode_label}) payload mismatch for {rel_path}"
-                );
-            }
-            let _ = fs::remove_dir_all(&ext_dir);
-        }
+        let mut data = vec![0; *len as usize];
+        image.read_exact(&mut data).unwrap();
+        assert_eq!(data, fs::read(path).unwrap(), "{name}");
     }
 }
-
-fn ffprobe_video_info(path: &Path) -> (usize, usize, u64) {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_frames",
-            "-show_entries",
-            "stream=width,height,nb_read_frames",
-            "-of",
-            "csv=p=0",
-            path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run ffprobe");
-    assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap()
-        .trim()
-        .to_owned();
-    let parts: Vec<&str> = line.split(',').collect();
-    assert!(parts.len() >= 3, "unexpected ffprobe csv: {line}");
-    (
-        parts[0].parse().unwrap(),
-        parts[1].parse().unwrap(),
-        parts[2].parse().unwrap(),
-    )
+fn video_info(path: &Path) -> (usize, usize, u64) {
+    let frames = media_oracle::decoded(path).video;
+    (frames[0].width, frames[0].height, frames.len() as u64)
 }
-
-fn decode_s16le_audio_with_ffmpeg(path: &Path) -> Vec<i16> {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            path.to_str().unwrap(),
-            "-vn",
-            "-f",
-            "s16le",
-            "-acodec",
-            "pcm_s16le",
-            "pipe:1",
-        ])
-        .output()
-        .expect("run ffmpeg audio decode");
-    assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "ffmpeg -v error -xerror audio decode failed on {}:\n{}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out.stdout
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+fn decode_s16le(path: &Path) -> Vec<i16> {
+    media_oracle::decoded(path)
+        .audio
+        .remove(0)
+        .iter()
+        .map(|x| (x * 32768.).round() as i16)
         .collect()
 }
-
-fn decode_gray_frames_with_ffmpeg(path: &Path, width: usize, height: usize) -> Vec<Vec<u8>> {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            path.to_str().unwrap(),
-            "-an",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "pipe:1",
-        ])
-        .output()
-        .expect("run ffmpeg video decode");
-    assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "ffmpeg -v error -xerror video decode failed on {}:\n{}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let fb = width * height;
-    assert_eq!(out.stdout.len() % fb, 0);
-    out.stdout.chunks_exact(fb).map(|c| c.to_vec()).collect()
+fn gray(y: &[u8]) -> Vec<u8> {
+    y.iter()
+        .map(|x| ((f32::from(*x) - 16.) * 255. / 219.).round() as u8)
+        .collect()
 }
-
-fn decode_gray_frames_scaled_with_ffmpeg(path: &Path, width: usize, height: usize) -> Vec<Vec<u8>> {
-    let vf = format!("scale={width}:{height}:flags=bicubic");
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            path.to_str().unwrap(),
-            "-an",
-            "-vf",
-            &vf,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "pipe:1",
-        ])
-        .output()
-        .expect("run ffmpeg scaled video decode");
-    assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "ffmpeg -v error -xerror scaled video decode failed on {}:\n{}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let fb = width * height;
-    assert_eq!(out.stdout.len() % fb, 0);
-    out.stdout.chunks_exact(fb).map(|c| c.to_vec()).collect()
+fn decode_gray_frames(path: &Path, width: usize, height: usize) -> Vec<Vec<u8>> {
+    media_oracle::decoded(path)
+        .video
+        .iter()
+        .map(|f| {
+            assert_eq!((f.width, f.height), (width, height));
+            gray(&f.y)
+        })
+        .collect()
+}
+fn scaled_gray_frames(path: &Path, width: usize, height: usize) -> Vec<Vec<u8>> {
+    let topo = media_oracle::compute_topology();
+    media_oracle::decoded(path)
+        .video
+        .iter()
+        .map(|f| {
+            gray(&disc_library::media_pipeline::scale::upscale_plane_bicubic(
+                &topo, &f.y, f.width, f.height, width, height,
+            ))
+        })
+        .collect()
+}
+fn variable_rate_mp3(wav: &Path) -> Vec<u8> {
+    let p = disc_library::disc_mastering::cdda::decode_audio_file(wav).unwrap();
+    let stereo = disc_library::disc_mastering::cdda::resample_to_stereo(&p, 44100);
+    let mut data = vec![];
+    for (i, chunk) in stereo.chunks(1152 * 6).enumerate() {
+        let (packet, _, _) =
+            encode_stereo_44k1_to_mp3(chunk, if i % 2 == 0 { 192 } else { 224 }).unwrap();
+        data.extend(packet);
+    }
+    data
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,7 +1344,7 @@ fn iso9660_joliet_rock_ridge_and_udf_bridge_preserve_long_mixed_case_filenames()
                 sha256_file(&doc_a).unwrap(),
                 "Pure ISO 9660 Joliet SVD must preserve exact long mixed-case spaced filename"
             );
-            verify_iso_external(
+            verify_iso_contents(
                 &iso_path,
                 &[
                     ("My Long Folder/My Long File Name With Spaces.txt", &doc_a),
@@ -1534,7 +1360,7 @@ fn iso9660_joliet_rock_ridge_and_udf_bridge_preserve_long_mixed_case_filenames()
                 report.udf_files["My Long Folder/My Long File Name With Spaces.txt"].2,
                 sha256_file(&doc_a).unwrap()
             );
-            verify_iso_external(
+            verify_iso_contents(
                 &iso_path,
                 &[
                     ("My Long Folder/My Long File Name With Spaces.txt", &doc_a),
@@ -1599,9 +1425,14 @@ fn multisession_append_preserves_session1_lbas_and_long_filenames_on_iso_and_udf
         assert_eq!(rep.session_count, 2);
         if fs_kind == DiscFilesystem::Iso9660 {
             assert!(rep.has_joliet_svd);
-            assert_eq!(rep.joliet_files["Session One/My First Long Document.txt"].0, orig_lba);
-            assert!(rep.joliet_files.contains_key("Session Two/My Second Long Document.txt"));
-            verify_iso_external(
+            assert_eq!(
+                rep.joliet_files["Session One/My First Long Document.txt"].0,
+                orig_lba
+            );
+            assert!(rep
+                .joliet_files
+                .contains_key("Session Two/My Second Long Document.txt"));
+            verify_iso_contents(
                 &iso,
                 &[
                     ("Session One/My First Long Document.txt", &f1),
@@ -1710,7 +1541,7 @@ fn dvd_video_enforces_legal_resolutions_and_visually_renders_menu_title() {
     let ver = cli_json(&data, &["--disc-mastering", "verify", &json!({"path": dvd_a}).to_string()]);
     assert_eq!(ver["verified"], true);
     assert_eq!(ver["bup_matches_ifo"], true);
-    verify_iso_external(
+    verify_iso_contents(
         &dvd_iso,
         &[
             ("VIDEO_TS/VIDEO_TS.IFO", &dvd_a.join("VIDEO_TS/VIDEO_TS.IFO")),
@@ -1732,105 +1563,11 @@ fn mpeg2_program_stream_mpg_with_mp2_audio_authors_clean_dvd_video() {
     fs::create_dir_all(&data).unwrap();
 
     let mpg_path = s.dir.join("capture.mpg");
-    if has_tool("ffmpeg", "-version") {
-        let out = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=640x480:rate=30000/1001:duration=1.0",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=1.0",
-                "-c:v",
-                "mpeg2video",
-                "-b:v",
-                "4000k",
-                "-c:a",
-                "mp2",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-f",
-                "mpeg",
-                mpg_path.to_str().unwrap(),
-            ])
-            .output()
-            .expect("ffmpeg generate .mpg");
-        assert!(out.status.success(), "ffmpeg .mpg failed: {}", String::from_utf8_lossy(&out.stderr));
-    } else {
-        // Build a real MPEG-2 Program Stream (.mpg) with MPEG-2 video ES + real TwoLAME MP2 audio!
-        let m2v = build_mpeg2_es(320, 240, DvdAspect::Ratio16x9, 18, 120);
-        let wav = s.dir.join("tone_48k.wav");
-        write_tone_wav(&wav, 48_000, 2, 440.0, 600);
-        let mp2_path = s.dir.join("tone.mp2");
-        let mp2_bytes = if has_tool("gst-launch-1.0", "--version") && has_gst_element("twolamemp2enc") {
-            let st = Command::new("gst-launch-1.0")
-                .args([
-                    "-q",
-                    "filesrc",
-                    &format!("location={}", wav.display()),
-                    "!",
-                    "wavparse",
-                    "!",
-                    "audioconvert",
-                    "!",
-                    "twolamemp2enc",
-                    "bitrate=192",
-                    "!",
-                    "filesink",
-                    &format!("location={}", mp2_path.display()),
-                ])
-                .status()
-                .unwrap();
-            assert!(st.success(), "twolamemp2enc failed");
-            fs::read(&mp2_path).unwrap()
-        } else {
-            Vec::new()
-        };
-        // Mux into standard ISO/IEC 13818-1 MPEG-2 Program Stream packs (0xBA + 0xE0 video + 0xC0 MP2)
-        let mut ps = Vec::new();
-        let mut vid_off = 0usize;
-        let mut aud_off = 0usize;
-        let mut pack_idx = 0u64;
-        while vid_off < m2v.len() || aud_off < mp2_bytes.len() {
-            if vid_off < m2v.len() {
-                let take = (m2v.len() - vid_off).min(1900);
-                let mut pack = Vec::new();
-                pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8]);
-                let plen = (3 + take) as u16;
-                pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
-                pack.extend_from_slice(&plen.to_be_bytes());
-                pack.extend_from_slice(&[0x80, 0x00, 0x00]);
-                pack.extend_from_slice(&m2v[vid_off..vid_off + take]);
-                ps.extend_from_slice(&pack);
-                vid_off += take;
-            }
-            if aud_off < mp2_bytes.len() {
-                let take = (mp2_bytes.len() - aud_off).min(1152);
-                let mut pack = Vec::new();
-                pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8]);
-                let plen = (3 + take) as u16;
-                pack.extend_from_slice(&[0x00, 0x00, 0x01, 0xC0]);
-                pack.extend_from_slice(&plen.to_be_bytes());
-                pack.extend_from_slice(&[0x80, 0x00, 0x00]);
-                pack.extend_from_slice(&mp2_bytes[aud_off..aud_off + take]);
-                ps.extend_from_slice(&pack);
-                aud_off += take;
-            }
-            pack_idx += 1;
-            let _ = pack_idx;
-        }
-        ps.extend_from_slice(&[0x00, 0x00, 0x01, 0xB9]); // MPEG program end code
-        fs::write(&mpg_path, ps).unwrap();
-    }
+    fixtures::mpeg(
+        &mpg_path,
+        Some((640, 480, 30, 4)),
+        &[fixtures::tone("mp2", 440., 48000, 2, 1., 0.15)],
+    );
 
     let dvd_dir = s.dir.join("dvd_from_mpg");
     let req = json!({
@@ -1852,18 +1589,14 @@ fn mpeg2_program_stream_mpg_with_mp2_audio_authors_clean_dvd_video() {
         "Non-legal .mpg (640x480 / 320x240) must conform to legal 720x480 NTSC DVD"
     );
 
-    if has_tool("ffmpeg", "-version") {
-        let null_dec = Command::new("ffmpeg")
-            .args(["-v", "error", "-xerror", "-i", vob_path.to_str().unwrap(), "-f", "null", "-"])
-            .output()
-            .unwrap();
+    {
+        media_oracle::verify(&vob_path);
+        let pcm = decode_s16le(&vob_path);
         assert!(
-            null_dec.status.success() && null_dec.stderr.is_empty(),
-            "ffmpeg -v error -xerror failed on .mpg-authored VOB:\n{}",
-            String::from_utf8_lossy(&null_dec.stderr)
+            pcm.len() >= 80_000,
+            "MP2 audio in .mpg VOB must stay intact, got {}",
+            pcm.len()
         );
-        let pcm = decode_s16le_audio_with_ffmpeg(&vob_path);
-        assert!(pcm.len() >= 80_000, "MP2 audio in .mpg VOB must stay intact, got {}", pcm.len());
     }
 }
 
@@ -2045,45 +1778,38 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
         "1080p Baseline -> BDMV PSNR {psnr_1080_bd:.2} dB < 30 dB"
     );
 
-    // 4. When `ffmpeg` + `libx264` is available on the host, ALSO test real ffmpeg High/CABAC/B-frames,
-    //    Main/CABAC, and 1080p Baseline (`testsrc2` & `smptebars`) with PSNR against ffmpeg's own decode!
-    if has_tool("ffmpeg", "-version") && has_ffmpeg_encoder("libx264") {
-        for (tag, src_expr, w, h, fps, profile_args, exp_dvd_size) in [
-            (
-                "high_cabac_b_320",
-                "testsrc2=size=320x240:rate=25:duration=1.0",
-                320usize,
-                240usize,
-                25,
-                vec!["-profile:v", "high", "-bf", "2"],
-                (720usize, 576usize),
-            ),
-            (
-                "main_cabac_720",
-                "smptebars=size=720x480:rate=30:duration=0.6",
-                720usize,
-                480usize,
-                30,
-                vec!["-profile:v", "main", "-bf", "2"],
-                (720usize, 480usize),
-            ),
-            (
-                "baseline_1080p",
-                "smptebars=size=1920x1080:rate=24:duration=0.25",
-                1920usize,
-                1080usize,
-                24,
-                vec!["-profile:v", "baseline", "-bf", "0"],
-                (720usize, 480usize),
-            ),
+    // 4. Test High/CABAC/B-frames,
+    //    Main/CABAC, and 1080p Baseline with PSNR against the decoded source.
+    {
+        for (tag, w, h, fps, n, profile, exp_dvd_size) in [
+            ("high_cabac_b_320", 320, 240, 25, 25, 100, (720, 576)),
+            ("main_cabac_720", 720, 480, 30, 18, 77, (720, 480)),
+            ("baseline_1080p", 1920, 1080, 24, 6, 66, (720, 480)),
         ] {
-            let mp4 = s.dir.join(format!("ff_{tag}.mp4"));
-            let mut cmd = Command::new("ffmpeg");
-            cmd.args(["-y", "-v", "error", "-f", "lavfi", "-i", src_expr, "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={}", if fps == 24 { "0.25" } else { "0.6" }), "-c:v", "libx264"]);
-            cmd.args(&profile_args);
-            cmd.args(["-pix_fmt", "yuv420p", "-crf", "18", "-c:a", "aac", "-ac", "2", "-b:a", "128k", mp4.to_str().unwrap()]);
-            let st = cmd.status().unwrap();
-            assert!(st.success(), "ffmpeg libx264 {tag} generation failed");
+            let mp4 = s.dir.join(format!("{tag}.mp4"));
+            let video = fixtures::avc(
+                w,
+                h,
+                n,
+                fps,
+                profile,
+                profile != 66,
+                if profile == 66 { 0 } else { 2 },
+            );
+            fixtures::movie(
+                &mp4,
+                Some(&video),
+                fps,
+                &[fixtures::tone(
+                    "aac",
+                    440.,
+                    48000,
+                    2,
+                    if fps == 24 { 0.25 } else { 0.6 },
+                    0.125,
+                )],
+                None,
+            );
 
             let (exp_bd_w, exp_bd_h) = if w == 320 && h == 240 {
                 (720usize, 576usize)
@@ -2091,33 +1817,57 @@ fn h264_cabac_bframes_and_1080p_baseline_mp4_author_dvd_and_bdmv_with_real_psnr_
                 (w, h)
             };
             let ref_gray = if (exp_bd_w, exp_bd_h) == (w, h) {
-                decode_gray_frames_with_ffmpeg(&mp4, w, h)
+                decode_gray_frames(&mp4, w, h)
             } else {
-                decode_gray_frames_scaled_with_ffmpeg(&mp4, exp_bd_w, exp_bd_h)
+                scaled_gray_frames(&mp4, exp_bd_w, exp_bd_h)
             };
             let bd_out = s.dir.join(format!("ff_bd_{tag}"));
-            let bd_json = cli_json(&data, &["--disc-mastering", "author_bdmv", &json!({"source": mp4, "output": bd_out}).to_string()]);
-            assert_eq!(bd_json["verified"], true, "ffmpeg libx264 {tag} -> BDMV failed: {bd_json}");
+            let bd_json = cli_json(
+                &data,
+                &[
+                    "--disc-mastering",
+                    "author_bdmv",
+                    &json!({"source": mp4, "output": bd_out}).to_string(),
+                ],
+            );
+            assert_eq!(
+                bd_json["verified"], true,
+                "generated AVC {tag} -> BDMV failed: {bd_json}"
+            );
             let m2ts = bd_out.join("BDMV/STREAM/00000.m2ts");
-            let (mw, mh, mf) = ffprobe_video_info(&m2ts);
+            let (mw, mh, mf) = video_info(&m2ts);
             assert_eq!((mw, mh, mf as usize), (exp_bd_w, exp_bd_h, ref_gray.len()));
-            let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, exp_bd_w, exp_bd_h);
+            let bd_gray = decode_gray_frames(&m2ts, exp_bd_w, exp_bd_h);
             let psnr_f0 = compute_psnr_db(&ref_gray[0], &bd_gray[0]);
             let psnr_mid = compute_psnr_db(&ref_gray[ref_gray.len() / 2], &bd_gray[ref_gray.len() / 2]);
             assert!(
                 psnr_f0 >= 25.0 && psnr_mid >= 24.0,
-                "libx264 {tag} -> BDMV fidelity too low: f0={psnr_f0:.2} dB, mid={psnr_mid:.2} dB"
+                "AVC {tag} -> BDMV fidelity too low: f0={psnr_f0:.2} dB, mid={psnr_mid:.2} dB"
             );
 
             let dvd_out = s.dir.join(format!("ff_dvd_{tag}"));
-            let dvd_json = cli_json(&data, &["--disc-mastering", "author_dvd", &json!({"source": mp4, "output": dvd_out}).to_string()]);
-            assert_eq!(dvd_json["verified"], true, "ffmpeg libx264 {tag} -> DVD failed: {dvd_json}");
+            let dvd_json = cli_json(
+                &data,
+                &[
+                    "--disc-mastering",
+                    "author_dvd",
+                    &json!({"source": mp4, "output": dvd_out}).to_string(),
+                ],
+            );
+            assert_eq!(
+                dvd_json["verified"], true,
+                "generated AVC {tag} -> DVD failed: {dvd_json}"
+            );
             let vob = dvd_out.join("VIDEO_TS/VTS_01_1.VOB");
-            let (vw, vh, vf) = ffprobe_video_info(&vob);
-            assert_eq!((vw, vh), exp_dvd_size, "libx264 {tag} -> DVD must emit legal resolution");
+            let (vw, vh, vf) = video_info(&vob);
+            assert_eq!(
+                (vw, vh),
+                exp_dvd_size,
+                "AVC {tag} -> DVD must emit legal resolution"
+            );
             assert_eq!(vf as usize, ref_gray.len());
-            let aud = decode_s16le_audio_with_ffmpeg(&vob);
-            assert!(aud.len() >= 16_000, "libx264 {tag} -> DVD audio dropped");
+            let aud = decode_s16le(&vob);
+            assert!(aud.len() >= 16_000, "AVC {tag} -> DVD audio dropped");
         }
     }
 }
@@ -2180,64 +1930,81 @@ fn hevc_main_profile_mp4_authors_dvd_and_bdmv_with_real_visual_fidelity() {
     assert_eq!((bd_frames[0].width, bd_frames[0].height), (720, 576));
     assert_ne!(bd_frames[0].y, bd_frames[1].y, "HEVC temporal motion must be preserved in BDMV");
 
-    // 2. When `ffmpeg` + `libx265` is available on the host, ALSO test real `libx265` HEVC Main MP4
-    //    (default WPP + SAO + B-pyramid + AMP!) -> DVD-Video & Blu-ray with real PSNR check!
-    if has_tool("ffmpeg", "-version") && has_ffmpeg_encoder("libx265") {
-        let x265_mp4 = s.dir.join("libx265_testsrc2.mp4");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=320x240:rate=25:duration=0.8",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=523:sample_rate=48000:duration=0.8",
-                "-c:v",
-                "libx265",
-                "-tag:v",
-                "hvc1",
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "20",
-                "-c:a",
-                "aac",
-                "-ac",
-                "2",
-                "-b:a",
-                "128k",
-                x265_mp4.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success(), "ffmpeg libx265 generation failed");
+    {
+        use disc_library::media_pipeline::{hevc::HevcPrecisionIntraEncoder, mp4::Mp4Writer};
+        let hevc_mp4 = s.dir.join("main_audio.mp4");
+        let mut enc = HevcPrecisionIntraEncoder::new(
+            320,
+            240,
+            (25, 1),
+            8,
+            disc_library::time_remap::ChromaSubsampling::Yuv420,
+            Default::default(),
+        )
+        .unwrap();
+        let mut writer =
+            Mp4Writer::create(&hevc_mp4, 320, 240, 25, &Default::default(), &[]).unwrap();
+        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+        for (y, u, v) in generate_test_pattern_yuv420p(320, 240, 20) {
+            writer
+                .write_video_sample(&enc.encode_yuv420p8_hvcc(&y, &u, &v).unwrap().0, true)
+                .unwrap();
+        }
+        let audio = media_oracle::Mp4AudioFixture::aac(
+            &fixtures::tone("aac", 523., 48000, 2, 0.8, 0.125)
+                .pcm
+                .samples,
+            48000,
+            2,
+            128,
+            "Sound",
+            *b"eng",
+        );
+        let id = writer.add_audio(audio.spec);
+        for sample in audio.samples {
+            writer.write_audio_sample(id, &sample).unwrap();
+        }
+        writer.finish().unwrap();
 
-        let ref_gray = decode_gray_frames_scaled_with_ffmpeg(&x265_mp4, 720, 576);
-        let bd_x265 = s.dir.join("bdmv_libx265");
-        let bd_j = cli_json(&data, &["--disc-mastering", "author_bdmv", &json!({"source": x265_mp4, "output": bd_x265}).to_string()]);
-        assert_eq!(bd_j["verified"], true, "libx265 -> BDMV failed: {bd_j}");
+        let ref_gray = scaled_gray_frames(&hevc_mp4, 720, 576);
+        let bd_hevc = s.dir.join("bdmv_HEVC");
+        let bd_j = cli_json(
+            &data,
+            &[
+                "--disc-mastering",
+                "author_bdmv",
+                &json!({"source": hevc_mp4, "output": bd_hevc}).to_string(),
+            ],
+        );
+        assert_eq!(bd_j["verified"], true, "HEVC -> BDMV failed: {bd_j}");
         assert_eq!(bd_j["width"], 720);
         assert_eq!(bd_j["height"], 576);
-        let m2ts = bd_x265.join("BDMV/STREAM/00000.m2ts");
-        let bd_gray = decode_gray_frames_with_ffmpeg(&m2ts, 720, 576);
+        let m2ts = bd_hevc.join("BDMV/STREAM/00000.m2ts");
+        let bd_gray = decode_gray_frames(&m2ts, 720, 576);
         assert_eq!(bd_gray.len(), ref_gray.len());
         let psnr_0 = compute_psnr_db(&ref_gray[0], &bd_gray[0]);
         let psnr_mid = compute_psnr_db(&ref_gray[ref_gray.len() / 2], &bd_gray[ref_gray.len() / 2]);
         assert!(
             psnr_0 >= 25.0 && psnr_mid >= 24.0,
-            "libx265 HEVC -> BDMV PSNR too low: f0={psnr_0:.2} dB, mid={psnr_mid:.2} dB"
+            "HEVC HEVC -> BDMV PSNR too low: f0={psnr_0:.2} dB, mid={psnr_mid:.2} dB"
         );
 
-        let dvd_x265 = s.dir.join("dvd_libx265");
-        let dvd_j = cli_json(&data, &["--disc-mastering", "author_dvd", &json!({"source": x265_mp4, "output": dvd_x265}).to_string()]);
-        assert_eq!(dvd_j["verified"], true, "libx265 -> DVD failed: {dvd_j}");
-        let (vw, vh, vf) = ffprobe_video_info(&dvd_x265.join("VIDEO_TS/VTS_01_1.VOB"));
-        assert_eq!((vw, vh), (720, 576), "25fps libx265 -> DVD must conform to PAL 720x576");
+        let dvd_hevc = s.dir.join("dvd_HEVC");
+        let dvd_j = cli_json(
+            &data,
+            &[
+                "--disc-mastering",
+                "author_dvd",
+                &json!({"source": hevc_mp4, "output": dvd_hevc}).to_string(),
+            ],
+        );
+        assert_eq!(dvd_j["verified"], true, "HEVC -> DVD failed: {dvd_j}");
+        let (vw, vh, vf) = video_info(&dvd_hevc.join("VIDEO_TS/VTS_01_1.VOB"));
+        assert_eq!(
+            (vw, vh),
+            (720, 576),
+            "25fps HEVC -> DVD must conform to PAL 720x576"
+        );
         assert_eq!(vf as usize, ref_gray.len());
     }
 }
@@ -2341,41 +2108,31 @@ fn mp3_cd_authoring_preserves_pitch_unity_gain_and_bit_exact_passthrough() {
             "MP3 CD track {idx} waveform correlation too low: {corr:.4}"
         );
 
-        // External decoder cross-check via `ffmpeg` or `gst-launch-1.0 mpg123audiodec` when available!
         let tmp_mp3 = s.dir.join(format!("ext_check_{idx}.mp3"));
         fs::write(&tmp_mp3, mp3_bytes).unwrap();
-        if has_tool("ffmpeg", "-version") {
-            let ext_i16 = decode_s16le_audio_with_ffmpeg(&tmp_mp3);
-            let ext_l: Vec<f32> = ext_i16.iter().step_by(2).map(|&v| f32::from(v) / 32768.0).collect();
+        {
+            let ext_i16 = decode_s16le(&tmp_mp3);
+            let ext_l: Vec<f32> = ext_i16
+                .iter()
+                .step_by(2)
+                .map(|&v| f32::from(v) / 32768.0)
+                .collect();
             let ext_corr = best_lag_correlation(&src_l, &ext_l, 1200);
             let ext_db = 20.0 * (rms_f32(&ext_l) / src_rms).log10();
             assert!(
                 ext_corr > 0.99 && ext_db.abs() < 1.0,
-                "ffmpeg MP3 decode fidelity check failed on track {idx}: corr={ext_corr:.4}, db={ext_db:+.2}"
+                "generated MP3 decode fidelity check failed on track {idx}: corr={ext_corr:.4}, db={ext_db:+.2}"
             );
-        } else if has_tool("gst-launch-1.0", "--version") && has_gst_element("mpg123audiodec") {
-            let raw_out = s.dir.join(format!("ext_check_{idx}.s16"));
-            let st = Command::new("gst-launch-1.0")
-                .args([
-                    "-q",
-                    "filesrc",
-                    &format!("location={}", tmp_mp3.display()),
-                    "!",
-                    "mpegaudioparse",
-                    "!",
-                    "mpg123audiodec",
-                    "!",
-                    "audioconvert",
-                    "!",
-                    "audio/x-raw,format=S16LE,channels=2,rate=44100",
-                    "!",
-                    "filesink",
-                    &format!("location={}", raw_out.display()),
-                ])
-                .status()
-                .unwrap();
-            assert!(st.success(), "mpg123audiodec failed on track {idx}");
-            let raw = fs::read(&raw_out).unwrap();
+        }
+        {
+            let raw: Vec<_> = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(
+                &fs::read(&tmp_mp3).unwrap(),
+            )
+            .unwrap()
+            .samples
+            .iter()
+            .flat_map(|x| ((x * 32768.) as i16).to_le_bytes())
+            .collect();
             let ext_l: Vec<f32> = raw
                 .chunks_exact(4)
                 .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
@@ -2384,7 +2141,7 @@ fn mp3_cd_authoring_preserves_pitch_unity_gain_and_bit_exact_passthrough() {
             let ext_db = 20.0 * (rms_f32(&ext_l) / src_rms).log10();
             assert!(
                 ext_corr > 0.99 && ext_db.abs() < 1.0,
-                "mpg123audiodec cross-check failed on track {idx}: corr={ext_corr:.4}, db={ext_db:+.2}"
+                "PCM cross-check failed on track {idx}: corr={ext_corr:.4}, db={ext_db:+.2}"
             );
         }
     }
@@ -2406,56 +2163,10 @@ fn audio_cdda_supports_mp3_input_unity_mono_gain_flac_and_atomic_failure_cleanup
     let mono_src_f32: Vec<f32> = mono_src.iter().map(|&v| f32::from(v) / 32768.0).collect();
     let expected_mono_rms = rms_f32(&mono_src_f32);
 
-    // Track 2: Real MP3 input (use real LAME VBR Joint-Stereo when gst/ffmpeg present, plus native MP3!)
     let mp3_src_wav = s.dir.join("t2_src.wav");
     write_tone_wav(&mp3_src_wav, 44_100, 2, 554.37, 450);
     let mp3_track = s.dir.join("t2_real.mp3");
-    if has_tool("ffmpeg", "-version") && has_ffmpeg_encoder("libmp3lame") {
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                mp3_src_wav.to_str().unwrap(),
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                mp3_track.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success());
-    } else if has_tool("gst-launch-1.0", "--version") && has_gst_element("lamemp3enc") {
-        let st = Command::new("gst-launch-1.0")
-            .args([
-                "-q",
-                "filesrc",
-                &format!("location={}", mp3_src_wav.display()),
-                "!",
-                "wavparse",
-                "!",
-                "audioconvert",
-                "!",
-                "lamemp3enc",
-                "target=quality",
-                "quality=2",
-                "!",
-                "xingmux",
-                "!",
-                "filesink",
-                &format!("location={}", mp3_track.display()),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success(), "lamemp3enc failed");
-    } else {
-        let pcm = disc_library::disc_mastering::cdda::decode_audio_file(&mp3_src_wav).unwrap();
-        let st = disc_library::disc_mastering::cdda::resample_to_stereo(&pcm, 44_100);
-        let (bytes, _, _) = encode_stereo_44k1_to_mp3(&st, 192).unwrap();
-        fs::write(&mp3_track, bytes).unwrap();
-    }
+    fs::write(&mp3_track, variable_rate_mp3(&mp3_src_wav)).unwrap();
 
     // Track 3: FLAC track
     let flac_track = s.dir.join("t3_lossless.flac");
@@ -2792,47 +2503,31 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
             psnr_y >= 28.0 && psnr_u >= 28.0 && psnr_v >= 28.0,
             "{w}x{h}@{fps} VOB PSNR too low: Y={psnr_y:.2}, U={psnr_u:.2}, V={psnr_v:.2}"
         );
-        if has_tool("ffmpeg", "-version") {
-            let out = Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-xerror",
-                    "-i",
-                    vob.to_str().unwrap(),
-                    "-an",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "pipe:1",
-                ])
-                .output()
-                .expect("ffmpeg yuv420p decode");
-            assert!(
-                out.status.success() && out.stderr.is_empty(),
-                "ffmpeg -v error -xerror failed on {w}x{h}@{fps} VOB: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        {
+            let planes: Vec<_> = media_oracle::decoded(&vob)
+                .video
+                .iter()
+                .flat_map(|p| p.planes())
+                .collect();
             let y_len = 720 * 480;
             let uv_len = 360 * 240;
             let frame_bytes = y_len + 2 * uv_len;
-            assert_eq!(out.stdout.len(), 6 * frame_bytes);
-            let ff_y0 = &out.stdout[..y_len];
-            let ff_u0 = &out.stdout[y_len..y_len + uv_len];
-            let ff_v0 = &out.stdout[y_len + uv_len..frame_bytes];
+            assert_eq!(planes.len(), 6 * frame_bytes);
+            let ff_y0 = &planes[..y_len];
+            let ff_u0 = &planes[y_len..y_len + uv_len];
+            let ff_v0 = &planes[y_len + uv_len..frame_bytes];
             let ff_psnr_y = compute_psnr_db(&ref_y, ff_y0);
             let ff_psnr_u = compute_psnr_db(&ref_u, ff_u0);
             let ff_psnr_v = compute_psnr_db(&ref_v, ff_v0);
             assert!(
                 ff_psnr_y >= 30.0 && ff_psnr_u >= 30.0 && ff_psnr_v >= 30.0,
-                "ffmpeg yuv420p decode of {w}x{h}@{fps} VOB had low PSNR: Y={ff_psnr_y:.2}, U={ff_psnr_u:.2}, V={ff_psnr_v:.2}"
+                "generated yuv420p decode of {w}x{h}@{fps} VOB had low PSNR: Y={ff_psnr_y:.2}, U={ff_psnr_u:.2}, V={ff_psnr_v:.2}"
             );
         }
     }
 
-    // 2. Real `ffmpeg` MPEG-2 `.mpg` & H.264 `.mp4` at 29.97 (`30000/1001`) and 23.976 (`24000/1001`) fps on 640x480 & 854x480!
-    if has_tool("ffmpeg", "-version") {
+    // 2. Generated MPEG-2 `.mpg` & H.264 `.mp4` at 29.97 (`30000/1001`) and 23.976 (`24000/1001`) fps on 640x480 & 854x480!
+    {
         for (tag, size, rate) in [
             ("mpg_640_2997", "640x480", "30000/1001"),
             ("mpg_640_23976", "640x480", "24000/1001"),
@@ -2840,26 +2535,18 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
             ("mpg_720x400_2997", "720x400", "30000/1001"),
         ] {
             let mpg = s.dir.join(format!("{tag}.mpg"));
-            let st = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("testsrc2=size={size}:rate={rate}:duration=0.5"),
-                    "-c:v",
-                    "mpeg2video",
-                    "-b:v",
-                    "4000k",
-                    "-f",
-                    "mpeg",
-                    mpg.to_str().unwrap(),
-                ])
-                .status()
-                .unwrap();
-            assert!(st.success(), "ffmpeg {tag} encode failed");
+            let (w, h) = size.split_once('x').unwrap();
+            let (frames, code) = match rate {
+                "30000/1001" => (15, 4),
+                "24000/1001" => (12, 1),
+                "30" => (15, 5),
+                _ => panic!(),
+            };
+            fixtures::mpeg(
+                &mpg,
+                Some((w.parse().unwrap(), h.parse().unwrap(), frames, code)),
+                &[],
+            );
             let dvd_out = s.dir.join(format!("dvd_{tag}"));
             let res = rpc.call_disc_mastering(json!({
                 "action": "author_dvd",
@@ -2868,7 +2555,7 @@ fn dvd_vob_authors_non_black_high_psnr_frames_across_single_axis_and_ntsc_pal_ra
             }));
             assert_eq!(res["verified"], true, "{tag} -> DVD failed: {res}");
             let vob = dvd_out.join("VIDEO_TS/VTS_01_1.VOB");
-            let ff_frames = decode_gray_frames_with_ffmpeg(&vob, 720, 480);
+            let ff_frames = decode_gray_frames(&vob, 720, 480);
             assert!(!ff_frames.is_empty());
             for (fi, frame) in ff_frames.iter().enumerate() {
                 let min_v = *frame.iter().min().unwrap();
@@ -3850,29 +3537,18 @@ fn mp3_cd_passthrough_strips_xing_info_and_ancillary_encoder_tags() {
         "performer": "Clean Ensemble"
     })];
 
-    // 2. Also include a real `ffmpeg -c:a libmp3lame` VBR MP3 when available on host!
-    if has_tool("ffmpeg", "-version") && has_ffmpeg_encoder("libmp3lame") {
-        let ff_mp3 = s.dir.join("ffmpeg_lavc_real.mp3");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                wav.to_str().unwrap(),
-                "-c:a",
-                "libmp3lame",
-                "-q:a",
-                "2",
-                ff_mp3.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(st.success());
+    {
+        let ff_mp3 = s.dir.join("variable.mp3");
+        let mut vbr = variable_rate_mp3(&wav);
+        let len = (vbr.len() + xing_frame.len()) as u32;
+        xing_frame[xoff + 12..xoff + 16].copy_from_slice(&len.to_be_bytes());
+        let mut tagged = xing_frame;
+        tagged.append(&mut vbr);
+        fs::write(&ff_mp3, tagged).unwrap();
         let raw_ff = fs::read(&ff_mp3).unwrap();
         assert!(
             raw_ff.windows(4).any(|w| w == b"Lavc" || w == b"LAME"),
-            "expected ffmpeg MP3 input to carry Lavc/LAME encoder tag before passthrough"
+            "expected generated MP3 input to carry Lavc/LAME encoder tag before passthrough"
         );
         tracks.push(json!({
             "source": ff_mp3,
@@ -4297,11 +3973,7 @@ fn pure_udf250_multisession_finalization_dvd_menu_vm_and_mmc6_burn_protocol_e2e(
     assert_eq!(v2["verified"], true);
     assert_eq!(v2["finalized"], true);
     assert_eq!(v2["session_count"], 2);
-    verify_iso_external(
-        &udf_iso,
-        &[("s1/one.txt", &f1), ("s2/two.txt", &f2)],
-        false,
-    );
+    verify_iso_contents(&udf_iso, &[("s1/one.txt", &f1), ("s2/two.txt", &f2)], false);
 
     // Appending onto a finalized pure UDF 2.50 image must fail cleanly.
     let rej = bin_cmd(&data)

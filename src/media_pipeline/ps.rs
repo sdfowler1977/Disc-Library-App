@@ -45,6 +45,10 @@ pub struct EsChunk {
     pub data: Vec<u8>,
     pub stream_id: u8,
     pub substream_id: Option<u8>,
+    /// DVD LPCM audio header byte (byte 5 of the 7-byte LPCM subheader:
+    /// quantization bits 7..6, sample rate bits 5..4, channels-1 bits 2..0),
+    /// present when `substream_id` is in `0xA0..=0xA7`.
+    pub lpcm_flags: Option<u8>,
     /// Presentation time in 90 kHz clock ticks, when supplied by this PES.
     pub pts: Option<u64>,
     /// Decode time in 90 kHz clock ticks, when supplied by this PES.
@@ -335,9 +339,9 @@ impl PsDemuxer {
             }
             let (start, pts, dts) = pes_header(&packet)?;
             let payload = &packet[start..];
-            let (kind, substream, skip) = match id {
-                0xE0..=0xEF => (EsKind::Video, None, 0),
-                0xC0..=0xDF => (EsKind::Audio, None, 0),
+            let (kind, substream, lpcm_flags, skip) = match id {
+                0xE0..=0xEF => (EsKind::Video, None, None, 0),
+                0xC0..=0xDF => (EsKind::Audio, None, None, 0),
                 0xBD => {
                     let Some(&sub) = payload.first() else {
                         continue;
@@ -348,14 +352,16 @@ impl PsDemuxer {
                     if self.audio_filter.is_some_and(|wanted| wanted != sub) {
                         continue;
                     }
-                    let skip = if (0xA0..=0xA7).contains(&sub) { 7 } else { 4 };
+                    let is_lpcm = (0xA0..=0xA7).contains(&sub);
+                    let skip = if is_lpcm { 7 } else { 4 };
                     if payload.len() < skip {
                         return Err(format!(
                             "Truncated DVD audio subheader at byte {}",
                             packet_start
                         ));
                     }
-                    (EsKind::Audio, Some(sub), skip)
+                    let lpcm_flags = if is_lpcm { Some(payload[5]) } else { None };
+                    (EsKind::Audio, Some(sub), lpcm_flags, skip)
                 }
                 _ => continue,
             };
@@ -454,6 +460,7 @@ impl PsDemuxer {
                 data,
                 stream_id: id,
                 substream_id: substream,
+                lpcm_flags,
                 pts,
                 dts,
             }));

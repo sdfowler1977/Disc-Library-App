@@ -461,17 +461,199 @@ impl PreviewAudio {
     }
 }
 
+fn record_preview_stats(
+    count: u64,
+    channels: usize,
+    peak: u32,
+    hz: u64,
+    start: std::time::Instant,
+    decoded: &mut u64,
+    stats: &std::sync::Arc<PreviewAudio>,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if count == 0 {
+        return false;
+    }
+    let channels = channels.max(1);
+    *decoded += count;
+    stats.samples.fetch_add(count * channels as u64, Relaxed);
+    stats.peak.fetch_max(peak, Relaxed);
+    stats.recent_peak.store(peak, Relaxed);
+    let media_ms = *decoded * 1000 / hz.max(1);
+    if media_ms > 30000 {
+        return true;
+    }
+    let elapsed = start.elapsed().as_millis() as u64;
+    if media_ms > elapsed {
+        std::thread::sleep(std::time::Duration::from_millis(media_ms - elapsed));
+    }
+    false
+}
+
+fn record_preview_f32(
+    samples: &[f32],
+    channels: usize,
+    hz: u64,
+    start: std::time::Instant,
+    decoded: &mut u64,
+    stats: &std::sync::Arc<PreviewAudio>,
+) -> bool {
+    let channels = channels.max(1);
+    let count = (samples.len() / channels) as u64;
+    if count == 0 {
+        return false;
+    }
+    let mut peak = 0u32;
+    for &s in samples {
+        let q = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+        peak = peak.max(q.unsigned_abs() as u32);
+    }
+    record_preview_stats(count, channels, peak, hz, start, decoded, stats)
+}
+
+fn preview_mpeg_ps_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    use crate::media_pipeline::{
+        ac3::Ac3StreamDecoder,
+        mp2::{self, Mp2Decoder},
+        ps::{EsKind, PsDemuxer},
+        source::{self, SourceKind},
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+
+    match source::detect(src)? {
+        SourceKind::ProgramStream => {}
+        SourceKind::Mpeg2Elementary => return Err("The source has no audio track".into()),
+        _ => return Err("Unsupported program stream source".into()),
+    }
+
+    let mut demuxer = PsDemuxer::open(src)?;
+    let mut ac3_dec = Ac3StreamDecoder::new();
+    let mut mp2_dec = Mp2Decoder::new();
+    let mut mp2_pending: Vec<u8> = Vec::new();
+    let mut lpcm_pending: Vec<u8> = Vec::new();
+    let mut lpcm_format: Option<(usize, u64)> = None;
+    let mut pcm_f32: Vec<f32> = Vec::new();
+    let start = std::time::Instant::now();
+    let mut decoded = 0u64;
+    let mut saw_audio = false;
+    let mut saw_ac3 = false;
+    let mut reached_limit = false;
+
+    while let Some(chunk) = demuxer.next_chunk()? {
+        if chunk.kind != EsKind::Audio {
+            continue;
+        }
+        saw_audio = true;
+        if matches!(chunk.substream_id, Some(0x80..=0x87)) {
+            saw_ac3 = true;
+            pcm_f32.clear();
+            ac3_dec.decode_chunk(&chunk.data, &mut pcm_f32)?;
+            if !pcm_f32.is_empty() {
+                let channels = ac3_dec.channels().unwrap_or(1).max(1);
+                let hz = u64::from(ac3_dec.sample_rate().unwrap_or(48_000).max(1));
+                let frame_samples = 1536 * channels;
+                for frame_pcm in pcm_f32.chunks(frame_samples) {
+                    if record_preview_f32(frame_pcm, channels, hz, start, &mut decoded, stats) {
+                        reached_limit = true;
+                        break;
+                    }
+                }
+                if reached_limit {
+                    break;
+                }
+            }
+        } else if (0xC0..=0xDF).contains(&chunk.stream_id) {
+            mp2_pending.extend_from_slice(&chunk.data);
+            let split = mp2::split_syncframes(&mp2_pending);
+            for frame in &split.frames {
+                pcm_f32.clear();
+                let info = mp2_dec.decode_frame(frame, &mut pcm_f32)?;
+                let channels = usize::from(info.channels).max(1);
+                let hz = u64::from(info.sample_rate.max(1));
+                if record_preview_f32(&pcm_f32, channels, hz, start, &mut decoded, stats) {
+                    reached_limit = true;
+                    break;
+                }
+            }
+            if split.consumed > 0 {
+                mp2_pending.drain(..split.consumed);
+            }
+            if reached_limit {
+                break;
+            }
+        } else if matches!(chunk.substream_id, Some(0xA0..=0xA7)) {
+            let flags = chunk
+                .lpcm_flags
+                .ok_or("Missing DVD LPCM subheader metadata")?;
+            let quant = (flags >> 6) & 0x03;
+            if quant != 0 {
+                let bits = match quant {
+                    1 => "20-bit",
+                    2 => "24-bit",
+                    _ => "reserved",
+                };
+                return Err(format!("Preview audio format unavailable ({bits} DVD LPCM)"));
+            }
+            let hz = match (flags >> 4) & 0x03 {
+                0 => 48_000u64,
+                1 => 96_000u64,
+                _ => return Err("Unsupported DVD LPCM sample rate".into()),
+            };
+            let channels = usize::from(flags & 0x07) + 1;
+            if let Some((prev_ch, prev_hz)) = lpcm_format {
+                if prev_ch != channels || prev_hz != hz {
+                    return Err("DVD LPCM audio format changed within the stream".into());
+                }
+            } else {
+                lpcm_format = Some((channels, hz));
+            }
+            lpcm_pending.extend_from_slice(&chunk.data);
+            let frame_bytes = 2 * channels;
+            let usable = (lpcm_pending.len() / frame_bytes) * frame_bytes;
+            if usable > 0 {
+                let mut peak = 0u32;
+                for s in lpcm_pending[..usable].chunks_exact(2) {
+                    let v = i16::from_be_bytes([s[0], s[1]]).unsigned_abs() as u32;
+                    peak = peak.max(v);
+                }
+                let count = (usable / frame_bytes) as u64;
+                lpcm_pending.drain(..usable);
+                if record_preview_stats(count, channels, peak, hz, start, &mut decoded, stats) {
+                    break;
+                }
+            }
+        } else if let Some(sub) = chunk.substream_id {
+            return Err(format!(
+                "Preview audio format unavailable for program stream substream 0x{sub:02X}"
+            ));
+        } else {
+            return Err(format!(
+                "Preview audio format unavailable for program stream 0x{:02X}",
+                chunk.stream_id
+            ));
+        }
+    }
+
+    if decoded == 0 {
+        if saw_ac3 {
+            ac3_dec.finish()?;
+        }
+        return Err(if saw_audio {
+            "The source has no decodable audio frames".into()
+        } else {
+            "The source has no audio track".into()
+        });
+    }
+
+    stats.done.store(true, Relaxed);
+    Ok(())
+}
+
 /// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
 pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
     use std::sync::atomic::Ordering::Relaxed;
     if uses_in_house_mpeg_ps(src) {
-        let info = crate::media_pipeline::probe(src)?;
-        if info.audio == 0 {
-            return Err("The source has no audio track".into());
-        }
-        stats.samples.store(info.ticks / 100, Relaxed);
-        stats.done.store(true, Relaxed);
-        return Ok(());
+        return preview_mpeg_ps_audio(src, stats);
     }
     let _s = Session::new()?;
     let r = C::reader(src)?;
@@ -519,4 +701,297 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
     }
     stats.done.store(true, Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::{
+        ac3::{self, Ac3Role},
+        mp2,
+        mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect},
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!(
+                "media-preview-audio-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mpeg2_pack_header() -> [u8; 14] {
+        [
+            0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8,
+        ]
+    }
+
+    fn pes_packet(stream_id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x00, 0x00, 0x01, stream_id];
+        let len = u16::try_from(payload.len() + 3).expect("PES packet length fits u16");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&[0x80, 0x00, 0x00]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn sample_video_es() -> Vec<u8> {
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 2,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        })
+    }
+
+    fn synthetic_mp2_frame(subband0_code: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 576];
+        out[0] = 0xFF;
+        out[1] = 0xFD;
+        out[2] = 0xA4;
+        out[3] = 0x00;
+
+        let mut bit_pos = 32usize;
+        let mut put = |val: u32, width: u8| {
+            for shift in (0..width).rev() {
+                let b = ((val >> shift) & 1) as u8;
+                out[bit_pos >> 3] |= b << (7 - (bit_pos & 7));
+                bit_pos += 1;
+            }
+        };
+
+        put(2, 4);
+        put(2, 4);
+        for sb in 1..27 {
+            let nbal = if sb < 11 {
+                4
+            } else if sb < 23 {
+                3
+            } else {
+                2
+            };
+            put(0, nbal);
+            put(0, nbal);
+        }
+        put(2, 2);
+        put(2, 2);
+        put(6, 6);
+        put(9, 6);
+        for gr in 0..12u32 {
+            let code_l = (subband0_code + gr) % 7;
+            let code_r = (6 - (gr % 7)).min(6);
+            for _ in 0..3 {
+                put(code_l, 3);
+            }
+            for _ in 0..3 {
+                put(code_r, 3);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn preview_audio_decodes_mpeg_ps_ac3_pcm_and_measures_levels() {
+        let dir = scratch("ac3");
+        let path = dir.join("title_ac3.vob");
+        let ac3_stream = ac3::generate_ac3_stream(4, Ac3Role::Main);
+        let expected_pcm = ac3::decode_pcm(&ac3_stream).expect("reference AC-3 decode");
+        let expected_samples: u64 = expected_pcm
+            .planes
+            .iter()
+            .map(|plane| plane.len() as u64)
+            .sum();
+        let expected_peak = expected_pcm
+            .planes
+            .iter()
+            .flat_map(|plane| plane.iter())
+            .map(|&s| s.unsigned_abs() as u32)
+            .max()
+            .unwrap_or(0);
+        assert!(expected_peak > 0, "fixture AC-3 track must be audible");
+
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        for (idx, chunk) in ac3_stream.chunks(1024).enumerate() {
+            let mut body = if idx == 0 {
+                vec![0x80, 0x01, 0x00, 0x01]
+            } else {
+                vec![0x80, 0x00, 0x00, 0x00]
+            };
+            body.extend_from_slice(chunk);
+            ps.extend(pes_packet(0xBD, &body));
+        }
+        std::fs::write(&path, &ps).unwrap();
+
+        let stats = Arc::new(PreviewAudio::default());
+        preview_audio(&path, &stats).expect("MPEG-PS AC-3 preview must decode");
+        assert!(stats.done.load(Relaxed), "done flag must be set on completion");
+        assert_eq!(
+            stats.samples.load(Relaxed),
+            expected_samples,
+            "decoded PCM sample count must match actual AC-3 frames, not ticks proxy"
+        );
+        assert_eq!(
+            stats.peak.load(Relaxed),
+            expected_peak,
+            "peak must match actual decoded 16-bit PCM peak"
+        );
+        assert!(
+            stats.recent_peak.load(Relaxed) > 0,
+            "recent_peak must reflect decoded PCM level"
+        );
+        assert!(
+            PreviewAudio::db(stats.peak.load(Relaxed)) > -40.0,
+            "measured dBFS must reflect audible signal instead of -96.0 silence"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_audio_decodes_mpeg_ps_mp2_pcm_and_measures_levels() {
+        let dir = scratch("mp2");
+        let path = dir.join("title_mp2.mpg");
+        let mut mp2_stream = Vec::new();
+        for i in 0..4u32 {
+            mp2_stream.extend_from_slice(&synthetic_mp2_frame(i + 1));
+        }
+        let expected_pcm = mp2::decode_pcm(&mp2_stream).expect("reference MP2 decode");
+        let expected_peak = expected_pcm
+            .samples
+            .iter()
+            .map(|&s| {
+                ((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).unsigned_abs() as u32
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(expected_peak > 0, "fixture MP2 track must be audible");
+
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        for chunk in mp2_stream.chunks(500) {
+            ps.extend(pes_packet(0xC0, chunk));
+        }
+        std::fs::write(&path, &ps).unwrap();
+
+        let stats = Arc::new(PreviewAudio::default());
+        preview_audio(&path, &stats).expect("MPEG-PS MP2 preview must decode");
+        assert!(stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), expected_pcm.samples.len() as u64);
+        assert_eq!(stats.peak.load(Relaxed), expected_peak);
+        assert!(stats.recent_peak.load(Relaxed) > 0);
+        assert!(PreviewAudio::db(stats.peak.load(Relaxed)) > -40.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_audio_decodes_mpeg_ps_dvd_lpcm_16bit_and_measures_levels() {
+        let dir = scratch("lpcm");
+        let path = dir.join("title_lpcm.vob");
+        // 480 stereo frames at 48 kHz (10 ms) with exact known peak amplitude 16384 (~ -6.0 dBFS).
+        let mut lpcm_bytes = Vec::with_capacity(480 * 4);
+        for i in 0..480usize {
+            let l: i16 = if i % 4 < 2 { 16384 } else { -16384 };
+            let r: i16 = if i % 4 < 2 { 8192 } else { -8192 };
+            lpcm_bytes.extend_from_slice(&l.to_be_bytes());
+            lpcm_bytes.extend_from_slice(&r.to_be_bytes());
+        }
+
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        let mut body = vec![0xA0, 0x06, 0x00, 0x04, 0x00, 0x01, 0x80];
+        body.extend_from_slice(&lpcm_bytes);
+        ps.extend(pes_packet(0xBD, &body));
+        std::fs::write(&path, &ps).unwrap();
+
+        let stats = Arc::new(PreviewAudio::default());
+        preview_audio(&path, &stats).expect("MPEG-PS DVD LPCM preview must decode");
+        assert!(stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), 480 * 2);
+        assert_eq!(stats.peak.load(Relaxed), 16384);
+        assert_eq!(stats.recent_peak.load(Relaxed), 16384);
+        let db = PreviewAudio::db(stats.peak.load(Relaxed));
+        assert!((db - (-6.02)).abs() < 0.1, "expected ~-6.02 dBFS, got {db}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_audio_rejects_video_only_corrupted_and_unsupported_mpeg_ps_honestly() {
+        let dir = scratch("errors");
+
+        // 1. Video-only MPEG-2 PS has no audio track.
+        let video_only = dir.join("video_only.vob");
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        std::fs::write(&video_only, &ps).unwrap();
+        let stats = Arc::new(PreviewAudio::default());
+        let err = preview_audio(&video_only, &stats).unwrap_err();
+        assert!(err.contains("no audio"), "unexpected error: {err}");
+        assert!(!stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), 0);
+        assert_eq!(stats.peak.load(Relaxed), 0);
+
+        // 2. Bare MPEG-2 video elementary stream has no audio track.
+        let bare_m2v = dir.join("clip.m2v");
+        std::fs::write(&bare_m2v, &sample_video_es()).unwrap();
+        let stats = Arc::new(PreviewAudio::default());
+        let err = preview_audio(&bare_m2v, &stats).unwrap_err();
+        assert!(err.contains("no audio"), "unexpected error: {err}");
+        assert!(!stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), 0);
+
+        // 3. Corrupted AC-3 CRC must fail instead of returning fake success.
+        let bad_ac3 = dir.join("bad_ac3.vob");
+        let mut frame = ac3::generate_ac3_stream(1, Ac3Role::Main);
+        let last = frame.len() - 1;
+        frame[last] ^= 0xFF;
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        let mut body = vec![0x80, 0x01, 0x00, 0x01];
+        body.extend_from_slice(&frame);
+        ps.extend(pes_packet(0xBD, &body));
+        std::fs::write(&bad_ac3, &ps).unwrap();
+        let stats = Arc::new(PreviewAudio::default());
+        let err = preview_audio(&bad_ac3, &stats).unwrap_err();
+        assert!(err.contains("CRC"), "expected AC-3 CRC failure, got: {err}");
+        assert!(!stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), 0);
+        assert_eq!(stats.peak.load(Relaxed), 0);
+
+        // 4. Unsupported substream (DTS 0x88) must fail instead of returning fake success.
+        let dts_vob = dir.join("dts.vob");
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&mpeg2_pack_header());
+        ps.extend(pes_packet(0xE0, &sample_video_es()));
+        ps.extend(pes_packet(0xBD, &[0x88, 0x01, 0x00, 0x01, 0x7F, 0xFE, 0x80, 0x01]));
+        std::fs::write(&dts_vob, &ps).unwrap();
+        let stats = Arc::new(PreviewAudio::default());
+        let err = preview_audio(&dts_vob, &stats).unwrap_err();
+        assert!(err.contains("0x88"), "expected substream 0x88 error, got: {err}");
+        assert!(!stats.done.load(Relaxed));
+        assert_eq!(stats.samples.load(Relaxed), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
