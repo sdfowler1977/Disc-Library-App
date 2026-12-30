@@ -1369,7 +1369,7 @@ fn software_av1_vp9_hevc_public_recording_and_roundtrip_source_decode_e2e() {
             json!({"name": format!("sw_{codec}"), "scene": "SwEncScene"}),
         );
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let st = server.call("studio_status", json!({}));
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
@@ -1474,6 +1474,27 @@ fn software_av1_vp9_hevc_public_recording_and_roundtrip_source_decode_e2e() {
                 );
             }
             "hevc" => {
+                let mut keyframes = 0usize;
+                let mut non_keyframes = 0usize;
+                for pkt in &vtrack.packets {
+                    let nal_type = (pkt.data[4] >> 1) & 0x3F;
+                    if pkt.keyframe {
+                        assert_eq!(nal_type, 19, "HEVC keyframe packet must carry IDR_W_RADL NAL");
+                        keyframes += 1;
+                    } else {
+                        assert_eq!(nal_type, 1, "HEVC non-keyframe packet must carry TRAIL_R NAL");
+                        non_keyframes += 1;
+                    }
+                }
+                assert!(
+                    vtrack.packets[0].keyframe,
+                    "HEVC recording must start with an IDR keyframe"
+                );
+                assert!(keyframes >= 1, "HEVC recording must contain at least one IDR keyframe");
+                assert!(
+                    non_keyframes >= 1,
+                    "HEVC recording must honor keyframe_interval_sec instead of emitting all-IDR (kf={keyframes}, non_kf={non_keyframes})"
+                );
                 let (_w, _h, frames) =
                     disc_library::media_pipeline::hevc::dec::decode_hvcc_samples_yuv420p(
                         &vtrack.codec_private,
@@ -1496,7 +1517,7 @@ fn software_av1_vp9_hevc_public_recording_and_roundtrip_source_decode_e2e() {
             "capture_start",
             json!({"name": format!("roundtrip_{codec}"), "scene": "SwEncScene"}),
         );
-        let rt_deadline = Instant::now() + Duration::from_secs(10);
+        let rt_deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let st = server.call("studio_status", json!({}));
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 6 {

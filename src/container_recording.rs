@@ -7911,13 +7911,7 @@ impl ContainerMediaSink {
                     .ok_or("No encoded VP8 picture available to hold")?;
                 (sample, true)
             }
-            VideoCoder::HevcSoftware(enc) => {
-                let sample = enc
-                    .last_frame()
-                    .map(ToOwned::to_owned)
-                    .ok_or("No encoded HEVC picture available to hold")?;
-                (sample, true)
-            }
+            VideoCoder::HevcSoftware(enc) => enc.encode_duplicate_frame()?,
             VideoCoder::Av1Software(enc) => enc.encode_duplicate_frame()?,
             VideoCoder::Vp9(enc) => enc.encode_duplicate_frame()?,
         };
@@ -8153,7 +8147,7 @@ impl ContainerMediaSink {
             VideoCoder::Ffv1(enc) => (enc.encode_yuv420p(&y, &u, &v), true),
             VideoCoder::Mjpeg(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
-            VideoCoder::HevcSoftware(enc) => enc.encode_frame(&y, &u, &v, false)?,
+            VideoCoder::HevcSoftware(enc) => enc.encode_frame(&y, &u, &v, force_idr)?,
             VideoCoder::Av1Software(enc) => enc.encode_frame(&y, &u, &v, false)?,
             VideoCoder::Vp9(enc) => enc.encode_frame(&y, &u, &v, false)?,
         };
@@ -16630,6 +16624,119 @@ mod tests {
             assert_eq!(&audio[1].language, b"jpn", "{file_name}: track 2 language");
             assert_eq!(&audio[2].language, b"fra", "{file_name}: track 3 language");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hevc_software_container_honors_keyframe_interval_and_forced_keyframes() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-hevc-sw-gop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. CFR MKV recording: keyframe_interval_frames = 4, forced keyframe on frame 2,
+        //    and duplicate-frame hold on frame 7.
+        let cfr_path = dir.join("hevc_cfr_gop.mkv");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            None,
+        );
+        opts.video_codec = RecordingVideoCodec::Hevc;
+        opts.rate_control = "crf".into();
+        opts.qp_crf = 26;
+        opts.keyframe_interval_frames = 4;
+        opts.encoder_preference = ContainerEncoderPreference::Software;
+
+        let mut sink = ContainerMediaSink::create(&cfr_path, opts.clone()).unwrap();
+        for f in 0..7usize {
+            if f == 2 {
+                sink.request_keyframe();
+            }
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+        }
+        // Frame 7 (held duplicate) is 1 frame after periodic IDR frame 6 -> non-keyframe.
+        sink.push_duplicate_frame().unwrap();
+        sink.finish().unwrap();
+
+        let track = disc_library::media_pipeline::mkv::extract_mkv_video_any(&cfr_path)
+            .expect("read HEVC CFR MKV")
+            .expect("HEVC video track");
+        assert_eq!(track.codec_id, "V_MPEGH/ISO/HEVC");
+        assert_eq!(track.packets.len(), 8);
+        let kf_flags: Vec<bool> = track.packets.iter().map(|p| p.keyframe).collect();
+        let nal_types: Vec<u8> = track
+            .packets
+            .iter()
+            .map(|p| (p.data[4] >> 1) & 0x3F)
+            .collect();
+        assert_eq!(
+            kf_flags,
+            vec![true, false, true, false, false, false, true, false],
+            "HEVC CFR MKV must mark IDR at 0, forced 2, and periodic 6"
+        );
+        assert_eq!(
+            nal_types,
+            vec![19, 1, 19, 1, 1, 1, 19, 1],
+            "HEVC CFR MKV bitstream NAL types must match container keyframe flags"
+        );
+        let raw_pkts: Vec<Vec<u8>> = track.packets.iter().map(|p| p.data.clone()).collect();
+        let (_w, _h, decoded) =
+            disc_library::media_pipeline::hevc::dec::decode_hvcc_samples_yuv420p(
+                &track.codec_private,
+                &raw_pkts,
+            )
+            .expect("decode HEVC CFR MKV");
+        assert_eq!(decoded.len(), 8);
+
+        // 2. VFR MKV recording: forced keyframe via request_keyframe() on frame 2.
+        let vfr_path = dir.join("hevc_vfr_gop.mkv");
+        let mut vfr_sink = ContainerMediaSink::create(&vfr_path, opts).unwrap();
+        for f in 0..7usize {
+            if f == 2 {
+                vfr_sink.request_keyframe();
+            }
+            let pts_us = (f as u64) * 33_333;
+            vfr_sink
+                .push_bgra_vfr(&test_frame_bgra(64, 48, f), pts_us, 33_333)
+                .unwrap();
+        }
+        vfr_sink.finish().unwrap();
+
+        let vfr_track = disc_library::media_pipeline::mkv::extract_mkv_video_any(&vfr_path)
+            .expect("read HEVC VFR MKV")
+            .expect("HEVC VFR video track");
+        assert_eq!(vfr_track.packets.len(), 7);
+        let vfr_kf: Vec<bool> = vfr_track.packets.iter().map(|p| p.keyframe).collect();
+        let vfr_nals: Vec<u8> = vfr_track
+            .packets
+            .iter()
+            .map(|p| (p.data[4] >> 1) & 0x3F)
+            .collect();
+        assert_eq!(
+            vfr_kf,
+            vec![true, false, true, false, false, false, true],
+            "HEVC VFR MKV must honor request_keyframe() and keyframe_interval_frames"
+        );
+        assert_eq!(vfr_nals, vec![19, 1, 19, 1, 1, 1, 19]);
+        let vfr_pkts: Vec<Vec<u8>> = vfr_track.packets.iter().map(|p| p.data.clone()).collect();
+        let (_vw, _vh, vfr_dec) =
+            disc_library::media_pipeline::hevc::dec::decode_hvcc_samples_yuv420p(
+                &vfr_track.codec_private,
+                &vfr_pkts,
+            )
+            .expect("decode HEVC VFR MKV");
+        assert_eq!(vfr_dec.len(), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

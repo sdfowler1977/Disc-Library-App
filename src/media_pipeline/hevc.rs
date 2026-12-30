@@ -7,9 +7,14 @@
 //! primitives.
 //!
 //! The encoder codes 8-bit 4:2:0 YCbCr pictures into ITU-T H.265 Main Profile
-//! IDR samples: a video parameter set, a sequence parameter set and a picture
+//! samples: a video parameter set, a sequence parameter set and a picture
 //! parameter set describe the geometry, level, timing and colour, and one
-//! intra-only IDR slice codes the picture. Every 16x16 coding tree block is a
+//! intra slice codes each picture. Keyframes (first picture, periodic
+//! `keyframe_interval` boundaries, and explicit `force_keyframe` requests) are
+//! emitted as `IDR_W_RADL` (NAL unit type 19) access units; intermediate
+//! pictures within the GOP are emitted as non-IDR `TRAIL_R` (NAL unit type 1)
+//! intra slices carrying their `slice_pic_order_cnt_lsb` and an empty
+//! short-term reference picture set. Every 16x16 coding tree block is a
 //! single 16x16 coding unit with one 16x16 luma transform and two 8x8 chroma
 //! transforms; the luma prediction mode is selected over all 35 intra modes by
 //! prediction sum of absolute differences, the chroma mode over the DM
@@ -100,12 +105,16 @@ impl SoftwareRateController {
         } else {
             30.0
         };
-        let target_kbps = f64::from(config.target_bitrate_kbps.max(1));
-        let target_bits_per_frame = (target_kbps * 1000.0 / fps_f).max(64.0);
-        let max_bits_per_frame = config.max_bitrate_kbps.filter(|&m| m > 0).map(|m| {
-            let eff_max = f64::from(m.max(config.target_bitrate_kbps.max(1)));
-            (eff_max * 1000.0 / fps_f).max(64.0)
-        });
+        let raw_target_kbps = f64::from(config.target_bitrate_kbps.max(1));
+        let max_bits_per_frame = config
+            .max_bitrate_kbps
+            .filter(|&m| m > 0)
+            .map(|m| (f64::from(m) * 1000.0 / fps_f).max(64.0));
+        let eff_target_kbps = match config.max_bitrate_kbps.filter(|&m| m > 0) {
+            Some(m) => raw_target_kbps.min(f64::from(m)),
+            None => raw_target_kbps,
+        };
+        let target_bits_per_frame = (eff_target_kbps * 1000.0 / fps_f).max(64.0);
         let fallback_qp = if (1..=51).contains(&config.qp_crf) {
             f64::from(config.qp_crf)
         } else {
@@ -146,6 +155,13 @@ impl SoftwareRateController {
 
     pub(crate) fn keyframe_interval(&self) -> u32 {
         self.config.keyframe_interval.max(1)
+    }
+
+    pub(crate) fn max_bits_per_frame(&self) -> Option<f64> {
+        match self.config.mode {
+            RateControlMode::Lossless | RateControlMode::Cqp { .. } => None,
+            _ => self.max_bits_per_frame,
+        }
     }
 
     /// Select the QP (1..=51, or 0 for lossless) for the upcoming frame.
@@ -192,6 +208,19 @@ impl SoftwareRateController {
         }
     }
 
+    /// Feed back the actual encoded frame size in bytes and the QP that was
+    /// required to satisfy any hard `max_bits_per_frame` ceiling.
+    pub(crate) fn record_frame_bytes_at_qp(&mut self, bytes: usize, actual_qp: i32) {
+        if !matches!(
+            self.config.mode,
+            RateControlMode::Lossless | RateControlMode::Cqp { .. }
+        ) && f64::from(actual_qp) > self.current_qp
+        {
+            self.current_qp = f64::from(actual_qp).clamp(4.0, 51.0);
+        }
+        self.record_frame_bytes(bytes);
+    }
+
     /// Feed back the actual encoded frame size in bytes so subsequent frames
     /// converge toward the configured target/max bitrate.
     pub(crate) fn record_frame_bytes(&mut self, bytes: usize) {
@@ -217,7 +246,12 @@ impl SoftwareRateController {
                 let ratio = (bits / self.target_bits_per_frame).clamp(0.25, 4.0);
                 let prop = ratio.log2() * 2.5;
                 let integ = (self.vbv_error_bits / self.target_bits_per_frame) * 0.75;
-                let step = (prop + integ).clamp(-4.0, 4.0);
+                let mut step = (prop + integ).clamp(-4.0, 4.0);
+                if let Some(max_bits) = self.max_bits_per_frame {
+                    if bits > max_bits {
+                        step = step.max(((bits / max_bits).log2() * 3.0).clamp(1.0, 5.0));
+                    }
+                }
                 self.current_qp = (self.current_qp + step).clamp(4.0, 51.0);
             }
             RateControlMode::Vbr | RateControlMode::Vbr2Pass => {
@@ -1427,11 +1461,14 @@ fn encode_slice_cabac(
 
 /// A pure-Rust ITU-T H.265 software encoder for one picture geometry.
 ///
-/// The encoder codes 8-bit 4:2:0 YCbCr pictures into IDR samples framed the
-/// way an MP4 `hvc1` track carries them: a four-byte length prefix followed by
-/// one NAL unit. It honors configured rate-control modes (CBR, VBR, CRF, CQP)
-/// via per-frame adaptive `slice_qp_delta` and runs row-parallel wavefront
-/// analysis across the supplied `ComputeTopology`.
+/// The encoder codes 8-bit 4:2:0 YCbCr pictures into length-prefixed `hvc1`
+/// samples: keyframes (first frame, configured `keyframe_interval` cadence,
+/// and forced-keyframe requests) are coded as `IDR_W_RADL` (NAL type 19),
+/// while non-keyframe pictures within a GOP are coded as `TRAIL_R` (NAL type 1)
+/// intra slices with monotonically advancing `slice_pic_order_cnt_lsb`. It
+/// honors configured rate-control modes (CBR, VBR, CRF, CQP) via per-frame
+/// adaptive `slice_qp_delta` and runs row-parallel wavefront analysis across
+/// the supplied `ComputeTopology`.
 pub struct HevcSoftwareEncoder {
     width: usize,
     height: usize,
@@ -1439,6 +1476,10 @@ pub struct HevcSoftwareEncoder {
     coded_h: usize,
     rate_control: SoftwareRateController,
     last_qp: i32,
+    frame_index: u64,
+    frames_since_keyframe: u64,
+    poc_in_gop: u32,
+    last_was_keyframe: bool,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -1496,6 +1537,10 @@ impl HevcSoftwareEncoder {
             coded_h,
             rate_control,
             last_qp: initial_qp,
+            frame_index: 0,
+            frames_since_keyframe: 0,
+            poc_in_gop: 0,
+            last_was_keyframe: false,
             vps,
             sps,
             pps,
@@ -1531,6 +1576,16 @@ impl HevcSoftwareEncoder {
         self.last_qp
     }
 
+    /// The configured keyframe interval in frames (>= 1).
+    pub fn keyframe_interval(&self) -> u32 {
+        self.rate_control.keyframe_interval()
+    }
+
+    /// Whether the most recently produced frame was an IDR keyframe.
+    pub fn last_was_keyframe(&self) -> bool {
+        self.last_was_keyframe
+    }
+
     /// The most recent picture's reconstruction planes at coded resolution.
     pub fn last_reconstruction(&self) -> Option<(&[u8], &[u8], &[u8])> {
         self.last_rec
@@ -1538,22 +1593,52 @@ impl HevcSoftwareEncoder {
             .map(|(y, u, v)| (y.as_slice(), u.as_slice(), v.as_slice()))
     }
 
-    /// The most recent IDR sample this encoder produced, for replay.
+    /// The most recent sample this encoder produced.
     pub fn last_frame(&self) -> Option<&[u8]> {
         self.last_frame.as_deref()
     }
 
-    /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample with full
-    /// input validation and rate-control feedback. Returns `(sample, is_keyframe)`.
+    /// Encode one 8-bit 4:2:0 YCbCr picture into a length-prefixed `hvc1`
+    /// sample, honoring `force_keyframe`, the configured `keyframe_interval`,
+    /// input validation, and rate-control feedback. Returns `(sample, is_keyframe)`.
     pub fn encode_frame(
         &mut self,
         y: &[u8],
         u: &[u8],
         v: &[u8],
-        _force_keyframe: bool,
+        force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), String> {
-        let sample = self.encode_keyframe_checked(y, u, v)?;
-        Ok((sample, true))
+        let interval = u64::from(self.rate_control.keyframe_interval());
+        let is_keyframe = force_keyframe
+            || self.frame_index == 0
+            || self.frames_since_keyframe >= interval;
+        let sample = self.encode_picture_checked(y, u, v, is_keyframe)?;
+        Ok((sample, is_keyframe))
+    }
+
+    /// Encode a duplicate frame holding the most recent reconstructed picture
+    /// while advancing POC and honoring the configured keyframe cadence.
+    pub fn encode_duplicate_frame(&mut self) -> Result<(Vec<u8>, bool), String> {
+        let Some((rec_y, rec_u, rec_v)) = self.last_rec.as_ref() else {
+            return Err("No encoded HEVC picture available to hold".into());
+        };
+        let width = self.width;
+        let height = self.height;
+        let coded_w = self.coded_w;
+        let cw = width / 2;
+        let ch = height / 2;
+        let coded_cw = coded_w / 2;
+        let mut y = Vec::with_capacity(width * height);
+        for row in 0..height {
+            y.extend_from_slice(&rec_y[row * coded_w..row * coded_w + width]);
+        }
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for row in 0..ch {
+            u.extend_from_slice(&rec_u[row * coded_cw..row * coded_cw + cw]);
+            v.extend_from_slice(&rec_v[row * coded_cw..row * coded_cw + cw]);
+        }
+        self.encode_frame(&y, &u, &v, false)
     }
 
     /// Encode one 8-bit 4:2:0 YCbCr picture into an `hvc1` IDR sample, returning
@@ -1563,6 +1648,99 @@ impl HevcSoftwareEncoder {
         y: &[u8],
         u: &[u8],
         v: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.encode_frame(y, u, v, true).map(|(sample, _)| sample)
+    }
+
+    /// Encode pre-padded YCbCr planes at a specific `frame_qp`, returning the
+    /// length-prefixed `hvc1` sample and reconstructed coded planes.
+    fn encode_coded_planes_at_qp(
+        &self,
+        src_y: &[u8],
+        src_u: &[u8],
+        src_v: &[u8],
+        frame_qp: i32,
+        is_keyframe: bool,
+        poc_lsb: u32,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let coded_w = self.coded_w;
+        let coded_h = self.coded_h;
+        let coded_cw = coded_w / 2;
+        let coded_ch = coded_h / 2;
+        let ctb_w = coded_w / 16;
+        let ctb_h = coded_h / 16;
+        let qp_chroma = map_chroma_qp_420(frame_qp);
+
+        let mut rec_y = vec![0u16; coded_w * coded_h];
+        let mut rec_u = vec![128u16; coded_cw * coded_ch];
+        let mut rec_v = vec![128u16; coded_cw * coded_ch];
+        let row_progress: Vec<AtomicUsize> =
+            (0..ctb_h).map(|_| AtomicUsize::new(0)).collect();
+        let wf = Wavefront {
+            src_y,
+            src_u,
+            src_v,
+            rec_y: SyncPtr(rec_y.as_mut_ptr()),
+            rec_u: SyncPtr(rec_u.as_mut_ptr()),
+            rec_v: SyncPtr(rec_v.as_mut_ptr()),
+            coded_w,
+            coded_h,
+            coded_cw,
+            coded_ch,
+            ctb_w,
+            luma_quant: QuantParams::new(frame_qp, 4),
+            chroma_quant: QuantParams::new(qp_chroma, 3),
+            row_progress: &row_progress,
+        };
+
+        let jobs: Vec<usize> = (0..ctb_h).collect();
+        let (row_decisions, _receipt) =
+            parallel_map(&self.topology, "hevc_intra_analysis", &jobs, |&row| {
+                encode_row(row, &wf)
+            });
+        let decisions: Vec<CtuDecision> = row_decisions.into_iter().flatten().collect();
+
+        let cabac = encode_slice_cabac(&decisions, frame_qp, ctb_w * ctb_h);
+
+        let mut b = EncBitWriter::new();
+        b.bit(true); // first_slice_segment_in_pic_flag
+        if is_keyframe {
+            b.bit(false); // no_output_of_prior_pics_flag (IRAP only)
+        }
+        b.ue(0); // slice_pic_parameter_set_id
+        b.ue(2); // slice_type = I
+        if !is_keyframe {
+            // Non-IDR slice header fields per ITU-T H.265 Clause 7.3.6.1 for
+            // log2_max_pic_order_cnt_lsb_minus4 == 0 and num_short_term_ref_pic_sets == 0.
+            b.bits(4, u64::from(poc_lsb & 0x0F)); // slice_pic_order_cnt_lsb
+            b.bit(false); // short_term_ref_pic_set_sps_flag
+            b.ue(0); // num_negative_pics
+            b.ue(0); // num_positive_pics
+        }
+        b.se(frame_qp - 26); // slice_qp_delta
+        b.byte_align_one();
+        b.bytes.extend_from_slice(&cabac);
+        let nal_unit_type = if is_keyframe { 19 } else { 1 };
+        let nal = wrap_nal(nal_unit_type, &b.bytes);
+
+        let mut sample = Vec::with_capacity(4 + nal.len());
+        sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        sample.extend_from_slice(&nal);
+
+        (
+            sample,
+            rec_y.iter().map(|&v| v as u8).collect(),
+            rec_u.iter().map(|&v| v as u8).collect(),
+            rec_v.iter().map(|&v| v as u8).collect(),
+        )
+    }
+
+    fn encode_picture_checked(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        is_keyframe: bool,
     ) -> Result<Vec<u8>, String> {
         let width = self.width;
         let height = self.height;
@@ -1587,10 +1765,6 @@ impl HevcSoftwareEncoder {
         let coded_h = self.coded_h;
         let coded_cw = coded_w / 2;
         let coded_ch = coded_h / 2;
-        let ctb_w = coded_w / 16;
-        let ctb_h = coded_h / 16;
-        let frame_qp = self.rate_control.next_qp(true).clamp(1, 51);
-        let qp_chroma = map_chroma_qp_420(frame_qp);
 
         // Edge-pad the source planes to whole coding tree blocks.
         let mut src_y = vec![0u8; coded_w * coded_h];
@@ -1622,59 +1796,74 @@ impl HevcSoftwareEncoder {
             }
         }
 
-        let mut rec_y = vec![0u16; coded_w * coded_h];
-        let mut rec_u = vec![128u16; coded_cw * coded_ch];
-        let mut rec_v = vec![128u16; coded_cw * coded_ch];
-        let row_progress: Vec<AtomicUsize> =
-            (0..ctb_h).map(|_| AtomicUsize::new(0)).collect();
-        let wf = Wavefront {
-            src_y: &src_y,
-            src_u: &src_u,
-            src_v: &src_v,
-            rec_y: SyncPtr(rec_y.as_mut_ptr()),
-            rec_u: SyncPtr(rec_u.as_mut_ptr()),
-            rec_v: SyncPtr(rec_v.as_mut_ptr()),
-            coded_w,
-            coded_h,
-            coded_cw,
-            coded_ch,
-            ctb_w,
-            luma_quant: QuantParams::new(frame_qp, 4),
-            chroma_quant: QuantParams::new(qp_chroma, 3),
-            row_progress: &row_progress,
-        };
+        let poc_lsb = if is_keyframe { 0 } else { self.poc_in_gop & 0x0F };
+        let mut frame_qp = self.rate_control.next_qp(is_keyframe).clamp(1, 51);
+        let (mut sample, mut rec_y, mut rec_u, mut rec_v) = self.encode_coded_planes_at_qp(
+            &src_y,
+            &src_u,
+            &src_v,
+            frame_qp,
+            is_keyframe,
+            poc_lsb,
+        );
 
-        let jobs: Vec<usize> = (0..ctb_h).collect();
-        let (row_decisions, _receipt) =
-            parallel_map(&self.topology, "hevc_intra_analysis", &jobs, |&row| {
-                encode_row(row, &wf)
-            });
-        let decisions: Vec<CtuDecision> = row_decisions.into_iter().flatten().collect();
+        if let Some(max_bits) = self.rate_control.max_bits_per_frame() {
+            if ((sample.len() as f64) * 8.0) > max_bits && frame_qp < 51 {
+                let mut lo = (frame_qp + 1).min(51);
+                let mut hi = 51i32;
+                let mut best: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+                let mut highest_tried: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let (cand_s, cand_y, cand_u, cand_v) = self.encode_coded_planes_at_qp(
+                        &src_y,
+                        &src_u,
+                        &src_v,
+                        mid,
+                        is_keyframe,
+                        poc_lsb,
+                    );
+                    let cand_bits = (cand_s.len() as f64) * 8.0;
+                    if cand_bits <= max_bits {
+                        best = Some((mid, cand_s, cand_y, cand_u, cand_v));
+                        if mid == lo {
+                            break;
+                        }
+                        hi = mid - 1;
+                    } else {
+                        if highest_tried.as_ref().is_none_or(|(q, ..)| mid > *q) {
+                            highest_tried = Some((mid, cand_s, cand_y, cand_u, cand_v));
+                        }
+                        if mid == 51 {
+                            break;
+                        }
+                        lo = mid + 1;
+                    }
+                }
+                if let Some((qp, s, ry, ru, rv)) = best.or(highest_tried) {
+                    frame_qp = qp;
+                    sample = s;
+                    rec_y = ry;
+                    rec_u = ru;
+                    rec_v = rv;
+                }
+            }
+        }
 
-        let cabac = encode_slice_cabac(&decisions, frame_qp, ctb_w * ctb_h);
-
-        let mut b = EncBitWriter::new();
-        b.bit(true); // first_slice_segment_in_pic_flag
-        b.bit(false); // no_output_of_prior_pics_flag
-        b.ue(0); // slice_pic_parameter_set_id
-        b.ue(2); // slice_type = I
-        b.se(frame_qp - 26); // slice_qp_delta
-        b.byte_align_one();
-        b.bytes.extend_from_slice(&cabac);
-        let nal = wrap_nal(19, &b.bytes);
-
-        let mut sample = Vec::with_capacity(4 + nal.len());
-        sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        sample.extend_from_slice(&nal);
-
-        self.rate_control.record_frame_bytes(sample.len());
+        self.rate_control
+            .record_frame_bytes_at_qp(sample.len(), frame_qp);
         self.last_qp = frame_qp;
+        self.frame_index = self.frame_index.saturating_add(1);
+        if is_keyframe {
+            self.frames_since_keyframe = 1;
+            self.poc_in_gop = 1;
+        } else {
+            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
+            self.poc_in_gop = self.poc_in_gop.wrapping_add(1);
+        }
+        self.last_was_keyframe = is_keyframe;
         self.last_frame = Some(sample.clone());
-        self.last_rec = Some((
-            rec_y.iter().map(|&v| v as u8).collect(),
-            rec_u.iter().map(|&v| v as u8).collect(),
-            rec_v.iter().map(|&v| v as u8).collect(),
-        ));
+        self.last_rec = Some((rec_y, rec_u, rec_v));
         Ok(sample)
     }
 
@@ -1888,5 +2077,221 @@ mod tests {
             crate::hevc_root::hevc::dec::decode_hvcc_samples_yuv420p(&enc.hvcc(), &samples)
                 .expect("all 15 samples decode");
         assert_eq!(frames.len(), 15);
+    }
+
+    fn first_nal_type(sample: &[u8]) -> u8 {
+        assert!(sample.len() >= 6, "hvc1 sample too short");
+        (sample[4] >> 1) & 0x3F
+    }
+
+    #[test]
+    fn keyframe_interval_and_forced_keyframes_are_honored_and_decode_cleanly() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (32usize, 32usize);
+        let mut enc = HevcSoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Crf { crf: 26 },
+                target_bitrate_kbps: 0,
+                max_bitrate_kbps: None,
+                qp_crf: 26,
+                keyframe_interval: 4,
+            },
+            &topology,
+        )
+        .expect("HEVC encoder with keyframe_interval=4");
+        assert_eq!(enc.keyframe_interval(), 4);
+
+        let mut samples = Vec::new();
+        let mut expected_recons = Vec::new();
+        let mut flags = Vec::new();
+        let mut nal_types = Vec::new();
+        for idx in 0..10usize {
+            let (mut y, u, v) = test_picture(w, h);
+            for p in &mut y {
+                *p = p.wrapping_add((idx * 17) as u8);
+            }
+            // Force a mid-GOP keyframe on frame 2; GOP must reset so next periodic IDR is frame 6.
+            let force = idx == 2;
+            let (sample, is_kf) = enc
+                .encode_frame(&y, &u, &v, force)
+                .expect("encode frame");
+            assert_eq!(enc.last_was_keyframe(), is_kf);
+            nal_types.push(first_nal_type(&sample));
+            flags.push(is_kf);
+            let (ry, ru, rv) = enc.last_reconstruction().expect("reconstruction");
+            expected_recons.push((ry.to_vec(), ru.to_vec(), rv.to_vec()));
+            samples.push(sample);
+
+            // A rejected plane-size error mid-stream must not perturb GOP counters.
+            if idx == 4 {
+                assert!(enc.encode_frame(&y[..8], &u, &v, false).is_err());
+            }
+        }
+
+        assert_eq!(
+            flags,
+            vec![true, false, true, false, false, false, true, false, false, false],
+            "HEVC must emit IDR on frame 0, forced frame 2, and periodic frame 6"
+        );
+        assert_eq!(
+            nal_types,
+            vec![19, 1, 19, 1, 1, 1, 19, 1, 1, 1],
+            "keyframes must use IDR_W_RADL (19) and non-keyframes must use TRAIL_R (1)"
+        );
+
+        let (_dw, _dh, decoded) =
+            crate::hevc_root::hevc::dec::decode_hvcc_samples_yuv420p(&enc.hvcc(), &samples)
+                .expect("mixed IDR + TRAIL_R stream must decode cleanly");
+        assert_eq!(decoded.len(), samples.len());
+        for (idx, (frame, (ry, ru, rv))) in decoded.iter().zip(expected_recons.iter()).enumerate() {
+            assert_eq!((frame.width, frame.height), (w, h));
+            assert_eq!(&frame.y, ry, "luma mismatch at frame {idx}");
+            assert_eq!(&frame.u, ru, "Cb mismatch at frame {idx}");
+            assert_eq!(&frame.v, rv, "Cr mismatch at frame {idx}");
+        }
+
+        // Duplicate frame encoding must advance POC and follow the active GOP interval.
+        // Currently frames_since_keyframe == 4 (frames 6,7,8,9), so the next duplicate frame is IDR,
+        // and the one after that is non-IDR TRAIL_R.
+        let (dup_idr, dup_idr_kf) = enc.encode_duplicate_frame().expect("duplicate IDR");
+        assert!(dup_idr_kf);
+        assert_eq!(first_nal_type(&dup_idr), 19);
+        let (dup_trail, dup_trail_kf) = enc.encode_duplicate_frame().expect("duplicate TRAIL_R");
+        assert!(!dup_trail_kf);
+        assert_eq!(first_nal_type(&dup_trail), 1);
+
+        // Long GOP (> 16 frames) verifies 4-bit slice_pic_order_cnt_lsb wrap-around.
+        let mut long_gop = HevcSoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Crf { crf: 28 },
+                target_bitrate_kbps: 0,
+                max_bitrate_kbps: None,
+                qp_crf: 28,
+                keyframe_interval: 22,
+            },
+            &topology,
+        )
+        .expect("long GOP encoder");
+        let mut long_samples = Vec::with_capacity(24);
+        let mut long_recons = Vec::with_capacity(24);
+        for idx in 0..24usize {
+            let (mut y, u, v) = test_picture(w, h);
+            for p in &mut y {
+                *p = p.wrapping_add((idx * 9) as u8);
+            }
+            let (s, is_kf) = long_gop.encode_frame(&y, &u, &v, false).unwrap();
+            let expect_kf = idx == 0 || idx == 22;
+            assert_eq!(is_kf, expect_kf, "unexpected keyframe flag at frame {idx}");
+            assert_eq!(first_nal_type(&s), if expect_kf { 19 } else { 1 });
+            let (ry, _, _) = long_gop.last_reconstruction().unwrap();
+            long_recons.push(ry.to_vec());
+            long_samples.push(s);
+        }
+        let (_lw, _lh, long_dec) = crate::hevc_root::hevc::dec::decode_hvcc_samples_yuv420p(
+            &long_gop.hvcc(),
+            &long_samples,
+        )
+        .expect("24-frame long-GOP stream with POC LSB wrap must decode cleanly");
+        assert_eq!(long_dec.len(), 24);
+        for (idx, (dec_f, exp_y)) in long_dec.iter().zip(long_recons.iter()).enumerate() {
+            assert_eq!(&dec_f.y, exp_y, "long-GOP decode order mismatch at frame {idx}");
+        }
+
+        // keyframe_interval == 1 must emit every frame as an IDR keyframe.
+        let mut all_idr = HevcSoftwareEncoder::with_rate_control(
+            w,
+            h,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Crf { crf: 26 },
+                target_bitrate_kbps: 0,
+                max_bitrate_kbps: None,
+                qp_crf: 26,
+                keyframe_interval: 1,
+            },
+            &topology,
+        )
+        .expect("all-IDR encoder");
+        let (y, u, v) = test_picture(w, h);
+        for _ in 0..4 {
+            let (s, is_kf) = all_idr.encode_frame(&y, &u, &v, false).unwrap();
+            assert!(is_kf);
+            assert_eq!(first_nal_type(&s), 19);
+        }
+    }
+
+    #[test]
+    fn max_bitrate_ceiling_is_honored_even_below_target_and_in_cbr() {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (y, u, v) = test_picture(32, 32);
+
+        let mut uncapped = HevcSoftwareEncoder::with_rate_control(
+            32,
+            32,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 2_000,
+                max_bitrate_kbps: None,
+                qp_crf: 26,
+                keyframe_interval: 10,
+            },
+            &topology,
+        )
+        .expect("uncapped CBR encoder");
+        // Intentionally specify max_bitrate_kbps strictly below target_bitrate_kbps.
+        let mut capped = HevcSoftwareEncoder::with_rate_control(
+            32,
+            32,
+            (30, 1),
+            SoftwareRateControlConfig {
+                mode: RateControlMode::Cbr,
+                target_bitrate_kbps: 2_000,
+                max_bitrate_kbps: Some(160),
+                qp_crf: 26,
+                keyframe_interval: 10,
+            },
+            &topology,
+        )
+        .expect("capped CBR encoder");
+
+        let max_bits_per_frame = (160.0 * 1000.0) / 30.0;
+        let mut uncapped_bytes = 0usize;
+        let mut capped_bytes = 0usize;
+        let mut capped_samples = Vec::new();
+        for _ in 0..4 {
+            let (su, _) = uncapped.encode_frame(&y, &u, &v, false).unwrap();
+            let (sc, _) = capped.encode_frame(&y, &u, &v, false).unwrap();
+            assert!(
+                ((sc.len() as f64) * 8.0) <= max_bits_per_frame,
+                "capped CBR frame ({} bits) exceeded configured max ceiling ({max_bits_per_frame} bits)",
+                sc.len() * 8
+            );
+            uncapped_bytes += su.len();
+            capped_bytes += sc.len();
+            capped_samples.push(sc);
+        }
+        assert!(
+            capped_bytes < uncapped_bytes,
+            "max_bitrate_kbps below target must constrain output ({capped_bytes} vs {uncapped_bytes})"
+        );
+        assert!(
+            capped.last_qp() > uncapped.last_qp(),
+            "capped CBR must drive higher QP ({} vs {})",
+            capped.last_qp(),
+            uncapped.last_qp()
+        );
+        let (_w, _h, dec) = crate::hevc_root::hevc::dec::decode_hvcc_samples_yuv420p(
+            &capped.hvcc(),
+            &capped_samples,
+        )
+        .expect("capped HEVC samples decode");
+        assert_eq!(dec.len(), 4);
     }
 }
