@@ -223,7 +223,7 @@ impl Media {
                 let track = if audio.wide_pcm() {
                     wide_matroska_pcm(source, audio, cancel)?
                 } else {
-                    crate::legacy_footage::read_matroska_audio_track_inner(
+                    crate::legacy_footage::read_matroska_audio_track_with_peak(
                         source,
                         index,
                         Some(budget),

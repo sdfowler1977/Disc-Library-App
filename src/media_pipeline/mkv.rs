@@ -235,6 +235,78 @@ const BUFFER_SIZE: usize = 4 * 1024 * 1024;
 pub const WRITER_BUFFER_BYTES: u64 = (3 * BUFFER_SIZE) as u64;
 
 impl MkvWriter {
+    /// Keep the original track numbers, video headers (including color and
+    /// display geometry), subtitle settings, language and selection flags.
+    /// Only the requested tracks get a new PCM sample description.
+    pub fn for_soundtracks(source: &Path, output: File, depths: &BTreeMap<u64, u16>) -> R<Self> {
+        fn children(mut body: &[u8]) -> R<Vec<(u32, &[u8])>> {
+            let mut out = Vec::new();
+            while !body.is_empty() {
+                let (id, pos) = read_vint_id_slice(body, 0).ok_or("Invalid track field")?;
+                let (size, start) = read_vint_size_slice(body, pos).ok_or("Invalid track size")?;
+                let len = usize::try_from(size.ok_or("Unknown track size")?)
+                    .map_err(|_| "Track size overflow")?;
+                let end = start.checked_add(len).ok_or("Track size overflow")?;
+                out.push((id, body.get(start..end).ok_or("Truncated track entry")?));
+                body = &body[end..];
+            }
+            Ok(out)
+        }
+        let mut layout = SoundtrackLayout::default();
+        let meta = metadata_with_entries(source, Some(&mut layout))?;
+        let (scale, duration) = (layout.scale, layout.duration);
+        let mut tracks = Vec::new();
+        for (id, entry) in children(&layout.entries)? {
+            if id != 0xAE {
+                continue;
+            }
+            let fields = children(entry)?;
+            let number = fields.iter().find(|f| f.0 == 0xD7)
+                .map(|f| read_ebml_uint_slice(f.1)).ok_or("Missing track number")?;
+            let Some(&bits) = depths.get(&number) else {
+                tracks.extend(elem_bytes(id, entry));
+                continue;
+            };
+            let mut edited = elem_str(0x86, "A_PCM/FLOAT/IEEE");
+            for (field, data) in fields {
+                match field {
+                    // Codec ID, private data, delay, preroll, packet duration,
+                    // codec name and checksum no longer describe this stream.
+                    0x86 | 0x63A2 | 0x56AA | 0x56BB | 0x23E383 | 0x258688 | 0xBF => {}
+                    0x6D80 => return Err("Encoded track contents require decoding".into()),
+                    0xE1 => {
+                        let mut audio = elem_uint(0x6264, u64::from(bits));
+                        for (key, value) in children(data)? {
+                            if !matches!(key, 0x6264 | 0xBF) {
+                                audio.extend(elem_bytes(key, value));
+                            }
+                        }
+                        edited.extend(elem_bytes(field, &audio));
+                    }
+                    _ => edited.extend(elem_bytes(field, data)),
+                }
+            }
+            tracks.extend(elem_bytes(id, &edited));
+        }
+        if tracks.is_empty() {
+            return Err("Missing Matroska track entries".into());
+        }
+        Self::with_file(
+            output,
+            "",
+            &[],
+            &[],
+            &meta.attachments,
+            false,
+            "matroska",
+            Some(SoundtrackLayout {
+                entries: tracks,
+                scale,
+                duration,
+            }),
+        )
+    }
+
     /// Start a Matroska file that carries no tags.
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         Self::create_with_tags(output, title, tracks, &[])

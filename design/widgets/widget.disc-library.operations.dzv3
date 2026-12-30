@@ -4,8 +4,30 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d5b56c87dcbcb601a1211ea09ed845c60a8df516b096e07ac5bf1889567dffe0",
+  "content_digest": "sha256:bad19ba249bb35ad5d8fffeeb1e5578dd606ba2eecc6c9e3f547b9e22c449e96",
   "controls": {
+    "combing_detection": {
+      "label": "Combing detection",
+      "actions": ["analyze", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "sensitivity:float",
+        "min_duration_ms:uint",
+        "artifacts:choice:both|combing|blended_fields",
+        "region_x:uint",
+        "region_y:uint",
+        "region_width:uint",
+        "region_height:uint",
+        "motion_threshold:float",
+        "min_pixels:uint",
+        "tracking_radius:uint",
+        "outline_width:uint",
+        "workers:uint",
+        "overwrite:bool"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [
@@ -265,6 +287,26 @@
         "bitrate_kbps:uint"
       ]
     },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
     "tilt_shift": {
       "label": "Tilt-shift miniature",
       "fields": [
@@ -282,6 +324,43 @@
         "keyframes:list:time_seconds.float|position.float|angle.float|focus_width.float|transition_width.float|max_blur.float|saturation.float|contrast.float|easing.text",
         "workers:uint",
         "bitrate_kbps:uint"
+      ]
+    },
+    "motion_blur": {
+      "label": "Motion blur",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:directional|radial|zoom",
+        "strength:float",
+        "angle:float",
+        "center_x:float",
+        "center_y:float",
+        "sample_quality:choice:draft|balanced|high|ultra|custom",
+        "samples:uint",
+        "shutter_angle:float",
+        "blend:float",
+        "temporal:bool",
+        "temporal_frames:uint",
+        "temporal_decay:float",
+        "keyframes:list:frame.uint|strength.float|angle.float|center_x.float|center_y.float",
+        "workers:uint",
+        "max_cached_frames:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "bloom_effect": {
+      "label": "Bloom lighting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "softness:float",
+        "radius:float",
+        "intensity:float",
+        "tint:text",
+        "blend:float",
+        "workers:uint"
       ]
     },
     "watercolor_effect": {
@@ -503,7 +582,17 @@
         "bit_depth:choice:8|10|12|16",
         "endianness:choice:big|little",
         "descriptor:choice:auto|luma|rgb|rgba|abgr",
-        "transfer:choice:linear|bt709",
+        "version:choice:v1|v2",
+        "sample_format:choice:integer|bit1|float16|float32|float64",
+        "transfer:choice:inherit|linear|bt709|pq|hlg",
+        "colorimetric:choice:inherit|bt709|bt2020",
+        "hdr_metadata:choice:preserve|replace",
+        "mastering_primaries:text",
+        "mastering_white_point:text",
+        "mastering_min_luminance:float",
+        "mastering_luminance:float",
+        "max_content_light_level:uint",
+        "max_frame_average_light_level:uint",
         "name_template:text",
         "name_start:int",
         "resource_mode:choice:auto|standard|performance|yolo",
@@ -880,6 +969,40 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "library_playlists": {
+      "label": "Library playlists",
+      "actions": [
+        "status",
+        "create",
+        "rename",
+        "delete",
+        "duplicate",
+        "move_playlist",
+        "add_item",
+        "remove_item",
+        "move_item",
+        "import",
+        "export",
+        "play",
+        "next",
+        "previous",
+        "stop",
+        "set_mode"
+      ],
+      "fields": [
+        "name:text",
+        "new_name:text",
+        "path:text",
+        "items:list:path.path",
+        "index:uint",
+        "from:uint",
+        "to:uint",
+        "file:path",
+        "output:path",
+        "mode:choice:sequential|shuffle|repeat_one|repeat_all",
+        "seed:uint"
       ]
     },
     "farbfeld_sequence": {
@@ -1672,6 +1795,70 @@
         "resource_mode:choice:auto|standard|performance|yolo",
         "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint",
+        "overwrite:bool"
+      ]
+    },
+    "audio_tremolo": {
+      "label": "Tremolo and stereo pan",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:tremolo|auto_pan",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "mix:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "buffer_frames:uint",
+        "overwrite:bool"
+      ]
+    },
+    "audio_phaser": {
+      "label": "Audio phaser",
+      "description": "Sweep the sound of an audio or video file. Leave Track blank for all soundtracks.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "stages:uint",
+        "rate_hz:float",
+        "depth:float",
+        "center_hz:float",
+        "feedback:float",
+        "stereo_phase_deg:float",
+        "mix:float",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "audio_vibrato": {
+      "label": "Audio vibrato",
+      "fields": [
+        "source:path",
+        "output:path",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth_cents:float",
+        "mix:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "fade_in_ms:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "buffer_frames:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
       ]
     },
@@ -2623,6 +2810,28 @@
         "frame_rate_den:uint"
       ]
     },
+    "source_scroll": {
+      "label": "Source scroll",
+      "actions": [
+        "set",
+        "clear",
+        "pause",
+        "resume",
+        "reset",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "speed_x:float",
+        "speed_y:float",
+        "edge_mode:choice:wrap|transparent",
+        "bounds_x:object",
+        "bounds_y:object",
+        "paused:bool",
+        "enabled:bool"
+      ]
+    },
     "conversion_profiles": {
       "label": "Conversion profiles",
       "actions": [
@@ -2998,7 +3207,8 @@
         "bitrate_kbps:uint",
         "max_concurrent:uint",
         "poll_interval_ms:uint",
-        "id:uint",
+        "id:text",
+        "legacy_store:bool",
         "start_epoch_secs:uint",
         "now_epoch_secs:uint",
         "repeat:choice:once|daily|weekly",
@@ -3157,6 +3367,26 @@
         "split_format:choice:pcm16|float32",
         "write_bpm_tag:bool",
         "workers:uint"
+      ]
+    },
+    "silence_splitting": {
+      "label": "Silence splitting",
+      "actions": [
+        "analyze",
+        "split",
+        "trim",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold_db:float",
+        "min_silence_ms:uint",
+        "keep_silence_ms:uint",
+        "min_segment_ms:uint",
+        "audio_track:uint",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "scene_cut": {

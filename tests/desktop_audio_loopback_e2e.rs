@@ -1371,161 +1371,29 @@ fn cli_one_shot_start_completes_real_capture_and_never_fakes_success() {
 #[cfg(target_os = "linux")]
 #[test]
 fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
-    use std::os::unix::fs::PermissionsExt;
-
-    struct ChildGuard(Vec<Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            for child in self.0.iter_mut().rev() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    let scratch = Scratch::new("pw-sink-mon-e2e");
+    use disc_os_ffi::pipewire_audio::{route_properties, Monitor, Playback};
+    let scratch = Scratch::new("sink-monitor");
     let data = scratch.data_dir();
-    let rt = scratch.path().join("rt");
-    let state_dir = scratch.path().join("state");
-    let cfg_dir = scratch.path().join("cfg");
-    fs::create_dir_all(&rt).expect("create pipewire runtime dir");
-    fs::create_dir_all(&state_dir).expect("create state dir");
-    fs::create_dir_all(&cfg_dir).expect("create config dir");
-    fs::set_permissions(&rt, fs::Permissions::from_mode(0o700)).expect("chmod 700 runtime dir");
-
-    // Relative runtime paths keep every Unix domain socket well below Linux's
-    // 108-byte sockaddr_un sun_path limit regardless of TMPDIR depth.
-    let dbus_addr = "unix:path=./dbus.sock";
-    let mut guards = ChildGuard(Vec::new());
-
-    let dbus = Command::new("dbus-daemon")
-        .current_dir(&rt)
-        .args([
-            "--session",
-            "--nopidfile",
-            "--nofork",
-            &format!("--address={dbus_addr}"),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn lane-local dbus-daemon");
-    guards.0.push(dbus);
-
-    let dbus_deadline = Instant::now() + Duration::from_secs(5);
-    while !rt.join("dbus.sock").exists() {
-        assert!(
-            Instant::now() < dbus_deadline,
-            "lane-local dbus-daemon socket never appeared"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let pw = Command::new("pipewire")
-        .current_dir(&rt)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
-        .env("XDG_STATE_HOME", &state_dir)
-        .env("XDG_CONFIG_HOME", &cfg_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn lane-local pipewire");
-    guards.0.push(pw);
-
-    let pw_deadline = Instant::now() + Duration::from_secs(5);
-    while !rt.join("pipewire-0").exists() {
-        assert!(
-            Instant::now() < pw_deadline,
-            "lane-local pipewire-0 socket never appeared"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let wp = Command::new("wireplumber")
-        .current_dir(&rt)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
-        .env("XDG_STATE_HOME", &state_dir)
-        .env("XDG_CONFIG_HOME", &cfg_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn lane-local wireplumber");
-    guards.0.push(wp);
-
-    // Give wireplumber a moment to attach its session-manager scripts.
-    std::thread::sleep(Duration::from_millis(700));
-
-    let sink_name = "dl-loopback-e2e-sink";
-    let create_sink = Command::new("pw-cli")
-        .current_dir(&rt)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
-        .args([
-            "create-node",
-            "adapter",
-            &format!(
-                "{{ factory.name=support.null-audio-sink node.name={sink_name} node.description=\"DL Loopback E2E Sink\" media.class=Audio/Sink object.linger=true audio.channels=2 audio.position=[FL,FR] monitor.channel-volumes=true }}"
-            ),
-        ])
-        .output()
-        .expect("create PipeWire null-audio-sink");
-    assert!(
-        create_sink.status.success(),
-        "pw-cli create-node failed: {}",
-        String::from_utf8_lossy(&create_sink.stderr)
-    );
-
-    // Wait until wireplumber exposes the null sink's monitor/playback ports and
-    // record the sink's object.serial so we can verify target.object matching.
-    let sink_serial: String = {
-        let ready_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let dump = Command::new("pw-dump")
-                .current_dir(&rt)
-                .env("XDG_RUNTIME_DIR", ".")
-                .env("PIPEWIRE_RUNTIME_DIR", ".")
-                .output()
-                .expect("run pw-dump");
-            if dump.status.success() {
-                if let Ok(objs) = serde_json::from_slice::<Vec<Value>>(&dump.stdout) {
-                    if let Some(node) = objs.iter().find(|o| {
-                        o["type"] == "PipeWire:Interface:Node"
-                            && o["info"]["props"]["node.name"] == sink_name
-                            && o["info"]["n-output-ports"].as_u64().unwrap_or(0) >= 2
-                            && o["info"]["n-input-ports"].as_u64().unwrap_or(0) >= 2
-                    }) {
-                        break node["info"]["props"]["object.serial"]
-                            .as_u64()
-                            .map(|s| s.to_string())
-                            .or_else(|| {
-                                node["info"]["props"]["object.serial"]
-                                    .as_str()
-                                    .map(str::to_owned)
-                            })
-                            .expect("null sink must have object.serial");
-                    }
-                }
-            }
-            assert!(
-                Instant::now() < ready_deadline,
-                "null-audio-sink {sink_name} never activated its monitor ports"
-            );
-            std::thread::sleep(Duration::from_millis(100));
+    let sink_name = format!("loopback-{}", std::process::id());
+    let _monitor = Monitor::create(&sink_name).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sink_serial = loop {
+        if let Some(serial) = route_properties()
+            .unwrap()
+            .iter()
+            .find(|p| p.get("node.name") == Some(&sink_name))
+            .and_then(|p| p.get("object.serial"))
+            .cloned()
+        {
+            break serial;
         }
+        assert!(Instant::now() < deadline, "monitor registration timed out");
+        std::thread::sleep(Duration::from_millis(50));
     };
 
     // 1. Enumerate through the product CLI and confirm our sink monitor appears.
     let list_out = Command::new(binary())
-        .current_dir(&rt)
         .env("DISC_LIBRARY_DATA", &data)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
         .args(["--desktop-audio-loopback", "list"])
         .output()
         .expect("run CLI list against PipeWire");
@@ -1544,7 +1412,7 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     );
 
     // 2. Write a real 3.5-second stereo dual-tone WAV (440 Hz L, 880 Hz R) and
-    //    play it continuously to the null-audio-sink via pw-play.
+    //    publish its samples to the designated monitor.
     let tone_path = scratch.path().join("input_dual_tone.wav");
     {
         let rate = 48_000u32;
@@ -1568,17 +1436,10 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
         writer.finalize().expect("finalize input tone WAV");
     }
 
-    let player = Command::new("pw-play")
-        .current_dir(&rt)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
-        .args(["--target", sink_name, &tone_path.to_string_lossy()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pw-play to null-audio-sink");
-    guards.0.push(player);
+    let raw = fs::read(&tone_path).unwrap();
+    let (header, samples) = decode_wav_f32_samples(&raw);
+    let pcm = samples.into_iter().map(|s| (s * 32767.) as i16).collect();
+    let _player = Playback::start(pcm, header.sample_rate, 2, "", Some(&sink_name), None).unwrap();
     std::thread::sleep(Duration::from_millis(250));
 
     // 3. Capture real sink-monitor audio via the product CLI and verify live
@@ -1597,11 +1458,7 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     .to_string();
 
     let capture_child = Command::new(binary())
-        .current_dir(&rt)
         .env("DISC_LIBRARY_DATA", &data)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
         .args(["--desktop-audio-loopback", "start", &start_args])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1611,46 +1468,26 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     let mut observed_stream_props = false;
     let poll_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < poll_deadline {
-        if let Ok(dump) = Command::new("pw-dump")
-            .current_dir(&rt)
-            .env("XDG_RUNTIME_DIR", ".")
-            .env("PIPEWIRE_RUNTIME_DIR", ".")
-            .output()
-        {
-            if dump.status.success() {
-                if let Ok(objs) = serde_json::from_slice::<Vec<Value>>(&dump.stdout) {
-                    if let Some(stream) = objs.iter().find(|o| {
-                        o["type"] == "PipeWire:Interface:Node"
-                            && o["info"]["props"]["media.class"] == "Stream/Input/Audio"
-                            && (o["info"]["props"]["media.name"] == "Desktop audio"
-                                || o["info"]["props"]["node.name"] == "Desktop audio")
-                    }) {
-                        let props = &stream["info"]["props"];
-                        let capture_sink = props["stream.capture.sink"]
-                            .as_bool()
-                            .unwrap_or_else(|| props["stream.capture.sink"].as_str() == Some("true"));
-                        let target_obj = props["target.object"]
-                            .as_u64()
-                            .map(|v| v.to_string())
-                            .or_else(|| props["target.object"].as_str().map(str::to_owned));
-                        assert!(
-                            capture_sink,
-                            "live PipeWire sink-monitor stream must set stream.capture.sink=true: {props}"
-                        );
-                        assert_eq!(
-                            target_obj.as_deref(),
-                            Some(sink_serial.as_str()),
-                            "live PipeWire sink-monitor stream must select target via target.object={sink_serial}: {props}"
-                        );
-                        assert!(
-                            props["node.target"].is_null(),
-                            "live PipeWire stream must not use deprecated node.target: {props}"
-                        );
-                        observed_stream_props = true;
-                        break;
-                    }
-                }
+        for props in route_properties().unwrap() {
+            if props
+                .get("media.class")
+                .is_some_and(|v| v == "Stream/Input/Audio")
+                && ["node.name", "media.name"]
+                    .iter()
+                    .any(|k| props.get(*k).is_some_and(|v| v == "Desktop audio"))
+            {
+                assert_eq!(
+                    props.get("stream.capture.sink").map(String::as_str),
+                    Some("true"),
+                    "{props:?}"
+                );
+                assert_eq!(props.get("target.object"), Some(&sink_serial), "{props:?}");
+                assert!(!props.contains_key("node.target"), "{props:?}");
+                observed_stream_props = true;
             }
+        }
+        if observed_stream_props {
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1666,7 +1503,7 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     );
     assert!(
         observed_stream_props,
-        "never observed live Desktop audio stream in pw-dump during capture"
+        "no live Desktop audio stream in the registry during capture"
     );
 
     let report: Value = serde_json::from_slice(&capture_out.stdout).expect("capture JSON report");
@@ -1726,11 +1563,7 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     })
     .to_string();
     let bad_capture = Command::new(binary())
-        .current_dir(&rt)
         .env("DISC_LIBRARY_DATA", &data)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
         .args(["--desktop-audio-loopback", "start", &bad_args])
         .output()
         .expect("run missing-sink CLI start");
@@ -1744,11 +1577,7 @@ fn real_linux_pipewire_sink_monitor_captures_audio_and_publishes_wav_e2e() {
     );
 
     let list_after = Command::new(binary())
-        .current_dir(&rt)
         .env("DISC_LIBRARY_DATA", &data)
-        .env("XDG_RUNTIME_DIR", ".")
-        .env("PIPEWIRE_RUNTIME_DIR", ".")
-        .env("DBUS_SESSION_BUS_ADDRESS", dbus_addr)
         .args(["--desktop-audio-loopback", "list"])
         .output()
         .expect("run CLI list after scoped failure");
