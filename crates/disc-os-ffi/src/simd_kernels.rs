@@ -5352,6 +5352,559 @@ pub fn halftone_screen_span_rgba16(
     (stats, backend)
 }
 
+// ===========================================================================
+// 7. Posterize Quantization & Ordered-Dither Vector Kernels (R20)
+// ===========================================================================
+
+/// Runtime parameters for the vectorized non-diffusion posterize kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct PosterizeKernelParams {
+    /// Target levels per colour channel (`>= 1`; `1` collapses to the channel
+    /// midpoint `(maximum * 0.5).round()`, `>= 2` quantizes onto the uniform
+    /// ladder with step `maximum / (levels - 1)`).
+    pub levels: u32,
+    /// True when the 8×8 Bayer ordered dither bias (`0..=63` over `64` cells,
+    /// Bayer 1973) is applied before quantization.
+    pub ordered_dither: bool,
+    /// Linear dry/wet blend factor on the closed unit interval `[0.0, 1.0]`.
+    pub strength: f64,
+}
+
+/// Active hardware vector backend selected at runtime for the posterize
+/// kernels. Always matches the exact kernel tier actually dispatched.
+pub fn posterize_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+/// IEEE-754 binary64 constant `0.5 - 2^-54` (`0x3FDFFFFFFFFFFFFF`).
+/// For every nonnegative finite `f64`, `floor(x + HALF_MINUS_ULP)` is
+/// bit-identical to round-half-away-from-zero (`f64::round`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const POSTERIZE_HALF_MINUS_ULP: f64 = f64::from_bits(0x3FDF_FFFF_FFFF_FFFF);
+
+#[inline]
+fn posterize_fill_bayer_offsets(
+    offsets: &mut [f64],
+    x_start: usize,
+    row: usize,
+    step: f64,
+    ordered_dither: bool,
+) {
+    if !ordered_dither {
+        offsets.fill(0.0);
+        return;
+    }
+    let row_table = &HALFTONE_BAYER_8[row & 7];
+    for (i, slot) in offsets.iter_mut().enumerate() {
+        // Bayer 1973 8×8 dispersed-dot matrix (`0..=63` over `64` cells,
+        // centered to `(-0.5, +0.5)` of one quantization step).
+        let threshold = row_table[(x_start + i) & 7];
+        *slot = ((threshold + 0.5) / 64.0 - 0.5) * step;
+    }
+}
+
+fn posterize_span_f64_scalar(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+) {
+    let len = r.len();
+    if params.levels <= 1 {
+        let target = (maximum * 0.5).round();
+        let strength = params.strength;
+        for i in 0..len {
+            r[i] = r[i] + strength * (target - r[i]);
+            g[i] = g[i] + strength * (target - g[i]);
+            b[i] = b[i] + strength * (target - b[i]);
+        }
+        return;
+    }
+    let step = maximum / f64::from(params.levels - 1);
+    let strength = params.strength;
+    for i in 0..len {
+        let offset = offsets[i];
+        let br = (r[i] + offset).clamp(0.0, maximum);
+        let bg = (g[i] + offset).clamp(0.0, maximum);
+        let bb = (b[i] + offset).clamp(0.0, maximum);
+        let qr = ((br / step).round() * step).clamp(0.0, maximum);
+        let qg = ((bg / step).round() * step).clamp(0.0, maximum);
+        let qb = ((bb / step).round() * step).clamp(0.0, maximum);
+        r[i] = r[i] + strength * (qr - r[i]);
+        g[i] = g[i] + strength * (qg - g[i]);
+        b[i] = b[i] + strength * (qb - b[i]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn posterize_span_f64_sse41(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = r.len();
+    let v_strength = _mm_set1_pd(params.strength);
+    let mut i = 0usize;
+    if params.levels <= 1 {
+        let v_target = _mm_set1_pd((maximum * 0.5).round());
+        while i + 2 <= len {
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm_loadu_pd(ptr);
+                let blended = _mm_add_pd(orig, _mm_mul_pd(v_strength, _mm_sub_pd(v_target, orig)));
+                _mm_storeu_pd(ptr, blended);
+            }
+            i += 2;
+        }
+    } else {
+        let step = maximum / f64::from(params.levels - 1);
+        let v_zero = _mm_setzero_pd();
+        let v_max = _mm_set1_pd(maximum);
+        let v_step = _mm_set1_pd(step);
+        let v_half = _mm_set1_pd(POSTERIZE_HALF_MINUS_ULP);
+        while i + 2 <= len {
+            let v_off = _mm_loadu_pd(offsets.as_ptr().add(i));
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm_loadu_pd(ptr);
+                let biased = _mm_min_pd(_mm_max_pd(_mm_add_pd(orig, v_off), v_zero), v_max);
+                let rung = _mm_floor_pd(_mm_add_pd(_mm_div_pd(biased, v_step), v_half));
+                let quant = _mm_min_pd(_mm_max_pd(_mm_mul_pd(rung, v_step), v_zero), v_max);
+                let blended = _mm_add_pd(orig, _mm_mul_pd(v_strength, _mm_sub_pd(quant, orig)));
+                _mm_storeu_pd(ptr, blended);
+            }
+            i += 2;
+        }
+    }
+    if i < len {
+        posterize_span_f64_scalar(
+            &mut r[i..],
+            &mut g[i..],
+            &mut b[i..],
+            &offsets[i..],
+            params,
+            maximum,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn posterize_span_f64_avx2(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = r.len();
+    let v_strength = _mm256_set1_pd(params.strength);
+    let mut i = 0usize;
+    if params.levels <= 1 {
+        let v_target = _mm256_set1_pd((maximum * 0.5).round());
+        while i + 4 <= len {
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm256_loadu_pd(ptr);
+                let blended =
+                    _mm256_add_pd(orig, _mm256_mul_pd(v_strength, _mm256_sub_pd(v_target, orig)));
+                _mm256_storeu_pd(ptr, blended);
+            }
+            i += 4;
+        }
+    } else {
+        let step = maximum / f64::from(params.levels - 1);
+        let v_zero = _mm256_setzero_pd();
+        let v_max = _mm256_set1_pd(maximum);
+        let v_step = _mm256_set1_pd(step);
+        let v_half = _mm256_set1_pd(POSTERIZE_HALF_MINUS_ULP);
+        while i + 4 <= len {
+            let v_off = _mm256_loadu_pd(offsets.as_ptr().add(i));
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm256_loadu_pd(ptr);
+                let biased =
+                    _mm256_min_pd(_mm256_max_pd(_mm256_add_pd(orig, v_off), v_zero), v_max);
+                let rung = _mm256_floor_pd(_mm256_add_pd(_mm256_div_pd(biased, v_step), v_half));
+                let quant =
+                    _mm256_min_pd(_mm256_max_pd(_mm256_mul_pd(rung, v_step), v_zero), v_max);
+                let blended =
+                    _mm256_add_pd(orig, _mm256_mul_pd(v_strength, _mm256_sub_pd(quant, orig)));
+                _mm256_storeu_pd(ptr, blended);
+            }
+            i += 4;
+        }
+    }
+    if i < len {
+        posterize_span_f64_scalar(
+            &mut r[i..],
+            &mut g[i..],
+            &mut b[i..],
+            &offsets[i..],
+            params,
+            maximum,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn posterize_span_f64_avx512f(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = r.len();
+    let v_strength = _mm512_set1_pd(params.strength);
+    let mut i = 0usize;
+    if params.levels <= 1 {
+        let v_target = _mm512_set1_pd((maximum * 0.5).round());
+        while i + 8 <= len {
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm512_loadu_pd(ptr);
+                let blended =
+                    _mm512_add_pd(orig, _mm512_mul_pd(v_strength, _mm512_sub_pd(v_target, orig)));
+                _mm512_storeu_pd(ptr, blended);
+            }
+            i += 8;
+        }
+    } else {
+        let step = maximum / f64::from(params.levels - 1);
+        let v_zero = _mm512_setzero_pd();
+        let v_max = _mm512_set1_pd(maximum);
+        let v_step = _mm512_set1_pd(step);
+        let v_half = _mm512_set1_pd(POSTERIZE_HALF_MINUS_ULP);
+        while i + 8 <= len {
+            let v_off = _mm512_loadu_pd(offsets.as_ptr().add(i));
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = _mm512_loadu_pd(ptr);
+                let biased =
+                    _mm512_min_pd(_mm512_max_pd(_mm512_add_pd(orig, v_off), v_zero), v_max);
+                let sum = _mm512_add_pd(_mm512_div_pd(biased, v_step), v_half);
+                let rung =
+                    _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(sum);
+                let quant =
+                    _mm512_min_pd(_mm512_max_pd(_mm512_mul_pd(rung, v_step), v_zero), v_max);
+                let blended =
+                    _mm512_add_pd(orig, _mm512_mul_pd(v_strength, _mm512_sub_pd(quant, orig)));
+                _mm512_storeu_pd(ptr, blended);
+            }
+            i += 8;
+        }
+    }
+    if i < len {
+        posterize_span_f64_scalar(
+            &mut r[i..],
+            &mut g[i..],
+            &mut b[i..],
+            &offsets[i..],
+            params,
+            maximum,
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn posterize_span_f64_neon(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+) {
+    use std::arch::aarch64::*;
+
+    let len = r.len();
+    let v_strength = vdupq_n_f64(params.strength);
+    let mut i = 0usize;
+    if params.levels <= 1 {
+        let v_target = vdupq_n_f64((maximum * 0.5).round());
+        while i + 2 <= len {
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = vld1q_f64(ptr);
+                let blended = vaddq_f64(orig, vmulq_f64(v_strength, vsubq_f64(v_target, orig)));
+                vst1q_f64(ptr, blended);
+            }
+            i += 2;
+        }
+    } else {
+        let step = maximum / f64::from(params.levels - 1);
+        let v_zero = vdupq_n_f64(0.0);
+        let v_max = vdupq_n_f64(maximum);
+        let v_step = vdupq_n_f64(step);
+        while i + 2 <= len {
+            let v_off = vld1q_f64(offsets.as_ptr().add(i));
+            for plane in [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()] {
+                let ptr = plane.add(i);
+                let orig = vld1q_f64(ptr);
+                let biased = vminq_f64(vmaxq_f64(vaddq_f64(orig, v_off), v_zero), v_max);
+                // ARMv8 FRINTA (`vrndaq_f64`): round half away from zero, matching `f64::round`.
+                let rung = vrndaq_f64(vdivq_f64(biased, v_step));
+                let quant = vminq_f64(vmaxq_f64(vmulq_f64(rung, v_step), v_zero), v_max);
+                let blended = vaddq_f64(orig, vmulq_f64(v_strength, vsubq_f64(quant, orig)));
+                vst1q_f64(ptr, blended);
+            }
+            i += 2;
+        }
+    }
+    if i < len {
+        posterize_span_f64_scalar(
+            &mut r[i..],
+            &mut g[i..],
+            &mut b[i..],
+            &offsets[i..],
+            params,
+            maximum,
+        );
+    }
+}
+
+fn dispatch_posterize_span_f64(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    offsets: &[f64],
+    params: &PosterizeKernelParams,
+    maximum: f64,
+    allow_simd: bool,
+) -> &'static str {
+    debug_assert_eq!(r.len(), g.len());
+    debug_assert_eq!(r.len(), b.len());
+    debug_assert_eq!(r.len(), offsets.len());
+    #[cfg(target_arch = "aarch64")]
+    if allow_simd && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON availability verified at runtime; all four slice lengths match.
+        unsafe { posterize_span_f64_neon(r, g, b, offsets, params, maximum) };
+        return "cpu_neon";
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if allow_simd {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F availability verified at runtime; all four slice lengths match.
+            unsafe { posterize_span_f64_avx512f(r, g, b, offsets, params, maximum) };
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime; all four slice lengths match.
+            unsafe { posterize_span_f64_avx2(r, g, b, offsets, params, maximum) };
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: SSE4.1 availability verified at runtime; all four slice lengths match.
+            unsafe { posterize_span_f64_sse41(r, g, b, offsets, params, maximum) };
+            return "cpu_sse42";
+        }
+    }
+    posterize_span_f64_scalar(r, g, b, offsets, params, maximum);
+    "cpu_scalar"
+}
+
+/// Posterize a horizontal band of RGBA8 pixels in place using runtime-dispatched
+/// SIMD vector instructions (or deterministic scalar fallback), preserving alpha
+/// verbatim. Returns `(changed_pixels, backend)` where `changed_pixels` counts
+/// only pixels whose written 8-bit RGB output bytes actually differ from their
+/// input bytes.
+pub fn posterize_band_rgba8(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    row_offset: usize,
+    params: &PosterizeKernelParams,
+    allow_simd: bool,
+) -> (u64, &'static str) {
+    let mut backend = posterize_vector_backend(allow_simd);
+    if width == 0 || height == 0 {
+        return (0, backend);
+    }
+    // Stack-local 64-pixel streaming chunk (8× AVX-512 / 16× AVX2 / 32× SSE4.1 or NEON
+    // `f64` vectors); outer loop streams arbitrary image widths with zero heap allocation.
+    const TILE: usize = 64;
+    let mut r_buf = [0.0f64; TILE];
+    let mut g_buf = [0.0f64; TILE];
+    let mut b_buf = [0.0f64; TILE];
+    let mut off_buf = [0.0f64; TILE];
+    // Exact 8-bit unsigned sample ceiling (`u8::MAX = 255`; ISO/IEC 15948 PNG & Netpbm P6).
+    let maximum = 255.0;
+    let step = if params.levels > 1 {
+        maximum / f64::from(params.levels - 1)
+    } else {
+        0.0
+    };
+    let mut changed = 0u64;
+
+    for y in 0..height {
+        let row = row_offset + y;
+        let row_base = y * width;
+        let mut x = 0usize;
+        while x < width {
+            let len = (width - x).min(TILE);
+            for i in 0..len {
+                let off = (row_base + x + i) * 4;
+                r_buf[i] = f64::from(rgba[off]);
+                g_buf[i] = f64::from(rgba[off + 1]);
+                b_buf[i] = f64::from(rgba[off + 2]);
+            }
+            posterize_fill_bayer_offsets(
+                &mut off_buf[..len],
+                x,
+                row,
+                step,
+                params.ordered_dither && params.levels > 1,
+            );
+            backend = dispatch_posterize_span_f64(
+                &mut r_buf[..len],
+                &mut g_buf[..len],
+                &mut b_buf[..len],
+                &off_buf[..len],
+                params,
+                maximum,
+                allow_simd,
+            );
+            for i in 0..len {
+                let off = (row_base + x + i) * 4;
+                // Clamp to exact 8-bit sample domain `[0, 255]` (`u8::MIN..=u8::MAX`).
+                let nr = r_buf[i].round().clamp(0.0, 255.0) as u8;
+                let ng = g_buf[i].round().clamp(0.0, 255.0) as u8;
+                let nb = b_buf[i].round().clamp(0.0, 255.0) as u8;
+                if nr != rgba[off] || ng != rgba[off + 1] || nb != rgba[off + 2] {
+                    changed += 1;
+                }
+                rgba[off] = nr;
+                rgba[off + 1] = ng;
+                rgba[off + 2] = nb;
+            }
+            x += len;
+        }
+    }
+    (changed, backend)
+}
+
+/// Posterize a horizontal span of 16-bit RGBA pixels (`[r, g, b, a]` per pixel)
+/// in place using runtime-dispatched SIMD vector instructions (or deterministic
+/// scalar fallback), preserving 16-bit alpha verbatim. Returns
+/// `(changed_pixels, backend)` where `changed_pixels` counts only pixels whose
+/// written 16-bit RGB output samples actually differ from their input samples.
+pub fn posterize_span_rgba16(
+    rgba16: &mut [[u16; 4]],
+    x_start: usize,
+    row: usize,
+    params: &PosterizeKernelParams,
+    allow_simd: bool,
+) -> (u64, &'static str) {
+    let mut backend = posterize_vector_backend(allow_simd);
+    if rgba16.is_empty() {
+        return (0, backend);
+    }
+    // Stack-local 64-pixel streaming chunk (8× AVX-512 / 16× AVX2 / 32× SSE4.1 or NEON
+    // `f64` vectors); outer loop streams arbitrary span widths with zero heap allocation.
+    const TILE: usize = 64;
+    let mut r_buf = [0.0f64; TILE];
+    let mut g_buf = [0.0f64; TILE];
+    let mut b_buf = [0.0f64; TILE];
+    let mut off_buf = [0.0f64; TILE];
+    // Exact 16-bit unsigned sample ceiling (`u16::MAX = 65535`; ISO/IEC 15948 PNG & Netpbm P6).
+    let maximum = 65535.0;
+    let step = if params.levels > 1 {
+        maximum / f64::from(params.levels - 1)
+    } else {
+        0.0
+    };
+    let mut changed = 0u64;
+    let total = rgba16.len();
+    let mut offset = 0usize;
+    while offset < total {
+        let len = (total - offset).min(TILE);
+        for i in 0..len {
+            let px = rgba16[offset + i];
+            r_buf[i] = f64::from(px[0]);
+            g_buf[i] = f64::from(px[1]);
+            b_buf[i] = f64::from(px[2]);
+        }
+        posterize_fill_bayer_offsets(
+            &mut off_buf[..len],
+            x_start + offset,
+            row,
+            step,
+            params.ordered_dither && params.levels > 1,
+        );
+        backend = dispatch_posterize_span_f64(
+            &mut r_buf[..len],
+            &mut g_buf[..len],
+            &mut b_buf[..len],
+            &off_buf[..len],
+            params,
+            maximum,
+            allow_simd,
+        );
+        for i in 0..len {
+            let px = &mut rgba16[offset + i];
+            // Clamp to exact 16-bit sample domain `[0, 65535]` (`u16::MIN..=u16::MAX`).
+            let nr = r_buf[i].round().clamp(0.0, 65535.0) as u16;
+            let ng = g_buf[i].round().clamp(0.0, 65535.0) as u16;
+            let nb = b_buf[i].round().clamp(0.0, 65535.0) as u16;
+            if nr != px[0] || ng != px[1] || nb != px[2] {
+                changed += 1;
+            }
+            px[0] = nr;
+            px[1] = ng;
+            px[2] = nb;
+        }
+        offset += len;
+    }
+    (changed, backend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6014,6 +6567,97 @@ mod tests {
         resample_vertical_rgba_f32(&rows, &vw, &mut v_scalar, false);
         for (x, y) in v_simd.iter().zip(v_scalar.iter()) {
             assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn posterize_simd_and_scalar_are_bit_exact_and_count_only_written_changes() {
+        assert_eq!(posterize_vector_backend(false), "cpu_scalar");
+        let active = posterize_vector_backend(true);
+        assert!(!active.is_empty());
+
+        for levels in [1u32, 2, 3, 4, 5, 6, 16, 256, 512, 65536] {
+            for ordered_dither in [false, true] {
+                for strength in [0.0f64, 0.001, 0.37, 0.5, 1.0] {
+                    let params = PosterizeKernelParams {
+                        levels,
+                        ordered_dither,
+                        strength,
+                    };
+                    for width in [1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 65] {
+                        let height = 3usize;
+                        let mut orig8 = Vec::with_capacity(width * height * 4);
+                        for i in 0..(width * height) {
+                            orig8.extend_from_slice(&[
+                                ((i * 53 + 17) % 256) as u8,
+                                ((i * 97 + 41) % 256) as u8,
+                                ((i * 131 + 73) % 256) as u8,
+                                ((i * 19 + 5) % 256) as u8,
+                            ]);
+                        }
+                        let mut simd8 = orig8.clone();
+                        let mut scalar8 = orig8.clone();
+                        let (ch_simd8, b_simd8) =
+                            posterize_band_rgba8(&mut simd8, width, height, 3, &params, true);
+                        let (ch_scalar8, b_scalar8) =
+                            posterize_band_rgba8(&mut scalar8, width, height, 3, &params, false);
+                        assert_eq!(b_scalar8, "cpu_scalar");
+                        assert_eq!(b_simd8, active);
+                        assert_eq!(
+                            simd8, scalar8,
+                            "RGBA8 mismatch levels={levels} ordered={ordered_dither} s={strength} w={width}"
+                        );
+                        assert_eq!(ch_simd8, ch_scalar8);
+                        let exact_written8 = orig8
+                            .chunks_exact(4)
+                            .zip(simd8.chunks_exact(4))
+                            .filter(|(a, b)| a[..3] != b[..3])
+                            .count() as u64;
+                        assert_eq!(
+                            ch_simd8, exact_written8,
+                            "RGBA8 changed_pixels must equal actual written pixel diffs"
+                        );
+                        // Alpha must stay untouched.
+                        for (a, b) in orig8.chunks_exact(4).zip(simd8.chunks_exact(4)) {
+                            assert_eq!(a[3], b[3]);
+                        }
+
+                        let orig16: Vec<[u16; 4]> = (0..width)
+                            .map(|i| {
+                                [
+                                    ((i * 1021 + 137) % 65536) as u16,
+                                    ((i * 2039 + 523) % 65536) as u16,
+                                    ((i * 3067 + 911) % 65536) as u16,
+                                    40123u16,
+                                ]
+                            })
+                            .collect();
+                        let mut simd16 = orig16.clone();
+                        let mut scalar16 = orig16.clone();
+                        let (ch_simd16, b_simd16) =
+                            posterize_span_rgba16(&mut simd16, 5, 11, &params, true);
+                        let (ch_scalar16, b_scalar16) =
+                            posterize_span_rgba16(&mut scalar16, 5, 11, &params, false);
+                        assert_eq!(b_scalar16, "cpu_scalar");
+                        assert_eq!(b_simd16, active);
+                        assert_eq!(
+                            simd16, scalar16,
+                            "RGBA16 mismatch levels={levels} ordered={ordered_dither} s={strength} w={width}"
+                        );
+                        assert_eq!(ch_simd16, ch_scalar16);
+                        let exact_written16 = orig16
+                            .iter()
+                            .zip(simd16.iter())
+                            .filter(|(a, b)| a[..3] != b[..3])
+                            .count() as u64;
+                        assert_eq!(
+                            ch_simd16, exact_written16,
+                            "RGBA16 changed_pixels must equal actual written pixel diffs"
+                        );
+                        assert!(simd16.iter().all(|px| px[3] == 40123));
+                    }
+                }
+            }
         }
     }
 }

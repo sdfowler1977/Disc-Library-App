@@ -356,8 +356,9 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_posterize_effect(_name: &str, props: &mut Value) {
-    // Levels minimum = MIN_LEVELS (1): published posterize minimum of 1 level
-    // per channel with no artificial upper ceiling.
+    // Published GIMP Posterize defines 2..=256 levels per channel;
+    // MIN_LEVELS (1) is a product-defined single-level midpoint extension
+    // with no artificial upper ceiling beyond u32::MAX.
     props["levels"] = json!({"type":"integer","minimum":crate::posterize_effect::MIN_LEVELS});
     props["dither"] = json!({"type":"string","enum":["none","ordered","floyd_steinberg"]});
     // Linear dry/wet blend factor on the closed unit interval [0, 1].
@@ -367,6 +368,8 @@ fn properties_posterize_effect(_name: &str, props: &mut Value) {
     props["end_seconds"] = json!({"type":"number","minimum":0});
     // 0 selects automatic resource-policy scheduling; positive values pick explicit workers.
     props["workers"] = json!({"type":"integer","minimum":0});
+    // Compute accelerator preference (R20).
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
     // Positive 32-bit unsigned bitrate in kbps (1..=u32::MAX, matching chroma_key::parse_bitrate_kbps).
     props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     props["keyframes"] = json!({

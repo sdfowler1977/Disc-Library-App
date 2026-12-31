@@ -7174,7 +7174,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "posterize_effect",
-        "Reduce every colour channel to a number of levels (source, output, levels, dither, strength, keyframes, start_seconds, end_seconds, workers, bitrate_kbps)",
+        "Reduce every colour channel to a number of levels (source, output, levels, dither, strength, keyframes, start_seconds, end_seconds, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
     (

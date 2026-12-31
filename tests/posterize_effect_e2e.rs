@@ -4,15 +4,174 @@
 //! against a number computed here from the published ladder rather than read
 //! back from the engine.
 
-use serde_json::{json, Value};
+use disc_library::posterize_effect::{parse_json, JsonValue as Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Product-owned conversion into `JsonValue` by shared reference so `json!`
+/// never moves local `PathBuf` / `String` / `Value` bindings (zero third-party deps, R1).
+trait ToJsonValue {
+    fn to_json_value(&self) -> Value;
+}
+impl<T: ToJsonValue + ?Sized> ToJsonValue for &T {
+    fn to_json_value(&self) -> Value {
+        (**self).to_json_value()
+    }
+}
+impl ToJsonValue for Value {
+    fn to_json_value(&self) -> Value {
+        self.clone()
+    }
+}
+impl ToJsonValue for bool {
+    fn to_json_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+impl ToJsonValue for i32 {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for i64 {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for u32 {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for u64 {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for usize {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for f64 {
+    fn to_json_value(&self) -> Value {
+        Value::from(*self)
+    }
+}
+impl ToJsonValue for str {
+    fn to_json_value(&self) -> Value {
+        Value::Str(self.to_owned())
+    }
+}
+impl ToJsonValue for String {
+    fn to_json_value(&self) -> Value {
+        Value::Str(self.clone())
+    }
+}
+impl ToJsonValue for Path {
+    fn to_json_value(&self) -> Value {
+        Value::Str(self.to_string_lossy().into_owned())
+    }
+}
+impl ToJsonValue for PathBuf {
+    fn to_json_value(&self) -> Value {
+        Value::Str(self.to_string_lossy().into_owned())
+    }
+}
+
+/// Product-owned JSON literal builder producing `disc_library::posterize_effect::JsonValue`
+/// with zero third-party dependencies (R1).
+macro_rules! json {
+    (@array [$($elems:expr,)*]) => {
+        Value::Array(vec![$($elems),*])
+    };
+    (@array [$($elems:expr,)*] { $($inner:tt)* } , $($rest:tt)*) => {
+        json!(@array [$($elems,)* json!({ $($inner)* }),] $($rest)*)
+    };
+    (@array [$($elems:expr,)*] { $($inner:tt)* }) => {
+        json!(@array [$($elems,)* json!({ $($inner)* }),])
+    };
+    (@array [$($elems:expr,)*] [ $($inner:tt)* ] , $($rest:tt)*) => {
+        json!(@array [$($elems,)* json!([ $($inner)* ]),] $($rest)*)
+    };
+    (@array [$($elems:expr,)*] [ $($inner:tt)* ]) => {
+        json!(@array [$($elems,)* json!([ $($inner)* ]),])
+    };
+    (@array [$($elems:expr,)*] null , $($rest:tt)*) => {
+        json!(@array [$($elems,)* Value::Null,] $($rest)*)
+    };
+    (@array [$($elems:expr,)*] null) => {
+        json!(@array [$($elems,)* Value::Null,])
+    };
+    (@array [$($elems:expr,)*] $val:expr , $($rest:tt)*) => {
+        json!(@array [$($elems,)* ToJsonValue::to_json_value(&($val)),] $($rest)*)
+    };
+    (@array [$($elems:expr,)*] $val:expr) => {
+        json!(@array [$($elems,)* ToJsonValue::to_json_value(&($val)),])
+    };
+
+    (@object $map:ident ()) => {};
+    (@object $map:ident ($key:tt : { $($inner:tt)* } , $($rest:tt)*)) => {
+        $map.insert(String::from($key), json!({ $($inner)* }));
+        json!(@object $map ($($rest)*));
+    };
+    (@object $map:ident ($key:tt : { $($inner:tt)* })) => {
+        $map.insert(String::from($key), json!({ $($inner)* }));
+    };
+    (@object $map:ident ($key:tt : [ $($inner:tt)* ] , $($rest:tt)*)) => {
+        $map.insert(String::from($key), json!([ $($inner)* ]));
+        json!(@object $map ($($rest)*));
+    };
+    (@object $map:ident ($key:tt : [ $($inner:tt)* ])) => {
+        $map.insert(String::from($key), json!([ $($inner)* ]));
+    };
+    (@object $map:ident ($key:tt : null , $($rest:tt)*)) => {
+        $map.insert(String::from($key), Value::Null);
+        json!(@object $map ($($rest)*));
+    };
+    (@object $map:ident ($key:tt : null)) => {
+        $map.insert(String::from($key), Value::Null);
+    };
+    (@object $map:ident ($key:tt : $val:expr , $($rest:tt)*)) => {
+        $map.insert(String::from($key), ToJsonValue::to_json_value(&($val)));
+        json!(@object $map ($($rest)*));
+    };
+    (@object $map:ident ($key:tt : $val:expr)) => {
+        $map.insert(String::from($key), ToJsonValue::to_json_value(&($val)));
+    };
+
+    (null) => {
+        Value::Null
+    };
+    (true) => {
+        Value::Bool(true)
+    };
+    (false) => {
+        Value::Bool(false)
+    };
+    ([ $($tt:tt)* ]) => {
+        json!(@array [] $($tt)*)
+    };
+    ({ $($tt:tt)* }) => {{
+        let mut map = std::collections::BTreeMap::new();
+        json!(@object map ($($tt)*));
+        Value::Object(map)
+    }};
+    ($other:expr) => {
+        ToJsonValue::to_json_value(&($other))
+    };
+}
+
+fn parse_json_bytes(bytes: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 JSON: {e}"))?;
+    parse_json(text)
+}
 
 struct ScratchDir(PathBuf);
 
@@ -67,7 +226,7 @@ fn cli_ok(data_dir: &Path, request: &Value) -> Value {
         "CLI posterize_effect failed for {request}: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout)
+    parse_json_bytes(&out.stdout)
         .unwrap_or_else(|e| panic!("CLI stdout is not valid JSON for {request}: {e}"))
 }
 
@@ -92,29 +251,66 @@ struct ServeHarness {
 impl ServeHarness {
     fn start(data_dir: &Path) -> Self {
         fs::create_dir_all(data_dir).unwrap();
+        let xdg_cache = data_dir.join("xdg-cache");
+        let xdg_config = data_dir.join("xdg-config");
+        let xdg_data = data_dir.join("xdg-data");
+        let xdg_state = data_dir.join("xdg-state");
+        let xdg_runtime = data_dir.join("xdg-runtime");
+        for dir in [&xdg_cache, &xdg_config, &xdg_data, &xdg_state, &xdg_runtime] {
+            fs::create_dir_all(dir).unwrap();
+        }
         fs::write(
             data_dir.join("settings"),
             "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
         )
         .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
 
+        let stderr_path = data_dir.join("serve.stderr.log");
+        let stderr_file = fs::File::create(&stderr_path).unwrap();
+
+        // Bind port 0 atomically inside `--serve` to eliminate TOCTOU port races
+        // when parallel E2E tests spawn concurrent servers.
         let mut child = bin_cmd(data_dir)
-            .args(["--serve", &port.to_string()])
+            .env("HOME", data_dir)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("XDG_RUNTIME_DIR", &xdg_runtime)
+            .args(["--serve", "0"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
-            .expect("spawn disc-library --serve");
+            .expect("spawn disc-library --serve 0");
+
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(
-            line.starts_with("http://127.0.0.1:"),
-            "unexpected --serve startup banner: {line:?}"
-        );
+        let mut seen = Vec::new();
+        let banner = loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                let status = child.wait().ok();
+                let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "--serve 0 exited before printing startup banner; status={status:?} seen={seen:?} stderr={stderr_text:?}"
+                );
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with("http://127.0.0.1:") {
+                break trimmed.to_owned();
+            }
+            if !trimmed.is_empty() {
+                seen.push(trimmed.to_owned());
+            }
+        };
+        let host_port = banner
+            .strip_prefix("http://127.0.0.1:")
+            .expect("loopback startup banner");
+        let port_str = host_port.split('/').next().unwrap_or(host_port);
+        let port: u16 = port_str
+            .parse()
+            .unwrap_or_else(|e| panic!("could not parse port from --serve banner {banner:?}: {e}"));
         let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
         Self { child, port, key }
     }
@@ -140,7 +336,7 @@ impl ServeHarness {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .expect("HTTP header separator");
-        serde_json::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
+        parse_json_bytes(&resp[sep + 4..]).expect("JSON-RPC response body")
     }
 
     fn call_tool(&self, name: &str, arguments: Value) -> Value {
@@ -1575,6 +1771,7 @@ fn the_served_catalog_publishes_the_ladder() {
         "start_seconds",
         "end_seconds",
         "workers",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(
@@ -1592,6 +1789,10 @@ fn the_served_catalog_publishes_the_ladder() {
     assert_eq!(
         properties["dither"]["enum"],
         json!(["none", "ordered", "floyd_steinberg"])
+    );
+    assert_eq!(
+        properties["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"])
     );
     assert_eq!(properties["strength"]["minimum"].as_f64(), Some(0.0));
     assert_eq!(properties["strength"]["maximum"].as_f64(), Some(1.0));
@@ -1984,7 +2185,7 @@ fn the_scratch_directory_name_carries_no_sequence() {
 #[test]
 fn the_merged_surface_keeps_both_sides_wired() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let widget: Value = serde_json::from_str(
+    let widget: Value = parse_json(
         &fs::read_to_string(manifest.join("design/widgets/widget.disc-library.operations.dzv3"))
             .expect("read the operations widget declaration"),
     )
@@ -2057,6 +2258,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "start_seconds:float",
         "end_seconds:float",
         "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint",
     ] {
         assert!(
@@ -2139,6 +2341,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "start_seconds",
         "end_seconds",
         "workers",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(
@@ -2224,7 +2427,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         .expect("the library playlist action enum");
     for action in ["status", "play", "set_mode"] {
         assert!(
-            playlist_actions.iter().any(|a| a == action),
+            playlist_actions.iter().any(|a| a.as_str() == Some(action)),
             "the served catalog lost the library playlist {action} action"
         );
     }
@@ -2245,7 +2448,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         String::from_utf8_lossy(&described.stderr)
     );
     let rows: Value =
-        serde_json::from_slice(&described.stdout).expect("--settings-describe returns JSON");
+        parse_json_bytes(&described.stdout).expect("--settings-describe returns JSON");
     let rows = rows.as_array().expect("an array of setting rows");
     for key in [
         "posterize_effect",
@@ -2789,4 +2992,236 @@ fn eight_bit_and_high_depth_clips_agree_on_twenty_four_fps_boundaries() {
         f1_px[0][0], 109,
         "8-bit frame 1 hits the time_ms=42 keyframe (levels=8)"
     );
+}
+
+/// Regression (Finding 1, R7): when a small strength causes every blended
+/// channel to round back to the original integer sample, `changed_pixels` must
+/// be `0` and must always equal the exact count of pixels whose written output
+/// samples differ from the input across 8-bit PPM, 8-bit PNG, 16-bit PPM, and
+/// Floyd-Steinberg on both CLI and served MCP.
+#[test]
+fn low_strength_unchanged_outputs_report_zero_changed_pixels_across_cli_and_rpc() {
+    let home = ScratchDir::new("low-strength-changed");
+    let server = ServeHarness::start(&home.join("data"));
+
+    // 1. Real 8-bit P6 PPM still with levels=4, dither=none, strength=0.001.
+    let ppm_in = home.join("probe8.ppm");
+    write_ppm_rows(&ppm_in, &[vec![[40u8, 120, 200], [100, 150, 210]]]);
+    let ppm_bytes_in = fs::read(&ppm_in).unwrap();
+
+    for dither in ["none", "ordered", "floyd_steinberg"] {
+        let cli_out = home.join(format!("cli-probe8-{dither}.ppm"));
+        let cli_res = cli_ok(
+            &home,
+            &json!({
+                "source": ppm_in,
+                "output": cli_out,
+                "levels": 4,
+                "dither": dither,
+                "strength": 0.001,
+            }),
+        );
+        let cli_bytes = fs::read(&cli_out).unwrap();
+        assert_eq!(
+            cli_bytes, ppm_bytes_in,
+            "8-bit PPM bytes must be unchanged for tiny strength ({dither})"
+        );
+        assert_eq!(
+            cli_res["posterize"]["changed_pixels"],
+            json!(0),
+            "CLI changed_pixels must be 0 when output bytes equal input ({dither})"
+        );
+
+        let rpc_out = home.join(format!("rpc-probe8-{dither}.ppm"));
+        let rpc_res = server.call_ok(json!({
+            "source": ppm_in,
+            "output": rpc_out,
+            "levels": 4,
+            "dither": dither,
+            "strength": 0.001,
+        }));
+        assert_eq!(fs::read(&rpc_out).unwrap(), ppm_bytes_in);
+        assert_eq!(
+            rpc_res["posterize"]["changed_pixels"],
+            json!(0),
+            "MCP changed_pixels must be 0 when output bytes equal input ({dither})"
+        );
+    }
+
+    // 2. Real 8-bit RGBA PNG still with levels=4, dither=none, strength=0.001.
+    let png_in = home.join("probe8.png");
+    let png_pixels = vec![[40u8, 120, 200, 255], [100, 150, 210, 128]];
+    write_rgba8_png(&png_in, 2, 1, &png_pixels);
+    let png_out = home.join("probe8-out.png");
+    let png_res = cli_ok(
+        &home,
+        &json!({
+            "source": png_in,
+            "output": png_out,
+            "levels": 4,
+            "dither": "none",
+            "strength": 0.001,
+        }),
+    );
+    let (_, _, png_out_pixels) = read_rgba8_png(&png_out);
+    assert_eq!(
+        png_out_pixels, png_pixels,
+        "8-bit PNG pixels must be unchanged for tiny strength"
+    );
+    assert_eq!(
+        png_res["posterize"]["changed_pixels"],
+        json!(0),
+        "8-bit PNG changed_pixels must be 0 when written 8-bit output matches input"
+    );
+
+    // 3. Real 16-bit P6 PPM still with levels=4, dither=none, strength=0.00001.
+    let ppm16_in = home.join("probe16.ppm");
+    write_ppm16_rows(
+        &ppm16_in,
+        &[vec![[10_000u16, 30_000, 50_000], [20_000, 40_000, 60_000]]],
+    );
+    let ppm16_bytes_in = fs::read(&ppm16_in).unwrap();
+    let ppm16_out = home.join("probe16-out.ppm");
+    let ppm16_res = cli_ok(
+        &home,
+        &json!({
+            "source": ppm16_in,
+            "output": ppm16_out,
+            "levels": 4,
+            "dither": "none",
+            "strength": 0.00001,
+        }),
+    );
+    assert_eq!(fs::read(&ppm16_out).unwrap(), ppm16_bytes_in);
+    assert_eq!(
+        ppm16_res["posterize"]["changed_pixels"],
+        json!(0),
+        "16-bit PPM changed_pixels must be 0 when output bytes equal input"
+    );
+}
+
+/// Regression (Finding 2, R20): every posterize CLI and served MCP execution
+/// reports an R20 compute execution receipt (`selected`, `device_name`,
+/// `device_class`, `cpu_isa`, `workers`, `resident_bytes`, `transfer_bytes`,
+/// `memory_mode`, `precision`, `elapsed_us`, `fallback`, `discovered_accelerators`),
+/// dispatches runtime CPU SIMD kernels by default, agrees bit-for-bit across
+/// `auto`, `simd`, `cpu`, `gpu`, and `npu`, and refuses invalid accelerator names.
+#[test]
+fn r20_accelerator_dispatch_and_execution_receipt_agree_across_backends_and_surfaces() {
+    let home = ScratchDir::new("r20-accel");
+    let server = ServeHarness::start(&home.join("data"));
+
+    let ppm_in = home.join("gradient.ppm");
+    let rows: Vec<Vec<[u8; 3]>> = (0..8)
+        .map(|y| {
+            (0..33)
+                .map(|x| {
+                    [
+                        ((x * 7 + y * 13) % 256) as u8,
+                        ((x * 11 + y * 5) % 256) as u8,
+                        ((x * 3 + y * 29) % 256) as u8,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    write_ppm_rows(&ppm_in, &rows);
+
+    let cpu_out = home.join("out-cpu.ppm");
+    let cpu_res = cli_ok(
+        &home,
+        &json!({
+            "source": ppm_in,
+            "output": cpu_out,
+            "levels": 5,
+            "dither": "ordered",
+            "strength": 0.85,
+            "accelerator": "cpu",
+        }),
+    );
+    let cpu_bytes = fs::read(&cpu_out).unwrap();
+    let cpu_exec = &cpu_res["posterize"]["execution"];
+    assert_eq!(cpu_exec["requested"], json!("cpu"));
+    assert_eq!(cpu_exec["selected"], json!("cpu_scalar"));
+    assert_eq!(cpu_exec["device_class"], json!("cpu"));
+    assert_eq!(cpu_exec["precision"], json!("rgba8_f64"));
+    assert!(cpu_exec["resident_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(cpu_exec["transfer_bytes"], json!(0));
+    assert!(cpu_exec["fallback"].is_null());
+    assert!(!cpu_exec["cpu_isa"]
+        .as_array()
+        .expect("cpu_isa array")
+        .is_empty());
+
+    for accel in ["auto", "simd", "gpu", "npu"] {
+        let cli_out = home.join(format!("cli-{accel}.ppm"));
+        let cli_res = cli_ok(
+            &home,
+            &json!({
+                "source": ppm_in,
+                "output": cli_out,
+                "levels": 5,
+                "dither": "ordered",
+                "strength": 0.85,
+                "accelerator": accel,
+            }),
+        );
+        assert_eq!(
+            fs::read(&cli_out).unwrap(),
+            cpu_bytes,
+            "CLI accelerator={accel} must be bit-identical to cpu scalar"
+        );
+        let exec = &cli_res["posterize"]["execution"];
+        assert_eq!(exec["requested"], json!(accel));
+        assert!(exec["workers"].as_u64().unwrap_or(0) >= 1);
+        assert!(exec["resident_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(exec["memory_mode"].as_str().is_some());
+        assert!(exec["discovered_accelerators"].is_array());
+        if matches!(accel, "gpu" | "npu") {
+            assert!(
+                exec["fallback"].is_object(),
+                "accelerator={accel} on CPU-only/nonlinear ladder must record truthful fallback: {exec}"
+            );
+        }
+
+        let rpc_out = home.join(format!("rpc-{accel}.ppm"));
+        let rpc_res = server.call_ok(json!({
+            "source": ppm_in,
+            "output": rpc_out,
+            "levels": 5,
+            "dither": "ordered",
+            "strength": 0.85,
+            "accelerator": accel,
+        }));
+        assert_eq!(
+            fs::read(&rpc_out).unwrap(),
+            cpu_bytes,
+            "MCP accelerator={accel} must be bit-identical to cpu scalar"
+        );
+        assert_eq!(rpc_res["posterize"]["accelerator"], json!(accel));
+        assert_eq!(rpc_res["posterize"]["execution"]["requested"], json!(accel));
+    }
+
+    // Invalid accelerator name is refused cleanly on CLI and MCP without harming server health.
+    let bad_out = home.join("bad-accel.ppm");
+    let cli_refusal = cli_err(
+        &home,
+        &json!({
+            "source": ppm_in,
+            "output": bad_out,
+            "levels": 4,
+            "accelerator": "invalid_device",
+        }),
+    );
+    assert!(cli_refusal.contains("accelerator"), "{cli_refusal}");
+    assert!(!bad_out.exists());
+
+    let rpc_refusal = server.call_err(json!({
+        "source": ppm_in,
+        "output": bad_out,
+        "levels": 4,
+        "accelerator": "invalid_device",
+    }));
+    assert!(rpc_refusal.contains("accelerator"), "{rpc_refusal}");
+    assert!(!bad_out.exists());
 }

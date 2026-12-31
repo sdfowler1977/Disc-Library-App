@@ -2217,7 +2217,7 @@ fn validate_strict_operation_fields(
             crate::halftone_print::validate_request_object(fields)?;
         }
         "posterize_effect" => {
-            crate::posterize_effect::validate_request_object(fields)?;
+            crate::posterize_effect::validate_request_fields(fields.keys().map(String::as_str))?;
         }
         "kaleidoscope" => {
             crate::kaleidoscope::validate_request_object(fields)?;
@@ -8836,7 +8836,7 @@ fn operation_defaults_inner(
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "posterize_effect" {
-        crate::posterize_effect::validate_defaults(&Value::Object(values.clone()))?;
+        crate::posterize_effect::validate_defaults_str(&Value::Object(values.clone()).to_string())?;
     }
     if name == "kaleidoscope" {
         crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
@@ -11650,7 +11650,7 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
 pub(crate) fn posterize_preview(input: &Value) -> R<crate::posterize_effect::Preview> {
     sync_memory_budget_settings()?;
     register_scope_codecs();
-    crate::posterize_effect::preview(input)
+    crate::posterize_effect::preview_str(&input.to_string())
 }
 
 /// Render the first frame of a source for the live preview of the kaleidoscope

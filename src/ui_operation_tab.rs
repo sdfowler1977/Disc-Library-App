@@ -7801,6 +7801,25 @@ fn format_posterize_effect_lines(response: &OperationValue) -> Vec<String> {
     let workers = report["workers"].as_u64().unwrap_or(0);
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
     push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let requested = exec["requested"].as_str().unwrap_or("auto");
+        let memory_mode = exec["memory_mode"].as_str().unwrap_or("standard");
+        let precision = exec["precision"].as_str().unwrap_or("rgba8_f64");
+        let resident = exec["resident_bytes"].as_u64().unwrap_or(0);
+        let transfer = exec["transfer_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Compute  ·  {selected} (req {requested})  ·  {precision}  ·  {memory_mode}  ·  resident {resident} B  ·  transfer {transfer} B"
+            ),
+        );
+        if let Some(fb) = exec.get("fallback").filter(|v| v.is_object()) {
+            let from = fb["from"].as_str().unwrap_or("accelerator");
+            let reason = fb["reason"].as_str().unwrap_or("CPU fallback");
+            push_wrapped(&mut lines, format!("Fallback  ·  from {from}: {reason}"));
+        }
+    }
     if let Some(bit_depth) = response["bit_depth"].as_u64() {
         push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
     }
@@ -21598,7 +21617,8 @@ impl App {
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
                     || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
-                    || (self.operation.kind == "preview_viewport" && key == "fit");
+                    || (self.operation.kind == "preview_viewport" && key == "fit")
+                    || (self.operation.kind == "posterize_effect" && key == "accelerator");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -21788,6 +21808,70 @@ impl App {
                             "png" => "PNG",
                             other => other,
                         }
+                    } else if self.operation.kind == "posterize_effect" {
+                        let posterize_labels: Vec<&str> = choices
+                            .iter()
+                            .map(|c| match (key, *c) {
+                                ("dither", "none") => "None",
+                                ("dither", "ordered") => "Ordered",
+                                ("dither", "floyd_steinberg") => "Floyd-Steinberg",
+                                ("accelerator", "auto") => "Auto",
+                                ("accelerator", "gpu") => "GPU",
+                                ("accelerator", "npu") => "NPU",
+                                ("accelerator", "simd") => "SIMD",
+                                ("accelerator", "cpu") => "CPU",
+                                (_, other) => other,
+                            })
+                            .collect();
+                        let gap = 4;
+                        let count = choices.len() as i32;
+                        let total_w = col - 4;
+                        let min_widths: Vec<i32> = posterize_labels
+                            .iter()
+                            .map(|lbl| crate::ui_font::measure_width(lbl, 13, true) + 12)
+                            .collect();
+                        let sum_min: i32 = min_widths.iter().sum();
+                        let usable = total_w - gap * (count - 1);
+                        let mut widths = Vec::with_capacity(choices.len());
+                        if sum_min <= usable {
+                            let slack = usable - sum_min;
+                            let extra_each = slack / count;
+                            let rem = slack % count;
+                            for (i, &mw) in min_widths.iter().enumerate() {
+                                widths.push(mw + extra_each + i32::from((i as i32) < rem));
+                            }
+                        } else {
+                            // Positive >= 1 px divisor and button-width guard for narrow layouts.
+                            let denom = sum_min.max(1);
+                            let mut used = 0;
+                            for (i, &mw) in min_widths.iter().enumerate() {
+                                let w = if i + 1 == choices.len() {
+                                    (usable - used).max(1)
+                                } else {
+                                    (mw * usable / denom).max(1)
+                                };
+                                used += w;
+                                widths.push(w);
+                            }
+                        }
+                        let mut cx = fx;
+                        for ((choice, label), bw) in
+                            choices.iter().zip(posterize_labels.iter()).zip(widths.iter())
+                        {
+                            let selected = self.operation.display_choice(key) == *choice;
+                            self.btn(
+                                c,
+                                cx,
+                                fy + 22,
+                                *bw,
+                                35,
+                                &format!("op:choice:{key}:{choice}"),
+                                label,
+                                if selected { 2 } else { 0 },
+                            );
+                            cx += *bw + gap;
+                        }
+                        break;
                     } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
@@ -22443,7 +22527,7 @@ impl App {
             let label = if self.operation.posterize_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.posterize_frames.is_some() { "View before + after" }
                 else { "Preview unavailable" };
-            self.btn(c, x + 198, submit_y, 160, 40,
+            self.btn(c, x + 198, submit_y, 216, 40,
                 if self.operation.posterize_frames.is_some() { "op:posterize-view" } else { "" }, label, 0);
         } else if self.operation.kind == "kaleidoscope" {
             let label = if self.operation.kaleidoscope_preview_rx.is_some() { "Updating preview…" }
@@ -44330,5 +44414,55 @@ mod operation_tests {
             .expect("16-bit PPM render must succeed after previewing");
         assert_eq!(resp["bit_depth"], json!(16));
         assert!(out.is_file(), "16-bit PPM output was not written");
+    }
+
+    /// Regression (R6 Finding 5): at the standard 1200x750 layout, every
+    /// posterize dither choice label (including `Floyd-Steinberg`), every
+    /// accelerator choice label, and every preview button state label must fit
+    /// inside its rendered button without ellipsis truncation.
+    #[test]
+    fn the_posterize_panel_renders_untruncated_dither_and_preview_labels_at_standard_layout() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("posterize-panel-labels");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        for (action, label) in [
+            ("op:choice:dither:none", "None"),
+            ("op:choice:dither:ordered", "Ordered"),
+            ("op:choice:dither:floyd_steinberg", "Floyd-Steinberg"),
+            ("op:choice:accelerator:auto", "Auto"),
+            ("op:choice:accelerator:gpu", "GPU"),
+            ("op:choice:accelerator:npu", "NPU"),
+            ("op:choice:accelerator:simd", "SIMD"),
+            ("op:choice:accelerator:cpu", "CPU"),
+        ] {
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("missing posterize choice hit {action}"));
+            let inner_w = hit.w - 8;
+            let fitted = crate::ui_font::fit_text(label, inner_w, 13, true);
+            assert_eq!(
+                fitted, label,
+                "posterize choice {action} ({label}) truncated to {fitted:?} inside width {}",
+                hit.w
+            );
+        }
+
+        // Verify the preview status button (width 216, h 40 -> 14px bold, inner 208px)
+        // fits all three states without ellipsis truncation.
+        let preview_inner_w = 216 - 8;
+        for label in ["Preview unavailable", "Updating preview…", "View before + after"] {
+            let fitted = crate::ui_font::fit_text(label, preview_inner_w, 14, true);
+            assert_eq!(
+                fitted, label,
+                "posterize preview button label {label:?} truncated to {fitted:?}"
+            );
+        }
     }
 }
