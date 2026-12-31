@@ -7829,6 +7829,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"smoothing_window":31,"strength":1.0,"max_shift":24.0,"border":"crop","rolling_shutter":false,"readout_ms":16.0,"estimator":"both","block_size":32,"search_range":16,"estimator_scale":1,"workers":0,"bitrate_kbps":4000,"audio_bitrate_kbps":0}"#,
     ),
     (
+        "media_version_grouping",
+        "Library versions by recording (scan or list a root, group, ungroup, prefer or restore members, with recursive scanning, samples, similarity_percent, tagged_percent, tolerance_ms and workers)",
+        r#"{"recursive":true,"samples":12,"similarity_percent":90.0,"tagged_percent":78.0,"tolerance_ms":1000,"workers":0}"#,
+    ),
+    (
         "library_export",
         "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
@@ -15500,6 +15505,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
+        || key == "media_version_grouping"
         || key == "library_playlists"
         || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")

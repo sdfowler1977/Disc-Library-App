@@ -13028,6 +13028,7 @@ fn operation_names() -> Vec<&'static str> {
 }
 
 struct OperationPanel {
+    versions: VersionBrowser,
     ab_view: Option<crate::preview_viewport::PreviewView>,
     ab_pair: Option<crate::comparison::PreviewPair>,
     ab_open: bool,
@@ -13189,6 +13190,7 @@ impl Drop for OperationPanel {
 impl Default for OperationPanel {
     fn default() -> Self {
         Self {
+            versions: VersionBrowser::default(),
             ab_view: None,
             ab_pair: None,
             ab_open: false,
@@ -13341,6 +13343,14 @@ impl OperationPanel {
                 "hardware" => self.action == "preview",
                 "output" | "overwrite" | "bitrate_kbps" => self.action == "render",
                 _ => true,
+            });
+            return fields;
+        }
+        if self.kind == "media_version_grouping" {
+            fields.retain(|spec| match self.action {
+                "scan" => *spec != "members:array",
+                "list" => *spec == "root:path",
+                _ => matches!(*spec, "root:path" | "members:array"),
             });
             return fields;
         }
@@ -14700,6 +14710,7 @@ impl OperationPanel {
                 | "spherical_video"
                 | "clip_color_match"
                 | "library_export"
+                | "media_version_grouping"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -14749,6 +14760,10 @@ impl OperationPanel {
             let mut parts = spec.splitn(3, ':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
+            if self.kind == "media_version_grouping" && key == "members" {
+                values.insert(key.into(), serde_json::json!(self.versions.selected));
+                continue;
+            }
             if self.kind == "photo_slideshow" && key == "controls" {
                 continue;
             }
@@ -14871,7 +14886,7 @@ impl OperationPanel {
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
                 // In-place editing and dry runs must follow the visible switches,
                 // even if settings changed after the panel was opened.
-                ("library_export", _, "") if kind == "bool" => {
+                ("library_export" | "media_version_grouping", _, "") if kind == "bool" => {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
@@ -16096,6 +16111,9 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if let Some(command) = key.strip_prefix("op:versions:") {
+            return self.version_action(command);
+        }
         if let Some(command) = key.strip_prefix("op:watch:") {
             return self.watch_row(command);
         }
@@ -16791,7 +16809,7 @@ impl App {
             } else if value == "media_metadata" {
                 self.operation.workers.clear();
                 "inspect"
-            } else if value == "library_export" {
+            } else if matches!(value, "library_export" | "media_version_grouping") {
                 "scan"
             } else if value == "spectral_audio_editor" {
                 "analyze"
@@ -16936,8 +16954,19 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            self.operation.versions = VersionBrowser::default();
             if value == "audio_bitcrusher" {
                 self.operation.bool_defaults.insert("hardware".into(), self.operation.remap_defaults["hardware"] == true);
+            }
+            if value == "media_version_grouping" {
+                self.operation.workers.clear();
+                let defaults = crate::engine_cli::version_panel_defaults()?;
+                self.operation.bool_defaults.insert("recursive".into(), defaults["recursive"] == true);
+                self.operation.versions.defaults = defaults;
+                if let Some(root) = self.library_catalog_root() {
+                    let root = crate::media_version_grouping::normalize_path(&root);
+                    self.operation.fields.insert("root".into(), root.display().to_string());
+                }
             }
             if value == "generation_loss_detection" {
                 let yolo = self.operation.remap_defaults["yolo"] == true;
@@ -18100,6 +18129,13 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "media_version_grouping" {
+                if !crate::media_version_grouping::ACTIONS.contains(&value) {
+                    return Err("Unknown version action".into());
+                }
+                self.operation.versions.options = false;
+                self.operation.versions.details = None;
+            }
             if self.operation.kind == "silence_splitting" && self.operation.action != value {
                 self.operation.output.clear();
                 self.operation.fields.remove("overwrite");
@@ -18643,6 +18679,21 @@ impl App {
                         .and_then(|fields| crate::engine_cli::bitcrusher_operation(&fields, Some(&stop)));
                     let _ = tx.send(result);
                 });
+            } else if name == "media_version_grouping" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.versions.cancel = Some(cancel.clone());
+                self.operation.versions.selected.clear();
+                self.operation.versions.expanded.clear();
+                self.operation.versions.options = false;
+                self.operation.versions.details = None;
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::media_version_grouping::operation(&input, Some(&cancel))
+                        });
+                    let _ = tx.send(result);
+                });
             } else if name == "teletext_subtitles" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.subtitle_cancel = Some(cancel.clone());
@@ -18972,6 +19023,13 @@ impl App {
                 "workers" | "buffer_frames" | "bitrate_kbps" if saved == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {saved}"),
             }
+        } else if self.operation.kind == "media_version_grouping" {
+            let default = &self.operation.versions.defaults[key];
+            match key {
+                "root" => "Choose a library folder".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "teletext_subtitles" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -19173,20 +19231,20 @@ impl App {
         } else {
             w
         };
-        let value = if self.operation.kind == "audio_bitcrusher" && path_field
-            && value.chars().count() > (entry_width / 10).max(1) as usize
-        {
-            let keep = (entry_width / 10 - 2).max(1) as usize;
-            let suffix: String = value.chars().rev().take(keep).collect();
-            format!("…{}", suffix.chars().rev().collect::<String>())
+        let value = if self.operation.kind == "audio_bitcrusher" && path_field && !active {
+            let reversed: String = value.chars().rev().collect();
+            crate::ui_font::fit_text(&reversed, entry_width - 12, 13, true).chars().rev().collect()
+        } else if self.operation.kind == "media_version_grouping" && key == "root" && !active {
+            let reversed: String = value.chars().rev().collect();
+            crate::ui_font::fit_text(&reversed, entry_width - 8, 13, true).chars().rev().collect()
+        } else if self.operation.kind == "generation_loss_detection" && path_field && !active {
+            generation_path_caption(&value, entry_width - 18)
         } else {
             value
         };
         // Paths often share a long parent. Keep the file name and the
         // insertion point visible without shortening the underlying value.
-        let value = if self.operation.kind == "generation_loss_detection" && path_field && !active {
-            generation_path_caption(&value, entry_width - 18)
-        } else if self.operation.kind == "audio_tremolo" && path_field {
+        let value = if self.operation.kind == "audio_tremolo" && path_field {
             let reversed = value.chars().rev().collect::<String>();
             disc_library::ui_font::fit_text(&reversed, entry_width - 12, 13, true)
                 .chars().rev().collect::<String>()
@@ -19751,6 +19809,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
@@ -19803,7 +19862,14 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "watch_state" {
+                        if self.operation.kind == "media_version_grouping" {
+                            self.operation.job_page = 0;
+                            self.operation.action = "scan";
+                            self.operation.fields.insert("root".into(), v["root"].as_str().unwrap_or_default().into());
+                            let files = if v["total"] == 1 { "file" } else { "files" };
+                            let groups = if v["group_count"] == 1 { "group" } else { "groups" };
+                            format!("{} {files}    ·    {} {groups}", v["total"], v["group_count"])
+                        } else if self.operation.kind == "watch_state" {
                             watch_summary(&v)
                         } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
@@ -20543,6 +20609,7 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("media_version_grouping", _) => "Compare recordings and choose a preferred copy. Group changes leave media files untouched.",
             ("generation_loss_detection", _) => "Review compression by shot. Higher sensitivity flags weaker evidence. The source stays unchanged.",
             ("job_notifications", "configure") if self.operation.field_page > 0 =>
                 "The Start menu shortcut identifies desktop alerts. Path storage grows as needed. Zero retries means one write.",
@@ -20637,6 +20704,10 @@ impl App {
             "›",
             0,
         );
+        if self.operation.kind == "media_version_grouping" {
+            self.draw_versions(c, x + 24, width - 48, h - 50);
+            return;
+        }
         if self.operation.kind == "watch_state" {
             self.draw_watch(c, x + 24, width - 48, h - 50);
             return;
