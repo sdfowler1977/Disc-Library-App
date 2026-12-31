@@ -240,8 +240,19 @@ fn iou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
     }
 }
 
+/// A detector stage gate: the caller's detection threshold scaled by a ratio
+/// the user configures. No clamp is applied, so a requested sensitivity is
+/// honoured exactly instead of being folded into a fixed window.
+pub fn stage_gate(threshold: f64, ratio: f64) -> f32 {
+    (threshold as f32) * (ratio as f32)
+}
+
 /// Run the 2-stage pure-Rust neural face detector + 5-point landmark localizer
 /// on the analysis grid `(gw, gh)` with deterministic multicore scheduling.
+///
+/// `proposal_gate_ratio`, `refine_gate_ratio`, `proposal_nms_iou` and
+/// `max_proposals` are runtime settings supplied by the caller; they replace
+/// constants that used to be fixed inside this function.
 pub fn detect_faces_neural(
     r: &[f32],
     g: &[f32],
@@ -254,6 +265,10 @@ pub fn detect_faces_neural(
     scale_y: f64,
     min_face_size: u32,
     threshold: f64,
+    proposal_gate_ratio: f64,
+    refine_gate_ratio: f64,
+    proposal_nms_iou: f64,
+    max_proposals: u32,
     max_faces: u32,
     workers: usize,
     allow_simd: bool,
@@ -289,7 +304,7 @@ pub fn detect_faces_neural(
         return Ok((Vec::new(), backend));
     }
 
-    let p_thresh = (threshold as f32 * 0.65).clamp(0.25, 0.48);
+    let p_thresh = stage_gate(threshold, proposal_gate_ratio);
 
     // Stage 1: Multi-scale P-Net proposals (parallelized deterministically across pyramid levels).
     let scan_level = |sw: usize, sh: usize, scale: f32| -> (Vec<(f32, [f32; 4])>, &'static str) {
@@ -399,17 +414,20 @@ pub fn detect_faces_neural(
         }
     }
 
-    // Deterministic coarse NMS on P-Net proposals (keep top 64 for R-Net refinement).
+    // Deterministic coarse NMS on P-Net proposals. The overlap ceiling and the
+    // number of proposals handed to R-Net refinement are runtime settings; a
+    // `max_proposals` of zero refines every surviving proposal.
     proposals.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1[1].total_cmp(&b.1[1]))
             .then_with(|| a.1[0].total_cmp(&b.1[0]))
     });
+    let proposal_ceiling = usize::try_from(max_proposals).unwrap_or(usize::MAX);
     let mut kept_p: Vec<[f32; 4]> = Vec::new();
     for (_, pbox) in proposals {
-        if kept_p.iter().all(|&k| iou_f32(pbox, k) < 0.50) {
+        if kept_p.iter().all(|&k| iou_f32(pbox, k) < proposal_nms_iou as f32) {
             kept_p.push(pbox);
-            if kept_p.len() >= 64 {
+            if proposal_ceiling != usize::MAX && kept_p.len() >= proposal_ceiling {
                 break;
             }
         }
@@ -419,7 +437,7 @@ pub fn detect_faces_neural(
     }
 
     // Stage 2: R-Net 48x48 refinement + centered re-refinement + 5-point landmark regression.
-    let recenter_gate = (threshold * 0.55).clamp(0.18, 0.45);
+    let recenter_gate = stage_gate(threshold, refine_gate_ratio);
     let eval_proposal = |pbox: [f32; 4]| -> (Option<(f32, [f32; 4], [f32; 10])>, &'static str) {
         let cx = 0.5 * (pbox[0] + pbox[2]);
         let cy = 0.5 * (pbox[1] + pbox[3]);
@@ -428,7 +446,7 @@ pub fn detect_faces_neural(
         let sy0 = cy - side * 0.5;
         let crop = crop_extent_to_tensor(r, g, b, gw, gh, sx0, sy0, side, 48);
         let (mut prob, mut rb, mut rlm, mut b_used) = model.run_rnet(&crop, allow_simd);
-        if f64::from(prob) < recenter_gate {
+        if prob < recenter_gate {
             return (None, b_used);
         }
         let mut cur_sx0 = sx0;

@@ -490,8 +490,12 @@ fn properties_face_recovery(_name: &str, props: &mut Value) {
             ] {
                 props[key] = json!({"type":"number","minimum":0,"maximum":1});
             }
-            props["blend_feather"] = json!({"type":"number","minimum":0,"maximum":0.5});
-            props["detection_threshold"] = json!({"type":"number","minimum":0.05,"maximum":0.95});
+            props["blend_feather"] = json!({"type":"number","minimum":0});
+            props["detection_threshold"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["proposal_gate_ratio"] = json!({"type":"number","minimum":0});
+            props["refine_gate_ratio"] = json!({"type":"number","minimum":0});
+            props["proposal_nms_iou"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["max_proposals"] = json!({"type":"integer","minimum":0});
             props["min_face_size"] = json!({"type":"integer","minimum":8});
             props["max_faces"] = json!({"type":"integer","minimum":0});
             props["analysis_max_dim"] = json!({"type":"integer","minimum":0});
@@ -1254,13 +1258,29 @@ mod tests {
     fn face_recovery_contract_has_no_artificial_caps_and_accepts_inspect_and_regions() {
         let entry = direct("face_recovery", "", "{}");
         let props = &entry["inputSchema"]["properties"];
-        for uncapped in ["workers", "min_face_size", "max_faces", "analysis_max_dim"] {
+        for uncapped in [
+            "workers",
+            "min_face_size",
+            "max_faces",
+            "analysis_max_dim",
+            "blend_feather",
+            "proposal_gate_ratio",
+            "refine_gate_ratio",
+            "max_proposals",
+        ] {
             assert!(
                 props[uncapped].get("maximum").is_none(),
                 "face_recovery.{uncapped} must not carry an artificial maximum: {}",
                 props[uncapped]
             );
         }
+        // The detection threshold keeps the genuine probability domain and the
+        // proposal NMS keeps the genuine overlap domain; neither is narrowed to
+        // an interior window any more.
+        assert_eq!(props["detection_threshold"]["minimum"], json!(0));
+        assert_eq!(props["detection_threshold"]["maximum"], json!(1));
+        assert_eq!(props["proposal_nms_iou"]["minimum"], json!(0));
+        assert_eq!(props["proposal_nms_iou"]["maximum"], json!(1));
         check(
             "face_recovery",
             &json!({
@@ -1295,6 +1315,57 @@ mod tests {
             .is_err(),
             "contract must refuse min_face_size < 8"
         );
+    }
+
+    #[test]
+    fn face_recovery_contract_accepts_full_range_detector_tuning() {
+        // Values the old contract refused: a detection threshold above the old
+        // 0.95 ceiling, a feather wider than the old 0.5 ceiling, and the
+        // detector stage-gate settings that replaced the fixed clamps.
+        check(
+            "face_recovery",
+            &json!({
+                "action": "inspect",
+                "source": "in.png",
+                "detection_threshold": 0.96,
+                "blend_feather": 1.0,
+                "proposal_gate_ratio": 2.5,
+                "refine_gate_ratio": 0.0,
+                "proposal_nms_iou": 0.9,
+                "max_proposals": 65536,
+            }),
+            false,
+        )
+        .expect("contract accepts the full probability range and uncapped detector tuning");
+        check(
+            "face_recovery",
+            &json!({
+                "action": "inspect",
+                "source": "in.png",
+                "detection_threshold": 0.0,
+                "blend_feather": 0.0,
+                "proposal_gate_ratio": 0.0,
+                "refine_gate_ratio": 0.0,
+                "proposal_nms_iou": 0.0,
+                "max_proposals": 0,
+            }),
+            false,
+        )
+        .expect("contract accepts zeroed detector tuning, where zero removes a ceiling");
+        for refused in [
+            json!({"source": "in.png", "detection_threshold": 1.5}),
+            json!({"source": "in.png", "detection_threshold": -0.01}),
+            json!({"source": "in.png", "blend_feather": -0.5}),
+            json!({"source": "in.png", "proposal_gate_ratio": -1.0}),
+            json!({"source": "in.png", "refine_gate_ratio": -1.0}),
+            json!({"source": "in.png", "proposal_nms_iou": 1.5}),
+            json!({"source": "in.png", "max_proposals": -1}),
+        ] {
+            assert!(
+                check("face_recovery", &refused, false).is_err(),
+                "contract must refuse {refused}"
+            );
+        }
     }
 
     #[test]

@@ -7199,7 +7199,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "face_recovery",
-        "Local facial detail recovery for photos and video (action, source, output, strength, denoise, deblock, deblur, skin_preserve, blend_feather, detection_threshold, min_face_size, max_faces, analysis_max_dim, temporal_smoothing, selected_regions, preview_mode, workers, accelerator, bitrate_kbps)",
+        "Local facial detail recovery for photos and video (action, source, output, strength, denoise, deblock, deblur, skin_preserve, blend_feather, detection_threshold, proposal_gate_ratio, refine_gate_ratio, proposal_nms_iou, max_proposals, min_face_size, max_faces, analysis_max_dim, temporal_smoothing, selected_regions, preview_mode, workers, accelerator, bitrate_kbps). Blend feather, the two detector gate ratios and max_proposals carry no upper bound; 0 for max_proposals refines every surviving proposal.",
         "{}",
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),

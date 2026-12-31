@@ -610,6 +610,100 @@ fn cli_photo_inspect_recover_region_selection_and_no_face_preservation() {
 }
 
 #[test]
+fn cli_detector_tuning_is_runtime_configurable_without_artificial_caps() {
+    let dir = ScratchDir::new("tuning-cli");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let (w, h) = (320usize, 192usize);
+    let mut clean = studio_backdrop(w, h);
+    paint_face_rgb24(&mut clean, w, h, 96.0, 96.0, 40.0, 48.0, [0.82, 0.62, 0.50]);
+    let mut degraded = clean.clone();
+    degrade_rgb24(&mut degraded, w, h, 18, 3);
+    let source = dir.join("portrait.ppm");
+    write_ppm(&source, w, h, &degraded);
+
+    // A detection threshold above the old 0.95 ceiling and a blend feather wider
+    // than the old 0.5 ceiling are accepted, and the detector stage settings that
+    // replaced the fixed clamps are reported back on the receipt.
+    let opened = cli_ok(
+        &data,
+        &json!({
+            "action": "inspect",
+            "source": source,
+            "detection_threshold": 0.96,
+            "blend_feather": 1.0,
+            "proposal_gate_ratio": 1.0,
+            "refine_gate_ratio": 1.0,
+            "proposal_nms_iou": 0.9,
+            "max_proposals": 4096,
+        }),
+    );
+    let opened_fr = &opened["face_recovery"];
+    assert_eq!(opened_fr["detection_threshold"], json!(0.96));
+    assert_eq!(opened_fr["blend_feather"], json!(1.0));
+    assert_eq!(opened_fr["proposal_gate_ratio"], json!(1.0));
+    assert_eq!(opened_fr["refine_gate_ratio"], json!(1.0));
+    assert_eq!(opened_fr["proposal_nms_iou"], json!(0.9));
+    assert_eq!(opened_fr["max_proposals"], json!(4096));
+
+    // Zeroed gate ratios, an opened NMS overlap and an uncapped proposal
+    // refinement ceiling still detect and report the face.
+    let loosened = cli_ok(
+        &data,
+        &json!({
+            "action": "inspect",
+            "source": source,
+            "detection_threshold": 0.01,
+            "proposal_gate_ratio": 0.0,
+            "refine_gate_ratio": 0.0,
+            "proposal_nms_iou": 0.05,
+            "max_proposals": 0,
+        }),
+    );
+    let loosened_fr = &loosened["face_recovery"];
+    assert_eq!(loosened_fr["detection_threshold"], json!(0.01));
+    assert_eq!(loosened_fr["proposal_gate_ratio"], json!(0.0));
+    assert_eq!(loosened_fr["refine_gate_ratio"], json!(0.0));
+    assert_eq!(loosened_fr["max_proposals"], json!(0));
+    assert!(
+        loosened_fr["faces_detected"].as_u64().unwrap_or_default() >= 1,
+        "opened detector gates must still find the face: {loosened_fr}"
+    );
+
+    // Values outside the genuine domains are still refused, naming the field.
+    for (field, request) in [
+        (
+            "blend_feather",
+            json!({"action": "inspect", "source": source, "blend_feather": -0.5}),
+        ),
+        (
+            "detection_threshold",
+            json!({"action": "inspect", "source": source, "detection_threshold": 1.5}),
+        ),
+        (
+            "proposal_gate_ratio",
+            json!({"action": "inspect", "source": source, "proposal_gate_ratio": -1.0}),
+        ),
+        (
+            "refine_gate_ratio",
+            json!({"action": "inspect", "source": source, "refine_gate_ratio": -0.25}),
+        ),
+        (
+            "proposal_nms_iou",
+            json!({"action": "inspect", "source": source, "proposal_nms_iou": 1.5}),
+        ),
+        (
+            "max_proposals",
+            json!({"action": "inspect", "source": source, "max_proposals": -1}),
+        ),
+    ] {
+        let err = cli_err(&data, &request);
+        assert!(err.contains(field), "refusal for {field} must name it: {err}");
+    }
+}
+
+#[test]
 fn cli_and_rpc_real_video_tracking_audio_timing_and_scoped_failure_isolation() {
     let dir = ScratchDir::new("video-rpc");
     let data = dir.join("data");

@@ -65,6 +65,10 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "skin_preserve",
     "blend_feather",
     "detection_threshold",
+    "proposal_gate_ratio",
+    "refine_gate_ratio",
+    "proposal_nms_iou",
+    "max_proposals",
     "min_face_size",
     "max_faces",
     "analysis_max_dim",
@@ -81,6 +85,26 @@ pub const REQUEST_FIELDS: &[&str] = &[
 /// at native full resolution with no downscaling; any value >= 16 sets an
 /// explicit user-chosen analysis grid edge with no upper cap.
 pub const DEFAULT_ANALYSIS_MAX_DIM: u32 = 640;
+
+/// Share of `detection_threshold` that becomes the Stage-1 P-Net proposal
+/// gate when the caller leaves `proposal_gate_ratio` unspecified. It is a
+/// starting point rather than a limit: any finite ratio of 0.0 or more is
+/// accepted and the gate follows it exactly, with no clamp.
+pub const DEFAULT_PROPOSAL_GATE_RATIO: f64 = 0.65;
+
+/// Share of `detection_threshold` that becomes the Stage-2 R-Net recenter gate
+/// when the caller leaves `refine_gate_ratio` unspecified. Any finite ratio of
+/// 0.0 or more is accepted and the gate follows it exactly, with no clamp.
+pub const DEFAULT_REFINE_GATE_RATIO: f64 = 0.55;
+
+/// Overlap ceiling the coarse proposal NMS uses when the caller leaves
+/// `proposal_nms_iou` unspecified.
+pub const DEFAULT_PROPOSAL_NMS_IOU: f64 = 0.50;
+
+/// Ceiling on the number of P-Net proposals the R-Net stage refines when the
+/// caller leaves `max_proposals` unspecified. `0` removes the ceiling and
+/// refines every surviving proposal.
+pub const DEFAULT_MAX_PROPOSALS: u32 = 64;
 
 /// Operation mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +449,19 @@ pub struct Settings {
     pub skin_preserve: f64,
     pub blend_feather: f64,
     pub detection_threshold: f64,
+    /// Share of `detection_threshold` used as the Stage-1 P-Net proposal gate.
+    /// Any finite value of 0.0 or more is accepted and no ceiling applies, so
+    /// a raised detection threshold raises the proposal gate with it.
+    pub proposal_gate_ratio: f64,
+    /// Share of `detection_threshold` used as the Stage-2 R-Net recenter gate.
+    /// Any finite value of 0.0 or more is accepted and no ceiling applies.
+    pub refine_gate_ratio: f64,
+    /// Overlap ceiling for the coarse proposal NMS, within the 0.0-to-1.0
+    /// overlap range.
+    pub proposal_nms_iou: f64,
+    /// Ceiling on the number of P-Net proposals the R-Net stage refines.
+    /// `0` removes the ceiling and refines every surviving proposal.
+    pub max_proposals: u32,
     pub min_face_size: u32,
     pub max_faces: u32,
     /// Optional longest-edge analysis grid size in pixels (`0` = native full
@@ -449,6 +486,10 @@ impl Default for Settings {
             skin_preserve: 0.70,
             blend_feather: 0.22,
             detection_threshold: 0.50,
+            proposal_gate_ratio: DEFAULT_PROPOSAL_GATE_RATIO,
+            refine_gate_ratio: DEFAULT_REFINE_GATE_RATIO,
+            proposal_nms_iou: DEFAULT_PROPOSAL_NMS_IOU,
+            max_proposals: DEFAULT_MAX_PROPOSALS,
             min_face_size: 24,
             max_faces: 0,
             analysis_max_dim: DEFAULT_ANALYSIS_MAX_DIM,
@@ -481,8 +522,22 @@ impl Settings {
         settings.blend_feather = number_field(request, "blend_feather", settings.blend_feather)?;
         settings.detection_threshold =
             number_field(request, "detection_threshold", settings.detection_threshold)?;
+        settings.proposal_gate_ratio =
+            number_field(request, "proposal_gate_ratio", settings.proposal_gate_ratio)?;
+        settings.refine_gate_ratio =
+            number_field(request, "refine_gate_ratio", settings.refine_gate_ratio)?;
+        settings.proposal_nms_iou =
+            number_field(request, "proposal_nms_iou", settings.proposal_nms_iou)?;
         settings.temporal_smoothing =
             number_field(request, "temporal_smoothing", settings.temporal_smoothing)?;
+        if let Some(value) = request.get("max_proposals") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("max_proposals must be a whole number, got {value}"))?;
+            settings.max_proposals = u32::try_from(number).map_err(|_| {
+                format!("max_proposals carries {number}, which is out of range")
+            })?;
+        }
         if let Some(value) = request.get("min_face_size") {
             let number = value
                 .as_u64()
@@ -545,16 +600,37 @@ impl Settings {
                 ));
             }
         }
-        if !(0.0..=0.5).contains(&self.blend_feather) {
+        // `blend_feather` is a normalized radial feather width, so the only
+        // genuine condition is a finite width of zero or more; widening it past
+        // half the ellipse is a valid request, not an error.
+        if !self.blend_feather.is_finite() || self.blend_feather < 0.0 {
             return Err(format!(
-                "blend_feather carries {}, which is outside the range 0.0 to 0.5",
+                "blend_feather carries {}, which must be a finite width of 0.0 or more",
                 self.blend_feather
             ));
         }
-        if !(0.05..=0.95).contains(&self.detection_threshold) {
+        // A detection threshold is a probability, so its genuine domain is the
+        // whole 0.0-to-1.0 range rather than a narrower window.
+        if !(0.0..=1.0).contains(&self.detection_threshold) {
             return Err(format!(
-                "detection_threshold carries {}, which is outside the range 0.05 to 0.95",
+                "detection_threshold carries {}, which is outside the probability range 0.0 to 1.0",
                 self.detection_threshold
+            ));
+        }
+        for (name, ratio) in [
+            ("proposal_gate_ratio", self.proposal_gate_ratio),
+            ("refine_gate_ratio", self.refine_gate_ratio),
+        ] {
+            if !ratio.is_finite() || ratio < 0.0 {
+                return Err(format!(
+                    "{name} carries {ratio}, which must be a finite ratio of 0.0 or more"
+                ));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.proposal_nms_iou) {
+            return Err(format!(
+                "proposal_nms_iou carries {}, which is outside the overlap range 0.0 to 1.0",
+                self.proposal_nms_iou
             ));
         }
         if self.min_face_size < 8 {
@@ -895,6 +971,10 @@ impl Report {
             "skin_preserve": settings.skin_preserve,
             "blend_feather": settings.blend_feather,
             "detection_threshold": settings.detection_threshold,
+            "proposal_gate_ratio": settings.proposal_gate_ratio,
+            "refine_gate_ratio": settings.refine_gate_ratio,
+            "proposal_nms_iou": settings.proposal_nms_iou,
+            "max_proposals": settings.max_proposals,
             "min_face_size": settings.min_face_size,
             "max_faces": settings.max_faces,
             "analysis_max_dim": settings.analysis_max_dim,
@@ -1406,6 +1486,10 @@ fn detect_faces_on_plane<P: PixelPlane>(
         scale_y,
         settings.min_face_size,
         settings.detection_threshold,
+        settings.proposal_gate_ratio,
+        settings.refine_gate_ratio,
+        settings.proposal_nms_iou,
+        settings.max_proposals,
         settings.max_faces,
         workers,
         allow_simd,
@@ -2308,7 +2392,10 @@ fn elliptical_feather_mask(x: usize, y: usize, b: FaceBox, feather: f64) -> f64 
     if r >= 1.0 {
         return 0.0;
     }
-    let f = feather.clamp(0.0, 0.5);
+    // The user's feather width is honoured as requested; only a negative width
+    // is meaningless, and a width of 1.0 or more simply spreads the gradient
+    // across more of the ellipse.
+    let f = feather.max(0.0);
     let inner = (1.0 - f).max(0.0);
     if r <= inner || f <= 1e-6 {
         1.0
@@ -3707,6 +3794,156 @@ mod tests {
         validate_defaults(&json!({"analysis_max_dim": 0})).unwrap();
         validate_defaults(&json!({"analysis_max_dim": 4096})).unwrap();
         assert!(validate_defaults(&json!({"analysis_max_dim": 12})).is_err());
+    }
+
+    #[test]
+    fn blend_feather_and_detection_threshold_carry_no_artificial_caps() {
+        // Blend feather is a normalized radial feather width, so the only
+        // genuine condition is a finite width of zero or more. A feather wider
+        // than half the ellipse is a valid request, not an error.
+        for feather in [0.0f64, 0.22, 0.5, 0.75, 1.0, 4.0] {
+            let settings = Settings::from_json(&json!({"blend_feather": feather})).unwrap();
+            assert_eq!(settings.blend_feather, feather);
+            validate_defaults(&json!({"blend_feather": feather})).unwrap();
+        }
+        // A detection threshold is a probability, so its genuine domain is the
+        // whole 0.0-to-1.0 range rather than the old narrower window.
+        for threshold in [0.0f64, 0.01, 0.04, 0.5, 0.96, 0.99, 1.0] {
+            let settings = Settings::from_json(&json!({"detection_threshold": threshold})).unwrap();
+            assert_eq!(settings.detection_threshold, threshold);
+            validate_defaults(&json!({"detection_threshold": threshold})).unwrap();
+        }
+
+        assert!(Settings::from_json(&json!({"blend_feather": -0.5})).is_err());
+        assert!(Settings::from_json(&json!({"blend_feather": "wide"})).is_err());
+        assert!(Settings::from_json(&json!({"detection_threshold": -0.01})).is_err());
+        assert!(Settings::from_json(&json!({"detection_threshold": 1.5})).is_err());
+        assert!(validate_defaults(&json!({"blend_feather": -1.0})).is_err());
+        assert!(validate_defaults(&json!({"detection_threshold": 0.94})).is_ok());
+    }
+
+    #[test]
+    fn wide_blend_feather_softens_the_composite_instead_of_being_clamped() {
+        let bounds = FaceBox {
+            x: 20,
+            y: 20,
+            width: 120,
+            height: 120,
+        };
+        // A pixel at roughly two thirds of the ellipse radius: fully inside the
+        // solid core for the default feather, inside the gradient for a wide one.
+        let (px, py) = (80, 40);
+        let narrow = elliptical_feather_mask(px, py, bounds, 0.22);
+        let wide = elliptical_feather_mask(px, py, bounds, 0.9);
+        assert_eq!(narrow, 1.0);
+        assert!(wide < narrow, "a wide feather must soften this pixel");
+        assert!((0.0..=1.0).contains(&wide));
+
+        // Every accepted feather width keeps the mask inside [0.0, 1.0] across
+        // the whole ellipse, including widths beyond the old 0.5 ceiling.
+        for feather in [0.0f64, 0.5, 1.0, 4.0] {
+            for y in 20..140usize {
+                for x in 20..140usize {
+                    let weight = elliptical_feather_mask(x, y, bounds, feather);
+                    assert!(
+                        (0.0..=1.0).contains(&weight),
+                        "feather {feather} produced weight {weight} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detector_stage_gates_follow_configured_ratios_without_clamps() {
+        assert_eq!(
+            detector_net::stage_gate(0.50, DEFAULT_PROPOSAL_GATE_RATIO),
+            0.325
+        );
+        // The old code clamped the proposal gate into 0.25..=0.48 and the
+        // recenter gate into 0.18..=0.45. Gates outside that window are now
+        // honoured exactly.
+        assert!((detector_net::stage_gate(0.99, 1.0) - 0.99).abs() < 1e-6);
+        assert!((detector_net::stage_gate(0.50, 2.0) - 1.0).abs() < 1e-6);
+        assert_eq!(detector_net::stage_gate(0.50, 0.0), 0.0);
+        assert_eq!(detector_net::stage_gate(0.02, 0.55), 0.011);
+
+        for ratio in [0.0f64, 0.35, 0.65, 1.0, 3.0] {
+            let settings = Settings::from_json(&json!({
+                "proposal_gate_ratio": ratio,
+                "refine_gate_ratio": ratio,
+                "proposal_nms_iou": 0.3,
+                "max_proposals": 4096,
+            }))
+            .unwrap();
+            assert_eq!(settings.proposal_gate_ratio, ratio);
+            assert_eq!(settings.refine_gate_ratio, ratio);
+            assert_eq!(settings.proposal_nms_iou, 0.3);
+            assert_eq!(settings.max_proposals, 4096);
+            validate_defaults(&json!({
+                "proposal_gate_ratio": ratio,
+                "refine_gate_ratio": ratio,
+                "proposal_nms_iou": 0.3,
+                "max_proposals": 4096,
+            }))
+            .unwrap();
+        }
+
+        let defaults = Settings::default();
+        assert_eq!(defaults.proposal_gate_ratio, DEFAULT_PROPOSAL_GATE_RATIO);
+        assert_eq!(defaults.refine_gate_ratio, DEFAULT_REFINE_GATE_RATIO);
+        assert_eq!(defaults.proposal_nms_iou, DEFAULT_PROPOSAL_NMS_IOU);
+        assert_eq!(defaults.max_proposals, DEFAULT_MAX_PROPOSALS);
+
+        assert!(Settings::from_json(&json!({"proposal_gate_ratio": -0.1})).is_err());
+        assert!(Settings::from_json(&json!({"refine_gate_ratio": -1.0})).is_err());
+        assert!(Settings::from_json(&json!({"proposal_nms_iou": 1.5})).is_err());
+        assert!(Settings::from_json(&json!({"proposal_nms_iou": -0.5})).is_err());
+        assert!(Settings::from_json(&json!({"max_proposals": -1})).is_err());
+        assert!(Settings::from_json(&json!({"max_proposals": 1.5})).is_err());
+        // Zero removes the refinement ceiling rather than being refused.
+        assert_eq!(
+            Settings::from_json(&json!({"max_proposals": 0})).unwrap().max_proposals,
+            0
+        );
+    }
+
+    #[test]
+    fn detector_tuning_reaches_the_detector_and_is_reported() {
+        let (w, h) = (320usize, 240usize);
+        let mut portrait = make_studio_background(w, h);
+        draw_synthetic_face(
+            &mut portrait,
+            w,
+            h,
+            160.0,
+            112.0,
+            44.0,
+            54.0,
+            [0.82, 0.62, 0.50],
+        );
+
+        let settings = Settings::from_json(&json!({
+            "detection_threshold": 0.05,
+            "proposal_gate_ratio": 0.0,
+            "refine_gate_ratio": 0.0,
+            "proposal_nms_iou": 1.0,
+            "max_proposals": 0,
+        }))
+        .unwrap();
+        let mut pixels = portrait.clone();
+        let mut tracker = FaceTracker::new();
+        let report =
+            recover_bytes(&mut pixels, w, h, &settings, &mut tracker, &policy()).unwrap();
+        assert_eq!(report.regions.len(), 1, "opened gates must still find the face");
+        assert!(report.pixels_modified > 0);
+
+        let receipt = report.to_json(&settings);
+        assert_eq!(receipt["detection_threshold"], json!(0.05));
+        assert_eq!(receipt["proposal_gate_ratio"], json!(0.0));
+        assert_eq!(receipt["refine_gate_ratio"], json!(0.0));
+        assert_eq!(receipt["proposal_nms_iou"], json!(1.0));
+        assert_eq!(receipt["max_proposals"], json!(0));
     }
 
     #[test]

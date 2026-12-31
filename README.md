@@ -169,6 +169,36 @@ Video outputs are MOV, MP4 and MKV. MOV and MP4 inputs exported to MOV or
 MP4 keep the original audio packets, presentation timing and timed captions.
 Use MOV for 16-bit RGBA playback or to retain audio edit lists.
 
+## Face recovery
+
+In **Operations → Face recovery**, select a photo or movie. **Detect faces**
+previews the detected regions; **Recover faces** writes the new output file and
+never replaces an existing destination.
+
+```sh
+disc-library --face-recovery '{"source":"portrait.jpg","output":"restored.jpg","strength":0.8,"detection_threshold":0.5,"proposal_gate_ratio":0.65,"refine_gate_ratio":0.55,"max_proposals":64}'
+disc-library --face-recovery '{"action":"inspect","source":"group.jpg","selected_regions":"1,3"}'
+```
+
+The served `face_recovery` tool accepts the same fields, and
+`--settings-set face_recovery={"workers":0}` stores preferred values.
+`inspect` reports the detected regions without writing an output file.
+
+- **Detection threshold** is the probability a face must reach to be recovered.
+  The whole 0.0 to 1.0 range is available.
+- **Proposal gate ratio** and **refine gate ratio** scale that threshold into
+  the two detector stages. Any finite ratio of 0.0 or more is accepted and the
+  stage gates follow it exactly, so a raised threshold raises both gates.
+- **Proposal NMS overlap** sets how much two overlapping detections may overlap
+  before the weaker one is dropped. **Refinement ceiling** caps how many
+  detections the second stage refines; 0 refines every surviving detection.
+- **Blend feather** is the width of the softened face edge as a fraction of the
+  face ellipse. Widths above 0.5 spread the gradient across more of the face.
+- **Minimum face size**, **face limit**, **analysis resolution cap**, **CPU
+  workers** and **bitrate** carry no artificial upper bounds; 0 for the face
+  limit, the analysis cap or the workers selects unlimited, full resolution and
+  automatic respectively.
+
 ## Silence splitting
 
 In **Operations → Silence splitting**, select a recording and choose **Analyze**
