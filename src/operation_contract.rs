@@ -702,6 +702,7 @@ fn properties_render_queue(_name: &str, props: &mut Value) {
             );
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
+
 }
 
 #[inline(never)]
@@ -804,6 +805,66 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 
 }
 
+#[inline(never)]
+fn properties_studio_compositor(_name: &str, props: &mut Value) {
+    props["action"] = json!({"type": "string", "enum": ["status", "render"]});
+    props["show"] = json!({"type": ["object", "string"]});
+    props["show_file"] = json!({"type": "string", "minLength": 1});
+    props["scene"] = json!({"type": "string"});
+    props["output"] = json!({"type": "string", "minLength": 1});
+    props["sources"] = json!({"type": "object"});
+    props["sources_file"] = json!({"type": "string", "minLength": 1});
+    for key in [
+        "width",
+        "height",
+        "workers",
+        "frames",
+        "fps",
+        "fps_num",
+        "fps_den",
+        "bitrate_kbps",
+        "max_bitrate_kbps",
+        "keyframe_interval",
+    ] {
+        props[key] = json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    }
+    props["bit_depth"] = json!({"type": "integer", "enum": [8, 16]});
+    props["transparent"] = json!({"type": "boolean"});
+    props["cancel_file"] = json!({"type": "string", "minLength": 1});
+    props["accelerator"] = json!({"type": "string", "minLength": 1});
+    props["layout"] = json!({"type": "string", "enum": ["program", "studio_mode", "multiview"]});
+    props["transition"] = json!({"type": "string", "enum": ["cut", "fade", "swipe", "slide", "luma_wipe"]});
+    props["transition_to_scene"] = json!({"type": "string"});
+    props["transition_progress"] = json!({"type": "number", "minimum": 0.0, "maximum": 1.0});
+    props["cfr"] = json!({"type": "boolean"});
+    props["frame_durations_ms"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX}
+    });
+    props["codec"] = json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra"]});
+    props["rate_control"] = json!({"type": "string", "enum": ["vbr", "cbr", "cqp", "crf", "lossless"]});
+    props["passes"] = json!({"type": "integer", "enum": [1, 2]});
+    props["qp"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
+    props["crf"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
+    props["b_frames"] = json!({"type": "integer", "minimum": 0, "maximum": u8::MAX});
+    props["profile"] = json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]});
+    props["color_space"] = json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]});
+    props["full_range"] = json!({"type": "boolean"});
+    props["audio_source"] = json!({"type": "string", "minLength": 1});
+    props["audio_tracks"] = json!({"type": "array", "items": {"type": "object"}});
+    props["audio_bitrate_kbps"] = json!({"type": "integer", "minimum": 1});
+    props["audio_resync"] = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "offset_ms": {"type": "integer"},
+            "video_speed_ratio": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+            "reference_audio": {"type": "string", "minLength": 1}
+        }
+    });
+}
+
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("teletext_subtitles", properties_teletext_subtitles),
     ("library_playlists", properties_library_playlists),
@@ -856,6 +917,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
+    ("studio_compositor", properties_studio_compositor),
 ];
 
 fn properties(name: &str, props: &mut Value) {

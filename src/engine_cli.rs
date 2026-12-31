@@ -2216,6 +2216,162 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "studio_compositor" => {
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "render" => &[
+                    "action",
+                    "show",
+                    "show_file",
+                    "scene",
+                    "output",
+                    "sources",
+                    "sources_file",
+                    "width",
+                    "height",
+                    "transparent",
+                    "bit_depth",
+                    "cancel_file",
+                    "accelerator",
+                    "workers",
+                    "layout",
+                    "transition",
+                    "transition_to_scene",
+                    "transition_progress",
+                    "frames",
+                    "fps",
+                    "fps_num",
+                    "fps_den",
+                    "cfr",
+                    "frame_durations_ms",
+                    "codec",
+                    "rate_control",
+                    "passes",
+                    "bitrate_kbps",
+                    "max_bitrate_kbps",
+                    "qp",
+                    "crf",
+                    "keyframe_interval",
+                    "b_frames",
+                    "profile",
+                    "color_space",
+                    "full_range",
+                    "audio_source",
+                    "audio_tracks",
+                    "audio_bitrate_kbps",
+                    "audio_resync",
+                ],
+                other => return Err(format!("Unknown studio_compositor action {other}")),
+            };
+            for (key, value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Unknown studio_compositor field {key:?} for {action}"
+                    ));
+                }
+                match key.as_str() {
+                    "width"
+                    | "height"
+                    | "workers"
+                    | "frames"
+                    | "fps"
+                    | "fps_num"
+                    | "fps_den"
+                    | "bitrate_kbps"
+                    | "max_bitrate_kbps"
+                    | "keyframe_interval"
+                    | "audio_bitrate_kbps"
+                        if !value
+                            .as_u64()
+                            .is_some_and(|n| n > 0 && n <= u32::MAX as u64) =>
+                    {
+                        return Err(format!(
+                            "studio_compositor.{key} must be a positive 32-bit integer"
+                        ));
+                    }
+                    "bit_depth" if !matches!(value.as_u64(), Some(8 | 16)) => {
+                        return Err("studio_compositor.bit_depth must be 8 or 16".into());
+                    }
+                    "frame_durations_ms"
+                        if !value.as_array().is_some_and(|arr| {
+                            !arr.is_empty()
+                                && arr.iter().all(|v| {
+                                    v.as_u64()
+                                        .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+                                })
+                        }) =>
+                    {
+                        return Err(
+                            "studio_compositor.frame_durations_ms must be a non-empty array of positive integers"
+                                .into(),
+                        );
+                    }
+                    "passes" if !matches!(value.as_u64(), Some(1 | 2)) => {
+                        return Err("studio_compositor.passes must be 1 or 2".into());
+                    }
+                    "qp" | "crf" if !value.as_u64().is_some_and(|n| n <= 51) => {
+                        return Err(format!(
+                            "studio_compositor.{key} must be an integer from 0 to 51"
+                        ));
+                    }
+                    "b_frames" if !value.as_u64().is_some_and(|n| n <= u8::MAX as u64) => {
+                        return Err(
+                            format!(
+                                "studio_compositor.b_frames must be an integer from 0 to {}",
+                                u8::MAX
+                            ),
+                        );
+                    }
+                    "transparent" | "cfr" | "full_range" if !value.is_boolean() => {
+                        return Err(format!("studio_compositor.{key} must be a boolean"));
+                    }
+                    "show_file" | "sources_file" | "output" | "cancel_file" | "audio_source"
+                        if !value.as_str().is_some_and(|s| !s.trim().is_empty()) =>
+                    {
+                        return Err(format!("studio_compositor.{key} must be a nonblank path"));
+                    }
+                    "scene"
+                    | "transition_to_scene"
+                    | "accelerator"
+                    | "layout"
+                    | "transition"
+                    | "codec"
+                    | "rate_control"
+                    | "profile"
+                    | "color_space"
+                        if !value.is_string() =>
+                    {
+                        return Err(format!("studio_compositor.{key} must be text"));
+                    }
+                    "transition_progress"
+                        if !value
+                            .as_f64()
+                            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v)) =>
+                    {
+                        return Err(
+                            "studio_compositor.transition_progress must be a number from 0 to 1"
+                                .into(),
+                        );
+                    }
+                    "show" if !value.is_object() && !value.is_string() => {
+                        return Err(
+                            "studio_compositor.show must be an object or JSON text".into(),
+                        );
+                    }
+                    "sources" | "audio_resync" if !value.is_object() => {
+                        return Err(format!("studio_compositor.{key} must be an object"));
+                    }
+                    "audio_tracks" if !value.is_array() => {
+                        return Err("studio_compositor.audio_tracks must be an array".into());
+                    }
+                    _ => {}
+                }
+            }
+        }
         "kaleidoscope" => {
             crate::kaleidoscope::validate_request_object(fields)?;
         }
@@ -6405,6 +6561,94 @@ fn warm_basis_name(basis: crate::recipe_history::WarmBasis) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositor_action_and_defaults_have_scoped_contracts() {
+        let status = operation_arguments("studio_compositor", &["status".into()]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&status).unwrap(),
+            json!({"action":"status"})
+        );
+        assert!(operation_arguments(
+            "studio_compositor",
+            &["render".into(), r#"{"output":"still.png"}"#.into()]
+        )
+        .is_ok());
+        assert!(validate_strict_operation_fields(
+            "studio_compositor",
+            &serde_json::from_value(json!({"action":"status", "width": 32})).unwrap()
+        )
+        .is_err());
+        assert!(validate_strict_operation_fields(
+            "studio_compositor",
+            &serde_json::from_value(json!({"action":"render", "width": 0})).unwrap()
+        )
+        .is_err());
+        assert!(operation_defaults("studio_compositor", r#"{"width":"32"}"#).is_err());
+        assert!(operation_defaults("studio_compositor", r#"{"width":32}"#).is_ok());
+        assert!(operation_defaults("studio_compositor", r#"{"fps":300,"workers":16}"#).is_ok());
+        let schema = studio_compositor_input_schema();
+        assert_eq!(schema["oneOf"][0]["properties"]["width"]["minimum"], 1);
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["fps"]["maximum"],
+            json!(u32::MAX),
+            "fps must not carry an artificial 240 cap"
+        );
+        assert_eq!(schema["oneOf"][0]["properties"]["workers"]["minimum"], 1);
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["b_frames"]["maximum"],
+            json!(u8::MAX),
+            "the public schema must expose the encoder's full u8 range"
+        );
+        assert!(validate_strict_operation_fields(
+            "studio_compositor",
+            &serde_json::from_value(json!({"action":"render", "b_frames":u8::MAX})).unwrap()
+        )
+        .is_ok());
+        assert!(validate_strict_operation_fields(
+            "studio_compositor",
+            &serde_json::from_value(json!({"action":"render", "b_frames":u16::from(u8::MAX) + 1})).unwrap()
+        )
+        .is_err());
+        assert_eq!(schema["oneOf"][0]["additionalProperties"], false);
+        assert_eq!(
+            schema["oneOf"][0]["allOf"][0]["then"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            schema["oneOf"][0]["allOf"][0]["then"]["not"]["required"],
+            json!(["sources", "sources_file"])
+        );
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["input"]["type"],
+            json!(["object", "string"])
+        );
+    }
+
+    #[test]
+    fn compositor_explicit_inline_sources_outrank_saved_files() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("compositor-saved-precedence");
+        settings_command(&[
+            "--settings-set".into(),
+            r#"studio_compositor={"show_file":"missing-show.json","sources_file":"missing-sources.json","width":32}"#.into(),
+        ])
+        .unwrap();
+        let status = operation_input("studio_compositor", r#"{"action":"status"}"#, false).unwrap();
+        assert_eq!(status, json!({"action":"status"}));
+        let input =
+            json!({"action":"render", "show": {}, "sources": {}, "output":"still.png"}).to_string();
+        let render = operation_input("studio_compositor", &input, false).unwrap();
+        assert!(render.get("show_file").is_none(), "{render}");
+        assert!(render.get("sources_file").is_none(), "{render}");
+        assert_eq!(render["width"], 32);
+        let gui = operation_input("studio_compositor", &input, true).unwrap();
+        assert!(gui.get("show_file").is_none(), "{gui}");
+        assert!(gui.get("sources_file").is_none(), "{gui}");
+    }
     use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
     use crate::batch_queue::{BatchQueue, Origin};
     use crate::bdmv_reader::tests::{
@@ -7955,6 +8199,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "studio_compositor"
             | "scene_cut"
             | "combing_detection"
             | "target_quality_encoding"
@@ -7998,6 +8243,178 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         }
     }
     Ok(Value::Object(values).to_string())
+}
+
+pub(crate) fn studio_compositor_input_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": ["status", "render"]}),
+    );
+    props.insert("show".into(), json!({"type": ["object", "string"]}));
+    props.insert("show_file".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("scene".into(), json!({"type": "string"}));
+    props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+    props.insert("sources".into(), json!({"type": "object"}));
+    props.insert(
+        "sources_file".into(),
+        json!({"type": "string", "minLength": 1}),
+    );
+    props.insert(
+        "width".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "height".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert("transparent".into(), json!({"type": "boolean"}));
+    props.insert("bit_depth".into(), json!({"type": "integer", "enum": [8, 16]}));
+    props.insert(
+        "cancel_file".into(),
+        json!({"type": "string", "minLength": 1}),
+    );
+    props.insert(
+        "accelerator".into(),
+        json!({"type": "string", "minLength": 1}),
+    );
+    props.insert(
+        "workers".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "layout".into(),
+        json!({"type": "string", "enum": ["program", "studio_mode", "multiview"]}),
+    );
+    props.insert(
+        "transition".into(),
+        json!({"type": "string", "enum": ["cut", "fade", "swipe", "slide", "luma_wipe"]}),
+    );
+    props.insert("transition_to_scene".into(), json!({"type": "string"}));
+    props.insert(
+        "transition_progress".into(),
+        json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+    );
+    props.insert(
+        "frames".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "fps".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "fps_num".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "fps_den".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert("cfr".into(), json!({"type": "boolean"}));
+    props.insert(
+        "frame_durations_ms".into(),
+        json!({"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX}}),
+    );
+    props.insert(
+        "codec".into(),
+        json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra"]}),
+    );
+    props.insert(
+        "rate_control".into(),
+        json!({"type": "string", "enum": ["vbr", "cbr", "cqp", "crf", "lossless"]}),
+    );
+    props.insert("passes".into(), json!({"type": "integer", "enum": [1, 2]}));
+    props.insert(
+        "bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "max_bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "qp".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": 51}),
+    );
+    props.insert(
+        "crf".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": 51}),
+    );
+    props.insert(
+        "keyframe_interval".into(),
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+    );
+    props.insert(
+        "b_frames".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": u8::MAX}),
+    );
+    props.insert(
+        "profile".into(),
+        json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]}),
+    );
+    props.insert(
+        "color_space".into(),
+        json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]}),
+    );
+    props.insert("full_range".into(), json!({"type": "boolean"}));
+    props.insert(
+        "audio_source".into(),
+        json!({"type": "string", "minLength": 1}),
+    );
+    props.insert(
+        "audio_tracks".into(),
+        json!({"type": "array", "items": {"type": "object"}}),
+    );
+    props.insert(
+        "audio_bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 1}),
+    );
+    props.insert(
+        "audio_resync".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "offset_ms": {"type": "integer"},
+                "video_speed_ratio": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+                "reference_audio": {"type": "string", "minLength": 1}
+            }
+        }),
+    );
+    let status_forbidden: Vec<Value> = props
+        .keys()
+        .filter(|k| k.as_str() != "action")
+        .map(|k| json!({"required": [k]}))
+        .collect();
+    let direct = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": Value::Object(props),
+        "allOf": [{
+            "if": {"properties": {"action": {"const": "render"}}, "required": ["action"]},
+            "then": {"required": ["output"], "oneOf": [
+                {"required": ["show"], "not": {"required": ["show_file"]}},
+                {"required": ["show_file"], "not": {"required": ["show"]}}
+            ], "not": {"required": ["sources", "sources_file"]}},
+            "else": {"properties": {"action": {"const": "status"}},
+                "not": {"anyOf": status_forbidden}}
+        }]
+    });
+    let mut fields = direct["properties"].clone();
+    fields["input"] = json!({"type": ["object", "string"], "oneOf": [direct, {"type": "string", "minLength": 1}]});
+    json!({
+        "type": "object",
+        "required": [],
+        "additionalProperties": false,
+        "properties": fields,
+        "oneOf": [direct, {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["input"],
+            "properties": {"input": fields["input"]}
+        }]
+    })
 }
 
 pub fn operation_name(flag: &str) -> Option<&'static str> {
@@ -8790,6 +9207,87 @@ fn operation_defaults_inner(
     if name == "radiance_hdr_export" {
         crate::radiance_hdr::validate_defaults(&values)?;
     }
+    if name == "studio_compositor" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "studio_compositor",
+            &[
+                "show_file",
+                "sources_file",
+                "width",
+                "height",
+                "workers",
+                "codec",
+                "rate_control",
+                "passes",
+                "bitrate_kbps",
+                "max_bitrate_kbps",
+                "qp",
+                "crf",
+                "fps",
+                "fps_num",
+                "fps_den",
+                "cfr",
+                "profile",
+                "color_space",
+                "accelerator",
+            ],
+        )?;
+        for key in ["show_file", "sources_file"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_str().is_some_and(|path| !path.trim().is_empty()) {
+                    return Err(format!("studio_compositor.{key} must be a nonblank path"));
+                }
+            }
+        }
+        for key in [
+            "width",
+            "height",
+            "workers",
+            "bitrate_kbps",
+            "max_bitrate_kbps",
+            "fps",
+            "fps_num",
+            "fps_den",
+        ] {
+            if let Some(value) = values.get(key) {
+                if !value
+                    .as_u64()
+                    .is_some_and(|size| size > 0 && size <= u32::MAX as u64)
+                {
+                    return Err(format!(
+                        "studio_compositor.{key} must be a positive 32-bit integer"
+                    ));
+                }
+            }
+        }
+        if let Some(value) = values.get("passes") {
+            if !matches!(value.as_u64(), Some(1 | 2)) {
+                return Err("studio_compositor.passes must be 1 or 2".into());
+            }
+        }
+        for key in ["qp", "crf"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_u64().is_some_and(|q| q <= 51) {
+                    return Err(format!(
+                        "studio_compositor.{key} must be an integer from 0 to 51"
+                    ));
+                }
+            }
+        }
+        if let Some(value) = values.get("cfr") {
+            if !value.is_boolean() {
+                return Err("studio_compositor.cfr must be a boolean".into());
+            }
+        }
+        for key in ["codec", "rate_control", "profile", "color_space", "accelerator"] {
+            if let Some(value) = values.get(key) {
+                if !value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(format!("studio_compositor.{key} must be a nonblank string"));
+                }
+            }
+        }
+    }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
         | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
@@ -9556,6 +10054,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "studio_compositor"
             | "scene_cut"
             | "beat_analysis"
             | "whep_studio"
@@ -9829,7 +10328,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     let named_request_keys: Vec<String> = if gui
         && matches!(
             name,
-            "restore_presets" | "midi_control" | "premiere_ingest" | "watch_folder_auto_convert"
+            "restore_presets"
+                | "studio_compositor"
+                | "midi_control"
+                | "premiere_ingest"
+                | "watch_folder_auto_convert"
         )
     {
         explicit.keys().cloned().collect()
@@ -9951,7 +10454,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // the operation's own, so a setting that only the family carries does
     // not ride over the field the document itself names.
     let mut saved_document_fields: Vec<String> = Vec::new();
-    if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
+    if origin != Origin::BuiltInDefault
+        && name != "streaming_outputs"
+        && name != "stream_health"
+        && !(name == "studio_compositor"
+            && fields
+                .get("action")
+                .or_else(|| explicit.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                == "status")
+    {
         let saved = defaults.to_json();
         let mut saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
@@ -10106,6 +10619,31 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         saved_document_fields = saved_map.keys().cloned().collect();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if name == "studio_compositor" {
+            if explicit
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                == "render"
+                || (gui && fields.get("action").and_then(Value::as_str) == Some("render"))
+            {
+                for (key, value) in saved_map {
+                    if (key == "show_file"
+                        && (fields.contains_key("show") || explicit.contains_key("show")))
+                        || (key == "sources_file"
+                            && (fields.contains_key("sources")
+                                || explicit.contains_key("sources")))
+                    {
+                        continue;
+                    }
+                    if !fields.contains_key(&key)
+                        && !named_request_keys.contains(&key)
+                        && !explicit.contains_key(&key)
+                    {
+                        fields.insert(key, value);
+                    }
+                }
+            }
         } else if gui && name == "restore_presets" {
             for (k, v) in saved_map {
                 if !named_request_keys.iter().any(|named| named == &k) {
@@ -11431,6 +11969,10 @@ fn run_operation_inner(
         }
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "studio_compositor" => {
+            sync_memory_budget_settings()?;
+            crate::screen_capture::studio::compositor::operation(&x)
+        }
         "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;

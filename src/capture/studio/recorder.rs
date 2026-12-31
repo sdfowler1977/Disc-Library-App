@@ -2667,11 +2667,7 @@ fn run(
 
     let fps = settings.studio.fps;
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-    let start = Instant::now();
     let mut count = 0u64;
-    if settings.automation.start || settings.automation.crop {
-        pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
-    }
     // Discard any audio buffered while sinks, encoders, or live stream handshakes
     // were initializing so Frame 1 starts aligned with `pts = 0` and never dumps
     // seconds of pre-start PCM into the first live packet. If a slow stream
@@ -2701,6 +2697,10 @@ fn run(
         backend.push_str("; ");
         backend.push_str(&note);
     }
+    let start = Instant::now();
+    if settings.automation.start || settings.automation.crop {
+        pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
+    }
     let mut prev_canvas: Option<Arc<Frame>> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
@@ -2715,6 +2715,7 @@ fn run(
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut step_iters = 0u64;
+    let mut last_pts_ms: Option<u64> = None;
     let mut delay_applied: Option<(u64, usize)> = None;
     let mut scroll_applied: Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)> =
         None;
@@ -2724,7 +2725,9 @@ fn run(
         }
         step_iters += 1;
         let tick = Instant::now();
-        let pts = start.elapsed().as_millis() as u64;
+        let raw_pts = start.elapsed().as_millis() as u64;
+        let pts = last_pts_ms.map_or(raw_pts, |prev| raw_pts.max(prev.saturating_add(1)));
+        last_pts_ms = Some(pts);
         clock.store(pts + input_offset, Ordering::Relaxed);
         if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
             last_window_probe_ms = Some(pts);

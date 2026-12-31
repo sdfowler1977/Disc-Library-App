@@ -40,6 +40,7 @@ pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
 pub mod studio_audio_mixer;
+pub mod studio_compositor;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod frame_interpolation;

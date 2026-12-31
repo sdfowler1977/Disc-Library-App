@@ -3739,7 +3739,7 @@ mod capture_performance;
 
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
-    settings_registry, tape_media, vhs_restore, web_page,
+    settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
 };
 // The browser source resolves a redirect with the product's own URL rules,
 // and a camera layer registers the capture device behind it. The capture
@@ -5956,4 +5956,17 @@ fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
     assert_eq!(gate, Some(true));
     assert!(tracker.in_ad_break());
     assert!(tracker.ads_skipped_frames() >= 1);
+}
+
+#[test]
+fn pipeline_e2e_resolves_studio_compositor_surface_and_blend_modes() {
+    assert_eq!(
+        studio_compositor::BlendMode::parse("normal"),
+        Some(studio_compositor::BlendMode::Normal)
+    );
+    let work = studio_compositor::surface::Render::new(None);
+    let surface = studio_compositor::surface::Surface::new(&work, 4, 4, [0.25, 0.5, 0.75, 1.0])
+        .expect("studio_compositor surface allocates cleanly");
+    assert_eq!(surface.width, 4);
+    assert_eq!(surface.height, 4);
 }

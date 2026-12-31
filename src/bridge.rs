@@ -9887,6 +9887,11 @@ fn operation_tool_layout_scaling(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_studio_compositor(entry: &mut V) {
+    entry["inputSchema"] = crate::engine_cli::studio_compositor_input_schema();
+}
+
+#[inline(never)]
 fn operation_tool_scene_collections(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -12532,6 +12537,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("output_projector", operation_tool_output_projector),
     ("restore_presets", operation_tool_restore_presets),
     ("layout_scaling", operation_tool_layout_scaling),
+    ("studio_compositor", operation_tool_studio_compositor),
     ("scene_collections", operation_tool_scene_collections),
     ("scene_cut", operation_tool_scene_cut),
     ("intro_credits_markers", operation_tool_intro_credits_markers),

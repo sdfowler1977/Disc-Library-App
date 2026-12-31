@@ -11870,6 +11870,103 @@ fn operation_result_lines(
                 return Some((lines, "Pictures"));
             }
         }
+        if kind == "studio_compositor" {
+            let mut lines = Vec::new();
+            if resp["action"] == "render" {
+                push_wrapped(
+                    &mut lines,
+                    format!("Rendered: {}", resp["output"].as_str().unwrap_or("—")),
+                );
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Scene: {}  ·  {} × {}  ·  {} layer(s)",
+                        resp["scene"].as_str().unwrap_or("—"),
+                        resp["width"].as_u64().unwrap_or(0),
+                        resp["height"].as_u64().unwrap_or(0),
+                        resp["layers"].as_u64().unwrap_or(0)
+                    ),
+                );
+                if let Some(enc) = resp.get("encode").and_then(OperationValue::as_object) {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Encode: {} {} ({}-pass)  ·  {}/{} fps CFR={}  ·  {} frame(s)",
+                            enc.get("codec")
+                                .and_then(OperationValue::as_str)
+                                .unwrap_or("h264"),
+                            enc.get("rate_control")
+                                .and_then(OperationValue::as_str)
+                                .unwrap_or("vbr"),
+                            enc.get("passes")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1),
+                            enc.get("fps_num")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(30),
+                            enc.get("fps_den")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1),
+                            enc.get("cfr")
+                                .and_then(OperationValue::as_bool)
+                                .unwrap_or(true),
+                            enc.get("frames_encoded")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1),
+                        ),
+                    );
+                }
+                if let Some(comp) = resp.get("compute").and_then(OperationValue::as_object) {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Compute: {} ({})  ·  {} / {} workers",
+                            comp.get("engine")
+                                .and_then(OperationValue::as_str)
+                                .unwrap_or("cpu"),
+                            comp.get("cpu_isa")
+                                .and_then(OperationValue::as_str)
+                                .unwrap_or("scalar"),
+                            comp.get("workers")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1),
+                            comp.get("worker_budget")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1),
+                        ),
+                    );
+                }
+                if let Some(missing) = resp["sources_without_frames"].as_array() {
+                    if !missing.is_empty() {
+                        push_wrapped(
+                            &mut lines,
+                            format!("Missing source frames: {}", missing.len()),
+                        );
+                        for source in missing.iter().take(3) {
+                            push_wrapped(
+                                &mut lines,
+                                format!("Missing: {}", source.as_str().unwrap_or("unknown source")),
+                            );
+                        }
+                    }
+                }
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Scene store: {}", resp["scene_store"].as_str().unwrap_or("—")),
+                );
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Canvas: {} × {}  ·  {} output format(s)",
+                        resp["canvas"]["width"].as_u64().unwrap_or(0),
+                        resp["canvas"]["height"].as_u64().unwrap_or(0),
+                        resp["outputs"].as_array().map_or(0, Vec::len)
+                    ),
+                );
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "qoi_sequence" {
             let lines = format_qoi_sequence_lines(resp);
             if !lines.is_empty() {
@@ -14703,6 +14800,9 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "studio_compositor" && self.action == "status" {
+            fields.clear();
+        }
         if self.kind == "sgi_rgb_sequence" {
             if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -14892,6 +14992,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "hdr_metadata"
@@ -15146,6 +15247,13 @@ impl OperationPanel {
                         && key == "bit_depth"
                     {
                         OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
+                    } else if self.kind == "studio_compositor"
+                        && matches!(key, "bit_depth" | "passes")
+                    {
+                        OperationValue::from(
+                            raw.parse::<u64>()
+                                .map_err(|_| format!("{key} must be an integer"))?,
+                        )
                     } else {
                         OperationValue::String(raw.to_owned())
                     }
@@ -15212,6 +15320,96 @@ impl OperationPanel {
                                 ));
                             }
                             OperationValue::from(freq)
+                        }
+                    } else if self.kind == "studio_compositor" && key == "frame_durations_ms" {
+                        let trimmed = raw.trim();
+                        if trimmed.starts_with('[') {
+                            let parsed: OperationValue = serde_json::from_str(trimmed)
+                                .map_err(|e| format!("frame_durations_ms must be a JSON array or comma-separated milliseconds: {e}"))?;
+                            if !parsed.is_array() {
+                                return Err("frame_durations_ms must be an array".into());
+                            }
+                            parsed
+                        } else {
+                            let mut items = Vec::new();
+                            for part in trimmed.split([',', ';', ' ']).filter(|s| !s.is_empty()) {
+                                let ms = part.parse::<u32>().map_err(|_| {
+                                    format!("frame_durations_ms entry {part:?} must be a positive integer")
+                                })?;
+                                if ms == 0 {
+                                    return Err("frame_durations_ms entries must be positive".into());
+                                }
+                                items.push(OperationValue::from(ms));
+                            }
+                            if items.is_empty() {
+                                return Err("frame_durations_ms must list at least one positive duration".into());
+                            }
+                            OperationValue::Array(items)
+                        }
+                    } else if self.kind == "studio_compositor" && key == "audio_tracks" {
+                        let parsed: OperationValue = serde_json::from_str(raw.trim())
+                            .map_err(|e| format!("audio_tracks must be a JSON array of track descriptors: {e}"))?;
+                        if !parsed.is_array() {
+                            return Err("audio_tracks must be a JSON array".into());
+                        }
+                        parsed
+                    } else if self.kind == "studio_compositor" && key == "audio_resync" {
+                        let trimmed = raw.trim();
+                        if trimmed.starts_with('{') {
+                            let parsed: OperationValue = serde_json::from_str(trimmed)
+                                .map_err(|e| format!("audio_resync must be a JSON object: {e}"))?;
+                            if !parsed.is_object() {
+                                return Err("audio_resync must be a JSON object".into());
+                            }
+                            parsed
+                        } else {
+                            let mut map = serde_json::Map::new();
+                            for pair in trimmed.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+                                let Some((k, v)) = pair.split_once('=') else {
+                                    return Err(format!("audio_resync expects JSON or key=value pairs, got {pair:?}"));
+                                };
+                                let k = k.trim();
+                                let v = v.trim();
+                                match k {
+                                    "offset_ms" => {
+                                        let ms = v.parse::<i64>().map_err(|_| "audio_resync.offset_ms must be an integer")?;
+                                        map.insert("offset_ms".into(), OperationValue::from(ms));
+                                    }
+                                    "video_speed_ratio" => {
+                                        let ratio = v.parse::<f64>().map_err(|_| "audio_resync.video_speed_ratio must be a number")?;
+                                        if !ratio.is_finite() {
+                                            return Err("audio_resync.video_speed_ratio must be finite".into());
+                                        }
+                                        map.insert("video_speed_ratio".into(), OperationValue::from(ratio));
+                                    }
+                                    "reference_audio" => {
+                                        if v.is_empty() {
+                                            return Err("audio_resync.reference_audio must not be blank".into());
+                                        }
+                                        map.insert("reference_audio".into(), OperationValue::String(v.to_owned()));
+                                    }
+                                    _ => return Err(format!("Unknown audio_resync field {k:?}")),
+                                }
+                            }
+                            if map.is_empty() {
+                                return Err("audio_resync must specify at least one field".into());
+                            }
+                            OperationValue::Object(map)
+                        }
+                    } else if self.kind == "studio_compositor" && key == "sources" {
+                        let parsed: OperationValue = serde_json::from_str(raw.trim())
+                            .map_err(|e| format!("sources must be a JSON object: {e}"))?;
+                        if !parsed.is_object() {
+                            return Err("sources must be a JSON object".into());
+                        }
+                        parsed
+                    } else if self.kind == "studio_compositor" && key == "show" {
+                        let trimmed = raw.trim();
+                        if trimmed.starts_with('{') {
+                            serde_json::from_str(trimmed)
+                                .map_err(|e| format!("show must be valid JSON: {e}"))?
+                        } else {
+                            OperationValue::String(raw.to_owned())
                         }
                     } else {
                         OperationValue::String(raw.to_owned())
@@ -24252,6 +24450,166 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn compositor_status_hides_sticky_render_fields_and_formats_missing_sources() {
+        let mut panel = OperationPanel::default();
+        panel.kind = "studio_compositor";
+        panel.action = "render";
+        panel.fields.insert("show_file".into(), "show.json".into());
+        panel.output = "still.png".into();
+        panel.height = "64".into();
+        assert!(panel
+            .visible_fields()
+            .iter()
+            .any(|field| field.starts_with("height:")));
+        panel.action = "status";
+        assert!(panel.visible_fields().is_empty());
+        assert_eq!(
+            serde_json::from_str::<OperationValue>(&panel.payload().unwrap()).unwrap(),
+            serde_json::json!({"action":"status"})
+        );
+        assert_eq!(panel.field("height"), "64");
+        let (lines, _) = operation_result_lines(
+            "studio_compositor",
+            Some(&serde_json::json!({
+                "action":"render", "output":"still.png", "scene":"Main", "width":32,
+                "height":64, "layers":2, "sources_without_frames":["Missing Camera"]
+            })),
+            "",
+        )
+        .unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("Missing source frames: 1")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Missing Camera")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn compositor_merge_preserves_farbfeld_and_dds_action_filtering() {
+        for (kind, action) in [
+            ("farbfeld_sequence", "status"),
+            ("dds_sequence", "status"),
+            ("studio_compositor", "status"),
+        ] {
+            let mut panel = OperationPanel::default();
+            panel.kind = kind;
+            panel.action = action;
+            let payload: OperationValue =
+                serde_json::from_str(&panel.payload().unwrap()).unwrap();
+            assert_eq!(
+                payload["action"],
+                serde_json::json!(action),
+                "{kind} must serialize its action field after merge"
+            );
+            if kind == "studio_compositor" {
+                assert!(panel.visible_fields().is_empty());
+            } else {
+                let allowed = if kind == "farbfeld_sequence" {
+                    crate::farbfeld_sequence::allowed_fields_for_action(action).unwrap()
+                } else {
+                    crate::dds_sequence::allowed_fields_for_action(action).unwrap().to_vec()
+                };
+                for spec in panel.visible_fields() {
+                    let key = spec.split(':').next().unwrap_or("");
+                    assert!(
+                        allowed.contains(&key),
+                        "{kind} status leaked unexpected field {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compositor_gui_panel_exposes_and_serializes_all_render_parameters() {
+        let schema = crate::engine_cli::studio_compositor_input_schema();
+        let schema_props = schema["oneOf"][0]["properties"]
+            .as_object()
+            .expect("direct schema properties");
+        let mut panel = OperationPanel::default();
+        panel.kind = "studio_compositor";
+        panel.action = "render";
+        let widget_keys: std::collections::BTreeSet<&str> = panel
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        for key in schema_props.keys() {
+            if key == "action" {
+                continue;
+            }
+            assert!(
+                widget_keys.contains(key.as_str()),
+                "studio_compositor widget missing schema parameter {key:?}; has {widget_keys:?}"
+            );
+        }
+        panel.fields.insert("show_file".into(), "show.json".into());
+        panel.output = "out.mp4".into();
+        panel.fields.insert("width".into(), "64".into());
+        panel.height = "64".into();
+        panel.fields.insert("bit_depth".into(), "8".into());
+        panel.fields.insert("transparent".into(), "false".into());
+        panel.fields.insert("cancel_file".into(), "stop.flag".into());
+        panel.workers = "3".into();
+        panel.fields.insert("fps_num".into(), "24000".into());
+        panel.fields.insert("fps_den".into(), "1001".into());
+        panel.fields.insert("cfr".into(), "false".into());
+        panel
+            .fields
+            .insert("frame_durations_ms".into(), "20, 40, 60".into());
+        panel.fields.insert("frames".into(), "3".into());
+        panel
+            .fields
+            .insert("transition_progress".into(), "0.25".into());
+        panel.fields.insert("crf".into(), "21".into());
+        panel.fields.insert("passes".into(), "1".into());
+        panel
+            .fields
+            .insert("keyframe_interval".into(), "30".into());
+        panel.fields.insert("b_frames".into(), u8::MAX.to_string());
+        panel.fields.insert("full_range".into(), "true".into());
+        panel.fields.insert(
+            "audio_tracks".into(),
+            r#"[{"name":"Mix","tone_hz":440}]"#.into(),
+        );
+        panel
+            .fields
+            .insert("audio_bitrate_kbps".into(), "192".into());
+        panel.fields.insert(
+            "audio_resync".into(),
+            "offset_ms=80,video_speed_ratio=1.001".into(),
+        );
+        let payload: OperationValue =
+            serde_json::from_str(&panel.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "render");
+        assert_eq!(payload["bit_depth"], 8);
+        assert_eq!(payload["transparent"], false);
+        assert_eq!(payload["cancel_file"], "stop.flag");
+        assert_eq!(payload["workers"], 3);
+        assert_eq!(payload["fps_num"], 24000);
+        assert_eq!(payload["fps_den"], 1001);
+        assert_eq!(payload["cfr"], false);
+        assert_eq!(payload["frame_durations_ms"], serde_json::json!([20, 40, 60]));
+        assert_eq!(payload["transition_progress"], 0.25);
+        assert_eq!(payload["crf"], 21);
+        assert_eq!(payload["passes"], 1);
+        assert_eq!(payload["keyframe_interval"], 30);
+        assert_eq!(payload["b_frames"], u8::MAX);
+        assert_eq!(payload["full_range"], true);
+        assert_eq!(payload["audio_bitrate_kbps"], 192);
+        assert_eq!(
+            payload["audio_tracks"],
+            serde_json::json!([{"name":"Mix","tone_hz":440}])
+        );
+        assert_eq!(
+            payload["audio_resync"],
+            serde_json::json!({"offset_ms": 80, "video_speed_ratio": 1.001})
+        );
+    }
     #[test]
     fn job_notifications_gui_controls_real_conversions_and_history() {
         let _guard = crate::overrides::test_env_lock();
