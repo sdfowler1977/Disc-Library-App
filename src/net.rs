@@ -458,7 +458,7 @@ fn enrich_tool_source_scroll(_name: &str, props: &mut V) {
 fn enrich_tool_bonus_extras(_name: &str, props: &mut V) {
 
                 props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
-            
+
 }
 
 #[inline(never)]
@@ -485,7 +485,7 @@ fn enrich_tool_preview_viewport(_name: &str, props: &mut V) {
                         {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
                     ]
                 });
-            
+
 }
 
 #[inline(never)]
@@ -504,7 +504,7 @@ fn enrich_tool_dvd_remote(_name: &str, props: &mut V) {
                     "Negotiated remote contract revision ({:?})",
                     disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
                 ));
-            
+
 }
 
 #[inline(never)]
@@ -523,7 +523,7 @@ fn enrich_tool_dvd_nav(_name: &str, props: &mut V) {
                 props["button"] = json!({"type":"integer","minimum":0});
                 props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
                 props["subtitle"] = json!({"type":["integer","null"]});
-            
+
 }
 
 #[inline(never)]
@@ -532,7 +532,7 @@ fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -549,7 +549,7 @@ fn enrich_tool_nested_sequences(_name: &str, props: &mut V) {
                 props["carry_effects"] = json!({"type":"boolean"});
                 props["mix_audio"] = json!({"type":"boolean"});
                 props["follow_source_length"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
@@ -559,7 +559,7 @@ fn enrich_tool_qoi_sequence(_name: &str, props: &mut V) {
                 // An edit decision list spans lines, so the timeline text is
                 // a multiline string rather than a single one.
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -570,7 +570,7 @@ fn enrich_tool_bmp_sequence(_name: &str, props: &mut V) {
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["output"] = json!({"type":"string"});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -579,7 +579,7 @@ fn enrich_tool_farbfeld_sequence(_name: &str, props: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -612,7 +612,7 @@ fn enrich_tool_dds_sequence(_name: &str, props: &mut V) {
                 props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
                 props["folder"] = json!({"type":"string"});
                 props["output"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -631,7 +631,7 @@ fn enrich_tool_sgi_rgb_sequence(_name: &str, props: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -640,7 +640,7 @@ fn enrich_tool_cineon_sequence_export(_name: &str, props: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
                 props["text_file"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -648,7 +648,7 @@ fn enrich_tool_video_filters(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});
-            
+
 }
 
 #[inline(never)]
@@ -659,7 +659,7 @@ fn enrich_tool_chroma_key(_name: &str, props: &mut V) {
                 props["key_colors"] =
                     json!({"type":"array","items":{"type":"string","minLength":1}});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
-            
+
 }
 
 #[inline(never)]
@@ -668,7 +668,7 @@ fn enrich_tool_capture_playbooks(_name: &str, props: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["limits"] = json!({"type":"object"});
                 props["text"] = json!({"type":"string","format":"multiline"});
-            
+
 }
 
 #[inline(never)]
@@ -676,7 +676,7 @@ fn enrich_tool_transport_srt(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
-            
+
 }
 
 #[inline(never)]
@@ -689,7 +689,7 @@ fn enrich_tool_multicam_sync(name: &str, props: &mut V) {
                 props["media"] = json!({"type":"boolean"});
                 props["format"] = json!({"type":"string"});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -714,7 +714,7 @@ fn enrich_tool_spherical_video(_name: &str, props: &mut V) {
                         "bezier_y2":{"type":"number"}
                     }
                 }});
-            
+
 }
 
 #[inline(never)]
@@ -727,7 +727,7 @@ fn enrich_tool_studio_audio_mixer(_name: &str, props: &mut V) {
                 props["minimum_gain_db"] = json!({"type":"number"});
                 props["maximum_gain_db"] = json!({"type":"number"});
                 props["tracks"] = json!({"type":"array","items":{"type":"object"}});
-            
+
 }
 
 #[inline(never)]
@@ -741,7 +741,7 @@ fn enrich_tool_audio_restoration(_name: &str, props: &mut V) {
                 props["maximum_gain_db"] = json!({"type":"number"});
                 props["track"] = json!({"type":"integer","minimum":0});
                 props["downmix"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
@@ -757,14 +757,14 @@ fn enrich_tool_hotkey_macros(_name: &str, props: &mut V) {
                 props["source_name"] = json!({"type":"string"});
                 props["save_path"] = json!({"type":"string"});
                 props["persist"] = json!({"type":"boolean"});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_proxy_smartrender(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -774,7 +774,7 @@ fn enrich_tool_timecode_slate(_name: &str, props: &mut V) {
                     json!({"type":"integer","minimum":0,"maximum":u32::MAX});
                 props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
                 props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-            
+
 }
 
 #[inline(never)]
@@ -787,7 +787,7 @@ fn enrich_tool_interchange_atoms(_name: &str, props: &mut V) {
                 props["rate"] = json!({"type":["string","number"]});
                 props["timecode_rate"] = json!({"type":["string","number"]});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -804,7 +804,7 @@ fn enrich_tool_media_organizer(_name: &str, props: &mut V) {
                 props["apply"] = json!({"type":"boolean"});
                 props["undo"] = json!({"type":"boolean"});
                 props["directory"] = json!({"type":"string"});
-            
+
 }
 
 #[inline(never)]
@@ -816,7 +816,7 @@ fn enrich_tool_audio_visualization(_name: &str, props: &mut V) {
                 props["fft_size"]["minimum"] = json!(64);
                 props["h264_crf"]["maximum"] = json!(51);
                 props["audio_track"]["minimum"] = json!(1);
-            
+
 }
 
 #[inline(never)]
@@ -824,7 +824,7 @@ fn enrich_tool_capture_studio_widgets(_name: &str, props: &mut V) {
 
                 props["state"] = json!({"type":"object"});
                 props["live"] = json!({"type":"object"});
-            
+
 }
 
 #[inline(never)]
@@ -845,7 +845,7 @@ fn enrich_tool_motion_graphics(_name: &str, props: &mut V) {
                 props["end_y"] = json!({"type":"number"});
                 props["start_opacity"] = json!({"type":"number"});
                 props["end_opacity"] = json!({"type":"number"});
-            
+
 }
 
 #[inline(never)]
@@ -858,21 +858,21 @@ fn enrich_tool_render_queue(_name: &str, props: &mut V) {
                 props["persistent"] = json!({"type":"boolean"});
                 props["preset"] = json!({"type":["string","object"]});
                 props["ignore_suffixes"] = json!({"type":["string","array"]});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_drive_watch(_name: &str, props: &mut V) {
 
                 props["cancel_job"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
 fn enrich_tool_disc_identify(_name: &str, props: &mut V) {
 
                 props["volume_label"] = json!({"type":"string","minLength":0});
-            
+
 }
 
 #[inline(never)]
@@ -886,7 +886,7 @@ fn enrich_tool_codec_widgets(_name: &str, props: &mut V) {
                 props["height"] = json!({"type":"integer","minimum":0});
                 props["frame_rate"] = json!({"type":"integer","minimum":0});
                 props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-            
+
 }
 
 #[inline(never)]
@@ -894,7 +894,7 @@ fn enrich_tool_vhs_calibration(_name: &str, props: &mut V) {
 
                 props["delay_limit"] = json!({"type":"integer","minimum":1});
                 props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-            
+
 }
 
 #[inline(never)]
@@ -910,7 +910,7 @@ fn enrich_tool_vhs_restore(_name: &str, props: &mut V) {
                 props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
                 props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
                 props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
-            
+
 }
 
 static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
@@ -1043,6 +1043,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "surround_upmix"
                 | "custom_capture_profiles"
                 | "library_export"
+                | "media_version_grouping"
                 | "library_search"
                 | "media_metadata"
                 | "live_voice_chain"
