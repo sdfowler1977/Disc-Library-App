@@ -13822,7 +13822,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,

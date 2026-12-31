@@ -343,6 +343,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "flac"
             | "m4a"
             | "ac3"
+            | "pvf"
     )
 }
 
@@ -1638,6 +1639,37 @@ fn extract_audio_track(
             sample_rate: sr,
             channels: ch,
             bit_depth: bps,
+            samples,
+        });
+    }
+    if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let pcm = disc_library::audio_codecs::pvf::decode_pvf_pcm(&bytes)?;
+        if let Some(job) = job {
+            job.ensure(pcm.samples.len() as u64 * 4)?;
+        }
+        // 8-bit samples expand to left-aligned 16-bit integers, 16-bit
+        // samples pass through at their native width, and 32-bit samples
+        // fold into the pipeline's 24-bit ceiling by rounding — the same
+        // treatment the WAV reader gives 32-bit float sources.
+        let channels = u16::try_from(pcm.channels).unwrap_or(1);
+        let samples = match pcm.bits {
+            8 => pcm.samples.iter().map(|&v| v << 8).collect(),
+            16 => pcm.samples,
+            _ => pcm
+                .samples
+                .iter()
+                .map(|&v| {
+                    (f64::from(v) / 256.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                })
+                .collect(),
+        };
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: pcm.sample_rate,
+            channels,
+            bit_depth: if pcm.bits == 32 { 24 } else { 16 },
             samples,
         });
     }
