@@ -12548,9 +12548,9 @@ fn operation_result_lines(
 /// Renders a portable transfer report as readable lines. The outcome headline
 /// comes first so the result of the run is visible before any per-file detail.
 fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
-    // IEC 80000-13 binary prefixes (1024-byte steps: B, KiB, MiB, GiB, TiB).
+    // IEC 80000-13 binary prefixes (1024-byte steps covering the full u64 range: B..EiB).
     let bytes = |value: u64| -> String {
-        const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+        const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
         let mut value = value as f64;
         let mut unit = 0;
         while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -44167,7 +44167,7 @@ mod operation_tests {
             "{}",
             app.operation.result
         );
-        assert!(dest.join("Track/Renamed.wav").is_file());
-        assert!(dest.join("Track/Renamed.srt").is_file());
+        assert!(dest.join("Track").join("Renamed.wav").is_file());
+        assert!(dest.join("Track").join("Renamed.srt").is_file());
     }
 }

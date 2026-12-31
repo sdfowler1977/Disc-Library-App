@@ -92,13 +92,20 @@ transfer profiles live in `transfer-profiles.json` and the resumption state in
 The transfers above are produced by the built-in readers, encoders, and
 remuxers, an in-house RFC 8259 JSON parser/serializer, an in-house NIST FIPS
 180-4 SHA-256 hasher, and deterministic capacity, naming, and verification
-code. Capacity planning computes converted output byte estimates from source
-media headers (RIFF WAVE `fmt `/`data`, FLAC `STREAMINFO`, or container
-duration/profile) and the built-in conversion settings rather than raw input
-file sizes. Streaming I/O uses the active `memory_budget` chunk size (default
-64 KiB = 65,536 bytes in Standard mode, matching `src/conversion_resources.rs`
-and `src/file_convert/pcm.rs`). Running a transfer does not change the system
-volume.
+code. Lossless audio conversions to `.wav` and `.flac` carry the source audio
+bit depth (`24`-bit output for sources exceeding 16 bits per sample, including
+20-bit, 24-bit, 32-bit integer, and 32-bit IEEE 754 float sources; `16`-bit
+output for 8-bit and 16-bit sources, widening 8-bit unsigned PCM losslessly),
+and verification checks that the decoded output preserves that expected bit
+depth. Capacity planning computes converted output byte estimates from source
+media headers (RIFF WAVE `WAVEFORMATEX` / full `WAVEFORMATEXTENSIBLE` `fmt `
+and `data`, FLAC `STREAMINFO`, or container duration/profile) and the built-in
+conversion settings rather than raw input file sizes. Collision and temporary
+part-file disambiguators encode all 32 bytes of a NIST FIPS 180-4 SHA-256
+digest with no truncation. Streaming I/O uses the active `memory_budget` chunk
+size (default 64 KiB = 65,536 bytes in Standard mode, matching
+`src/conversion_resources.rs` and `src/file_convert/pcm.rs`). Running a
+transfer does not change the system volume.
 
 ## Reference floor
 
@@ -107,16 +114,19 @@ naming rules, and numeric bounds are grounded in the following published
 specifications:
 
 - **JSON data interchange**: [RFC 8259 — The JavaScript Object Notation (JSON) Data Interchange Format](https://www.rfc-editor.org/rfc/rfc8259) (grammar, string escapes, and UTF-16 surrogate pairs `0xD800..=0xDBFF` / `0xDC00..=0xDFFF`).
-- **Cryptographic verification**: [NIST FIPS 180-4 — Secure Hash Standard (SHS)](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) (SHA-256: 512-bit / 64-byte message blocks, 64 compression rounds, 256-bit / 32-byte digest, initial hash values `H0..H7`, and round constants `K0..K63`).
-- **RIFF WAVE PCM input and 44-byte PCM header sizing**: [Microsoft Learn — WAVEFORMATEX structure](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatex) (`WAVE_FORMAT_PCM = 1` unsigned 8-bit midpoint 128 and signed 16-, 24-, and 32-bit integer PCM; `WAVE_FORMAT_IEEE_FLOAT = 3` 32-bit IEEE 754 float) and [Library of Congress — WAVE Audio File Format (FDD000001)](https://www.loc.gov/preservation/digital/formats/fdd/fdd000001.shtml) (12-byte RIFF + 24-byte `fmt ` + 8-byte `data` header = 44 bytes).
-- **FLAC lossless audio and `STREAMINFO` sizing**: [RFC 9639 — Free Lossless Audio Codec (FLAC)](https://www.rfc-editor.org/rfc/rfc9639) (4-byte `fLaC` marker + 38-byte `STREAMINFO` block = 42 bytes, 4096-sample default block size, 16-byte conservative frame header/CRC-8/CRC-16 overhead, and RFC 1321 PCM MD5 integrity check).
-- **AAC-LC and ISO Base Media / MP4 / M4A / MOV**: [ISO/IEC 14496-3 (AAC-LC 1024-sample access unit)](https://www.iso.org/standard/76383.html) and [ISO/IEC 14496-12 (ISO Base Media File Format: 32-bit picture dimensions, 4-byte `stsz` + 4-byte `stco` = 8 bytes/frame sample-table overhead)](https://www.iso.org/standard/83102.html). Video bitrate/size estimation maps target picture heights to the built-in `delivery_profiles::PlaybackProfile` ladder (`720` Portable, `1080` Living Room, `2160` Home Theater, and source height Archival Master).
+- **Cryptographic verification and disambiguator tags**: [NIST FIPS 180-4 — Secure Hash Standard (SHS)](https://csrc.nist.gov/pubs/fips/180-4/upd1/final) (SHA-256: 512-bit / 64-byte message blocks, 64 compression rounds, full 256-bit / 32-byte digest with no truncation, initial hash values `H0..H7`, and round constants `K0..K63`).
+- **RIFF WAVE PCM input and 44-byte PCM header sizing**:
+  - [Microsoft Learn — `WAVEFORMATEX` structure](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatex) (`WAVE_FORMAT_PCM = 0x0001` for 8-bit unsigned PCM with silence midpoint 128 and signed 16-bit PCM, `WAVE_FORMAT_IEEE_FLOAT = 0x0003` for 32-bit IEEE 754 float, and 16-byte `PCMWAVEFORMAT` / 18-byte `WAVEFORMATEX` `fmt ` header).
+  - [Microsoft Learn — `WAVEFORMATEXTENSIBLE` structure](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible) (`WAVE_FORMAT_EXTENSIBLE = 0xFFFE` for 24- and 32-bit PCM, >2 channels, and speaker layouts: 40-byte minimum `fmt ` chunk, `cbSize >= 22`, `wValidBitsPerSample` MSB-aligned within `1..=wBitsPerSample`, `dwChannelMask` speaker-position bitmask excluding reserved bits `0x7FFC_0000` and rejecting masks with more set bits than `nChannels`, and full 16-byte `SubFormat` GUID matching `KSDATAFORMAT_SUBTYPE_PCM` `{00000001-0000-0010-8000-00aa00389b71}` or `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` `{00000003-0000-0010-8000-00aa00389b71}`). Legacy tag-1 24- and 32-bit PCM WAV files are accepted alongside `WAVEFORMATEXTENSIBLE`.
+  - [IEEE 754-2019 — Floating-Point Arithmetic](https://standards.ieee.org/ieee/754/6210/) (binary32 24-bit significand precision mapped to signed 24-bit linear PCM `[-2^23, 2^23 - 1] = [-8,388,608, 8,388,607]`) and [Library of Congress — WAVE Audio File Format (FDD000001)](https://www.loc.gov/preservation/digital/formats/fdd/fdd000001.shtml) (12-byte RIFF + 24-byte `fmt ` + 8-byte `data` header = 44 bytes).
+- **FLAC lossless audio and `STREAMINFO` sizing**: [RFC 9639 — Free Lossless Audio Codec (FLAC)](https://www.rfc-editor.org/rfc/rfc9639) (4-byte `fLaC` marker + 38-byte `STREAMINFO` block = 42 bytes, 4096-sample default block size, frame-header sample-size codes `0x04` = 16-bit and `0x06` = 24-bit, section 9.1 maximum 16-byte frame header + 2-byte CRC-16 footer + 1-byte/channel subframe header overhead, and RFC 1321 PCM MD5 integrity check).
+- **AAC-LC and ISO Base Media / MP4 / M4A / MOV**: [ISO/IEC 14496-3 (AAC-LC 1024-sample access unit)](https://www.iso.org/standard/76383.html) and [ISO/IEC 14496-12 (ISO Base Media File Format: 32-bit picture dimensions, 4-byte `stsz` + 4-byte `stco` = 8 bytes/frame sample-table overhead)](https://www.iso.org/standard/83102.html). Video bitrate/size estimation maps target picture heights to the built-in `delivery_profiles::PlaybackProfile` ladder (`720` Portable per ITU-R BT.709 / SMPTE ST 296, `1080` Living Room per ITU-R BT.709 / SMPTE ST 274, `2160` Home Theater per ITU-R BT.2020 / SMPTE ST 2036-1, and source height Archival Master).
 - **Matroska (MKV)**: [RFC 9559 — Matroska Media Container Format Specifications](https://www.rfc-editor.org/rfc/rfc9559) (EBML container and 32-bit unsigned `PixelHeight`).
 - **Dolby Digital (AC-3)**: [ATSC A/52 — Digital Audio Compression (AC-3, E-AC-3) Standard](https://www.atsc.org/standard/a52-digital-audio-compression-ac-3-e-ac-3/) (syncword `0x0B77` and nominal frame bitrate table).
 - **Standard broadcast PCM fallback sample rate**: [AES3 / ITU-R BS.646](https://www.itu.int/rec/R-REC-BS.646/en) (48 kHz stereo PCM when an input container reports duration without an explicit audio sample header).
 - **Subtitle sidecars**: [Library of Congress — SubRip (.srt, FDD000569)](https://www.loc.gov/preservation/digital/formats/fdd/fdd000569.shtml), SubStation Alpha (`.ass`/`.ssa`), and DVD VobSub (`.sub`/`.idx`).
 - **Connected destination discovery**:
   - Linux: [Linux `proc(5)` manual (`/proc/mounts` octal unescaping)](https://man7.org/linux/man-pages/man5/proc.5.html) and [Linux Kernel `sysfs-block` ABI (`/sys/class/block/<dev>/removable`)](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-block).
-  - Windows: [Microsoft Learn — `GetDriveTypeW` function](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew) (`DRIVE_REMOVABLE = 2`, `DRIVE_REMOTE = 4`; excludes `DRIVE_FIXED = 3`, `DRIVE_CDROM = 5`, `DRIVE_RAMDISK = 6`) and [Microsoft Learn — `GetVolumeInformationW` / `MAX_PATH + 1 = 261` UTF-16 buffer](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
+  - Windows: [Microsoft Learn — Volume Management (`FindFirstVolumeW` / `FindNextVolumeW` / `GetVolumePathNamesForVolumeNameW`)](https://learn.microsoft.com/en-us/windows/win32/fileio/displaying-volume-paths) for both drive-letter and folder-mounted volumes (buffer grown dynamically on `ERROR_MORE_DATA = 234`), [Microsoft Learn — `IOCTL_STORAGE_QUERY_PROPERTY` / `STORAGE_BUS_TYPE`](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ne-winioctl-storage_bus_type) (`BusType1394 = 4`, `BusTypeUsb = 7`, `BusTypeSd = 12`, `BusTypeMmc = 13` for external portable disks), [Microsoft Learn — `GetLogicalDrives` / `GetDriveTypeW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew) (26-bit `A..=Z` bitmask; `DRIVE_REMOVABLE = 2`, `DRIVE_REMOTE = 4`; excludes fixed internal OS volumes `DRIVE_FIXED = 3`, optical drives `DRIVE_CDROM = 5`, and RAM disks `DRIVE_RAMDISK = 6`), [Microsoft Learn — `WNetOpenEnumW` / `WNetEnumResourceW`](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetenumresourcew) (`RESOURCE_CONNECTED = 1`, `RESOURCETYPE_DISK = 1`, 16 KiB initial buffer grown dynamically on `ERROR_MORE_DATA = 234` for mapped network drives and unmapped connected UNC shares `\\server\share`), and [Microsoft Learn — `GetVolumeInformationW` / `MAX_PATH + 1 = 261` UTF-16 buffer](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
 - **Portable filename sanitization and date/time stamps**: [Microsoft Learn — Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file) (prohibited characters `< > : " / \ | ? *` and trailing dots), [POSIX.1-2017 Pathname Resolution](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap04.html#tag_04_13), and [ISO 8601-1:2019](https://www.iso.org/standard/70907.html) (four-digit calendar year `YYYY` and UTC date-time stamp).
-- **Binary size prefixes in Operations output**: [IEC 80000-13](https://www.iso.org/standard/31898.html) (base-1024 prefixes `B`, `KiB`, `MiB`, `GiB`, `TiB`).
+- **Binary size prefixes in Operations output**: [IEC 80000-13](https://www.iso.org/standard/31898.html) (base-1024 prefixes `B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`, `EiB`).

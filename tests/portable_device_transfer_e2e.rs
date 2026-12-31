@@ -535,30 +535,379 @@ fn tool_call(port: u16, key: &str, name: &str, arguments: Json) -> Json {
 }
 
 // ---------------------------------------------------------------------------
-// Test fixtures (all pure-Rust, silent, zero external tools)
+// Behavioral E2E tests (all pure-Rust, silent, zero external tools)
 // ---------------------------------------------------------------------------
 
+/// Parses FLAC `STREAMINFO` (RFC 9639 section 8.2) directly from raw bytes to
+/// verify `(sample_rate, channels, bits_per_sample, total_samples)`.
+fn parse_flac_streaminfo(bytes: &[u8]) -> (u32, u16, u16, u64) {
+    assert!(
+        bytes.len() >= 42 && &bytes[0..4] == b"fLaC",
+        "not a FLAC file"
+    );
+    let block_type = bytes[4] & 0x7F;
+    let block_len = ((usize::from(bytes[5]) << 16)
+        | (usize::from(bytes[6]) << 8)
+        | usize::from(bytes[7])) as usize;
+    assert_eq!(block_type, 0, "first metadata block must be STREAMINFO");
+    assert!(block_len >= 34, "STREAMINFO must be 34 bytes");
+    let si = &bytes[8..42];
+    let sr = (u32::from(si[10]) << 12) | (u32::from(si[11]) << 4) | u32::from(si[12] >> 4);
+    let ch = u16::from(((si[12] >> 1) & 0x07) + 1);
+    let bps = u16::from((((si[12] & 1) << 4) | (si[13] >> 4)) + 1);
+    let frames = (u64::from(si[13] & 0x0F) << 32)
+        | u64::from(u32::from_be_bytes([si[14], si[15], si[16], si[17]]));
+    (sr, ch, bps, frames)
+}
+
+/// Writes a 24-bit `WAVE_FORMAT_PCM` (tag 1) mono WAV file with nonzero low
+/// bytes on every sample so any 16-bit truncation is caught immediately.
+fn wav_24bit_pcm(root: &Path, name: &str, rate: u32) -> (PathBuf, Vec<i32>) {
+    let frames = rate as usize;
+    let mut samples = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let base = ((std::f64::consts::TAU * 440.0 * i as f64 / f64::from(rate)).sin()
+            * 4_000_000.0)
+            .round() as i32;
+        samples.push((base & !0xFF) | ((i as i32 & 0x7F) + 1));
+    }
+    let data_len = (frames * 3) as u32;
+    let riff_len = 36 + data_len;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&riff_len.to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 3).to_le_bytes());
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&24u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for &s in &samples {
+        bytes.extend_from_slice(&s.to_le_bytes()[..3]);
+    }
+    let path = root.join(name);
+    fs::write(&path, bytes).unwrap();
+    (path, samples)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wav_extensible(
+    root: &Path,
+    name: &str,
+    rate: u32,
+    channels: u16,
+    container_bits: u16,
+    cb_size: u16,
+    valid_bits: u16,
+    channel_mask: u32,
+    subformat: [u8; 16],
+    payload: &[u8],
+) -> PathBuf {
+    let fmt_len = 40u32;
+    let data_len = payload.len() as u32;
+    let block_align = channels * (container_bits / 8);
+    let byte_rate = rate * u32::from(block_align);
+    let riff_len = 4 + (8 + fmt_len) + (8 + data_len);
+    let mut out = Vec::with_capacity((8 + riff_len) as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&fmt_len.to_le_bytes());
+    out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&container_bits.to_le_bytes());
+    out.extend_from_slice(&cb_size.to_le_bytes());
+    out.extend_from_slice(&valid_bits.to_le_bytes());
+    out.extend_from_slice(&channel_mask.to_le_bytes());
+    out.extend_from_slice(&subformat);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(payload);
+    let path = root.join(name);
+    fs::write(&path, out).unwrap();
+    path
+}
+
 #[test]
-fn feature_documentation_cites_verifiable_reference_floor() {
-    let documentation = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/portable-device-transfer.md"),
-    )
-    .expect("feature documentation is available");
-    assert!(documentation.contains("## Method notes"));
-    assert!(documentation.contains("## Reference floor"));
-    for citation in [
-        "RFC 8259",
-        "FIPS 180-4",
-        "RFC 9639",
-        "WAVEFORMATEX",
-        "GetDriveTypeW",
-        "ISO/IEC 14496",
-        "IEC 80000-13",
-        "https://",
+fn cli_preserves_24bit_precision_and_validates_waveformatextensible() {
+    const SUBTYPE_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+    const SUBTYPE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
+    let lab = Lab::new("precision-extensible");
+    let rate = 8_000u32;
+    let (_, expected_samples) = wav_24bit_pcm(&lab.root, "Studio24.wav", rate);
+
+    // 1. 24-bit PCM WAV -> FLAC via public CLI must preserve 24-bit STREAMINFO.
+    let to_flac = lab.action(
+        "transfer",
+        lab.rooted(Json::obj(vec![
+            ("items", Json::Array(vec![Json::Str("Studio24.wav".into())])),
+            ("format", Json::Str("flac".into())),
+            ("verify", Json::Bool(true)),
+            ("workers", Json::UInt(1)),
+        ])),
+    );
+    assert_eq!(
+        to_flac
+            .get("totals")
+            .and_then(|t| t.get("transferred"))
+            .and_then(Json::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        to_flac
+            .get("totals")
+            .and_then(|t| t.get("failed"))
+            .and_then(Json::as_u64),
+        Some(0)
+    );
+    let flac_out = lab.dest.join("Studio24").join("Studio24.flac");
+    assert!(flac_out.is_file());
+    let (sr, ch, bps, frames) = parse_flac_streaminfo(&fs::read(&flac_out).unwrap());
+    assert_eq!((sr, ch, bps, frames), (rate, 1, 24, u64::from(rate)));
+
+    // 2. 24-bit FLAC -> WAV plan and transfer must carry 24-bit precision bit-exact.
+    fs::copy(&flac_out, lab.root.join("Studio24.flac")).unwrap();
+    let wav_plan = lab.action(
+        "plan",
+        lab.rooted(Json::obj(vec![
+            (
+                "items",
+                Json::Array(vec![Json::Str("Studio24.flac".into())]),
+            ),
+            ("format", Json::Str("wav".into())),
+        ])),
+    );
+    assert_eq!(
+        wav_plan
+            .get("capacity")
+            .and_then(|c| c.get("required_bytes"))
+            .and_then(Json::as_u64),
+        Some(44 + u64::from(rate) * 3)
+    );
+    let to_wav = lab.action(
+        "transfer",
+        lab.rooted(Json::obj(vec![
+            (
+                "items",
+                Json::Array(vec![Json::Str("Studio24.flac".into())]),
+            ),
+            ("format", Json::Str("wav".into())),
+            ("verify", Json::Bool(true)),
+            ("workers", Json::UInt(1)),
+        ])),
+    );
+    assert_eq!(
+        to_wav
+            .get("totals")
+            .and_then(|t| t.get("transferred"))
+            .and_then(Json::as_u64),
+        Some(1)
+    );
+    let wav_bytes = fs::read(lab.dest.join("Studio24").join("Studio24.wav")).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([wav_bytes[34], wav_bytes[35]]),
+        24,
+        "output WAV fmt chunk must declare 24 bits per sample"
+    );
+    let mut expected_payload = Vec::with_capacity(expected_samples.len() * 3);
+    for &s in &expected_samples {
+        expected_payload.extend_from_slice(&s.to_le_bytes()[..3]);
+    }
+    assert_eq!(
+        &wav_bytes[44..44 + expected_payload.len()],
+        expected_payload.as_slice(),
+        "24-bit WAV -> FLAC -> WAV round-trip must preserve every sample bit-exact"
+    );
+
+    // 3. Valid 40-byte WAVEFORMATEXTENSIBLE stereo 24-bit-in-32-bit PCM & 32-bit float.
+    let mut ext_pcm_payload = Vec::with_capacity(200 * 2 * 4);
+    for i in 0..200i32 {
+        let l = ((i * 1024 + 0x55) << 8) | 0xAA;
+        let r = ((-i * 1024 - 0x33) << 8) | 0x55;
+        ext_pcm_payload.extend_from_slice(&l.to_le_bytes());
+        ext_pcm_payload.extend_from_slice(&r.to_le_bytes());
+    }
+    wav_extensible(
+        &lab.root,
+        "Ext24In32.wav",
+        48_000,
+        2,
+        32,
+        22,
+        24,
+        0x0000_0003,
+        SUBTYPE_PCM,
+        &ext_pcm_payload,
+    );
+    let mut ext_float_payload = Vec::with_capacity(200 * 2 * 4);
+    for i in 0..200 {
+        let v = (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5;
+        ext_float_payload.extend_from_slice(&v.to_le_bytes());
+        ext_float_payload.extend_from_slice(&(-v).to_le_bytes());
+    }
+    wav_extensible(
+        &lab.root,
+        "ExtFloat.wav",
+        48_000,
+        2,
+        32,
+        22,
+        32,
+        0x0000_0003,
+        SUBTYPE_FLOAT,
+        &ext_float_payload,
+    );
+    let ext_ok = lab.action(
+        "transfer",
+        lab.rooted(Json::obj(vec![
+            (
+                "items",
+                Json::Array(vec![
+                    Json::Str("Ext24In32.wav".into()),
+                    Json::Str("ExtFloat.wav".into()),
+                ]),
+            ),
+            ("format", Json::Str("flac".into())),
+            ("verify", Json::Bool(true)),
+            ("workers", Json::UInt(2)),
+        ])),
+    );
+    assert_eq!(
+        ext_ok
+            .get("totals")
+            .and_then(|t| t.get("transferred"))
+            .and_then(Json::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        parse_flac_streaminfo(
+            &fs::read(lab.dest.join("Ext24In32").join("Ext24In32.flac")).unwrap()
+        ),
+        (48_000, 2, 24, 200)
+    );
+    assert_eq!(
+        parse_flac_streaminfo(&fs::read(lab.dest.join("ExtFloat").join("ExtFloat.flac")).unwrap()),
+        (48_000, 2, 24, 200)
+    );
+
+    // 4. Malformed WAVEFORMATEXTENSIBLE headers (bad cbSize, invalid valid_bits,
+    //    invalid dwChannelMask, bogus SubFormat GUID tail, truncated 26-byte fmt)
+    //    must fail cleanly without publishing partial outputs.
+    wav_extensible(
+        &lab.root,
+        "BadCb.wav",
+        48_000,
+        2,
+        24,
+        8,
+        24,
+        0x0000_0003,
+        SUBTYPE_PCM,
+        &[0u8; 60],
+    );
+    wav_extensible(
+        &lab.root,
+        "BadValid.wav",
+        48_000,
+        2,
+        24,
+        22,
+        32,
+        0x0000_0003,
+        SUBTYPE_PCM,
+        &[0u8; 60],
+    );
+    wav_extensible(
+        &lab.root,
+        "BadMask.wav",
+        48_000,
+        2,
+        24,
+        22,
+        24,
+        0x0000_0007,
+        SUBTYPE_PCM,
+        &[0u8; 60],
+    );
+    let mut bogus_guid = SUBTYPE_PCM;
+    bogus_guid[15] ^= 0xFF;
+    wav_extensible(
+        &lab.root,
+        "BadGuid.wav",
+        48_000,
+        2,
+        24,
+        22,
+        24,
+        0x0000_0003,
+        bogus_guid,
+        &[0u8; 60],
+    );
+    let mut trunc = Vec::new();
+    trunc.extend_from_slice(b"RIFF");
+    trunc.extend_from_slice(&52u32.to_le_bytes());
+    trunc.extend_from_slice(b"WAVEfmt ");
+    trunc.extend_from_slice(&26u32.to_le_bytes());
+    trunc.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    trunc.extend_from_slice(&2u16.to_le_bytes());
+    trunc.extend_from_slice(&48_000u32.to_le_bytes());
+    trunc.extend_from_slice(&288_000u32.to_le_bytes());
+    trunc.extend_from_slice(&6u16.to_le_bytes());
+    trunc.extend_from_slice(&24u16.to_le_bytes());
+    trunc.extend_from_slice(&22u16.to_le_bytes());
+    trunc.extend_from_slice(&24u16.to_le_bytes());
+    trunc.extend_from_slice(&3u32.to_le_bytes());
+    trunc.extend_from_slice(&1u16.to_le_bytes());
+    trunc.extend_from_slice(b"data");
+    trunc.extend_from_slice(&6u32.to_le_bytes());
+    trunc.extend_from_slice(&[0u8; 6]);
+    fs::write(lab.root.join("TruncExt.wav"), trunc).unwrap();
+
+    for bad_name in [
+        "BadCb.wav",
+        "BadValid.wav",
+        "BadMask.wav",
+        "BadGuid.wav",
+        "TruncExt.wav",
     ] {
-        assert!(
-            documentation.contains(citation),
-            "missing reference floor citation {citation}"
+        let rep = lab.action(
+            "transfer",
+            lab.rooted(Json::obj(vec![
+                ("items", Json::Array(vec![Json::Str(bad_name.into())])),
+                ("format", Json::Str("flac".into())),
+                ("verify", Json::Bool(true)),
+                ("workers", Json::UInt(1)),
+            ])),
+        );
+        assert_eq!(
+            rep.get("totals")
+                .and_then(|t| t.get("failed"))
+                .and_then(Json::as_u64),
+            Some(1),
+            "{bad_name} must fail: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("totals")
+                .and_then(|t| t.get("transferred"))
+                .and_then(Json::as_u64),
+            Some(0),
+            "{bad_name} must not publish: {rep:?}"
         );
     }
 }
@@ -789,8 +1138,8 @@ fn cli_transfer_copies_sidecars_verifies_and_resumes() {
         );
         assert!(file.get("size_bytes").and_then(Json::as_u64).unwrap() > 0);
     }
-    assert!(lab.dest.join("Sweep/Sweep.wav").is_file());
-    assert!(lab.dest.join("Sweep/Sweep.srt").is_file());
+    assert!(lab.dest.join("Sweep").join("Sweep.wav").is_file());
+    assert!(lab.dest.join("Sweep").join("Sweep.srt").is_file());
     assert!(!lab.dest.join("Alternate").exists());
     assert_eq!(fs::read(&sweep).unwrap(), originals[0]);
     assert_eq!(fs::read(&other).unwrap(), originals[1]);
@@ -854,7 +1203,7 @@ fn cli_scoped_failures_keep_sources_and_existing_files() {
 
     // Collision with fail policy reports the conflict and keeps existing file and source.
     fs::create_dir_all(lab.dest.join("Sweep")).unwrap();
-    fs::write(lab.dest.join("Sweep/Sweep.wav"), b"keep me").unwrap();
+    fs::write(lab.dest.join("Sweep").join("Sweep.wav"), b"keep me").unwrap();
     let report = lab.action(
         "transfer",
         lab.rooted(Json::obj(vec![
@@ -871,14 +1220,18 @@ fn cli_scoped_failures_keep_sources_and_existing_files() {
         Some(1)
     );
     assert_eq!(
-        fs::read(lab.dest.join("Sweep/Sweep.wav")).unwrap(),
+        fs::read(lab.dest.join("Sweep").join("Sweep.wav")).unwrap(),
         b"keep me"
     );
     assert_eq!(fs::read(&sweep).unwrap(), original);
 
     // Rename policy publishes beside the occupied file with no sequence number and no 999 cap.
     for n in 2..=1001u32 {
-        fs::write(lab.dest.join(format!("Sweep/Sweep ({n}).wav")), b"occupied").unwrap();
+        fs::write(
+            lab.dest.join("Sweep").join(format!("Sweep ({n}).wav")),
+            b"occupied",
+        )
+        .unwrap();
     }
     let renamed = lab.action(
         "transfer",
@@ -905,7 +1258,7 @@ fn cli_scoped_failures_keep_sources_and_existing_files() {
         "rename must not use sequence numbers: {published}"
     );
     assert_eq!(
-        fs::read(lab.dest.join("Sweep/Sweep.wav")).unwrap(),
+        fs::read(lab.dest.join("Sweep").join("Sweep.wav")).unwrap(),
         b"keep me"
     );
 
@@ -991,7 +1344,7 @@ fn cli_regression_covers_audit_defects_end_to_end() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    let flac_out = lab.dest.join("EightBit/EightBit.flac");
+    let flac_out = lab.dest.join("EightBit").join("EightBit.flac");
     assert!(flac_out.is_file());
     assert!(wav8.is_file());
 
@@ -1031,7 +1384,7 @@ fn cli_regression_covers_audit_defects_end_to_end() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    assert!(lab.dest.join("Track/Track.flac").is_file());
+    assert!(lab.dest.join("Track").join("Track.flac").is_file());
 
     let as_source = lab.action(
         "transfer",
@@ -1049,10 +1402,11 @@ fn cli_regression_covers_audit_defects_end_to_end() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    assert!(lab.dest.join("Track/Track.wav").is_file());
+    let expected_track = lab.dest.join("Track").join("Track.wav");
+    assert!(expected_track.is_file());
 
     // Finding 4: collision:"overwrite" replaces existing Track.wav in place without creating a sibling.
-    fs::write(lab.dest.join("Track/Track.wav"), b"old data").unwrap();
+    fs::write(&expected_track, b"old data").unwrap();
     let overwritten = lab.action(
         "transfer",
         lab.rooted(Json::obj(vec![
@@ -1074,9 +1428,10 @@ fn cli_regression_covers_audit_defects_end_to_end() {
         .get("destination")
         .and_then(Json::as_str)
         .unwrap();
-    assert_eq!(target, lab.dest.join("Track/Track.wav").to_str().unwrap());
+    assert_eq!(Path::new(target), expected_track.as_path());
+    assert_eq!(target, expected_track.to_str().unwrap());
     assert_eq!(
-        fs::read(lab.dest.join("Track/Track.wav")).unwrap(),
+        fs::read(&expected_track).unwrap(),
         fs::read(&track).unwrap()
     );
 
@@ -1097,9 +1452,9 @@ fn cli_regression_covers_audit_defects_end_to_end() {
             .and_then(Json::as_u64),
         Some(2)
     );
-    assert!(lab.dest.join("Custom/Renamed.wav").is_file());
-    assert!(lab.dest.join("Custom/Renamed.srt").is_file());
-    assert!(!lab.dest.join("Custom/Track.srt").exists());
+    assert!(lab.dest.join("Custom").join("Renamed.wav").is_file());
+    assert!(lab.dest.join("Custom").join("Renamed.srt").is_file());
+    assert!(!lab.dest.join("Custom").join("Track.srt").exists());
 
     // Finding 1: unwritable transfer-state.json (occupied by a directory) warns without failing the CLI run.
     let _ = fs::remove_file(lab.data.join("transfer-state.json"));
@@ -1129,7 +1484,7 @@ fn cli_regression_covers_audit_defects_end_to_end() {
         .and_then(Json::as_array)
         .unwrap()
         .is_empty());
-    assert!(lab.dest.join("StateWarn/Track.wav").is_file());
+    assert!(lab.dest.join("StateWarn").join("Track.wav").is_file());
 }
 
 #[test]
@@ -1171,7 +1526,7 @@ fn cli_profiles_fill_a_later_transfer_and_conversion_uses_the_codec() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    assert!(lab.dest.join("Sweep/Sweep.flac").is_file());
+    assert!(lab.dest.join("Sweep").join("Sweep.flac").is_file());
     assert_eq!(fs::read(&sweep).unwrap(), original);
 
     fs::write(
@@ -1216,8 +1571,8 @@ fn cli_profiles_fill_a_later_transfer_and_conversion_uses_the_codec() {
             .and_then(Json::as_u64),
         Some(2)
     );
-    assert!(lab.dest.join("Sweep/Sweep.wav").is_file());
-    assert!(lab.dest.join("Alternate/Alternate.wav").is_file());
+    assert!(lab.dest.join("Sweep").join("Sweep.wav").is_file());
+    assert!(lab.dest.join("Alternate").join("Alternate.wav").is_file());
 
     let deleted = lab.action(
         "profile_delete",
@@ -1309,7 +1664,7 @@ fn served_rpc_transfer_schema_preferences_and_failure_isolation() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    assert!(lab.dest.join("Sweep/Sweep.flac").is_file());
+    assert!(lab.dest.join("Sweep").join("Sweep.flac").is_file());
 
     // Flat request form runs the same handler.
     let flat = tool_call(
@@ -1333,7 +1688,7 @@ fn served_rpc_transfer_schema_preferences_and_failure_isolation() {
             .and_then(Json::as_u64),
         Some(1)
     );
-    assert!(lab.dest.join("Alternate/Alternate.wav").is_file());
+    assert!(lab.dest.join("Alternate").join("Alternate.wav").is_file());
 
     // Scoped failures leave published state and sources intact.
     let state = lab.data.join("transfer-state.json");

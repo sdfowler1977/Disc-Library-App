@@ -20,7 +20,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -104,13 +104,21 @@ const WAV_PCM_HEADER_BYTES: u64 = 44;
 /// `STREAMINFO` metadata block header and payload (RFC 9639 section 8.2).
 const FLAC_STREAMINFO_PREFIX_BYTES: u64 = 42;
 
-/// Default FLAC encoder block size in samples per channel used by
+/// Standard FLAC encoder block size in samples per channel used by
 /// `src/file_convert.rs` and `src/audio_codecs/flac.rs` (RFC 9639 section 9.1).
 const FLAC_DEFAULT_BLOCK_SAMPLES: u64 = 4096;
 
-/// Conservative per-frame FLAC framing overhead in bytes (frame header + CRC-8
-/// + subframe header + CRC-16 footer; RFC 9639 section 9.1).
-const FLAC_FRAME_OVERHEAD_BYTES: u64 = 16;
+/// Maximum FLAC frame header length in bytes per RFC 9639 section 9.1
+/// (4 fixed bytes + up to 7 bytes UTF-8 frame/sample number + up to 2 bytes
+/// uncommon block size + up to 2 bytes uncommon sample rate + 1 byte CRC-8).
+const FLAC_FRAME_HEADER_MAX_BYTES: u64 = 16;
+
+/// FLAC frame footer CRC-16 length in bytes (RFC 9639 section 9.3).
+const FLAC_FRAME_FOOTER_BYTES: u64 = 2;
+
+/// Broadcast fallback PCM sample rate in Hz when an input container reports
+/// duration without an explicit audio sample header (AES3 / ITU-R BS.646).
+const BROADCAST_PCM_FALLBACK_RATE_HZ: f64 = 48_000.0;
 
 /// Samples per AAC-LC access unit (ISO/IEC 14496-3 section 4.5.1.1).
 const AAC_LC_FRAME_SAMPLES: u64 = 1024;
@@ -768,13 +776,13 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Encodes digest bytes into lowercase letters from [`TAG_ALPHABET`] (no digits,
-/// no `a`, so the output never forms version labels, sequence numbers, or
-/// `A`+digit tokens).
-fn digest_tag(digest: &[u8; 32], length: usize) -> String {
-    let mut out = String::with_capacity(length);
-    for i in 0..length {
-        let idx = usize::from(digest[i % digest.len()]) % TAG_ALPHABET.len();
+/// Encodes all 32 bytes of a NIST FIPS 180-4 SHA-256 digest into lowercase
+/// letters from [`TAG_ALPHABET`] (no truncation, no digits, and no `a`, so the
+/// output never forms version labels, sequence numbers, or `A`+digit tokens).
+fn digest_tag(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(digest.len());
+    for &byte in digest {
+        let idx = usize::from(byte) % TAG_ALPHABET.len();
         out.push(TAG_ALPHABET[idx] as char);
     }
     out
@@ -1083,6 +1091,7 @@ struct Destination {
     device: String,
 }
 
+#[cfg(target_os = "linux")]
 fn is_pseudo_filesystem(kind: &str) -> bool {
     matches!(
         kind,
@@ -1116,6 +1125,7 @@ fn is_pseudo_filesystem(kind: &str) -> bool {
 }
 
 /// Network filesystems recognized as mounted network shares.
+#[cfg(target_os = "linux")]
 fn network_filesystem(kind: &str) -> bool {
     matches!(
         kind,
@@ -1135,6 +1145,7 @@ fn network_filesystem(kind: &str) -> bool {
 }
 
 /// Phone and media-transfer (MTP/PTP/GVFS/iOS) filesystems.
+#[cfg(target_os = "linux")]
 fn phone_filesystem(kind: &str) -> bool {
     matches!(
         kind,
@@ -1152,6 +1163,7 @@ fn phone_filesystem(kind: &str) -> bool {
 /// NTFS, UDF, HFS+, APFS). Generic Linux root filesystems (`ext4`, `xfs`,
 /// `btrfs`, `f2fs`) are only included when backed by a removable/USB/MMC
 /// device or mounted under a removable-media mount hierarchy.
+#[cfg(target_os = "linux")]
 fn removable_media_filesystem(kind: &str) -> bool {
     matches!(
         kind,
@@ -1168,6 +1180,7 @@ fn removable_media_filesystem(kind: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn under_mount(point: &Path, roots: &[&str]) -> bool {
     roots
         .iter()
@@ -1176,6 +1189,7 @@ fn under_mount(point: &Path, roots: &[&str]) -> bool {
 
 /// Returns true for fixed operating-system mount points (such as `/` and
 /// `/boot/efi`) that must never be classified as portable transfer devices.
+#[cfg(target_os = "linux")]
 fn is_fixed_system_mount(point: &Path) -> bool {
     let text = point.to_string_lossy();
     if matches!(
@@ -1230,6 +1244,7 @@ fn is_fixed_system_mount(point: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 fn is_gvfs_mount(point: &Path) -> bool {
     let mut parts = point.components().map(|c| c.as_os_str().to_string_lossy());
     matches!(
@@ -1246,7 +1261,7 @@ fn is_gvfs_mount(point: &Path) -> bool {
 
 /// Decodes octal escape sequences from Linux `/proc/mounts` (per `proc(5)` /
 /// `getmntent(3)`, e.g. `\040` for space).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn unescape_proc_mount_field(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1275,7 +1290,7 @@ fn unescape_proc_mount_field(raw: &str) -> String {
 /// `/home`, etc.), classifying only connected network shares, phone/MTP
 /// mounts, removable/USB/MMC block devices, and removable media mounted under
 /// `/media`, `/run/media`, or `/mnt`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn classify_linux_mount(
     point: &Path,
     kind: &str,
@@ -1394,8 +1409,11 @@ fn scan_destinations() -> Vec<Destination> {
 
 #[cfg(windows)]
 fn scan_destinations() -> Vec<Destination> {
-    // Uses Win32 GetLogicalDrives + GetDriveTypeW (DRIVE_REMOVABLE = 2,
-    // DRIVE_REMOTE = 4), excluding fixed system volumes (DRIVE_FIXED = 3).
+    // Uses Win32 Volume Management (FindFirstVolumeW / GetVolumePathNamesForVolumeNameW
+    // + IOCTL_STORAGE_QUERY_PROPERTY), GetLogicalDrives + GetDriveTypeW, and WNet
+    // (WNetOpenEnumW / WNetEnumResourceW RESOURCE_CONNECTED) to discover drive-letter
+    // removable drives, folder-mounted removable/portable volumes, mapped network
+    // drives, and unmapped connected UNC shares while excluding fixed OS volumes.
     let mut found: Vec<Destination> = disc_os_ffi::drives::enumerate_transfer_drives()
         .into_iter()
         .map(|drive| Destination {
@@ -1876,6 +1894,9 @@ struct PlannedFile {
     target_format: String,
     convert: bool,
     height: u32,
+    /// Target PCM bit depth (`16` or `24`) when converting to `.wav` or `.flac`,
+    /// preserving source precision; `0` when not applicable.
+    bit_depth: u16,
     size: u64,
     sidecar: bool,
 }
@@ -2070,59 +2091,25 @@ fn resolve_selection(input: &Json, root: &Path) -> R<Vec<PathBuf>> {
 struct AudioHeaderSummary {
     sample_rate: u32,
     channels: u16,
+    bits_per_sample: u16,
     frames: u64,
 }
 
-/// Reads sample rate, channel count, and exact sample frame count from a RIFF
-/// WAVE header (Microsoft Multimedia Programming Interface and Data
-/// Specifications 1.0) without decoding the payload.
+/// Reads sample rate, channel count, effective bit depth, and exact sample
+/// frame count from a RIFF WAVE header using the built-in `WAVEFORMATEX` /
+/// full `WAVEFORMATEXTENSIBLE` parser (`src/file_convert/pcm.rs`).
 fn probe_wav_header(path: &Path) -> Option<AudioHeaderSummary> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut riff = [0u8; 12];
-    file.read_exact(&mut riff).ok()?;
-    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut fmt_info: Option<(u32, u16, u16)> = None;
-    loop {
-        let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            return None;
-        }
-        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let start = file.stream_position().ok()?;
-        match &hdr[0..4] {
-            b"fmt " if len >= 16 => {
-                let mut fmt = [0u8; 16];
-                file.read_exact(&mut fmt).ok()?;
-                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
-                let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-                let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
-                fmt_info = Some((rate, channels, bits));
-            }
-            b"data" => {
-                let (rate, channels, bits) = fmt_info?;
-                let bytes_per_frame = u64::from(channels) * u64::from(bits / 8);
-                if rate == 0 || bytes_per_frame == 0 {
-                    return None;
-                }
-                return Some(AudioHeaderSummary {
-                    sample_rate: rate,
-                    channels,
-                    frames: u64::from(len) / bytes_per_frame,
-                });
-            }
-            _ => {}
-        }
-        let next = start
-            .checked_add(u64::from(len))?
-            .checked_add(u64::from(len & 1))?;
-        file.seek(SeekFrom::Start(next)).ok()?;
-    }
+    let info = file_convert::probe_wav_info(path).ok()?;
+    Some(AudioHeaderSummary {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bits_per_sample: info.valid_bits,
+        frames: info.frames,
+    })
 }
 
-/// Reads sample rate, channel count, and total interchannel sample frames from
-/// a FLAC `STREAMINFO` block (RFC 9639 section 8.2).
+/// Reads sample rate, channel count, bits per sample, and total interchannel
+/// sample frames from a FLAC `STREAMINFO` block (RFC 9639 section 8.2).
 fn probe_flac_header(path: &Path) -> Option<AudioHeaderSummary> {
     let mut file = fs::File::open(path).ok()?;
     let mut head = [0u8; 42];
@@ -2140,6 +2127,7 @@ fn probe_flac_header(path: &Path) -> Option<AudioHeaderSummary> {
     let si = &head[8..42];
     let sample_rate = (u32::from(si[10]) << 12) | (u32::from(si[11]) << 4) | u32::from(si[12] >> 4);
     let channels = u16::from(((si[12] >> 1) & 0x07) + 1);
+    let bits_per_sample = u16::from((((si[12] & 1) << 4) | (si[13] >> 4)) + 1);
     let frames = (u64::from(si[13] & 0x0F) << 32)
         | u64::from(u32::from_be_bytes([si[14], si[15], si[16], si[17]]));
     if sample_rate == 0 || channels == 0 || frames == 0 {
@@ -2148,20 +2136,54 @@ fn probe_flac_header(path: &Path) -> Option<AudioHeaderSummary> {
     Some(AudioHeaderSummary {
         sample_rate,
         channels,
+        bits_per_sample,
         frames,
     })
 }
 
+/// Resolves the lossless PCM output bit depth (`16` or `24`) for a conversion
+/// to `.wav` or `.flac`, preserving source bit depth (R7) within the 16/24-bit
+/// signed PCM pipeline (`RFC 9639` frame header sample-size codes `0x04`/`0x06`).
+fn resolve_output_bit_depth(source: &Path, target_format: &str, convert: bool) -> u16 {
+    if !convert || !matches!(target_format, "wav" | "flac") {
+        return 0;
+    }
+    if let Some(audio) = probe_wav_header(source).or_else(|| probe_flac_header(source)) {
+        return if audio.bits_per_sample > 16 { 24 } else { 16 };
+    }
+    if let Ok(profile) = media_pipeline::profile::profile(source) {
+        let codec = profile.audio.to_ascii_lowercase();
+        if matches!(
+            codec.as_str(),
+            "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "flac" | "aac" | "mp2"
+        ) {
+            return 24;
+        }
+    }
+    16
+}
+
 /// Estimates the published output byte size of one file before transfer so
-/// capacity planning reflects the converted target format rather than raw
-/// input bytes.
-fn estimate_output_bytes(source: &Path, target_format: &str, height: u32, convert: bool) -> u64 {
+/// capacity planning reflects the converted target format and preserved bit
+/// depth rather than raw input bytes.
+fn estimate_output_bytes(
+    source: &Path,
+    target_format: &str,
+    height: u32,
+    bit_depth: u16,
+    convert: bool,
+) -> u64 {
     let source_bytes = fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     if !convert {
         return source_bytes;
     }
     let defaults = file_convert::ConvertRequest::new(source.to_path_buf(), PathBuf::new());
-    let output_bytes_per_sample = u64::from(defaults.bit_depth / 8);
+    let effective_bits = if bit_depth > 0 {
+        bit_depth
+    } else {
+        defaults.bit_depth
+    };
+    let output_bytes_per_sample = u64::from(effective_bits / 8);
     let audio_header = probe_wav_header(source).or_else(|| probe_flac_header(source));
     let container_profile = if audio_header.is_none() {
         media_pipeline::profile::profile(source).ok()
@@ -2180,9 +2202,9 @@ fn estimate_output_bytes(source: &Path, target_format: &str, height: u32, conver
             }
             if let Some(profile) = container_profile {
                 if let Some(duration) = profile.duration.filter(|d| d.is_finite() && *d > 0.0) {
-                    // Standard 48 kHz stereo PCM audio stream when container
-                    // duration is known without a raw PCM header.
-                    let frames = (duration * 48_000.0).ceil() as u64;
+                    // AES3 / ITU-R BS.646 48 kHz stereo PCM fallback when a
+                    // container reports duration without an explicit audio header.
+                    let frames = (duration * BROADCAST_PCM_FALLBACK_RATE_HZ).ceil() as u64;
                     let pcm_bytes = frames
                         .saturating_mul(2)
                         .saturating_mul(output_bytes_per_sample);
@@ -2201,20 +2223,25 @@ fn estimate_output_bytes(source: &Path, target_format: &str, height: u32, conver
                     .saturating_mul(u64::from(audio.channels))
                     .saturating_mul(output_bytes_per_sample);
                 let blocks = audio.frames.div_ceil(FLAC_DEFAULT_BLOCK_SAMPLES);
+                let per_frame_overhead = FLAC_FRAME_HEADER_MAX_BYTES
+                    + FLAC_FRAME_FOOTER_BYTES
+                    + u64::from(audio.channels);
                 return FLAC_STREAMINFO_PREFIX_BYTES
                     .saturating_add(pcm_bytes)
-                    .saturating_add(blocks.saturating_mul(FLAC_FRAME_OVERHEAD_BYTES));
+                    .saturating_add(blocks.saturating_mul(per_frame_overhead));
             }
             if let Some(profile) = container_profile {
                 if let Some(duration) = profile.duration.filter(|d| d.is_finite() && *d > 0.0) {
-                    let frames = (duration * 48_000.0).ceil() as u64;
+                    let frames = (duration * BROADCAST_PCM_FALLBACK_RATE_HZ).ceil() as u64;
                     let pcm_bytes = frames
                         .saturating_mul(2)
                         .saturating_mul(output_bytes_per_sample);
                     let blocks = frames.div_ceil(FLAC_DEFAULT_BLOCK_SAMPLES);
+                    let per_frame_overhead =
+                        FLAC_FRAME_HEADER_MAX_BYTES + FLAC_FRAME_FOOTER_BYTES + 2;
                     return FLAC_STREAMINFO_PREFIX_BYTES
                         .saturating_add(pcm_bytes)
-                        .saturating_add(blocks.saturating_mul(FLAC_FRAME_OVERHEAD_BYTES));
+                        .saturating_add(blocks.saturating_mul(per_frame_overhead));
                 }
             }
             source_bytes
@@ -2227,7 +2254,7 @@ fn estimate_output_bytes(source: &Path, target_format: &str, height: u32, conver
                     container_profile.as_ref().and_then(|p| {
                         p.duration
                             .filter(|d| d.is_finite() && *d > 0.0)
-                            .map(|d| (d, (d * 48_000.0).ceil() as u64))
+                            .map(|d| (d, (d * BROADCAST_PCM_FALLBACK_RATE_HZ).ceil() as u64))
                     })
                 });
             if let Some((duration, samples)) = duration_and_frames {
@@ -2265,8 +2292,10 @@ fn estimate_output_bytes(source: &Path, target_format: &str, height: u32, conver
                 if let Some(duration) = profile.duration.filter(|d| d.is_finite() && *d > 0.0) {
                     if profile.width > 0 && profile.height > 0 {
                         // Match `delivery_profiles::PlaybackProfile::target_height`
-                        // tiers (Portable 720, Living Room 1080, Home Theater 2160,
-                        // Archival Master source height).
+                        // tiers (ITU-R BT.709 / SMPTE ST 296 720p Portable,
+                        // ITU-R BT.709 / SMPTE ST 274 1080p Living Room,
+                        // ITU-R BT.2020 / SMPTE ST 2036-1 2160p Home Theater,
+                        // and source height Archival Master).
                         let delivery = if height > 0 && height <= 720 {
                             delivery_profiles::PlaybackProfile::Portable
                         } else if height > 0 && height <= 1080 {
@@ -2418,7 +2447,8 @@ fn build_plan(input: &Json) -> R<ResolvedTransfer> {
                 format!(".{format}")
             }
         );
-        let size = estimate_output_bytes(source, &format, height, convert);
+        let bit_depth = resolve_output_bit_depth(source, &format, convert);
+        let size = estimate_output_bytes(source, &format, height, bit_depth, convert);
         files.push(PlannedFile {
             source: source.clone(),
             directory: directory.clone(),
@@ -2426,6 +2456,7 @@ fn build_plan(input: &Json) -> R<ResolvedTransfer> {
             target_format: format.clone(),
             convert,
             height,
+            bit_depth,
             size,
             sidecar: false,
         });
@@ -2460,6 +2491,7 @@ fn build_plan(input: &Json) -> R<ResolvedTransfer> {
                         target_format: "source".into(),
                         convert: false,
                         height: 0,
+                        bit_depth: 0,
                         size: sidecar_size,
                         sidecar: true,
                     });
@@ -2543,7 +2575,7 @@ fn unique_path(path: &Path, taken: &BTreeSet<PathBuf>, source: &Path) -> PathBuf
     seed.update(&now_unix_nanos().to_le_bytes());
     let mut digest = seed.finalize();
     loop {
-        let tag = digest_tag(&digest, 8);
+        let tag = digest_tag(&digest);
         let candidate = path.with_file_name(format!("{stem} - {stamp}-{tag}{extension}"));
         if !candidate.exists() && !taken.contains(&candidate) {
             return candidate;
@@ -2573,7 +2605,7 @@ fn unique_part_path(final_path: &Path, source: &Path) -> PathBuf {
     seed.update(source.to_string_lossy().as_bytes());
     let mut digest = seed.finalize();
     loop {
-        let tag = digest_tag(&digest, 10);
+        let tag = digest_tag(&digest);
         let candidate = final_path.with_file_name(format!(".{stem}.part-{tag}{extension}"));
         if !candidate.exists() {
             return candidate;
@@ -2770,8 +2802,9 @@ fn digest_of(path: &Path) -> R<String> {
 }
 
 /// Validates that a converted media file parses and decodes cleanly through
-/// the product's built-in format readers and codecs before publication.
-fn verify_converted_media(path: &Path, target_format: &str) -> R<()> {
+/// the product's built-in format readers and codecs before publication, and
+/// preserves the expected PCM bit depth when converting to WAV or FLAC.
+fn verify_converted_media(path: &Path, target_format: &str, expected_bit_depth: u16) -> R<()> {
     let len = fs::metadata(path)
         .map_err(|error| {
             format!(
@@ -2788,7 +2821,7 @@ fn verify_converted_media(path: &Path, target_format: &str) -> R<()> {
     }
     match target_format {
         "wav" => {
-            let (rate, channels, _bits, samples) =
+            let (rate, channels, bits, samples) =
                 file_convert::read_wav(path).map_err(|error| {
                     format!(
                         "portable_device_transfer: converted WAV {} fails verification: {error}",
@@ -2801,6 +2834,12 @@ fn verify_converted_media(path: &Path, target_format: &str) -> R<()> {
                     path.display()
                 ));
             }
+            if expected_bit_depth > 0 && bits != expected_bit_depth {
+                return Err(format!(
+                    "portable_device_transfer: converted WAV {} has {bits}-bit PCM instead of expected {expected_bit_depth}-bit",
+                    path.display()
+                ));
+            }
         }
         "flac" => {
             let bytes = fs::read(path).map_err(|error| {
@@ -2809,7 +2848,7 @@ fn verify_converted_media(path: &Path, target_format: &str) -> R<()> {
                     path.display()
                 )
             })?;
-            let (rate, channels, _bits, samples) =
+            let (rate, channels, bits, samples) =
                 file_convert::decode_flac(&bytes).map_err(|error| {
                     format!(
                         "portable_device_transfer: converted FLAC {} fails verification: {error}",
@@ -2819,6 +2858,12 @@ fn verify_converted_media(path: &Path, target_format: &str) -> R<()> {
             if rate == 0 || channels == 0 || samples.is_empty() {
                 return Err(format!(
                     "portable_device_transfer: converted FLAC {} carries no audio samples",
+                    path.display()
+                ));
+            }
+            if expected_bit_depth > 0 && bits != expected_bit_depth {
+                return Err(format!(
+                    "portable_device_transfer: converted FLAC {} has {bits}-bit PCM instead of expected {expected_bit_depth}-bit",
                     path.display()
                 ));
             }
@@ -2979,6 +3024,9 @@ fn transfer_one(
         let expected_digest = if entry.convert {
             let mut request = file_convert::ConvertRequest::new(entry.source.clone(), part.clone());
             request.height = entry.height;
+            if entry.bit_depth > 0 {
+                request.bit_depth = entry.bit_depth;
+            }
             file_convert::convert_file(&request, |_| {
                 progress.fetch_add(1, Ordering::Relaxed);
                 if cancelled(cancel) {
@@ -2988,7 +3036,7 @@ fn transfer_one(
                 }
             })?;
             if verify {
-                verify_converted_media(&part, &entry.target_format)?;
+                verify_converted_media(&part, &entry.target_format, entry.bit_depth)?;
             }
             digest_of(&part)?
         } else {
@@ -3049,21 +3097,22 @@ fn transfer_one(
 }
 
 /// Composite key distinguishing persisted transfer state by source, expected
-/// target path, target format, and height so a changed request never resumes
-/// an incompatible earlier output.
+/// target path, target format, height, and PCM bit depth so a changed request
+/// never resumes an incompatible earlier output.
 fn state_entry_key(
     source: &str,
     expected_destination: &str,
     target_format: &str,
     height: u32,
+    bit_depth: u16,
 ) -> String {
-    format!("{source}\0{expected_destination}\0{target_format}\0{height}")
+    format!("{source}\0{expected_destination}\0{target_format}\0{height}\0{bit_depth}")
 }
 
 /// The previous state entry for one planned file when the run may resume it:
-/// the destination, target path, target format, height, conversion flag, and
-/// source file metadata all match, and the published file still exists and
-/// verifies.
+/// the destination, target path, target format, height, bit depth, conversion
+/// flag, and source file metadata all match, and the published file still
+/// exists and verifies.
 fn resume_candidate(
     state_map: &BTreeMap<String, Json>,
     entry: &PlannedFile,
@@ -3077,6 +3126,7 @@ fn resume_candidate(
         &expected_str,
         &entry.target_format,
         entry.height,
+        entry.bit_depth,
     );
     let record = state_map.get(&key)?;
     if record.get("status").and_then(Json::as_str) != Some("transferred") {
@@ -3089,6 +3139,9 @@ fn resume_candidate(
         return None;
     }
     if record.get("height").and_then(Json::as_u64) != Some(u64::from(entry.height)) {
+        return None;
+    }
+    if record.get("bit_depth").and_then(Json::as_u64).unwrap_or(0) != u64::from(entry.bit_depth) {
         return None;
     }
     if record.get("convert").and_then(Json::as_bool) != Some(entry.convert) {
@@ -3151,8 +3204,13 @@ fn transfer(input: &Json, cancel: Option<&AtomicBool>) -> R<Json> {
                     ) else {
                         continue;
                     };
+                    let bd = entry
+                        .get("bit_depth")
+                        .and_then(Json::as_u64)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(0);
                     if let Ok(h32) = u32::try_from(h) {
-                        let key = state_entry_key(source, expected, fmt, h32);
+                        let key = state_entry_key(source, expected, fmt, h32, bd);
                         state_map.insert(key, entry.clone());
                     }
                 }
@@ -3384,6 +3442,7 @@ fn transfer(input: &Json, cancel: Option<&AtomicBool>) -> R<Json> {
             &expected_str,
             &entry.target_format,
             entry.height,
+            entry.bit_depth,
         );
         state_map.insert(
             key,
@@ -3395,6 +3454,7 @@ fn transfer(input: &Json, cancel: Option<&AtomicBool>) -> R<Json> {
                 ("destination", Json::Str(final_str)),
                 ("format", Json::Str(entry.target_format.clone())),
                 ("height", Json::UInt(u64::from(entry.height))),
+                ("bit_depth", Json::UInt(u64::from(entry.bit_depth))),
                 ("convert", Json::Bool(entry.convert)),
                 ("size_bytes", Json::UInt(size)),
                 ("digest", digest.map_or(Json::Null, Json::Str)),
@@ -3651,6 +3711,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_mount_classifier_excludes_fixed_system_volumes() {
         assert_eq!(classify_linux_mount(Path::new("/"), "ext4", false), None);
@@ -4105,11 +4166,11 @@ mod tests {
         let data = TestDataDir::new("portable-transfer-verify-corrupt");
         let bogus_flac = data.path.join("corrupt.flac");
         fs::write(&bogus_flac, b"not a flac stream at all").unwrap();
-        assert!(verify_converted_media(&bogus_flac, "flac").is_err());
+        assert!(verify_converted_media(&bogus_flac, "flac", 16).is_err());
 
         let bogus_wav = data.path.join("corrupt.wav");
         fs::write(&bogus_wav, b"not a wav stream").unwrap();
-        assert!(verify_converted_media(&bogus_wav, "wav").is_err());
+        assert!(verify_converted_media(&bogus_wav, "wav", 16).is_err());
     }
 
     #[test]
@@ -4186,5 +4247,386 @@ mod tests {
             .get("free_bytes")
             .and_then(Json::as_u64)
             .is_some());
+    }
+
+    /// Writes a 24-bit `WAVE_FORMAT_PCM` (tag 1) WAV file with exact 24-bit
+    /// sample values containing nonzero low bytes (which 16-bit truncation
+    /// would destroy).
+    fn wav_24bit_pcm_fixture(dir: &Path, name: &str, rate: u32, samples: &[i32]) -> PathBuf {
+        let path = dir.join(name);
+        let data_len = (samples.len() * 3) as u32;
+        let riff_len = 36 + data_len;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 3).to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes()[..3]);
+        }
+        fs::write(&path, out).expect("24-bit WAV fixture writes");
+        path
+    }
+
+    /// Writes a 40-byte `WAVEFORMATEXTENSIBLE` (tag `0xFFFE`) WAV file with
+    /// caller-controlled `cbSize`, `wValidBitsPerSample`, `dwChannelMask`,
+    /// `SubFormat` GUID, and raw sample payload bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn wav_extensible_fixture(
+        dir: &Path,
+        name: &str,
+        rate: u32,
+        channels: u16,
+        container_bits: u16,
+        cb_size: u16,
+        valid_bits: u16,
+        channel_mask: u32,
+        subformat: [u8; 16],
+        payload: &[u8],
+    ) -> PathBuf {
+        let path = dir.join(name);
+        let fmt_len = 40u32;
+        let data_len = payload.len() as u32;
+        let block_align = channels * (container_bits / 8);
+        let byte_rate = rate * u32::from(block_align);
+        let riff_len = 4 + (8 + fmt_len) + (8 + data_len);
+        let mut out = Vec::with_capacity((8 + riff_len) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_len.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&fmt_len.to_le_bytes());
+        out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&container_bits.to_le_bytes());
+        out.extend_from_slice(&cb_size.to_le_bytes());
+        out.extend_from_slice(&valid_bits.to_le_bytes());
+        out.extend_from_slice(&channel_mask.to_le_bytes());
+        out.extend_from_slice(&subformat);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(payload);
+        fs::write(&path, out).expect("extensible WAV fixture writes");
+        path
+    }
+
+    #[test]
+    fn twenty_four_bit_wav_to_flac_and_back_preserves_precision_and_plan_size() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("portable-transfer-24bit");
+        let library = data.path.join("library");
+        let destination = data.path.join("usb");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+
+        let rate = 8_000u32;
+        let samples: Vec<i32> = (0..rate as i32)
+            .map(|i| {
+                // Nonzero lower 8 bits so 16-bit truncation would alter every sample.
+                let s = ((i as f64 * 440.0 / f64::from(rate) * std::f64::consts::TAU).sin()
+                    * 4_000_000.0)
+                    .round() as i32;
+                (s & !0xFF) | ((i & 0x7F) + 1)
+            })
+            .collect();
+        wav_24bit_pcm_fixture(&library, "HiRes24.wav", rate, &samples);
+
+        let report = run_op(
+            Json::object(vec![
+                ("action", Json::Str("transfer".into())),
+                ("root", Json::Str(library.display().to_string())),
+                ("items", Json::Array(vec![Json::Str("HiRes24.wav".into())])),
+                ("destination", Json::Str(destination.display().to_string())),
+                ("format", Json::Str("flac".into())),
+                ("verify", Json::Bool(true)),
+            ]),
+            None,
+        )
+        .expect("24-bit WAV to FLAC runs");
+        assert_eq!(
+            report
+                .get("totals")
+                .and_then(|t| t.get("transferred"))
+                .and_then(Json::as_u64),
+            Some(1)
+        );
+        let flac_path = destination.join("HiRes24").join("HiRes24.flac");
+        let flac_bytes = fs::read(&flac_path).unwrap();
+        let (sr, ch, bps, decoded) = file_convert::decode_flac(&flac_bytes).unwrap();
+        assert_eq!((sr, ch, bps), (rate, 1, 24));
+        assert_eq!(decoded, samples);
+
+        // Copy 24-bit FLAC back to library and verify plan & transfer to 24-bit WAV.
+        fs::copy(&flac_path, library.join("HiRes24.flac")).unwrap();
+        let wav_dest = data.path.join("usb-wav");
+        fs::create_dir_all(&wav_dest).unwrap();
+        let planned = run_op(
+            Json::object(vec![
+                ("action", Json::Str("plan".into())),
+                ("root", Json::Str(library.display().to_string())),
+                ("items", Json::Array(vec![Json::Str("HiRes24.flac".into())])),
+                ("destination", Json::Str(wav_dest.display().to_string())),
+                ("format", Json::Str("wav".into())),
+            ]),
+            None,
+        )
+        .expect("24-bit FLAC to WAV plan runs");
+        // 8000 samples * 1 ch * 3 bytes + 44 byte RIFF WAVE header = 24,044 bytes.
+        assert_eq!(
+            planned
+                .get("capacity")
+                .and_then(|c| c.get("required_bytes"))
+                .and_then(Json::as_u64),
+            Some(44 + u64::from(rate) * 3)
+        );
+
+        let to_wav = run_op(
+            Json::object(vec![
+                ("action", Json::Str("transfer".into())),
+                ("root", Json::Str(library.display().to_string())),
+                ("items", Json::Array(vec![Json::Str("HiRes24.flac".into())])),
+                ("destination", Json::Str(wav_dest.display().to_string())),
+                ("format", Json::Str("wav".into())),
+                ("verify", Json::Bool(true)),
+            ]),
+            None,
+        )
+        .expect("24-bit FLAC to WAV runs");
+        assert_eq!(
+            to_wav
+                .get("totals")
+                .and_then(|t| t.get("transferred"))
+                .and_then(Json::as_u64),
+            Some(1)
+        );
+        let wav_out = wav_dest.join("HiRes24").join("HiRes24.wav");
+        let (wsr, wch, wbps, wpcm) = file_convert::read_wav(&wav_out).unwrap();
+        assert_eq!((wsr, wch, wbps), (rate, 1, 24));
+        assert_eq!(wpcm, samples);
+    }
+
+    #[test]
+    fn waveformatextensible_parses_full_header_and_rejects_malformed_fields() {
+        const SUBTYPE_PCM: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        const SUBTYPE_FLOAT: [u8; 16] = [
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("portable-transfer-extensible");
+        let library = data.path.join("library");
+        let destination = data.path.join("usb");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+
+        // 1. Valid stereo 24-bit-in-32-bit WAVEFORMATEXTENSIBLE PCM (cbSize=22, valid=24, mask=FL|FR).
+        let samples_24: Vec<i32> = vec![
+            0x123456, -0x234567, 0x000105, -0x000207, 0x7F0001, -0x7F0003,
+        ];
+        let mut payload_32 = Vec::with_capacity(samples_24.len() * 4);
+        for &s in &samples_24 {
+            // Left-justified 24-bit sample in 32-bit container with non-zero pad byte 0xA5.
+            payload_32.extend_from_slice(&((s << 8) | 0xA5).to_le_bytes());
+        }
+        let valid_ext = wav_extensible_fixture(
+            &library,
+            "Ext24In32.wav",
+            48_000,
+            2,
+            32,
+            22,
+            24,
+            0x0000_0003,
+            SUBTYPE_PCM,
+            &payload_32,
+        );
+        let info = file_convert::probe_wav_info(&valid_ext).expect("valid extensible probes");
+        assert_eq!(info.container_bits, 32);
+        assert_eq!(info.valid_bits, 24);
+        assert_eq!(info.channel_mask, 0x0000_0003);
+        let (_, ch, bps, decoded_wav) = file_convert::read_wav(&valid_ext).unwrap();
+        assert_eq!((ch, bps), (2, 24));
+        assert_eq!(decoded_wav, samples_24);
+
+        // 2. Valid 20-bit-in-24-bit PCM clears undefined bottom 4 bits.
+        let mut payload_20 = Vec::new();
+        // Top 20 bits = 0x12345, bottom 4 undefined pad bits = 0xF -> should read as 0x123450.
+        payload_20.extend_from_slice(&0x12_345Fi32.to_le_bytes()[..3]);
+        let valid_20 = wav_extensible_fixture(
+            &library,
+            "Ext20In24.wav",
+            48_000,
+            1,
+            24,
+            22,
+            20,
+            0x0000_0004,
+            SUBTYPE_PCM,
+            &payload_20,
+        );
+        let (_, _, bps20, pcm20) = file_convert::read_wav(&valid_20).unwrap();
+        assert_eq!(bps20, 24);
+        assert_eq!(pcm20, vec![0x12_3450]);
+
+        // 3. Valid 32-bit IEEE float WAVEFORMATEXTENSIBLE transfers to 24-bit FLAC.
+        let mut payload_f32 = Vec::new();
+        for f in [0.0f32, 0.5, -0.5, 0.25] {
+            payload_f32.extend_from_slice(&f.to_le_bytes());
+        }
+        wav_extensible_fixture(
+            &library,
+            "ExtFloat32.wav",
+            48_000,
+            2,
+            32,
+            22,
+            32,
+            0x0000_0003,
+            SUBTYPE_FLOAT,
+            &payload_f32,
+        );
+        let flac_rep = run_op(
+            Json::object(vec![
+                ("action", Json::Str("transfer".into())),
+                ("root", Json::Str(library.display().to_string())),
+                (
+                    "items",
+                    Json::Array(vec![Json::Str("ExtFloat32.wav".into())]),
+                ),
+                ("destination", Json::Str(destination.display().to_string())),
+                ("format", Json::Str("flac".into())),
+                ("verify", Json::Bool(true)),
+            ]),
+            None,
+        )
+        .expect("extensible float32 transfers");
+        assert_eq!(
+            flac_rep
+                .get("totals")
+                .and_then(|t| t.get("transferred"))
+                .and_then(Json::as_u64),
+            Some(1)
+        );
+        let (_, fch, fbps, _) = file_convert::decode_flac(
+            &fs::read(destination.join("ExtFloat32").join("ExtFloat32.flac")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((fch, fbps), (2, 24));
+
+        // 4. Reject invalid cbSize (< 22).
+        let bad_cb = wav_extensible_fixture(
+            &library,
+            "BadCbSize.wav",
+            48_000,
+            2,
+            24,
+            8,
+            24,
+            0x0000_0003,
+            SUBTYPE_PCM,
+            &[0u8; 6],
+        );
+        assert!(file_convert::probe_wav_info(&bad_cb).is_err());
+
+        // 5. Reject wValidBitsPerSample > wBitsPerSample.
+        let bad_valid = wav_extensible_fixture(
+            &library,
+            "BadValidBits.wav",
+            48_000,
+            2,
+            24,
+            22,
+            32,
+            0x0000_0003,
+            SUBTYPE_PCM,
+            &[0u8; 6],
+        );
+        assert!(file_convert::probe_wav_info(&bad_valid).is_err());
+
+        // 6. Reject dwChannelMask with reserved bits or more speakers than channels.
+        let bad_mask_reserved = wav_extensible_fixture(
+            &library,
+            "BadMaskReserved.wav",
+            48_000,
+            2,
+            24,
+            22,
+            24,
+            0x0004_0000,
+            SUBTYPE_PCM,
+            &[0u8; 6],
+        );
+        assert!(file_convert::probe_wav_info(&bad_mask_reserved).is_err());
+
+        let bad_mask_count = wav_extensible_fixture(
+            &library,
+            "BadMaskCount.wav",
+            48_000,
+            2,
+            24,
+            22,
+            24,
+            0x0000_0007, // 3 speaker bits for 2 channels
+            SUBTYPE_PCM,
+            &[0u8; 6],
+        );
+        assert!(file_convert::probe_wav_info(&bad_mask_count).is_err());
+
+        // 7. Reject bogus SubFormat GUID that only matches the first two bytes (0x0001).
+        let mut bogus_guid = SUBTYPE_PCM;
+        bogus_guid[15] ^= 0xFF;
+        let bad_guid = wav_extensible_fixture(
+            &library,
+            "BadGuidTail.wav",
+            48_000,
+            2,
+            24,
+            22,
+            24,
+            0x0000_0003,
+            bogus_guid,
+            &[0u8; 6],
+        );
+        assert!(file_convert::probe_wav_info(&bad_guid).is_err());
+
+        // 8. Reject truncated 26-byte WAVEFORMATEXTENSIBLE fmt chunk.
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(b"RIFF");
+        trunc.extend_from_slice(&52u32.to_le_bytes());
+        trunc.extend_from_slice(b"WAVE");
+        trunc.extend_from_slice(b"fmt ");
+        trunc.extend_from_slice(&26u32.to_le_bytes());
+        trunc.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        trunc.extend_from_slice(&2u16.to_le_bytes());
+        trunc.extend_from_slice(&48_000u32.to_le_bytes());
+        trunc.extend_from_slice(&288_000u32.to_le_bytes());
+        trunc.extend_from_slice(&6u16.to_le_bytes());
+        trunc.extend_from_slice(&24u16.to_le_bytes());
+        trunc.extend_from_slice(&22u16.to_le_bytes());
+        trunc.extend_from_slice(&24u16.to_le_bytes());
+        trunc.extend_from_slice(&3u32.to_le_bytes());
+        trunc.extend_from_slice(&1u16.to_le_bytes());
+        trunc.extend_from_slice(b"data");
+        trunc.extend_from_slice(&6u32.to_le_bytes());
+        trunc.extend_from_slice(&[0u8; 6]);
+        let trunc_path = library.join("TruncExt.wav");
+        fs::write(&trunc_path, trunc).unwrap();
+        assert!(file_convert::probe_wav_info(&trunc_path).is_err());
     }
 }
