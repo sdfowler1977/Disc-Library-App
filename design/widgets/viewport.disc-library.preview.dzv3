@@ -82,7 +82,7 @@
   "capabilities": [
     "media.frames"
   ],
-  "content_digest": "sha256:034d143ae1c89406299e56433a0a4e529a5c8d1e431d5952645ec1ef0a3f541f",
+  "content_digest": "sha256:76adbcf1c0923d39450f624f954bd168343f1d0781317bad10270753335dec4d",
   "data_contracts": [
     "media.frames"
   ],
@@ -323,12 +323,47 @@
           },
           {
             "children": [],
+            "id": "control.disc-library.preview.mark_a",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 36,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "leading",
+              "command": "mark_a",
+              "icon": "loop_start",
+              "label": "Mark loop start"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Mark the start of the repeat loop at the current position.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Mark loop start",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "fe7b3203-708b-4a45-97ee-288c9f789954",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
             "id": "control.disc-library.preview.scrub",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 6,
               "minimum_width_dip": 96,
-              "order": 2,
+              "order": 3,
               "overflow": "clip",
               "placement": "fill",
               "slot": "controls",
@@ -359,12 +394,47 @@
           },
           {
             "children": [],
+            "id": "control.disc-library.preview.mark_b",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 36,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "controls",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "anchor": "trailing",
+              "command": "mark_b",
+              "icon": "loop_end",
+              "label": "Mark loop end"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Mark the end of the repeat loop at the current position.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Mark loop end",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "controls",
+            "stable_id": "e8bfed55-5da9-4b1c-878e-e165871bb9a0",
+            "type": "component.v3.control.button",
+            "widget_class": "button"
+          },
+          {
+            "children": [],
             "id": "control.disc-library.preview.step_forward",
             "layout": {
               "container_queries": "required",
               "minimum_height_dip": 30,
               "minimum_width_dip": 36,
-              "order": 3,
+              "order": 5,
               "overflow": "clip",
               "placement": "fill",
               "slot": "controls",
@@ -399,7 +469,7 @@
               "container_queries": "required",
               "minimum_height_dip": 30,
               "minimum_width_dip": 36,
-              "order": 4,
+              "order": 6,
               "overflow": "clip",
               "placement": "fill",
               "slot": "controls",
