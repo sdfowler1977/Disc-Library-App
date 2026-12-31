@@ -6501,6 +6501,14 @@ mod tests {
                     assert!(!fields.contains_key(key));
                     continue;
                 }
+                if operation == "radio_recorder" && key == "legacy_store" {
+                    // The panel keeps this toggle local: it only selects how the
+                    // id field is parsed. The engine distinguishes the stores by
+                    // the id itself, so the field is never sent.
+                    assert_eq!(spec, "legacy_store:bool");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
                 let wire = match key {
                     "text_file" => "text",
                     "template_file" => "template",
