@@ -291,6 +291,33 @@ fn write_rgb16_png(path: &Path, width: usize, height: usize, pixels: &[[u16; 3]]
     fs::write(path, out).unwrap();
 }
 
+/// Write a real 16-bit RGBA PNG, so a high-depth transparent picture can be painted.
+fn write_rgba16_png(path: &Path, width: usize, height: usize, pixels: &[[u16; 4]]) {
+    assert_eq!(pixels.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width * 8));
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            let [r, g, b, a] = pixels[y * width + x];
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&g.to_be_bytes());
+            raw.extend_from_slice(&b.to_be_bytes());
+            raw.extend_from_slice(&a.to_be_bytes());
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 16;
+    ihdr[9] = 6;
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_png_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).unwrap();
+}
+
 /// Read a real 16-bit P6 PPM still back.
 fn read_ppm16(path: &Path) -> (usize, usize, Vec<[u16; 3]>) {
     let bytes = fs::read(path).expect("read the PPM");
@@ -308,7 +335,11 @@ fn read_ppm16(path: &Path) -> (usize, usize, Vec<[u16; 3]>) {
     assert_eq!(token(&mut cursor), "P6", "the still must be a binary PPM");
     let width: usize = token(&mut cursor).parse().unwrap();
     let height: usize = token(&mut cursor).parse().unwrap();
-    assert_eq!(token(&mut cursor), "65535", "the still must be a 16-bit PPM");
+    assert_eq!(
+        token(&mut cursor),
+        "65535",
+        "the still must be a 16-bit PPM"
+    );
     cursor += 1;
     let mut pixels = Vec::with_capacity(width * height);
     for _ in 0..width * height {
@@ -343,11 +374,7 @@ fn read_ppm(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
     cursor += 1;
     let mut pixels = Vec::with_capacity(width * height);
     for _ in 0..width * height {
-        pixels.push([
-            bytes[cursor],
-            bytes[cursor + 1],
-            bytes[cursor + 2],
-        ]);
+        pixels.push([bytes[cursor], bytes[cursor + 1], bytes[cursor + 2]]);
         cursor += 3;
     }
     (width, height, pixels)
@@ -367,7 +394,10 @@ fn jpeg_segment(bytes: &[u8], marker: [u8; 2]) -> &[u8] {
 
 fn jpeg_luma_quantization_table(bytes: &[u8]) -> Vec<u8> {
     let payload = jpeg_segment(bytes, [0xff, 0xdb]);
-    assert_eq!(payload[0], 0, "first JPEG quantization table is luma table 0");
+    assert_eq!(
+        payload[0], 0,
+        "first JPEG quantization table is luma table 0"
+    );
     payload[1..65].to_vec()
 }
 
@@ -378,10 +408,8 @@ fn jpeg_luma_sampling(bytes: &[u8]) -> u8 {
 }
 
 fn expected_jpeg_luma_quantization_table(quality: u8) -> Vec<u8> {
-    let quantized = disc_library::jpeg::tables::scaled_quant(
-        &disc_library::jpeg::tables::LUMA_QUANT,
-        quality,
-    );
+    let quantized =
+        disc_library::jpeg::tables::scaled_quant(&disc_library::jpeg::tables::LUMA_QUANT, quality);
     disc_library::jpeg::tables::ZIGZAG
         .iter()
         .map(|index| quantized[*index] as u8)
@@ -769,16 +797,15 @@ fn read_bmp(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
     let raw_height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
     let height = raw_height.unsigned_abs() as usize;
     let depth = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
-    assert!(depth == 24 || depth == 32, "unexpected bitmap depth {depth}");
+    assert!(
+        depth == 24 || depth == 32,
+        "unexpected bitmap depth {depth}"
+    );
     let stride = width * (depth as usize / 8);
     let bottom_up = raw_height > 0;
     let mut pixels = vec![[0u8; 3]; width * height];
     for row in 0..height {
-        let line = if bottom_up {
-            height - 1 - row
-        } else {
-            row
-        };
+        let line = if bottom_up { height - 1 - row } else { row };
         for x in 0..width {
             let base = offset + line * stride + x * (depth as usize / 8);
             pixels[row * width + x] = [bytes[base + 2], bytes[base + 1], bytes[base]];
@@ -821,12 +848,19 @@ fn a_real_still_is_painted_and_the_receipt_describes_the_strokes() {
         "the painting laid no brush marks down: {report}"
     );
     let coverage = report["coverage"].as_f64().expect("the coverage");
-    assert!(coverage > 0.0 && coverage <= 1.0, "the coverage is {coverage}");
+    assert!(
+        coverage > 0.0 && coverage <= 1.0,
+        "the coverage is {coverage}"
+    );
 
     assert!(output.is_file(), "the painted still was not written");
     let (out_width, out_height, painted) = read_ppm(&output);
     assert_eq!((out_width, out_height), (width, height));
-    assert_ne!(painted, vertical_edge(width, height), "the paint left the picture alone");
+    assert_ne!(
+        painted,
+        vertical_edge(width, height),
+        "the paint left the picture alone"
+    );
 }
 
 #[test]
@@ -1110,7 +1144,12 @@ fn the_strokes_run_along_the_contour_they_sit_on() {
     let (width, height) = (64usize, 64usize);
 
     let vertical_source = home.join("vertical.ppm");
-    write_ppm(&vertical_source, width, height, &vertical_edge(width, height));
+    write_ppm(
+        &vertical_source,
+        width,
+        height,
+        &vertical_edge(width, height),
+    );
     let vertical_output = home.join("vertical-painted.ppm");
     cli_ok(
         &home,
@@ -1133,7 +1172,12 @@ fn the_strokes_run_along_the_contour_they_sit_on() {
     );
 
     let horizontal_source = home.join("horizontal.ppm");
-    write_ppm(&horizontal_source, width, height, &horizontal_edge(width, height));
+    write_ppm(
+        &horizontal_source,
+        width,
+        height,
+        &horizontal_edge(width, height),
+    );
     let horizontal_output = home.join("horizontal-painted.ppm");
     cli_ok(
         &home,
@@ -1181,7 +1225,11 @@ fn the_detail_control_keeps_more_of_the_picture_when_it_rises() {
         let difference: u64 = painted
             .iter()
             .zip(original.iter())
-            .map(|(a, b)| u64::from(a[0].abs_diff(b[0])) + u64::from(a[1].abs_diff(b[1])) + u64::from(a[2].abs_diff(b[2])))
+            .map(|(a, b)| {
+                u64::from(a[0].abs_diff(b[0]))
+                    + u64::from(a[1].abs_diff(b[1]))
+                    + u64::from(a[2].abs_diff(b[2]))
+            })
             .sum();
         differences.push(difference);
     }
@@ -1227,7 +1275,10 @@ fn a_real_clip_is_painted_frame_by_frame_and_the_strokes_hold_still() {
     assert_eq!(result["width"], json!(width));
     assert_eq!(result["height"], json!(height));
     assert_eq!(result["frames"], json!(frames));
-    assert_eq!(result["oil_paint"]["pixels"], json!((width * height * frames) as u64));
+    assert_eq!(
+        result["oil_paint"]["pixels"],
+        json!((width * height * frames) as u64)
+    );
     assert!(output.is_file(), "the painted clip was not written");
 
     // The painted clip is a real video: the engine reads its frames back out
@@ -1385,7 +1436,10 @@ fn a_moving_clip_keeps_its_frames_and_its_shape() {
     assert_eq!(mkv["frames"], json!(frames));
     assert_eq!(mkv["width"], json!(width));
     assert_eq!(mkv["height"], json!(height));
-    assert!(matroska.is_file(), "the painted matroska clip was not written");
+    assert!(
+        matroska.is_file(),
+        "the painted matroska clip was not written"
+    );
     let head = fs::read(&matroska).expect("read the painted matroska clip");
     assert_eq!(
         &head[..4],
@@ -1464,16 +1518,20 @@ fn the_served_surface_paints_the_same_picture() {
     );
 
     let served_output = home.join("served.ppm");
-    let served = harness.call_ok(
-        json!({
-            "source": source,
-            "output": served_output,
-            "brush_size": 6,
-            "stroke_length": 18,
-        }),
+    let served = harness.call_ok(json!({
+        "source": source,
+        "output": served_output,
+        "brush_size": 6,
+        "stroke_length": 18,
+    }));
+    assert_eq!(
+        served["oil_paint"]["pixels"],
+        json!((width * height) as u64)
     );
-    assert_eq!(served["oil_paint"]["pixels"], json!((width * height) as u64));
-    assert!(served_output.is_file(), "the served painting was not written");
+    assert!(
+        served_output.is_file(),
+        "the served painting was not written"
+    );
 
     // The command line and the served surface paint the same picture.
     let cli_output = home.join("cli.ppm");
@@ -1621,14 +1679,16 @@ fn the_settings_registry_carries_the_oil_painting_operation() {
     );
     let row: Value = serde_json::from_slice(&got.stdout).expect("the settings row");
     assert_eq!(row["key"], json!("oil_paint_effect"));
-    assert_eq!(row["value"], json!(r#"{"brush_size":12,"detail":0.5,"blend":0.9,"jpeg_quality":71,"jpeg_subsampling":"422"}"#));
+    assert_eq!(
+        row["value"],
+        json!(
+            r#"{"brush_size":12,"detail":0.5,"blend":0.9,"jpeg_quality":71,"jpeg_subsampling":"422"}"#
+        )
+    );
 
     // A saved default the engine cannot work with is refused.
     let refused = bin_cmd(&home)
-        .args([
-            "--settings-set",
-            "oil_paint_effect={\"brush_size\":0}",
-        ])
+        .args(["--settings-set", "oil_paint_effect={\"brush_size\":0}"])
         .output()
         .expect("run disc-library --settings-set");
     assert!(
@@ -1769,11 +1829,20 @@ fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc
     assert_eq!(auto_bytes, cpu_bytes, "Auto output must match scalar bytes");
 
     assert_eq!(cpu_res["oil_paint"]["execution"]["requested"], json!("cpu"));
-    assert_eq!(cpu_res["oil_paint"]["execution"]["selected"], json!("cpu_scalar"));
-    assert_eq!(cpu_res["oil_paint"]["execution"]["device_class"], json!("cpu"));
+    assert_eq!(
+        cpu_res["oil_paint"]["execution"]["selected"],
+        json!("cpu_scalar")
+    );
+    assert_eq!(
+        cpu_res["oil_paint"]["execution"]["device_class"],
+        json!("cpu")
+    );
     assert!(cpu_res["oil_paint"]["execution"]["fallback"].is_null());
 
-    assert_eq!(simd_res["oil_paint"]["execution"]["requested"], json!("simd"));
+    assert_eq!(
+        simd_res["oil_paint"]["execution"]["requested"],
+        json!("simd")
+    );
     assert_eq!(
         simd_res["oil_paint"]["execution"]["selected"],
         json!(expected_vector)
@@ -2146,7 +2215,9 @@ fn small_picture_receipt_separates_requested_and_measured_workers_and_reports_ex
             json!(8),
             "{surface}: requested_workers"
         );
-        let measured = exec["workers"].as_u64().expect("measured execution.workers");
+        let measured = exec["workers"]
+            .as_u64()
+            .expect("measured execution.workers");
         assert!(
             (1..=height as u64).contains(&measured),
             "{surface}: 4x4 picture must measure 1..={height} workers, got {measured}"
@@ -2191,7 +2262,11 @@ fn painterly_benchmark_scene(width: usize, height: usize) -> Vec<[u8; 3]> {
             let dist = (dx * dx + dy * dy).sqrt();
             let jitter = ((x * 41 + y * 83) % 21) as i32 - 10;
             let (mut r, mut g, mut b) = if dist < r_inner {
-                let spoke = if (dy.atan2(dx) * 6.0).sin() > 0.6 { 38 } else { 0 };
+                let spoke = if (dy.atan2(dx) * 6.0).sin() > 0.6 {
+                    38
+                } else {
+                    0
+                };
                 (228 + spoke, 178 + spoke / 2, 46)
             } else if dist < r_outer {
                 (186, 44, 54)
@@ -2325,7 +2400,10 @@ fn visual_quality_benchmark_verifies_multiscale_palette_and_impasto_relief_cli_a
             "workers": 2,
         }),
     );
-    assert_eq!(no_pal_res["oil_paint"]["palette_colors_extracted"], json!(0));
+    assert_eq!(
+        no_pal_res["oil_paint"]["palette_colors_extracted"],
+        json!(0)
+    );
     assert_eq!(
         strong_pal_res["oil_paint"]["palette_colors_extracted"],
         json!(6)
@@ -2404,9 +2482,8 @@ fn visual_quality_benchmark_verifies_multiscale_palette_and_impasto_relief_cli_a
     let (_, _, flat_px) = read_ppm(&flat_out);
     let (_, _, east_px) = read_ppm(&east_out);
     let (_, _, west_px) = read_ppm(&west_out);
-    let luma = |p: [u8; 3]| {
-        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
-    };
+    let luma =
+        |p: [u8; 3]| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
     let (mut dot, mut ne, mut nw) = (0.0f64, 0.0f64, 0.0f64);
     for ((f, e), w) in flat_px.iter().zip(&east_px).zip(&west_px) {
         let lf = luma(*f);
@@ -2449,7 +2526,12 @@ fn jpeg_quality_and_subsampling_reach_the_encoder_over_cli_and_served_rpc() {
     let home = ScratchDir::new("jpeg-output-controls");
     let (width, height) = (48usize, 36usize);
     let source = home.join("source.ppm");
-    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+    write_ppm(
+        &source,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
 
     let cli_output = home.join("quality-37-422.jpg");
     let cli_result = cli_ok(
@@ -2465,7 +2547,11 @@ fn jpeg_quality_and_subsampling_reach_the_encoder_over_cli_and_served_rpc() {
     assert_eq!(cli_result["jpeg_quality"], 37);
     assert_eq!(cli_result["jpeg_subsampling"], "422");
     let cli_bytes = fs::read(cli_output).expect("read CLI JPEG");
-    assert_eq!(jpeg_luma_sampling(&cli_bytes), 0x21, "4:2:2 sampling factor");
+    assert_eq!(
+        jpeg_luma_sampling(&cli_bytes),
+        0x21,
+        "4:2:2 sampling factor"
+    );
     assert_eq!(
         jpeg_luma_quantization_table(&cli_bytes),
         expected_jpeg_luma_quantization_table(37),
@@ -2484,7 +2570,11 @@ fn jpeg_quality_and_subsampling_reach_the_encoder_over_cli_and_served_rpc() {
     assert_eq!(rpc_result["jpeg_quality"], 91);
     assert_eq!(rpc_result["jpeg_subsampling"], "420");
     let rpc_bytes = fs::read(rpc_output).expect("read served JPEG");
-    assert_eq!(jpeg_luma_sampling(&rpc_bytes), 0x22, "4:2:0 sampling factor");
+    assert_eq!(
+        jpeg_luma_sampling(&rpc_bytes),
+        0x22,
+        "4:2:0 sampling factor"
+    );
     assert_eq!(
         jpeg_luma_quantization_table(&rpc_bytes),
         expected_jpeg_luma_quantization_table(91),
@@ -2502,7 +2592,12 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
     let home = ScratchDir::new("still-formats");
     let (width, height) = (48usize, 36usize);
     let base_ppm = home.join("seed.ppm");
-    write_ppm(&base_ppm, width, height, &painterly_benchmark_scene(width, height));
+    write_ppm(
+        &base_ppm,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
 
     // Verify writing every supported still output format from a real still,
     // verifying its genuine container magic signature, AND feeding that written
@@ -2517,7 +2612,11 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
         ("qoi", "qoi", b"qoif"),
         ("tga", "tga", &[]),
         ("ff", "farbfeld", b"farbfeld"),
-        ("jp2", "jp2", &[0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ']),
+        (
+            "jp2",
+            "jp2",
+            &[0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' '],
+        ),
         ("dds", "dds", b"DDS "),
         ("hdr", "hdr", b"#?RADIANCE"),
     ];
@@ -2534,7 +2633,11 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
                 "workers": 2,
             }),
         );
-        assert_eq!(res["format"], json!(expected_label), "output format label for .{ext}");
+        assert_eq!(
+            res["format"],
+            json!(expected_label),
+            "output format label for .{ext}"
+        );
         assert_eq!(res["width"], json!(width), "width for .{ext}");
         assert_eq!(res["height"], json!(height), "height for .{ext}");
         let bytes = fs::read(&out_path).unwrap_or_else(|e| panic!("read .{ext}: {e}"));
@@ -2551,8 +2654,15 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
         }
         if ext == "jpg" {
             assert_eq!(res["jpeg_quality"], 92, "existing default JPEG quality");
-            assert_eq!(res["jpeg_subsampling"], "444", "existing default JPEG sampling");
-            assert_eq!(jpeg_luma_sampling(&bytes), 0x11, "default 4:4:4 sampling factor");
+            assert_eq!(
+                res["jpeg_subsampling"], "444",
+                "existing default JPEG sampling"
+            );
+            assert_eq!(
+                jpeg_luma_sampling(&bytes),
+                0x11,
+                "default 4:4:4 sampling factor"
+            );
             assert_eq!(
                 jpeg_luma_quantization_table(&bytes),
                 expected_jpeg_luma_quantization_table(92),
@@ -2580,7 +2690,11 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
             }),
         );
         assert_eq!(back["width"], json!(width), "roundtrip width from .{ext}");
-        assert_eq!(back["height"], json!(height), "roundtrip height from .{ext}");
+        assert_eq!(
+            back["height"],
+            json!(height),
+            "roundtrip height from .{ext}"
+        );
         let (rw, rh, rpx) = if back["bit_depth"] == json!(16) {
             let (w16, h16, px16) = read_ppm16(&roundtrip_ppm);
             let px8: Vec<[u8; 3]> = px16
@@ -2649,17 +2763,14 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
 }
 
 // ---------------------------------------------------------------------------
-// Published-reference demonstrations: the measurements below tie the painted
-// output to the properties the cited methods establish, instead of comparing
-// internal configuration deltas.
-//   - Hertzmann 1998, "Painterly Rendering with Curved Brush Strokes of
-//     Multiple Sizes": multi-size coarse-to-fine strokes, and a painterly
-//     rendering that preserves the structure of the source picture.
-//   - Semmo et al. 2015, palette-based oil-painting filtering: recolorization
-//     pulls the painted colour onto the extracted palette.
-//   - JCAD 2020, layered oil-painting simulation: the impasto brush height
-//     field accumulates with every layered deposition and reverses polarity
-//     under a rotated raking light.
+// Measured painterly properties: the tests below tie the painted output bytes
+// directly to the core painterly invariants instead of comparing only internal
+// configuration deltas:
+//   - Multi-size coarse-to-fine brush strokes and large-scale structure
+//     preservation.
+//   - Perceptual OKLab palette extraction and palette-guided recolorization.
+//   - Layered impasto brush height accumulation and raking-light polarity
+//     reversal.
 // ---------------------------------------------------------------------------
 
 /// sRGB gamma decode matching the engine's `srgb_to_linear_f64`.
@@ -2700,15 +2811,20 @@ fn reference_luma(p: [u8; 3]) -> f64 {
     0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
 }
 
-/// Hertzmann 1998: every coarse-to-fine layer executes at a distinct,
-/// strictly smaller brush scale, and the measured geometry follows the
+/// Multi-size coarse-to-fine layers: every layer executes at a distinct,
+/// strictly smaller dyadic brush scale, and the measured geometry follows the
 /// requested spacing share of each layer's own brush width.
 #[test]
 fn published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_and_rpc() {
     let home = ScratchDir::new("published-multiscale");
     let (width, height) = (96usize, 72usize);
     let source = home.join("scene.ppm");
-    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+    write_ppm(
+        &source,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
 
     let receipt = cli_ok(
         &home,
@@ -2726,7 +2842,9 @@ fn published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_a
         }),
     );
     let oil = &receipt["oil_paint"];
-    let geometry = oil["layer_geometry"].as_array().expect("layer_geometry array");
+    let geometry = oil["layer_geometry"]
+        .as_array()
+        .expect("layer_geometry array");
     assert_eq!(
         geometry.len(),
         3,
@@ -2735,13 +2853,12 @@ fn published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_a
     let spacing_share = oil["spacing"].as_f64().expect("spacing");
     for (position, layer) in geometry.iter().enumerate() {
         assert_eq!(layer["index"], json!(position));
-        // Hertzmann 1998 renders with brush strokes of multiple sizes: the
-        // executed schedule halves the geometric scale with every layer.
+        // The executed multi-size schedule halves the geometric scale per layer.
         let expected_scale = 0.5f64.powi(position as i32);
         let scale = layer["scale_factor"].as_f64().expect("scale_factor");
         assert!(
             (scale - expected_scale).abs() < 1e-9,
-            "layer {position} executed scale {scale}, not the halved Hertzmann \
+            "layer {position} executed scale {scale}, not the halved dyadic \
              multi-size factor {expected_scale}"
         );
         let brush = layer["brush_size"].as_f64().expect("brush_size");
@@ -2798,17 +2915,18 @@ fn published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_a
         "workers": 2,
     }));
     assert_eq!(
-        rpc_res["oil_paint"]["layer_geometry"],
-        oil["layer_geometry"],
+        rpc_res["oil_paint"]["layer_geometry"], oil["layer_geometry"],
         "the served surface must report the same measured multi-scale geometry"
     );
-    assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&home.join("multi.ppm")).unwrap());
+    assert_eq!(
+        fs::read(&rpc_out).unwrap(),
+        fs::read(&home.join("multi.ppm")).unwrap()
+    );
 }
 
-/// Hertzmann 1998: the painterly rendering preserves the structure of the
-/// source picture. Block-averaged luma correlation and normalized
-/// low-frequency error between source and painting measure that property on
-/// the written bytes.
+/// Structure preservation: the painterly rendering preserves the large-scale
+/// structure of the source picture, measured via block-averaged luma
+/// correlation and normalized low-frequency error on the written bytes.
 #[test]
 fn published_painting_preserves_the_pictures_large_scale_structure() {
     let home = ScratchDir::new("published-structure");
@@ -2891,10 +3009,9 @@ fn published_painting_preserves_the_pictures_large_scale_structure() {
     );
 }
 
-/// Semmo et al. 2015: palette-based filtering. At full palette strength the
-/// painted colour is pulled onto the extracted palette, measured as the
-/// nearest-swatch OKLab distance of every written pixel against the palette
-/// the engine reports having extracted.
+/// Palette-based filtering: at full palette strength the painted colour is
+/// pulled onto the extracted OKLab palette, measured as the nearest-swatch
+/// OKLab distance of every written pixel against the reported swatches.
 #[test]
 fn published_palette_filtering_pulls_paint_colour_onto_the_extracted_palette() {
     let home = ScratchDir::new("published-palette");
@@ -2994,22 +3111,26 @@ fn published_palette_filtering_pulls_paint_colour_onto_the_extracted_palette() {
         "workers": 2,
     }));
     assert_eq!(
-        rpc_res["oil_paint"]["palette_oklab"],
-        receipt["oil_paint"]["palette_oklab"],
+        rpc_res["oil_paint"]["palette_oklab"], receipt["oil_paint"]["palette_oklab"],
         "the served surface must report the identical extracted palette"
     );
     assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&painted_out).unwrap());
 }
 
-/// JCAD 2020: the layered impasto brush height field accumulates with every
-/// added brush layer, and its directional shading reverses when the raking
-/// light rotates by 180 degrees.
+/// Impasto height field: layered brush strokes accumulate relief height with
+/// every added brush layer, and directional shading polarity reverses when the
+/// raking light rotates by 180 degrees.
 #[test]
 fn published_impasto_height_field_accumulates_and_reverses_under_raking_light() {
     let home = ScratchDir::new("published-relief");
     let (width, height) = (96usize, 72usize);
     let source = home.join("scene.ppm");
-    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+    write_ppm(
+        &source,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
 
     let deposited_height = |res: &Value| -> f64 {
         let oil = &res["oil_paint"];
@@ -3032,9 +3153,15 @@ fn published_impasto_height_field_accumulates_and_reverses_under_raking_light() 
             "workers": 2,
         })
     };
-    let single = cli_ok(&home, &paint_request(home.join("single-relief.ppm"), 1, 0.0));
+    let single = cli_ok(
+        &home,
+        &paint_request(home.join("single-relief.ppm"), 1, 0.0),
+    );
     let multi = cli_ok(&home, &paint_request(home.join("multi-relief.ppm"), 3, 0.0));
-    let west = cli_ok(&home, &paint_request(home.join("west-relief.ppm"), 3, 180.0));
+    let west = cli_ok(
+        &home,
+        &paint_request(home.join("west-relief.ppm"), 3, 180.0),
+    );
     // The polarity reversal compares relieved paint against a relief-free
     // reference of the same painting.
     cli_ok(
@@ -3068,7 +3195,7 @@ fn published_impasto_height_field_accumulates_and_reverses_under_raking_light() 
 
     // Signed luma delta from unrelieved paint under 0 deg vs 180 deg raking
     // light must be strongly negatively correlated (bright side flips to
-    // shadow), the JCAD 2020 brush-height lighting behaviour.
+    // shadow) under directional brush-height lighting.
     let (_, _, bare_px) = read_ppm(&home.join("bare.ppm"));
     let (_, _, multi_px) = read_ppm(&home.join("multi-relief.ppm"));
     let (_, _, west_px) = read_ppm(&home.join("west-relief.ppm"));
@@ -3093,17 +3220,20 @@ fn published_impasto_height_field_accumulates_and_reverses_under_raking_light() 
     );
 }
 
-/// Blocker-1 regression: stroke spacing carries no operational ceiling above
-/// the 0.25 floor. Hertzmann 1998 defines grid spacing as a style parameter
-/// (demonstrated factors 0.5 and 1); spacing 8.0 - twice the former artificial
-/// 4.0 ceiling - paints end to end over CLI and served RPC, and the floor
-/// still refuses anything below 0.25.
+/// Regression: stroke spacing carries no operational ceiling above the 0.25
+/// floor. Spacing 8.0 paints end to end over CLI and served RPC, while the
+/// 0.25 floor still refuses denser packing.
 #[test]
 fn spacing_beyond_the_former_ceiling_paints_over_cli_and_rpc() {
     let home = ScratchDir::new("spacing-ceiling");
     let (width, height) = (96usize, 72usize);
     let source = home.join("scene.ppm");
-    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+    write_ppm(
+        &source,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
 
     let wide = cli_ok(
         &home,
@@ -3161,5 +3291,171 @@ fn spacing_beyond_the_former_ceiling_paints_over_cli_and_rpc() {
         "workers": 2,
     }));
     assert_eq!(rpc["oil_paint"]["spacing"], json!(8.0));
-    assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&home.join("wide.ppm")).unwrap());
+    assert_eq!(
+        fs::read(&rpc_out).unwrap(),
+        fs::read(&home.join("wide.ppm")).unwrap()
+    );
+}
+
+/// Regression: documented AVIF still output paints end to end over both CLI
+/// and served RPC, writes a valid ISO/IEC 23000-22 AVIF container with exact
+/// odd/non-multiple-of-16 dimensions, decodes back through the in-house AVIF
+/// decoder, and re-ingests cleanly as an oil-paint source.
+#[test]
+fn avif_still_output_paints_and_round_trips_over_cli_and_rpc() {
+    let home = ScratchDir::new("avif-still-output");
+    let (width, height) = (50usize, 38usize);
+    let source = home.join("scene.ppm");
+    write_ppm(
+        &source,
+        width,
+        height,
+        &painterly_benchmark_scene(width, height),
+    );
+
+    let cli_avif = home.join("painted-cli.avif");
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_avif,
+            "brush_size": 8,
+            "stroke_length": 20,
+            "brush_layers": 3,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(receipt["format"], json!("avif"));
+    assert_eq!(receipt["width"], json!(width));
+    assert_eq!(receipt["height"], json!(height));
+    assert_eq!(receipt["bit_depth"], json!(8));
+    assert_eq!(receipt["alpha"], json!(false));
+    assert_eq!(receipt["frames"], json!(1));
+    assert!(receipt["oil_paint"]["strokes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(
+        receipt["oil_paint"]["accelerator_min_edge"],
+        json!(0),
+        "default accelerator_min_edge must be 0 with no arbitrary cutoff"
+    );
+
+    let avif_bytes = fs::read(&cli_avif).expect("read written AVIF");
+    assert!(
+        disc_library::web_page::images::looks_like_avif(&avif_bytes),
+        "written .avif must carry a valid ISO/IEC 23000-22 AVIF ftyp header"
+    );
+    let decoded =
+        disc_library::web_page::images::decode_avif_with_budget(&avif_bytes, 64 * 1024 * 1024)
+            .expect("in-house AVIF decoder must decode oil-paint AVIF output");
+    assert_eq!(decoded.width as usize, width);
+    assert_eq!(decoded.height as usize, height);
+    let first = decoded.pixels[0];
+    assert!(
+        decoded
+            .pixels
+            .iter()
+            .any(|p| p.r != first.r || p.g != first.g || p.b != first.b),
+        "decoded AVIF output must carry real painted spatial variation"
+    );
+    assert!(
+        decoded.pixels.iter().all(|p| p.a == 255),
+        "opaque AVIF output must decode with full opacity"
+    );
+
+    // Served MCP RPC produces bit-identical AVIF output.
+    let harness = ServeHarness::start(&home);
+    let rpc_avif = home.join("painted-rpc.avif");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_avif,
+        "brush_size": 8,
+        "stroke_length": 20,
+        "brush_layers": 3,
+        "blend": 1.0,
+        "workers": 2,
+    }));
+    assert_eq!(rpc_res["format"], json!("avif"));
+    assert_eq!(rpc_res["bit_depth"], json!(8));
+    assert_eq!(fs::read(&rpc_avif).unwrap(), avif_bytes);
+
+    // Round-trip: feed the written AVIF back as source into oil_paint_effect.
+    let roundtrip_ppm = home.join("roundtrip.ppm");
+    let rt_res = cli_ok(
+        &home,
+        &json!({
+            "source": cli_avif,
+            "output": roundtrip_ppm,
+            "brush_size": 6,
+            "stroke_length": 14,
+            "blend": 0.5,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(rt_res["width"], json!(width));
+    assert_eq!(rt_res["height"], json!(height));
+    let (rt_w, rt_h, rt_px) = read_ppm(&roundtrip_ppm);
+    assert_eq!((rt_w, rt_h), (width, height));
+    assert_eq!(rt_px.len(), width * height);
+}
+
+/// Regression: AVIF still output preserves 12-bit high-depth precision and
+/// auxiliary alpha transparency end to end.
+#[test]
+fn avif_still_output_preserves_alpha_and_12bit_high_depth_precision() {
+    let home = ScratchDir::new("avif-still-12bit-alpha");
+    let (width, height) = (36usize, 28usize);
+    let mut pixels16 = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 65535) / (width - 1)) as u16;
+            let g = ((y * 65535) / (height - 1)) as u16;
+            let b = 24_000u16;
+            let a = if x < width / 3 {
+                0u16
+            } else if x < (2 * width) / 3 {
+                32_768u16
+            } else {
+                65_535u16
+            };
+            pixels16.push([r, g, b, a]);
+        }
+    }
+    let source_png = home.join("high-depth-alpha.png");
+    write_rgba16_png(&source_png, width, height, &pixels16);
+
+    let out_avif = home.join("painted-12bit-alpha.avif");
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source_png,
+            "output": out_avif,
+            "brush_size": 6,
+            "stroke_length": 16,
+            "blend": 0.9,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(receipt["format"], json!("avif"));
+    assert_eq!(receipt["width"], json!(width));
+    assert_eq!(receipt["height"], json!(height));
+    assert_eq!(receipt["bit_depth"], json!(12));
+    assert_eq!(receipt["alpha"], json!(true));
+
+    let avif_bytes = fs::read(&out_avif).expect("read 12-bit alpha AVIF");
+    assert!(disc_library::web_page::images::looks_like_avif(&avif_bytes));
+    let decoded =
+        disc_library::web_page::images::decode_avif_with_budget(&avif_bytes, 64 * 1024 * 1024)
+            .expect("decode 12-bit alpha AVIF");
+    assert_eq!(decoded.width as usize, width);
+    assert_eq!(decoded.height as usize, height);
+
+    let left_alpha = decoded.pixels[(height / 2) * width + 2].a;
+    let mid_alpha = decoded.pixels[(height / 2) * width + (width / 2)].a;
+    let right_alpha = decoded.pixels[(height / 2) * width + (width - 2)].a;
+    assert_eq!(left_alpha, 0, "transparent region must preserve alpha=0");
+    assert!(
+        (120..=136).contains(&mid_alpha),
+        "semi-transparent region must preserve mid-alpha (~128), got {mid_alpha}"
+    );
+    assert_eq!(right_alpha, 255, "opaque region must preserve alpha=255");
 }

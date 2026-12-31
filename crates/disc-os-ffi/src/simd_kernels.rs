@@ -5675,9 +5675,8 @@ unsafe fn oil_paint_luma_row_sse42(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sve")]
 unsafe fn oil_paint_luma_row_sve(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
-    // 64 is the exact reference value: a 64-pixel cache-blocking tile, the
-    // dispatch unit that keeps each band's working set in cache while the
-    // vector kernel streams through it. It shapes dispatch, not the picture.
+    // Exact reference: 64 f32 lanes = 2048 bits, the ARM SVE architectural
+    // maximum vector length (ARM Architecture Reference Manual for A-profile).
     const TILE: usize = 64;
     let n = rgb.len().min(out.len());
     let mut r_tile = [0.0f32; TILE];
@@ -5969,10 +5968,9 @@ fn oil_paint_structure_tensor_pixel_scalar(
         - (upper[left] + 2.0 * middle[left] + lower[left]);
     let vertical = (lower[left] + 2.0 * lower[x] + lower[right])
         - (upper[left] + 2.0 * upper[x] + upper[right]);
-    // 0.125 (one eighth) is the exact reference value: the Sobel-Feldman
-    // derivative kernel's absolute weights sum to 8 (1+2+1 on each of the two
-    // sides), so the 1/8 factor normalizes the gradient to per-pixel units.
-    // Every vector backend applies the same eighth.
+    // Exact reference: 0.125 (1/8) normalizes the 3x3 discrete derivative
+    // kernel (weights [-1, 0, +1; -2, 0, +2; -1, 0, +1], whose absolute
+    // weights sum to 8) to per-pixel gradient units across every backend.
     let gx = horizontal * 0.125;
     let gy = vertical * 0.125;
     jxx[x] = gx * gx;
@@ -6261,7 +6259,7 @@ unsafe fn oil_paint_structure_tensor_interior_neon(
     }
 }
 
-/// Compute Sobel structure-tensor components (`jxx`, `jxy`, `jyy`) for one
+/// Compute 3x3 discrete-gradient structure-tensor components (`jxx`, `jxy`, `jyy`) for one
 /// luma row using runtime-dispatched SIMD vector instructions (or deterministic
 /// scalar fallback) and return the exact kernel backend that actually executed.
 pub fn oil_paint_structure_tensor_row(

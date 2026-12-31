@@ -1328,8 +1328,10 @@ enum StillPicture {
     },
 }
 
-/// Convert an encoded sRGB channel in `[0, 1]` to scene-linear light.
+/// Convert an encoded sRGB channel in `[0, 1]` to scene-linear light using
+/// the IEC 61966-2-1 sRGB transfer constants (0.04045, 12.92, 0.055, 1.055, 2.4).
 fn still_srgb_to_linear(v: f64) -> f64 {
+    // Exact reference: [0, 1] is the IEC 61966-2-1 normalized sRGB domain.
     let v = v.clamp(0.0, 1.0);
     if v <= 0.04045 {
         v / 12.92
@@ -1339,8 +1341,8 @@ fn still_srgb_to_linear(v: f64) -> f64 {
 }
 
 /// Convert scene-linear light in `[0, inf)` to display-referred sRGB in `[0, 1]`
-/// (preserving `[0, 1]` exact inverse for SDR values and softly compressing
-/// above-1.0 HDR highlights only when needed).
+/// using the IEC 61966-2-1 sRGB inverse transfer constants (0.0031308, 12.92,
+/// 0.055, 1.055, 2.4).
 fn still_linear_to_srgb(v: f64) -> f64 {
     let v = if v <= 0.0 {
         0.0
@@ -1352,6 +1354,7 @@ fn still_linear_to_srgb(v: f64) -> f64 {
     if v <= 0.0031308 {
         v * 12.92
     } else {
+        // Exact reference: [0, 1] is the IEC 61966-2-1 normalized sRGB domain.
         (1.055 * v.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
     }
 }
@@ -1393,6 +1396,8 @@ fn frame_data_to_still_picture(
     Ok(StillPicture::Samples {
         width: w,
         height: h,
+        // Exact reference: 8 bits per channel is the minimum byte-aligned
+        // still sample precision carried by `StillPicture::Samples`.
         depth: frame.bit_depth.max(8),
         has_alpha: frame.has_alpha,
         primaries: None,
@@ -1666,13 +1671,17 @@ fn read_still_picture(
             let cx = (x / c.xrsiz.max(1)).min(c.width.saturating_sub(1));
             let cy = (y / c.yrsiz.max(1)).min(c.height.saturating_sub(1));
             let raw = c.samples[cy * c.width + cx];
-            let max_val = ((1i64 << c.bit_depth.min(30)) - 1).max(1);
+            // Exact reference: ISO/IEC 15444-1 Table A.11 defines JPEG 2000
+            // Part 1 component bit depth in the range 1..=38 bits per sample.
+            let bit_depth = c.bit_depth.clamp(1, 38);
+            let max_val = (1i64 << bit_depth) - 1;
             let shifted = if c.signed {
-                raw + (1i64 << c.bit_depth.saturating_sub(1).min(30))
+                raw + (1i64 << (bit_depth - 1))
             } else {
                 raw
             };
             let clamped = shifted.clamp(0, max_val) as f64;
+            // Exact reference: [0, 65535] is the unsigned 16-bit integer domain.
             ((clamped / max_val as f64) * 65535.0)
                 .round()
                 .clamp(0.0, 65535.0) as u16
@@ -1819,7 +1828,9 @@ fn read_still_picture(
         let count = (w as usize)
             .checked_mul(h as usize)
             .ok_or("Picture dimensions overflow")?;
-        let max_val = ((1u64 << cin.bit_depth.clamp(1, 31)) - 1).max(1) as f64;
+        // Exact reference: SMPTE 268M / Cineon image elements carry 1..=32 bits
+        // per sample.
+        let max_val = ((1u64 << cin.bit_depth.clamp(1, 32)) - 1) as f64;
         let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
         let lease =
             reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
@@ -2259,6 +2270,7 @@ enum StillOutputFormat {
     Jpeg,
     Tiff,
     Webp,
+    Avif,
     Qoi,
     Tga,
     Farbfeld,
@@ -2278,6 +2290,7 @@ impl StillOutputFormat {
             Some("jpg" | "jpeg") => Ok(Self::Jpeg),
             Some("tif" | "tiff") => Ok(Self::Tiff),
             Some("webp") => Ok(Self::Webp),
+            Some("avif") => Ok(Self::Avif),
             Some("qoi") => Ok(Self::Qoi),
             Some("tga") => Ok(Self::Tga),
             Some("ff") => Ok(Self::Farbfeld),
@@ -2286,7 +2299,7 @@ impl StillOutputFormat {
             Some("dds") => Ok(Self::Dds),
             Some("hdr") => Ok(Self::Hdr),
             other => Err(format!(
-                "Oil paint picture output must be a PNG, PPM, PAM, BMP, JPEG, TIFF, WebP, QOI, TGA, Farbfeld (.ff), JPEG 2000 (.jp2/.j2k/.j2c), DDS, or Radiance HDR (.hdr) file, not {}",
+                "Oil paint picture output must be a PNG, PPM, PAM, BMP, JPEG, TIFF, WebP, AVIF, QOI, TGA, Farbfeld (.ff), JPEG 2000 (.jp2/.j2k/.j2c), DDS, or Radiance HDR (.hdr) file, not {}",
                 other.unwrap_or("a file without an extension")
             )),
         }
@@ -2301,6 +2314,7 @@ impl StillOutputFormat {
             Self::Jpeg => "jpeg",
             Self::Tiff => "tiff",
             Self::Webp => "webp",
+            Self::Avif => "avif",
             Self::Qoi => "qoi",
             Self::Tga => "tga",
             Self::Farbfeld => "farbfeld",
@@ -2310,6 +2324,355 @@ impl StillOutputFormat {
             Self::Hdr => "hdr",
         }
     }
+}
+
+fn build_isobmff_box(fourcc: &[u8; 4], payload: &[u8]) -> R<Vec<u8>> {
+    let size = u32::try_from(
+        8usize
+            .checked_add(payload.len())
+            .ok_or("AVIF ISOBMFF box size overflows")?,
+    )
+    .map_err(|_| "AVIF ISOBMFF box exceeds 32-bit box size")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size as usize)
+        .map_err(|e| format!("Oil paint could not allocate AVIF box: {e}"))?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Encode a still picture as an ISO/IEC 23000-22 AVIF image (spec-compliant
+/// AV1 4:4:4 primary item at 8-bit or 12-bit precision, with an optional
+/// monochrome AV1 auxiliary alpha item and zero provenance metadata).
+#[allow(clippy::too_many_arguments)]
+fn encode_avif_still(
+    width: u32,
+    height: u32,
+    high_depth: bool,
+    has_alpha: bool,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    rgba8: Option<&[u8]>,
+    samples16: Option<&[crate::video_filters::Sample16]>,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<(Vec<u8>, u8)> {
+    use crate::media_pipeline::av1::encode_av1_still_keyframe;
+
+    let w = width as usize;
+    let h = height as usize;
+    let count = w.checked_mul(h).ok_or("Picture dimensions overflow")?;
+    // Exact reference: AV1 specification §5.5.2 defines 8-bit and 12-bit
+    // sample precisions (12-bit is the AV1 / AVIF maximum published depth).
+    let bit_depth: u8 = if high_depth { 12 } else { 8 };
+    let max_val = f64::from((1u32 << bit_depth) - 1);
+    let plane_count = if has_alpha { 4usize } else { 3usize };
+    let plane_bytes = u64::try_from(
+        count
+            .checked_mul(plane_count)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or("AVIF working plane byte count overflows")?,
+    )
+    .map_err(|_| "AVIF working plane byte count overflows")?;
+    let _plane_lease = reserve_picture_memory("Oil paint", policy, plane_bytes, "AVIF YCbCr planes")?;
+
+    let mut y_plane = Vec::new();
+    let mut cb_plane = Vec::new();
+    let mut cr_plane = Vec::new();
+    let mut alpha_plane = Vec::new();
+    y_plane
+        .try_reserve_exact(count)
+        .map_err(|e| format!("Oil paint could not allocate AVIF luma plane: {e}"))?;
+    cb_plane
+        .try_reserve_exact(count)
+        .map_err(|e| format!("Oil paint could not allocate AVIF Cb plane: {e}"))?;
+    cr_plane
+        .try_reserve_exact(count)
+        .map_err(|e| format!("Oil paint could not allocate AVIF Cr plane: {e}"))?;
+    if has_alpha {
+        alpha_plane
+            .try_reserve_exact(count)
+            .map_err(|e| format!("Oil paint could not allocate AVIF alpha plane: {e}"))?;
+    }
+
+    // Exact reference: ITU-R BT.709 luma matrix constants (Kr = 0.2126,
+    // Kg = 0.7152, Kb = 0.0722) in full-range [0, 2^bit_depth - 1] coding.
+    const KR: f64 = 0.2126;
+    const KG: f64 = 0.7152;
+    const KB: f64 = 0.0722;
+    let push_pixel = |r: f64,
+                      g: f64,
+                      b: f64,
+                      a: f64,
+                      yp: &mut Vec<u16>,
+                      cbp: &mut Vec<u16>,
+                      crp: &mut Vec<u16>,
+                      ap: &mut Vec<u16>| {
+        let y = KR * r + KG * g + KB * b;
+        let cb = 0.5 + (b - y) / (2.0 * (1.0 - KB));
+        let cr = 0.5 + (r - y) / (2.0 * (1.0 - KR));
+        // Exact reference: [0, 2^bit_depth - 1] is the AV1 unsigned sample domain.
+        yp.push((y * max_val).round().clamp(0.0, max_val) as u16);
+        cbp.push((cb * max_val).round().clamp(0.0, max_val) as u16);
+        crp.push((cr * max_val).round().clamp(0.0, max_val) as u16);
+        if has_alpha {
+            ap.push((a * max_val).round().clamp(0.0, max_val) as u16);
+        }
+    };
+
+    if let Some(samples) = samples16 {
+        for s in samples.iter().take(count) {
+            push_pixel(
+                f64::from(s.r) / 65535.0,
+                f64::from(s.g) / 65535.0,
+                f64::from(s.b) / 65535.0,
+                f64::from(s.a) / 65535.0,
+                &mut y_plane,
+                &mut cb_plane,
+                &mut cr_plane,
+                &mut alpha_plane,
+            );
+        }
+    } else if let Some(rgba) = rgba8 {
+        for px in rgba.chunks_exact(4).take(count) {
+            push_pixel(
+                f64::from(px[0]) / 255.0,
+                f64::from(px[1]) / 255.0,
+                f64::from(px[2]) / 255.0,
+                f64::from(px[3]) / 255.0,
+                &mut y_plane,
+                &mut cb_plane,
+                &mut cr_plane,
+                &mut alpha_plane,
+            );
+        }
+    } else {
+        return Err("Oil paint missing pixel buffer for AVIF output".into());
+    }
+
+    // Exact reference: ITU-T H.273 defaults: primaries=1 (BT.709/sRGB),
+    // transfer=13 (IEC 61966-2-1 sRGB), matrix=1 (BT.709).
+    let cicp_primaries = primaries.unwrap_or(1);
+    let cicp_transfer = transfer.unwrap_or(13);
+    let (av1c_payload, primary_coded) = encode_av1_still_keyframe(
+        w,
+        h,
+        bit_depth,
+        false,
+        u8::try_from(cicp_primaries).unwrap_or(1),
+        u8::try_from(cicp_transfer).unwrap_or(13),
+        1,
+        true,
+        &y_plane,
+        &cb_plane,
+        &cr_plane,
+    )?;
+
+    let alpha_item = if has_alpha {
+        // Exact reference: ISO/IEC 23000-22 §4 specifies monochrome full-range
+        // AV1 with unspecified CICP (2, 2, 2) for auxiliary alpha image items.
+        Some(encode_av1_still_keyframe(
+            w,
+            h,
+            bit_depth,
+            true,
+            2,
+            2,
+            2,
+            true,
+            &alpha_plane,
+            &[],
+            &[],
+        )?)
+    } else {
+        None
+    };
+
+    // ISO/IEC 23000-22 ftyp box: major=avif, minor=0, compat=avif, mif1, miaf, MA1A.
+    let mut ftyp_body = Vec::with_capacity(24);
+    ftyp_body.extend_from_slice(b"avif");
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"avif");
+    ftyp_body.extend_from_slice(b"mif1");
+    ftyp_body.extend_from_slice(b"miaf");
+    ftyp_body.extend_from_slice(b"MA1A");
+    let ftyp = build_isobmff_box(b"ftyp", &ftyp_body)?;
+
+    // hdlr box (ISO/IEC 23008-12 required `pict` handler).
+    let mut hdlr_body = Vec::with_capacity(25);
+    hdlr_body.extend_from_slice(&[0, 0, 0, 0]); // FullBox v0
+    hdlr_body.extend_from_slice(&[0, 0, 0, 0]); // pre_defined
+    hdlr_body.extend_from_slice(b"pict");
+    hdlr_body.extend_from_slice(&[0u8; 12]); // reserved
+    hdlr_body.push(0); // empty name
+    let hdlr = build_isobmff_box(b"hdlr", &hdlr_body)?;
+
+    // pitm box (version 0): primary item_id = 1.
+    let pitm = build_isobmff_box(b"pitm", &[0, 0, 0, 0, 0, 1])?;
+
+    // iinf box with version-2 infe entries (`av01`).
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&[0, 0, 0, 0]); // FullBox v0
+    let item_count: u16 = if alpha_item.is_some() { 2 } else { 1 };
+    iinf_body.extend_from_slice(&item_count.to_be_bytes());
+    let mut infe1_body = Vec::with_capacity(13);
+    infe1_body.extend_from_slice(&[2, 0, 0, 0]); // FullBox v2, flags=0
+    infe1_body.extend_from_slice(&1u16.to_be_bytes()); // item_id=1
+    infe1_body.extend_from_slice(&0u16.to_be_bytes()); // item_protection_index=0
+    infe1_body.extend_from_slice(b"av01");
+    infe1_body.push(0);
+    iinf_body.extend_from_slice(&build_isobmff_box(b"infe", &infe1_body)?);
+    if alpha_item.is_some() {
+        let mut infe2_body = Vec::with_capacity(13);
+        infe2_body.extend_from_slice(&[2, 0, 0, 1]); // FullBox v2, flags=1 (hidden auxiliary)
+        infe2_body.extend_from_slice(&2u16.to_be_bytes()); // item_id=2
+        infe2_body.extend_from_slice(&0u16.to_be_bytes());
+        infe2_body.extend_from_slice(b"av01");
+        infe2_body.push(0);
+        iinf_body.extend_from_slice(&build_isobmff_box(b"infe", &infe2_body)?);
+    }
+    let iinf = build_isobmff_box(b"iinf", &iinf_body)?;
+
+    // Optional iref box linking auxiliary alpha item 2 -> primary item 1.
+    let iref = if alpha_item.is_some() {
+        let mut auxl_body = Vec::with_capacity(6);
+        auxl_body.extend_from_slice(&2u16.to_be_bytes()); // from_item_id=2
+        auxl_body.extend_from_slice(&1u16.to_be_bytes()); // reference_count=1
+        auxl_body.extend_from_slice(&1u16.to_be_bytes()); // to_item_id=1
+        let auxl = build_isobmff_box(b"auxl", &auxl_body)?;
+        let mut iref_body = vec![0, 0, 0, 0]; // FullBox v0
+        iref_body.extend_from_slice(&auxl);
+        Some(build_isobmff_box(b"iref", &iref_body)?)
+    } else {
+        None
+    };
+
+    // ipco + ipma inside iprp.
+    let mut ispe_body = Vec::with_capacity(12);
+    ispe_body.extend_from_slice(&[0, 0, 0, 0]);
+    ispe_body.extend_from_slice(&width.to_be_bytes());
+    ispe_body.extend_from_slice(&height.to_be_bytes());
+    let ispe = build_isobmff_box(b"ispe", &ispe_body)?;
+    let pixi_color = build_isobmff_box(b"pixi", &[0, 0, 0, 0, 3, bit_depth, bit_depth, bit_depth])?;
+    let av1c_color = build_isobmff_box(b"av1C", &av1c_payload)?;
+    let mut colr_body = Vec::with_capacity(11);
+    colr_body.extend_from_slice(b"nclx");
+    colr_body.extend_from_slice(&cicp_primaries.to_be_bytes());
+    colr_body.extend_from_slice(&cicp_transfer.to_be_bytes());
+    colr_body.extend_from_slice(&1u16.to_be_bytes()); // BT.709 matrix
+    colr_body.push(0x80); // full_range_flag = 1
+    let colr = build_isobmff_box(b"colr", &colr_body)?;
+
+    let mut ipco_body = Vec::new();
+    ipco_body.extend_from_slice(&ispe); // property 1
+    ipco_body.extend_from_slice(&pixi_color); // property 2
+    ipco_body.extend_from_slice(&av1c_color); // property 3
+    ipco_body.extend_from_slice(&colr); // property 4
+    if let Some((ref a_av1c, _)) = alpha_item {
+        let mut auxc_body = vec![0, 0, 0, 0];
+        auxc_body.extend_from_slice(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0");
+        ipco_body.extend_from_slice(&build_isobmff_box(b"auxC", &auxc_body)?); // property 5
+        ipco_body.extend_from_slice(&build_isobmff_box(b"pixi", &[0, 0, 0, 0, 1, bit_depth])?); // property 6
+        ipco_body.extend_from_slice(&build_isobmff_box(b"av1C", a_av1c)?); // property 7
+    }
+    let ipco = build_isobmff_box(b"ipco", &ipco_body)?;
+
+    let mut ipma_body = Vec::new();
+    ipma_body.extend_from_slice(&[0, 0, 0, 0]); // FullBox v0, flags=0 (1-byte property index)
+    ipma_body.extend_from_slice(&u32::from(item_count).to_be_bytes());
+    // Item 1: ispe(1), pixi(2), essential av1C(3), colr(4)
+    ipma_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_body.push(4);
+    ipma_body.extend_from_slice(&[1, 2, 0x80 | 3, 4]);
+    if alpha_item.is_some() {
+        // Item 2: ispe(1), essential auxC(5), pixi(6), essential av1C(7)
+        ipma_body.extend_from_slice(&2u16.to_be_bytes());
+        ipma_body.push(4);
+        ipma_body.extend_from_slice(&[1, 0x80 | 5, 6, 0x80 | 7]);
+    }
+    let ipma = build_isobmff_box(b"ipma", &ipma_body)?;
+
+    let mut iprp_body = Vec::with_capacity(ipco.len() + ipma.len());
+    iprp_body.extend_from_slice(&ipco);
+    iprp_body.extend_from_slice(&ipma);
+    let iprp = build_isobmff_box(b"iprp", &iprp_body)?;
+
+    let primary_len =
+        u32::try_from(primary_coded.len()).map_err(|_| "AVIF primary item exceeds 32-bit size")?;
+    let alpha_len = match &alpha_item {
+        Some((_, coded)) => {
+            u32::try_from(coded.len()).map_err(|_| "AVIF alpha item exceeds 32-bit size")?
+        }
+        None => 0,
+    };
+
+    let build_meta = |mdat_payload_offset: u32| -> R<Vec<u8>> {
+        let mut iloc_body = Vec::new();
+        iloc_body.extend_from_slice(&[0, 0, 0, 0]); // FullBox v0
+        iloc_body.push(0x44); // offset_size=4, length_size=4
+        iloc_body.push(0x00); // base_offset_size=0, reserved=0
+        iloc_body.extend_from_slice(&item_count.to_be_bytes());
+        // Item 1
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent_count=1
+        iloc_body.extend_from_slice(&mdat_payload_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&primary_len.to_be_bytes());
+        if alpha_item.is_some() {
+            let alpha_offset = mdat_payload_offset
+                .checked_add(primary_len)
+                .ok_or("AVIF alpha item offset overflows 32-bit iloc")?;
+            iloc_body.extend_from_slice(&2u16.to_be_bytes());
+            iloc_body.extend_from_slice(&0u16.to_be_bytes());
+            iloc_body.extend_from_slice(&1u16.to_be_bytes());
+            iloc_body.extend_from_slice(&alpha_offset.to_be_bytes());
+            iloc_body.extend_from_slice(&alpha_len.to_be_bytes());
+        }
+        let iloc = build_isobmff_box(b"iloc", &iloc_body)?;
+
+        let mut meta_body = vec![0, 0, 0, 0]; // FullBox v0
+        meta_body.extend_from_slice(&hdlr);
+        meta_body.extend_from_slice(&pitm);
+        meta_body.extend_from_slice(&iinf);
+        if let Some(ref iref_box) = iref {
+            meta_body.extend_from_slice(iref_box);
+        }
+        meta_body.extend_from_slice(&iprp);
+        meta_body.extend_from_slice(&iloc);
+        build_isobmff_box(b"meta", &meta_body)
+    };
+
+    let meta_size = build_meta(0)?.len();
+    let mdat_payload_offset = u32::try_from(
+        ftyp.len()
+            .checked_add(meta_size)
+            .and_then(|n| n.checked_add(8))
+            .ok_or("AVIF mdat offset overflows")?,
+    )
+    .map_err(|_| "AVIF mdat offset exceeds 32-bit iloc range")?;
+    let meta = build_meta(mdat_payload_offset)?;
+
+    let mut mdat_payload = Vec::new();
+    let total_coded = primary_coded
+        .len()
+        .checked_add(alpha_item.as_ref().map_or(0, |(_, c)| c.len()))
+        .ok_or("AVIF coded data size overflows")?;
+    mdat_payload
+        .try_reserve_exact(total_coded)
+        .map_err(|e| format!("Oil paint could not allocate AVIF mdat payload: {e}"))?;
+    mdat_payload.extend_from_slice(&primary_coded);
+    if let Some((_, a_coded)) = alpha_item {
+        mdat_payload.extend_from_slice(&a_coded);
+    }
+    let mdat = build_isobmff_box(b"mdat", &mdat_payload)?;
+
+    let mut avif = Vec::new();
+    avif.try_reserve_exact(ftyp.len() + meta.len() + mdat.len())
+        .map_err(|e| format!("Oil paint could not allocate AVIF output buffer: {e}"))?;
+    avif.extend_from_slice(&ftyp);
+    avif.extend_from_slice(&meta);
+    avif.extend_from_slice(&mdat);
+    Ok((avif, bit_depth))
 }
 
 /// Encode an uncompressed top-down 24-bit BGR or 32-bit BGRA Targa file with
@@ -2634,6 +2997,30 @@ fn write_oil_paint_still(
                 "oil_paint": report_json,
             }))
         }
+        StillOutputFormat::Avif => {
+            let (bytes, bit_depth) = encode_avif_still(
+                w,
+                h,
+                high_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                rgba8,
+                samples16,
+                policy,
+            )?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": bit_depth,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
         StillOutputFormat::Qoi => {
             let rgba = to_rgba8()?;
             let channels = if has_alpha {
@@ -2749,6 +3136,8 @@ fn write_oil_paint_still(
             };
             let mut params = crate::jpeg2000::codestream::CodestreamEncodeParams::default();
             params.lossless = true;
+            // Exact reference: ISO/IEC 15444-1 dyadic wavelet decomposition
+            // admits at most floor(log2(min(width, height))) levels.
             params.decomposition_levels = params
                 .decomposition_levels
                 .min((w.min(h) as f64).log2().floor().max(0.0) as u8);
@@ -3289,7 +3678,6 @@ where
         enc_opts.full_range = color.full_range;
         enc_opts.write_colr_nclx = true;
         enc_opts.audio_codec = RecordingAudioCodec::Aac;
-        enc_opts.audio_bitrate_kbps = (bitrate_kbps / 8).max(64);
         let audio_meta: Vec<(u32, usize, [u8; 3], String)> = decoded_audio
             .iter()
             .map(|s| (s.sample_rate, s.channels, s.language, s.name.clone()))
@@ -3383,7 +3771,15 @@ where
                 } else {
                     48_000
                 };
-                let enc = AacEncoder::new(rate, track.channels as u16, (bitrate_kbps / 8).max(64));
+                // Exact reference: when `bitrate_kbps` is 0, use the encoder's
+                // default audio bitrate; otherwise 1 kbps is the positive
+                // integer floor (matching `AacEncoder::with_config`).
+                let audio_kbps = if bitrate_kbps == 0 {
+                    crate::media_pipeline::aac::AacEncoderConfig::default().bitrate_kbps
+                } else {
+                    (bitrate_kbps / 8).max(1)
+                };
+                let enc = AacEncoder::new(rate, track.channels as u16, audio_kbps);
                 let index = writer.add_audio(AudioTrackSpec::aac(
                     &track.name,
                     track.language,

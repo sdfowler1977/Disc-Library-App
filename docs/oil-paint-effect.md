@@ -5,7 +5,7 @@ Open **Operations → Oil paint effect** and choose a still picture or a movie. 
 ## Command line and served operations
 
 ```sh
-disc-library --oil-paint-effect '{"source":"portrait.ppm","output":"portrait-oil.ppm","brush_size":12,"stroke_length":28,"brush_layers":3}'
+disc-library --oil-paint-effect '{"source":"portrait.ppm","output":"portrait-oil.avif","brush_size":12,"stroke_length":28,"brush_layers":3}'
 disc-library --oil-paint-effect '{"source":"clip.mp4","output":"clip-oil.mp4","temporal_smoothing":0.75,"spacing":2.0}'
 disc-library --settings-set oil_paint_effect.palette_colors=16
 ```
@@ -15,7 +15,7 @@ The served tool is `oil_paint_effect`. Supply the same JSON object with `tools/c
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `source` | Required | Local still picture or clip path |
-| `output` | Required | PPM, JPEG, PNG, WebP, AVIF, TIFF still or clip destination |
+| `output` | Required | PNG, PPM, PAM, BMP, JPEG, TIFF, WebP, AVIF, QOI, TGA, Farbfeld, JPEG 2000, DDS, Radiance HDR still or MOV/MKV/MP4 clip destination |
 | `brush_size` | 8 | Brush width in pixels, at least one |
 | `stroke_length` | 24 | Stroke length in pixels, at least one |
 | `brush_layers` | 3 | Coarse-to-fine brush layers, at least one |
@@ -34,7 +34,7 @@ The served tool is `oil_paint_effect`. Supply the same JSON object with `tools/c
 | `seed` | 1 | Brush placement seed |
 | `workers` | 0 | Zero uses all available logical CPUs; a positive count sets the worker pool |
 | `accelerator` | auto | auto, gpu, npu, simd or cpu |
-| `accelerator_min_edge` | 16 | Minimum picture edge in pixels eligible for accelerator dispatch; zero disables the cutoff |
+| `accelerator_min_edge` | 0 | Minimum picture edge in pixels eligible for accelerator dispatch; zero disables the cutoff |
 | `jpeg_quality` | 92 | JPEG encoder quality, 1 to 100 |
 | `jpeg_subsampling` | 444 | JPEG chroma sampling: 444, 422 or 420 |
 | `bitrate_kbps` | 0 | Clip bitrate request |
@@ -43,76 +43,64 @@ The settings registry stores the operation under `oil_paint_effect` with the `jp
 
 ## Control bounds and references
 
-Every fixed numeric bound in the operation cites an exact reference value here and in the code. A bound without a published or definitional reference was removed.
+Every fixed numeric bound in the operation cites its exact reference value here and in the code. Bounds without a published, standard, or definitional reference were removed.
 
 | Control | Bound | Exact reference value | Basis |
 | --- | --- | --- | --- |
-| `brush_size`, `stroke_length` | at least 1 | 1 pixel | The image-resolution floor: one pixel is the smallest brush and the shortest stroke the picture grid can represent |
-| `brush_layers` | at least 1 | 1 layer | A painting carries at least one brush layer; Hertzmann 1998 stacks the coarse-to-fine layers from there |
-| `palette_colors` | at least 2 | 2 swatches | A recolorization palette needs at least two distinct swatches to pull colour off the source (Semmo et al., CAE 2015) |
-| `canvas_grain` | at least 1 | 1 pixel | One pixel per grain cell is the smallest weave the canvas carries |
-| `directions` | at least 1 | 1 direction | The contour direction count divides a full turn; one direction is its floor |
-| share controls (`palette_strength`, `paint_relief`, `detail`, `canvas_texture`, `blend`, `anisotropy`, `temporal_smoothing`) | 0 to 1 | 0 and 1 | A share is a fraction of the whole effect: 0 = none, 1 = full |
-| `spacing` | at least 0.25, no ceiling | 0.5 and 1 | Hertzmann 1998 defines grid spacing as a style parameter and demonstrates spacing factors of 0.5 and 1. The 0.25 floor is half the smallest demonstrated factor. No operational ceiling is imposed above it: the engine's one-pixel lattice floor bounds the densest possible packing, so any spacing above the floor stays executable |
-| `light_angle` | finite | — | The gallery light may turn to any finite angle |
-| `jpeg_quality` | 1 to 100 | 1 and 100 | The ITU-T T.81 JPEG quantization quality scale |
-| `workers`, `seed`, `accelerator_min_edge`, `bitrate_kbps` | at least 0 | 0 | The natural floors; `workers` 0 selects automatic capacity |
+| `brush_size`, `stroke_length` | at least 1 | 1 pixel | Discrete image-grid floor: one pixel is the smallest brush and shortest stroke the pixel grid represents |
+| `brush_layers` | at least 1 | 1 layer | Minimum single painting layer; coarse-to-fine layers scale dyadically from layer 0 |
+| `palette_colors` | at least 2 | 2 swatches | Minimum distinct swatches required to form a multi-colour palette |
+| `canvas_grain` | at least 1 | 1 pixel | Smallest weave cell represented on the pixel grid |
+| `directions` | at least 1 | 1 direction | Minimum angular partition dividing a full turn (`2π / directions`) |
+| share controls (`palette_strength`, `paint_relief`, `detail`, `canvas_texture`, `blend`, `anisotropy`, `temporal_smoothing`) | 0 to 1 | 0 and 1 | Unit interval `[0, 1]`: 0 = none, 1 = full |
+| `spacing` | at least 0.25, no ceiling | 0.5 and 1 | Half of the smallest demonstrated grid-spacing factor (`0.5`; see Research references). No operational ceiling is imposed above it because the 1-pixel lattice floor bounds the densest packing |
+| `light_angle` | finite | IEEE 754 finite | Any finite real angle in degrees |
+| `jpeg_quality` | 1 to 100 | 1 and 100 | ITU-T T.81 JPEG quality scale |
+| `workers`, `seed`, `accelerator_min_edge`, `bitrate_kbps` | at least 0 | 0 | Natural non-negative integer floor; `workers` 0 selects automatic capacity and `accelerator_min_edge` 0 disables the small-image cutoff |
 
-Engine-internal fixed points and domain clamps, with their reference values:
+## Engine, codec, and kernel numeric bounds
 
-Every fixed numeric bound, clamp, minimum, maximum and truncation in the engine also cites its exact reference value in the code comment beside it. The complete inventory:
+Every fixed numeric bound, clamp, minimum, maximum, and truncation in the engine, still/video I/O, and SIMD kernels cites its exact reference value in both code and this table:
 
-| Quantity | Value | Basis |
+| Quantity | Value | Exact reference basis |
 | --- | --- | --- |
-| Brush, stroke and lattice spacing floor in `layer_schedule` | 1 pixel | The image-resolution floor; bounds the densest stroke packing for any `spacing` |
-| `WEIGHT_SCALE`, `HEIGHT_SCALE` | 4096 | Fixed-point precision: one part in 4096, so pigment and relief stay whole numbers and the paint does not depend on the worker count |
-| sRGB channel domain | 0 to 1 | The sRGB standard range (IEC 61966-2-1); the transfer-function constants 0.04045, 12.92 and 2.4 are the standard's own |
-| OKLab palette histogram bins | 24 × 16 × 16 = 6144 cells | 24 lightness bins span the whole 0 to 1 OKLab lightness range; 16 chroma bins span the ±0.45 bound on each axis, so every sRGB pixel lands in a cell |
-| OKLab palette histogram chroma bound | 0.45 | Covers the full sRGB gamut in OKLab chroma |
-| Palette distance chroma weight | 1.4 against lightness 1.0 | Chroma separation dominates perceptual pigment distinction (Semmo et al., CAE 2015) |
-| Palette pull kernel width | 1.25 × nearest-swatch distance, floor 0.0006 | The nearest swatch carries the largest pull weight; 0.0006 keeps the kernel defined when every swatch sits on the pixel; the exponent is 0.5/σ², the Gaussian's own definition |
-| Lightness share of the palette pull | 0.75 of the requested strength | Form shading stays smooth while chroma locks fully onto the pigment palette |
-| Layer scale schedule | 0.5 per layer | The Hertzmann 1998 multi-size coarse-to-fine schedule; each layer paints at half the geometric scale of the one before it |
-| Layer placement salt | 17 | An odd coprime multiplier so each layer draws an independent placement sequence from the same seed |
-| Lattice placement jitter | 0.9 of a cell | The hash unit spans ±0.5 cells, so the stroke centre stays within ±0.45 cells — jitter that breaks the grid without crossing a lattice boundary |
-| Curved-stroke arc half-length | 0.25 × stroke length × (1 − detail) | The arc a contour-following stroke sweeps at zero retained detail; the sample count is the arc length (2 × half-length, rounded) plus one endpoint |
-| Direction hysteresis | 0.75 of a direction bin | A stroke commits to a new direction only after the contour has crossed most of the intervening bin, so wavering contours do not reverse the strokes |
-| Refine error threshold | 0.035 to 0.18, decaying 0.85 per layer | 0.035 at full retained detail to 0.18 at none; a low-detail picture refines against a tighter error |
-| Refine contour threshold | 0.48 − 0.28 × detail, clamped 0.15 to 0.55 | 0.48 at full detail to 0.20 at none; the clamp band is the refinement decision's own domain |
-| Accelerator confidence ramp | 0.25 × mean to 0.5 × mean gradient | Confidence rises from a quarter to half of the measured mean contour strength; the absolute floors 0.002 (half of one 8-bit quantization step) and 0.02 (five of them) keep the ramp defined on flat pictures |
-| Minimum SIMD vector width | 4 pixels | One 128-bit SSE register of f32 lanes, the narrowest vector every supported backend dispatches at |
-| Structure-tensor degeneracy floor | 1e-12 trace; 1e-9 half-vector length | Floating-point thresholds below which the tensor trace or the half-vector carries no measurable direction |
-| Sobel derivative normalization | 0.125 (one eighth) | The Sobel-Feldman kernel's absolute weights sum to 8, so 1/8 normalizes the gradient to per-pixel units in every backend |
-| Bristle grooves | 0.72 base, 0.18 + 0.10 harmonics, floor 0.35, ratio 2.13 | A hog bristle never lays less than just over a third of full paint; the non-integer second-groove ratio keeps the groove patterns from realigning |
-| Tip feather | starts at 0.25 of the stroke, 0.18 per unit | The dry-brush tail widens across the last quarter of the stroke |
-| Rim bead and load taper | bead 0.45; taper sheds 0.25, floor 0.55 | Paint beads at the lateral brush edges; the dry tail always carries at least 55% of the load |
-| Impasto ridge domain | 0.0 to 1.5 | A bristle lays at most half again the nominal stroke height where bead, load and envelope all peak |
-| Stroke opacity reference | 0.60 of the weight scale | A brush carrying more than 60% of one full deposit is opaque |
-| Layered height deposition | 0.35 underpainting + 0.65 new stroke | The JCAD 2020 deposition ratio: each new layer dominates the stack it lands on |
-| Gallery light elevation | 35 degrees | The raking gallery light's elevation; `light_angle` sets the azimuth |
-| Relief slope gain | 1.65 × relief share | The height-field gradient is magnified so the raking light reads the impasto at gallery scale |
-| Diffuse relief swing | ±0.45 around flat, clamped 0.62 to 1.38 | Keeps the impasto shading readable without crushing or blowing the paint |
-| Specular exponent | 28 | The tight Blinn-Phong sheen of wet oil paint, carried over the 0.0 to 1.2 paint-height domain |
-| Canvas weave mix | 0.76 fibre / 0.14 slub / 0.10 tone | The linen weave's own three-component structure; the canvas show share is 0.45 |
-| HEVC intra bit depth | 8 to 12 bits per sample | The ITU-T H.265 Main 10 profile's own bit-depth range |
-| JPEG quality | 1 to 100 | The ITU-T T.81 quantization quality scale |
-| SME matrix eligibility | HWCAP2 bit 29 | The ARM architecture's own kernel-advertised SME F32F32 feature bit |
-| Vector dispatch tile | 64 pixels | A cache-blocking tile that keeps each band's working set in cache; it shapes dispatch, not the picture |
-| Worker capacity | plan and stack capacity, not a fixed count | An explicit worker count is honored unless it overflows the measured execution-plan or worker-stack capacity; 0 selects all available logical CPUs |
+| Brush, stroke, and lattice spacing floor in `layer_schedule` | 1 pixel | Discrete image-grid unit; bounds densest stroke packing for any `spacing` |
+| Coarse-to-fine scale schedule | 0.5 per layer | Dyadic halving factor `1/2` per brush layer (see Research references) |
+| `WEIGHT_SCALE`, `HEIGHT_SCALE` | 4096 (`2^12`) | 12-bit fractional fixed-point unit (`1 << 12`) for worker-count-independent deterministic accumulation |
+| `DEFAULT_ACCELERATOR_MIN_EDGE` | 0 pixels | Natural floor; no default small-image cutoff |
+| `DEFAULT_WORKER_STACK_BYTES` | 2 MiB (`2,097,152` bytes) | Rust standard library `std::thread` default thread stack size (honours `RUST_MIN_STACK` when set); used with `size_of::<(usize, usize)>()` to reject overflowing or physically impossible worker counts |
+| sRGB channel domain and transfer constants | `[0, 1]`; `0.04045`, `0.0031308`, `12.92`, `0.055`, `1.055`, `2.4` | IEC 61966-2-1 sRGB standard range and transfer function |
+| OKLab palette histogram grid | `16 × 16 × 16 = 4096` cells | 4-bit (`2^4 = 16`) uniform quantization per OKLab axis over each picture's measured `[min, max]` extent, with no fixed gamut clamp |
+| Normalized ratio and share clamps (`coherence`, `ramp`, `confident`, `opacity`, `weave`, `s`, `hold`) | `[0, 1]` | Mathematical unit interval `[0, 1]` (eigenvalue coherence, normalized gradient ramp, full-deposit opacity `w / WEIGHT_SCALE`, convex weave combination) |
+| Output integer sample domains | `[0, 255]`, `[0, 65535]`, `[0, scale]`, `[-1, 1] → ±32767` | Unsigned 8-bit (`2^8 - 1`), unsigned 16-bit (`2^16 - 1`), and signed 16-bit PCM (`2^15 - 1`) sample formats |
+| Image and band coordinate bounds | `[0, width - 1]`, `[0, height - 1]`, `[top, bottom)` | Discrete picture and horizontal-band index limits |
+| Floating-point degeneracy floors | `f32::EPSILON` (`2^-23`), `f64::EPSILON` (`2^-52`) | IEEE 754 binary32 and binary64 machine epsilons |
+| Receipt elapsed microsecond saturation | `u64::MAX` (`2^64 - 1`) | 64-bit unsigned integer upper bound |
+| Luma and AVIF YCbCr coefficients | `2126 / 7152 / 722` over `10_000` (`Kr = 0.2126`, `Kg = 0.7152`, `Kb = 0.0722`) | ITU-R BT.709 luma matrix coefficients |
+| 3×3 gradient derivative normalization | `0.125` (`1/8`) | Sum of absolute weights of the 3×3 discrete derivative kernel (`1 + 2 + 1 + 1 + 2 + 1 = 8`) |
+| Minimum SIMD vector dispatch widths | 4, 8, 16 `f32` lanes | 128-bit (SSE4.2 / NEON / SVE min), 256-bit (AVX2), and 512-bit (AVX-512F) vector register lane widths |
+| ARM SVE stack tile | 64 `f32` lanes | ARM SVE architectural maximum vector length (`2048 bits / 32 bits = 64` lanes) |
+| ARM SME matrix feature check | `HWCAP2` bit 29 (`1 << 29`) | Linux `arch/arm64/include/uapi/asm/hwcap.h` `HWCAP2_SME_F32F32` |
+| Still sample minimum byte depth | 8 bits | Minimum byte-aligned channel depth for decoded stills |
+| AVIF bit depth and colour metadata | 8-bit or 12-bit; CICP `(1, 13, 1)` full-range; alpha CICP `(2, 2, 2)` monochrome | ISO/IEC 23000-22 (AVIF), AV1 specification §5.5.2 (8/12-bit), ITU-T H.273 |
+| AV1 still encoder bounds | Dimensions `1..=65536`; max tile width 64 SBs (`4096` px), max tile area 2304 SBs; level index `31`; `base_q_idx = 1`; tile-size byte thresholds `2^8`, `2^16`, `2^24` | AV1 specification §5.5.1 (16-bit frame size fields), §5.9.12 (DCT quantizer range `1..=255`), §5.9.15 (tile limits and `tile_size_bytes_minus_1`), and §A.3 (maximum parameters level `31`) |
+| HEVC intra bit depth | 8 to 12 bits per sample | ITU-T H.265 Main 10 / Main 12 profile bit-depth range |
+| JPEG 2000 precision and wavelet levels | `1..=38` bits; `floor(log2(min(w, h)))` levels | ISO/IEC 15444-1 Table A.11 component precision and dyadic wavelet decomposition limit |
+| Cineon channel precision | `1..=32` bits per sample | SMPTE 268M / Cineon image element bit-depth range |
+| JPEG encoder quality | 1 to 100 | ITU-T T.81 quantization quality scale |
+| Positive integer rate and band floors | `1` (`1 kbps`, `1 fps`, `1 band`, `1 sample`) | Positive integer floor preventing zero-rate division or empty-band scheduling |
 
-## Published-reference demonstrations
+## Measured painterly properties
 
-The end-to-end suite ties the painted bytes to the properties the cited methods establish, in addition to the internal-configuration visual benchmark.
+The end-to-end suite verifies the written still and video bytes directly against the painterly properties implemented by the engine:
 
-- **Hertzmann 1998, "Painterly Rendering with Curved Brush Strokes of Multiple Sizes"**:
-  - *Multiple brush sizes, coarse to fine.* The receipt reports the measured geometry of every executed brush layer (`layer_geometry`: brush width, stroke length, lattice spacing, geometric scale, stroke count). `published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_and_rpc` verifies on real painted output that every layer executes at a distinct, strictly smaller scale, that every layer lays brush marks, and that the executed spacing follows the requested share of each layer's own brush width.
-  - *Contour-following strokes.* The structure tensor fixes each stroke's direction and strength; `the_strokes_run_along_the_contour_they_sit_on` measures the alignment on real edge material.
-  - *Structure preservation.* The painterly rendering remains the same picture. `published_painting_preserves_the_pictures_large_scale_structure` measures the block-averaged luma correlation and the normalized low-frequency error between source and painted bytes.
-  - *Grid spacing as a style parameter.* The demonstrated factors 0.5 and 1 sit inside the exposed control range; `spacing_beyond_the_former_ceiling_paints_over_cli_and_rpc` verifies that spacing 8.0 - twice the former artificial 4.0 ceiling - paints end to end over CLI and served RPC while the 0.25 floor still refuses denser packing.
-- **Semmo et al., CAE 2015, palette-based oil-painting filtering**: the palette is extracted in perceptual OKLab space and guides the recolorization. The receipt reports the extracted swatches themselves (`palette_oklab`). `published_palette_filtering_pulls_paint_colour_onto_the_extracted_palette` verifies that at full palette strength the median nearest-swatch OKLab distance of the written pixels falls below half of the source's, and that the served surface extracts the identical palette.
-- **JCAD 2020, layered oil-painting simulation**: the impasto brush height field accumulates with every layered deposition and shades under raking light. `published_impasto_height_field_accumulates_and_reverses_under_raking_light` verifies that the height field reports real accumulated relief, that every added brush layer deposits more total height, and that rotating `light_angle` by 180 degrees inverts the directional shading polarity.
-
-The operation therefore implements and demonstrates all three cited techniques: multi-size curved brush strokes (Hertzmann 1998), palette-based filtering (Semmo et al., CAE 2015), and the layered brush height field with structure-tensor guidance (JCAD 2020).
+- **Multi-size coarse-to-fine brush layers**: the receipt reports the measured geometry of every executed brush layer (`layer_geometry`: brush width, stroke length, lattice spacing, geometric scale, stroke count). `published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_and_rpc` verifies on painted output that every layer executes at a distinct, strictly smaller dyadic scale, lays brush marks, and follows the requested spacing share of its own brush width.
+- **Contour-following strokes**: the structure tensor sets each stroke's direction and coherence; `the_strokes_run_along_the_contour_they_sit_on` measures alignment on real edge material.
+- **Large-scale structure preservation**: `published_painting_preserves_the_pictures_large_scale_structure` measures block-averaged luma correlation and normalized low-frequency error between source and painted bytes.
+- **Unbounded spacing above the floor**: `spacing_beyond_the_former_ceiling_paints_over_cli_and_rpc` verifies that spacing `8.0` paints end to end over CLI and served RPC while spacing below `0.25` is refused.
+- **Perceptual OKLab palette recolorization**: the receipt reports the extracted swatches (`palette_oklab`). `published_palette_filtering_pulls_paint_colour_onto_the_extracted_palette` verifies that at full palette strength the median nearest-swatch OKLab distance of written pixels falls below half of the source's, and that CLI and served RPC extract the identical palette.
+- **Layered impasto height field and raking light**: `published_impasto_height_field_accumulates_and_reverses_under_raking_light` verifies that the height field reports real accumulated relief, that additional brush layers deposit strictly more total height, and that rotating `light_angle` by 180 degrees inverts directional shading polarity.
+- **AVIF still output**: `avif_still_output_paints_and_round_trips_over_cli_and_rpc` and `avif_still_output_preserves_alpha_and_12bit_high_depth_precision` verify lossless 8-bit and 12-bit ISO/IEC 23000-22 AVIF output (opaque and alpha) over CLI and served RPC, decoding and re-ingesting the written AVIF bytes cleanly.
 
 ## Reading the results
 
@@ -120,6 +108,9 @@ The receipt reports the brush marks laid down (`strokes`, `layer_strokes`), the 
 
 ## Research references
 
-- [Hertzmann 1998, Painterly Rendering with Curved Brush Strokes of Multiple Sizes](https://dl.acm.org/doi/10.1145/280819.280967) establishes the multi-size stroke schedule and the grid-spacing style factors (0.5 and 1) this operation exposes as `spacing` and `brush_layers`.
-- Semmo et al., CAE 2015 establishes the palette-based oil-painting filtering this operation's OKLab palette extraction and recolorization follow.
-- JCAD 2020 establishes the layered oil-painting simulation with the brush height field this operation's impasto relief and layered deposition follow.
+The engine and container codecs are authored from scratch in Rust against these published algorithms and standards:
+
+- [Hertzmann 1998, Painterly Rendering with Curved Brush Strokes of Multiple Sizes](https://dl.acm.org/doi/10.1145/280819.280967) establishes coarse-to-fine multi-size curved brush layers (dyadic scale `0.5`), contour-aligned stroke placement, and grid spacing as a style parameter (demonstrating factors `0.5` and `1`).
+- [Semmo et al., CAE 2015, Image Stylization by Oil Paint Filtering using Color Palettes](https://hpi.de/fileadmin/user_upload/fachgebiete/doellner/publications/2015/SLKD2015/asemmo-cae2015-authors-version.pdf) establishes palette-based oil-painting filtering and perceptual recolorization in CIE-Lab; this engine implements its own Euclidean OKLab palette extraction and Gaussian-weighted recolorization from first principles.
+- [JCAD 2020, Oil Painting Simulation Based on Multi-Scale Brush Strokes and Height Field](https://www.jcad.cn/en/article/pdf/preview/10.3724/SP.J.1089.2020.17954.pdf) establishes coarse-to-fine multi-scale strokes, tangent orientation, and brush-height texture relief shading; this engine implements its own scale-weighted layered impasto height accumulation and directional raking illumination from first principles.
+- Colour, image, and codec standards: IEC 61966-2-1 (sRGB), ITU-R BT.709 (luma and YCbCr matrix), ITU-T T.81 (JPEG), ITU-T H.265 (HEVC), ITU-T H.273 (CICP), ISO/IEC 23000-22 (AVIF), ISO/IEC 15444-1 (JPEG 2000), SMPTE 268M (Cineon), and IEEE 754 (floating-point arithmetic).
