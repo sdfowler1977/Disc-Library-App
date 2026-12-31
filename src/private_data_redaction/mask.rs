@@ -101,6 +101,7 @@ impl Raster for Frame {
 }
 
 fn bgra([r, g, b]: Rgb) -> [u8; 4] {
+    // Frame pixels are 8-bit; Rgb stores their exact 8-bit expansion by 257.
     [(b >> 8) as u8, (g >> 8) as u8, (r >> 8) as u8, 255]
 }
 
@@ -162,6 +163,8 @@ fn blur_line(
             }
             end += 1;
         }
+        // A radius of r uses at most 2r+1 source samples, clipped to this
+        // region axis; the exact window is recorded in the feature docs.
         dst(i, average(sum, end - start));
     }
 }
@@ -188,10 +191,10 @@ pub(super) fn paint(policy: &Policy, picture: &mut impl Raster, r: Rect) -> R<()
     match policy.style {
         Style::Solid(color) => picture.solid(&[(r, Kind::Region)], color, workers),
         Style::Pixelate => {
-            // The documented minimum of one tile per nonempty axis keeps small
-            // regions covered; distribute remainders instead of edge tiles.
-            let nx = (w / size).max(1);
-            let ny = (h / size).max(1);
+            // Ceil division gives one or more tiles per nonempty axis, each
+            // no larger than the requested block size, including remainders.
+            let nx = w.div_ceil(size);
+            let ny = h.div_ceil(size);
             let _lease = reserve(nx * ny * std::mem::size_of::<Rgb>())?;
             let mut pixels = vec![[0; 3]; nx * ny];
             stripes(&mut pixels, nx, workers, |start, chunk| {

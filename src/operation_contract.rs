@@ -1049,37 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn live_redaction_recognition_parameters_have_no_artificial_upper_limits() {
-        let name = crate::private_data_redaction::NAME;
-        let (_, _, raw_defaults) = crate::settings_registry::OPERATIONS
-            .iter()
-            .find(|operation| operation.0 == name)
-            .unwrap();
-        let entry = direct(name, "", raw_defaults);
-        let properties = &entry["inputSchema"]["properties"];
-        for key in ["tolerance", "contrast"] {
-            assert!(
-                properties[key].get("maximum").is_none(),
-                "{name}.{key} must not carry an artificial maximum: {}",
-                properties[key]
-            );
-        }
-
-        let mut request: Value = serde_json::from_str(raw_defaults).unwrap();
-        request["action"] = json!("configure");
-        request["tolerance"] = json!(2.0);
-        request["contrast"] = json!(512);
-        check(name, &request, false)
-            .expect("the operation contract accepts recognition settings above the old ceilings");
-
-        request["tolerance"] = json!(-0.1);
-        assert!(check(name, &request, false).is_err());
-        request["tolerance"] = json!(2.0);
-        request["contrast"] = json!(0);
-        assert!(check(name, &request, false).is_err());
-    }
-
-    #[test]
     fn every_published_field_round_trips_and_refuses_a_one_key_mutation() {
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
             let entry = tool(name, description, defaults);
@@ -1414,6 +1383,37 @@ mod tests {
             .is_err(),
             "contract must refuse unknown fields"
         );
+    }
+
+    #[test]
+    fn live_redaction_recognition_parameters_have_no_artificial_upper_limits() {
+        let name = crate::private_data_redaction::NAME;
+        let (_, _, raw_defaults) = crate::settings_registry::OPERATIONS
+            .iter()
+            .find(|operation| operation.0 == name)
+            .unwrap();
+        let entry = direct(name, "", raw_defaults);
+        let properties = &entry["inputSchema"]["properties"];
+        for key in ["tolerance", "contrast"] {
+            assert!(
+                properties[key].get("maximum").is_none(),
+                "{name}.{key} must not carry an artificial maximum: {}",
+                properties[key]
+            );
+        }
+
+        let mut request: Value = serde_json::from_str(raw_defaults).unwrap();
+        request["action"] = json!("configure");
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(512);
+        check(name, &request, false)
+            .expect("the operation contract accepts recognition settings above the old ceilings");
+
+        request["tolerance"] = json!(-0.1);
+        assert!(check(name, &request, false).is_err());
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(0);
+        assert!(check(name, &request, false).is_err());
     }
 
     #[test]

@@ -174,6 +174,8 @@ impl Policy {
         let color = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
         let style = match v["style"].as_str() {
             Some("solid") => {
+                // Six hexadecimal RGB digits are three 8-bit channels; 257
+                // maps each channel exactly across the full u16 range.
                 Style::Solid([16, 8, 0].map(|shift| ((color >> shift) & 255u32) as u16 * 257))
             }
             Some("pixelate") => Style::Pixelate,
@@ -363,6 +365,11 @@ impl Policy {
             return Ok(());
         }
         let (w, h) = (frame.width as usize, frame.height as usize);
+        if capture.width == 0 || capture.height == 0 {
+            // A zero-sized desktop capture has no reliable projection extent.
+            // Protect the whole nonempty output frame instead (see feature docs).
+            return mask::paint(self, frame, Rect::full(w, h));
+        }
         if direct.is_some_and(|id| self.windows.contains(&id))
             || before.is_empty()
             || after.is_empty()
@@ -384,8 +391,10 @@ impl Policy {
                 let project = |start: i32, len: u32, base: i32, extent: u32, output: usize| {
                     let relative = i64::from(start) - i64::from(base);
                     // Project window geometry into the dynamic capture extent.
+                    // Clamp both edges to the capture's exact 0..=extent range
+                    // before scaling to output pixels (also documented below).
                     let clip = |n: i64| n.clamp(0, i64::from(extent)) as u64 * output as u64;
-                    let extent = u64::from(extent.max(1));
+                    let extent = u64::from(extent);
                     (
                         (clip(relative) / extent) as usize,
                         clip(relative + i64::from(len)).div_ceil(extent) as usize,

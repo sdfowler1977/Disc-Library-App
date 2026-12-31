@@ -52,16 +52,39 @@ These classifier values describe recognition behavior; they are not ceilings on 
 
 | Stage | Exact value used |
 | --- | --- |
-| Local sampling | `min(frame_width, 4 × min_height)` pixels. Luma is eight-bit, so a measured local delta is in `0..=255`. |
+| Luma | ITU-R BT.709-6 item 3.5 gives weights `0.2126`, `0.7152`, and `0.0722`. The detector uses the exact fixed-point approximation `[54, 183, 19] / 256` and maps the result to full-range eight-bit luma, so a measured delta is in `0..=255`. [ITU-R BT.709-6](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en) |
+| Local sampling | Partition width is `min(frame_width, 4 × min_height)`. Each partition's luma range is measured across that partition plus up to one partition on either side, clipped to the frame (at most 3 partition widths). |
 | Glyph row | The reference height is the element at `floor(2 × glyph_count / 3)` in the sorted component heights. Candidate search extends `height / 4` above and below the seed. |
 | Component geometry | Reject height above `1.5 × reference_height`, width above `2 × reference_height`, and, for components at least `0.5 × reference_height`, center offset above `0.4 × reference_height`. |
 | Line grouping | Join components with a gap up to `1.5 × reference_height`. Require at least 5 components in a candidate line and at least 5 in a candidate group, of which at least 3 meet `min_height`. |
 | Glyph signature | Sample a `9 × 14` grid (126 bits). Shape difference is Hamming distance divided by 126 plus aspect-ratio difference multiplied by 0.16. |
+| Row baseline and dots | The baseline is `2/3 × reference_height`. A dot is shorter than `0.5 × reference_height`, no wider than `0.5 × reference_height`, and reaches the baseline. |
 | Email glyphs | An at-sign candidate must have height at least `0.8 × reference_height`; a tolerance-based at-sign also requires width at least `0.9 × reference_height`. Domain search requires 3 glyphs after the at-sign and joins gaps up to `0.75 × reference_height` (or adjacent dots). |
 | Numeric glyphs | Require height at least `0.75 × reference_height` and width no greater than the reference height. Distance checks use `1.35 × tolerance`, `0.45 × tolerance`, and `0.65 × tolerance`; a narrow `1` has width no greater than `0.5 × reference_height`. Numeric runs also break at gaps above `0.75 × reference_height`. |
 | Number run | Require at least 7 digits and at least half of the digits to meet the recognizer's certainty rule. Phone candidates are capped at 15 digits by [ITU-T E.164, Annex A.3.1.1](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-E.164-202602-I%21%21PDF-E&lang=e&type=items#page=28); card candidates use 12 through 19 digits, with the 19-digit maximum in [ISO/IEC 7812-1](https://www.iso.org/standard/70484.html) and [ISO's PAN length overview](https://www.iso.org/news/2016/11/Ref2146.html). |
 
 The detector reads pixels of both polarities at local contrast boundaries and groups connected glyphs by line. It compares their normalized shapes with a local set of raster typefaces. It looks for an address separator with a domain, grouped phone digits and card-length numbers. A 12-digit card candidate must pass Luhn; longer payment-like runs are conservatively covered even when a digit is uncertain. The detector works best with horizontal, separated, high-contrast Latin text. Tiny, rotated, decorative, joined or heavily compressed text and visually ambiguous number groups need manual review.
+
+## Fixed implementation references
+
+These values describe format conversion, bounded working buffers and representation checks. They do not cap user-selected regions, mask strength, padding, recognition tolerance, contrast or worker counts.
+
+| Operation | Exact value and reason |
+| --- | --- |
+| RGB color | `color` is six hexadecimal digits, three 8-bit channels. Each channel is expanded exactly to `u16` by multiplying by 257 (`0x0101`), so 0 maps to 0 and 255 maps to 65,535. |
+| Desktop window projection | Window edges are clipped to the capture interval `0..=extent` before scaling to output pixels. A zero capture extent has no usable projection and protects the complete nonempty output frame. |
+| Pixelation | Tile count on each nonempty region axis is `ceil(axis_length / strength)`, so tiles cover the full region and do not exceed the requested block size. There is no upper limit on the configured tile size. |
+| Blur | Radius `r` reads at most `2r + 1` samples per axis, clipped to the current protected region. The configured radius has no upper limit. |
+| Recognition workspace | Recognition reserves 12 bytes per source pixel for its raster and component workspace. This is accounting for the working allocation, not a frame-size refusal threshold. |
+| Recorded-media workspace | The media path reserves `pixels × (48 + 10 × retained_frames)` bytes. The 48-byte per-pixel working allowance covers the active precision-picture and conversion work; non-streaming readers add 10 bytes for every source pixel retained in each frame. |
+| Video look-ahead | The forward decoder requests 2 cached pictures, the current and next picture. This is a reader working pair, not a maximum on video duration. |
+| Audio batch | Lossless audio is submitted in batches of 4,096 interleaved sample frames. Batch boundaries only limit temporary packet assembly; all samples are written. |
+| Stream redaction workspace | The streaming redaction path reserves 7 bytes per source pixel: `3/2` for source I420, 4 for BGRA and `3/2` for redacted I420. Arithmetic overflow is refused rather than wrapped. |
+| Preview framebuffer | The UI preview stores four 8-bit channels, taking the high byte of each 16-bit display channel. This display conversion does not change the 16-bit PNG preview or recorded output. |
+| Picture time | Nanoseconds are floored to the operation's millisecond region clock by division by 1,000,000; track ticks use the declared nonzero time scale. Clip frame-rate numerator and denominator must both be nonzero. A looping source repeats its presentation-time index by the frame count. Milliseconds convert to encoder microseconds by multiplying by 1,000, with overflow refused. |
+| Picture duration | Each encoded sample duration must be a positive `u32` media-tick count. A value outside that representation is refused, not truncated. |
+| Picture dimensions | Output width and height must each fit the MP4 writer's `u32` dimensions. A source dimension outside that representation is refused rather than narrowed. |
+| Video output format | The built-in AVC path is selected for 8-bit input with even width and height and compatible 4:2:0 sampling. Odd dimensions use 4:4:4 for the precision path. Alpha-bearing input and input above 12-bit use uncompressed output and require `bitrate_kbps: 0`. |
 
 Live masks precede program delivery. Recorded processing reads pictures in presentation order, retains the video clock and writes only the newly rendered picture track and audio. It does not copy the source video as an alternate track, subtitle text, attachments or authoring metadata. Compatible audio packets are remuxed. Other supported source containers use decoded sound with a lossless audio track. A failed or cancelled render discards its staged file.
 

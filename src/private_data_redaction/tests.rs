@@ -128,6 +128,30 @@ fn temporal_masks_and_all_styles_are_deterministic() {
 }
 
 #[test]
+fn pixelation_keeps_uneven_tiles_within_the_requested_block_size() {
+    let p = configured(json!({
+        "style":"pixelate",
+        "strength":4,
+        "padding":0,
+        "emails":false,
+        "cards":false,
+        "phones":false,
+        "regions":[{"x":0,"y":0,"width":9,"height":1}]
+    }));
+    let mut picture = Frame::solid([0, 0, 0, 255], 9, 1, 0);
+    for x in 0..9 {
+        picture.set_pixel(x, 0, [x as u8, x as u8, x as u8, 255]);
+    }
+    assert!(p.frame(&mut picture).unwrap());
+    assert_eq!(picture.pixel(0, 0), [1, 1, 1, 255]);
+    assert_eq!(picture.pixel(2, 0), [1, 1, 1, 255]);
+    assert_eq!(picture.pixel(3, 0), [4, 4, 4, 255]);
+    assert_eq!(picture.pixel(5, 0), [4, 4, 4, 255]);
+    assert_eq!(picture.pixel(6, 0), [7, 7, 7, 255]);
+    assert_eq!(picture.pixel(8, 0), [7, 7, 7, 255]);
+}
+
+#[test]
 fn desktop_projection_handles_negative_origins_motion_and_direct_capture() {
     let policy = configured(json!({"protected_windows":[123,"window:0xff","slides"],"padding":0}));
     let bounds = CaptureRect {

@@ -1,6 +1,8 @@
 //! The movie reader presents decoded pictures in display order. Only the
 //! edited pictures and audio samples are muxed. No original video payload
 //! or subtitle text is embedded in the output.
+//! Fixed cache, batch, memory-reservation and precision values are listed in
+//! docs/private-data-redaction.md under "Fixed implementation references".
 use super::{check_cancel, count, mask, reserve, Kind, Policy, Rect, NAME, R};
 use crate::footage::{self, PrecisionFrame, PrecisionHeader, PrecisionVideoReader};
 use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
@@ -21,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
+
+const AUDIO_SAMPLE_BATCH_FRAMES: usize = 4096;
 
 struct Stage(PathBuf);
 impl Drop for Stage {
@@ -60,13 +64,20 @@ fn same_file(source: &Path, output: &Path) -> R<bool> {
     Ok(false)
 }
 
-fn tick_ms(header: &PrecisionHeader, index: usize) -> u64 {
+fn tick_ms(header: &PrecisionHeader, index: usize) -> R<u64> {
     if let Some(times) = header.presentation_ns() {
         if let Some(&ns) = times.get(index) {
-            return ns / 1_000_000;
+            // Regions are specified in milliseconds; floor nanoseconds at
+            // the exact SI conversion of 1,000,000 ns per millisecond.
+            return Ok(ns / 1_000_000);
         }
     }
-    (index as u128 * 1000 * u128::from(header.fps.1) / u128::from(header.fps.0)) as u64
+    let numerator = (index as u128)
+        .checked_mul(1000)
+        .and_then(|n| n.checked_mul(u128::from(header.fps.1)))
+        .ok_or("Picture time overflow")?;
+    u64::try_from(numerator / u128::from(header.fps.0))
+        .map_err(|_| "Picture time exceeds the u64 millisecond representation".into())
 }
 
 fn write_audio(
@@ -171,7 +182,12 @@ fn write_audio(
                     channels,
                     encoder.magic_cookie(),
                 ));
-                for chunk in sound.samples.chunks(4096 * sound.channels) {
+                // Submit 4096 interleaved sample frames per ALAC batch. This
+                // bounds transient packet assembly without limiting duration.
+                for chunk in sound
+                    .samples
+                    .chunks(AUDIO_SAMPLE_BATCH_FRAMES * sound.channels)
+                {
                     check_cancel(cancel)?;
                     for (bytes, duration) in encoder.push_f32(chunk)? {
                         writer.write_audio_sample_with_duration(id, &bytes, duration)?;
@@ -331,18 +347,27 @@ pub(super) fn process(
     } else {
         probe.frame_count
     };
-    let bytes = pixels
-        .checked_mul(48usize.saturating_add(retained.saturating_mul(10)))
-        .ok_or("Movie size overflow")?;
+    // Reserve 48 bytes per source pixel for the active working set, plus 10
+    // bytes per retained non-streaming frame. Exact accounting is in the docs.
+    let per_pixel = retained
+        .checked_mul(10)
+        .and_then(|extra| 48usize.checked_add(extra))
+        .ok_or("Movie workspace estimate overflow")?;
+    let bytes = pixels.checked_mul(per_pixel).ok_or("Movie size overflow")?;
     let _frames = reserve(bytes)?;
-    // Forward-only decoding needs just the reader's current/next picture pair.
+    // Forward-only decoding needs exactly the current/next picture pair.
     let mut reader = PrecisionVideoReader::open(source, 2)?;
     let mut h = reader.header().clone();
     if h.frame_count == 0 || h.fps.0 == 0 || h.fps.1 == 0 || h.width == 0 || h.height == 0 {
         return Err("No timed video pictures".into());
     }
+    let output_width =
+        u32::try_from(h.width).map_err(|_| "Picture width exceeds the MP4 representation")?;
+    let output_height =
+        u32::try_from(h.height).map_err(|_| "Picture height exceeds the MP4 representation")?;
     let start = if preview {
-        request["frame"].as_u64().unwrap_or(0) as usize
+        usize::try_from(request["frame"].as_u64().unwrap_or(0))
+            .map_err(|_| "Preview frame exceeds the platform index representation")?
     } else {
         0
     };
@@ -366,8 +391,8 @@ pub(super) fn process(
         let mut writer = Mp4Writer::create_with_file(
             &stage.0,
             destination.take().unwrap(),
-            h.width as u32,
-            h.height as u32,
+            output_width,
+            output_height,
             crate::media_pipeline::h264::rounded_fps(h.fps.0, h.fps.1),
             &MediaTags::default(),
             &[],
@@ -474,7 +499,7 @@ pub(super) fn process(
         if (picture.width() as usize, picture.height() as usize) != (h.width, h.height) {
             return Err("Picture geometry changed during redaction".into());
         }
-        let pts = tick_ms(&h, index);
+        let pts = tick_ms(&h, index)?;
         let areas = policy.areas(&picture, pts)?;
         if !areas.is_empty() {
             changed += 1;
@@ -496,7 +521,9 @@ pub(super) fn process(
                                 &y,
                                 &u,
                                 &v,
-                                pts.saturating_mul(1000),
+                                pts.checked_mul(1000).ok_or(
+                                    "Picture time exceeds the encoder microsecond representation",
+                                )?,
                                 index == 0,
                             )?;
                             writer.write_video_sample(&packet.avcc_sample, packet.keyframe)?;

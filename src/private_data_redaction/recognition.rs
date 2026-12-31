@@ -34,8 +34,10 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
     stripes(&mut ink, w, policy.workers, |base, stripe| {
         let mut luma = vec![0u8; w];
         for (row, mask) in stripe.chunks_mut(w).enumerate() {
-            // The detector's contrast field is an uncapped threshold over the
-            // documented eight-bit luma delta range, 0 through 255.
+            // ITU-R BT.709-6 item 3.5 gives 0.2126/0.7152/0.0722 luma
+            // weights. [54, 183, 19] / 256 is the documented fixed-point
+            // approximation used here; it maps 16-bit RGB to full-range 8-bit
+            // luma, whose exact delta range is 0 through 255.
             let mut lo = 255;
             let mut hi = 0;
             for (x, out) in luma.iter_mut().enumerate() {
@@ -47,9 +49,12 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
             if usize::from(hi - lo) < policy.contrast {
                 continue;
             }
+            // Each partition spans `cell`; its luma window spans the current
+            // partition plus up to one `cell` on either side, clipped to frame.
             for (index, chunk) in mask.chunks_mut(cell).enumerate() {
                 let x = index * cell;
-                let samples = &luma[x.saturating_sub(cell)..(x + 2 * cell).min(w)];
+                let sample_end = x.saturating_add(cell.saturating_mul(2)).min(w);
+                let samples = &luma[x.saturating_sub(cell)..sample_end];
                 let low = *samples.iter().min().unwrap();
                 let high = *samples.iter().max().unwrap();
                 if usize::from(high - low) < policy.contrast {
@@ -126,12 +131,10 @@ fn component(
             end_x: right,
             end_y: y + 1,
         });
-        for row in [y.wrapping_sub(1), y + 1] {
-            if row >= h {
-                continue;
-            }
+        let neighbors = [y.checked_sub(1), y.checked_add(1).filter(|row| *row < h)];
+        for row in neighbors.into_iter().flatten() {
             let mut inside = false;
-            for x in left.saturating_sub(1)..(right + 1).min(w) {
+            for x in left.saturating_sub(1)..right.saturating_add(1).min(w) {
                 let val = ink[row * w + x] == polarity;
                 if val && !inside {
                     stack.push(row * w + x);
@@ -175,8 +178,8 @@ fn lines(pieces: &mut [Rect], min_height: usize, mut consume: impl FnMut(&[Rect]
             used[j] = true;
             line.push(r);
         }
-        // The h/4 search band, 1.5h/2h/0.4h geometry filters, and 5/3
-        // component criteria are listed in the feature docs.
+        // The h/4 search band, 1.5h join gap, 1.5h/2h/0.4h geometry filters,
+        // and 5/3 component criteria are listed in the feature docs.
         if line.len() < 5 {
             continue;
         }
@@ -279,10 +282,10 @@ fn classify(area: Rect, pixels: &[u8], stride: usize, polarity: u8) -> Glyph {
     let mut glyph = Glyph {
         area,
         best: 0,
-        best_distance: 2.,
+        best_distance: f64::INFINITY,
         digit: 0,
-        distance: 2.,
-        at: 2.,
+        distance: f64::INFINITY,
+        at: f64::INFINITY,
     };
     for t in templates() {
         // The docs record the 126-bit normalization and 0.16 aspect-ratio weight.
@@ -335,7 +338,10 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
         return;
     }
     let gap = |i: usize| line[i].area.x.saturating_sub(line[i - 1].area.end_x);
+    // The documented baseline is two thirds of the chosen glyph-row height.
     let baseline = bounds(line).y + h * 2 / 3;
+    // Punctuation dots are under half the reference height and width, and
+    // their lower edge reaches the two-thirds baseline (see the docs table).
     let dot =
         |g: &Glyph| g.area.height() * 2 < h && g.area.width() * 2 <= h && g.area.end_y >= baseline;
     if policy.emails {
@@ -380,8 +386,8 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
     let narrow_one =
         |g: &Glyph| g.digit == 1 && matches!(g.best, b'l' | b'I' | b'|') && g.area.width() * 2 <= h;
     let numeric = |g: &Glyph| {
-        // The 0.75h/1.0h geometry tests and 1.35/0.45 tolerance factors are
-        // documented. Edge smoothing permits only close competing glyphs.
+        // The 0.75h/1.0h geometry tests and 1.35/0.45/0.65 tolerance factors
+        // are documented. Edge smoothing permits only close competing glyphs.
         g.area.height() * 4 >= h * 3
             && g.area.width() <= h
             && g.distance <= policy.tolerance * 1.35
