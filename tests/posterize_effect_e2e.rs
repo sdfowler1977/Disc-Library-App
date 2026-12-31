@@ -248,6 +248,22 @@ fn reference_picture(
     dither: &str,
     strength: f64,
 ) -> Vec<[u8; 3]> {
+    if levels == 1 {
+        let target = (255.0_f64 * 0.5).round();
+        return pixels
+            .iter()
+            .map(|pixel| {
+                let mut rgb = [0u8; 3];
+                for channel in 0..3 {
+                    let value = f64::from(pixel[channel]);
+                    rgb[channel] = (value + strength * (target - value))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                rgb
+            })
+            .collect();
+    }
     let step = ladder_step(levels);
     let mut out = Vec::with_capacity(pixels.len());
     for (index, pixel) in pixels.iter().enumerate() {
@@ -262,7 +278,9 @@ fn reference_picture(
             };
             let biased = (value + offset).clamp(0.0, 255.0);
             let rung = quantize(biased, step);
-            rgb[channel] = (value + strength * (rung - value)).round().clamp(0.0, 255.0) as u8;
+            rgb[channel] = (value + strength * (rung - value))
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
         out.push(rgb);
     }
@@ -278,6 +296,9 @@ fn reference_diffused(
     levels: u32,
     strength: f64,
 ) -> Vec<[u8; 3]> {
+    if levels == 1 {
+        return reference_picture(pixels, width, 1, "none", strength);
+    }
     let step = ladder_step(levels);
     let mut out = vec![[0u8; 3]; pixels.len()];
     let mut vertical = vec![[0.0f64; 3]; width];
@@ -288,8 +309,8 @@ fn reference_diffused(
             let index = row * width + column;
             for channel in 0..3 {
                 let original = f64::from(pixels[index][channel]);
-                let source =
-                    (original + vertical[column][channel] + right[column][channel]).clamp(0.0, 255.0);
+                let source = (original + vertical[column][channel] + right[column][channel])
+                    .clamp(0.0, 255.0);
                 let rung = quantize(source, step);
                 let value = original + strength * (rung - original);
                 let residual = source - value;
@@ -449,13 +470,16 @@ fn read_rgba8_png(path: &Path) -> (usize, usize, Vec<[u8; 4]>) {
     let mut colour = 0u8;
     let mut stream = Vec::new();
     while at + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
         let kind = [bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]];
         let payload = &bytes[at + 8..at + 8 + len];
         match &kind {
             b"IHDR" => {
-                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                width =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                height =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
                 depth = payload[8];
                 colour = payload[9];
             }
@@ -535,7 +559,11 @@ struct Bits<'a> {
 
 impl<'a> Bits<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
     }
 
     /// The next bit of the stream, the low bit of a byte first.
@@ -628,7 +656,10 @@ fn inflate_fixed(data: &[u8]) -> Vec<u8> {
                     u16::from_le_bytes([bits.data[bits.pos], bits.data[bits.pos + 1]]) as usize;
                 let complement =
                     u16::from_le_bytes([bits.data[bits.pos + 2], bits.data[bits.pos + 3]]);
-                assert_eq!(complement, !length as u16, "the stored block agrees on its length");
+                assert_eq!(
+                    complement, !length as u16,
+                    "the stored block agrees on its length"
+                );
                 bits.pos += 4;
                 out.extend_from_slice(&bits.data[bits.pos..bits.pos + length]);
                 bits.pos += length;
@@ -643,8 +674,7 @@ fn inflate_fixed(data: &[u8]) -> Vec<u8> {
                     continue;
                 }
                 let index = (symbol - 257) as usize;
-                let length =
-                    LENGTH_BASE[index] as usize + bits.bits(LENGTH_EXTRA[index]) as usize;
+                let length = LENGTH_BASE[index] as usize + bits.bits(LENGTH_EXTRA[index]) as usize;
                 let mut distance_code = 0u32;
                 for _ in 0..5 {
                     distance_code = (distance_code << 1) | bits.bit();
@@ -1006,7 +1036,9 @@ fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Vec<Vec<u8>>) {
             sizes.push(uniform);
         } else {
             let o = 12 + i * 4;
-            sizes.push(u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize);
+            sizes.push(
+                u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize,
+            );
         }
     }
     let mut chunk_offsets = Vec::new();
@@ -1014,15 +1046,23 @@ fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Vec<Vec<u8>>) {
         let n = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
         for i in 0..n {
             let o = 8 + i * 4;
-            chunk_offsets.push(u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize);
+            chunk_offsets.push(
+                u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize,
+            );
         }
     } else if let Some(co64) = find_box(stbl, b"co64") {
         let n = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
         for i in 0..n {
             let o = 8 + i * 8;
             chunk_offsets.push(u64::from_be_bytes([
-                co64[o], co64[o + 1], co64[o + 2], co64[o + 3],
-                co64[o + 4], co64[o + 5], co64[o + 6], co64[o + 7],
+                co64[o],
+                co64[o + 1],
+                co64[o + 2],
+                co64[o + 3],
+                co64[o + 4],
+                co64[o + 5],
+                co64[o + 6],
+                co64[o + 7],
             ]) as usize);
         }
     }
@@ -1224,7 +1264,10 @@ fn the_floyd_steinberg_dither_carries_the_residual_along_the_row() {
     let before: u64 = flat.iter().map(|px| u64::from(px[0])).sum();
     let after: u64 = written.iter().map(|px| u64::from(px[0])).sum();
     let drift = (after as f64 - before as f64).abs() / before as f64;
-    assert!(drift < 0.05, "the diffused picture drifted {drift} from its mean");
+    assert!(
+        drift < 0.05,
+        "the diffused picture drifted {drift} from its mean"
+    );
 }
 
 /// The strength blends the picture back towards the original, and the blend
@@ -1475,7 +1518,10 @@ fn the_served_surface_reduces_the_same_picture() {
 
     let server = ServeHarness::start(&home.join("data"));
     assert!(
-        server.tool_names().iter().any(|name| name == "posterize_effect"),
+        server
+            .tool_names()
+            .iter()
+            .any(|name| name == "posterize_effect"),
         "the served catalog does not carry the posterize effect"
     );
     let rpc_output = home.join("rpc.ppm");
@@ -1522,7 +1568,7 @@ fn the_served_catalog_publishes_the_ladder() {
         );
     }
     assert_eq!(properties["levels"]["type"], json!("integer"));
-    assert_eq!(properties["levels"]["minimum"].as_f64(), Some(2.0));
+    assert_eq!(properties["levels"]["minimum"].as_f64(), Some(1.0));
     assert!(
         properties["levels"].get("maximum").is_none(),
         "levels must not publish an artificial ceiling: {}",
@@ -1536,6 +1582,7 @@ fn the_served_catalog_publishes_the_ladder() {
     assert_eq!(properties["strength"]["maximum"].as_f64(), Some(1.0));
     assert_eq!(properties["start_seconds"]["minimum"].as_f64(), Some(0.0));
     assert_eq!(properties["end_seconds"]["minimum"].as_f64(), Some(0.0));
+    assert_eq!(properties["bitrate_kbps"]["minimum"].as_f64(), Some(1.0));
     assert_eq!(properties["keyframes"]["type"], json!("array"));
     let items = &properties["keyframes"]["items"];
     assert_eq!(items["required"], json!(["time_ms"]));
@@ -1546,7 +1593,7 @@ fn the_served_catalog_publishes_the_ladder() {
             "the published keyframe schema does not carry {field}"
         );
     }
-    assert_eq!(items["properties"]["levels"]["minimum"].as_f64(), Some(2.0));
+    assert_eq!(items["properties"]["levels"]["minimum"].as_f64(), Some(1.0));
     assert!(
         items["properties"]["levels"].get("maximum").is_none(),
         "keyframe levels must not publish an artificial ceiling: {}",
@@ -1576,8 +1623,8 @@ fn the_effect_refuses_a_request_it_cannot_run() {
             "levels",
         ),
         (
-            json!({"source": source, "output": home.join("b.ppm"), "levels": 1}),
-            "levels",
+            json!({"source": source, "output": home.join("b.ppm"), "bitrate_kbps": 0}),
+            "bitrate_kbps",
         ),
         (
             json!({"source": source, "output": home.join("c.ppm"), "dither": "nonsense"}),
@@ -1623,7 +1670,7 @@ fn the_served_surface_refuses_a_request_it_cannot_run() {
     let refused = server.call_err(json!({
         "source": source,
         "output": failed_output,
-        "levels": 1,
+        "levels": 0,
     }));
     assert!(refused.contains("levels"), "{refused}");
     assert!(
@@ -1640,6 +1687,172 @@ fn the_served_surface_refuses_a_request_it_cannot_run() {
     }));
     assert_eq!(accepted["posterize"]["levels"], json!(4));
     assert!(output.is_file());
+}
+
+/// Regression: `levels=1` is a valid published setting and runs cleanly across
+/// CLI, served RPC, saved defaults, RGBA PNG, keyframes, and real H.264 clips.
+#[test]
+fn levels_one_runs_across_cli_served_rpc_settings_png_and_clip() {
+    let home = ScratchDir::new("levels-one");
+    let source = home.join("picture.ppm");
+    let rows = vec![
+        vec![
+            [0u8, 64, 255],
+            [128, 128, 128],
+            [200, 100, 50],
+            [255, 0, 127],
+        ],
+        vec![
+            [10, 20, 30],
+            [240, 220, 200],
+            [64, 192, 128],
+            [128, 128, 128],
+        ],
+    ];
+    let (width, height) = write_ppm_rows(&source, &rows);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+
+    let server = ServeHarness::start(&home.join("data"));
+    for dither in ["none", "ordered", "floyd_steinberg"] {
+        let cli_out = home.join(format!("cli-{dither}.ppm"));
+        let cli_res = cli_ok(
+            &home,
+            &json!({
+                "source": source,
+                "output": cli_out,
+                "levels": 1,
+                "dither": dither,
+                "strength": 1.0,
+            }),
+        );
+        assert_eq!(cli_res["posterize"]["levels"], json!(1));
+        assert_eq!(cli_res["posterize"]["dither"], json!(dither));
+        assert_eq!(
+            cli_res["posterize"]["pixels"],
+            json!(width as u64 * height as u64)
+        );
+        assert_eq!(
+            cli_res["posterize"]["changed_pixels"],
+            json!(6),
+            "6 of 8 pixels differed from the single midpoint [128, 128, 128]"
+        );
+
+        let rpc_out = home.join(format!("rpc-{dither}.ppm"));
+        let rpc_res = server.call_ok(json!({
+            "source": source,
+            "output": rpc_out,
+            "levels": 1,
+            "dither": dither,
+            "strength": 1.0,
+        }));
+        assert_eq!(rpc_res["posterize"]["levels"], json!(1));
+        assert_eq!(
+            fs::read(&cli_out).unwrap(),
+            fs::read(&rpc_out).unwrap(),
+            "CLI and served RPC disagreed for levels=1 ({dither})"
+        );
+
+        let (_, _, written) = read_ppm(&cli_out);
+        let expected = if dither == "floyd_steinberg" {
+            reference_diffused(&flat, width as usize, height as usize, 1, 1.0)
+        } else {
+            reference_picture(&flat, width as usize, 1, dither, 1.0)
+        };
+        assert_eq!(written, expected);
+        assert!(
+            written.iter().all(|px| *px == [128, 128, 128]),
+            "every pixel collapses to midpoint [128, 128, 128]"
+        );
+    }
+
+    // Strength blending at levels=1.
+    let half_out = home.join("half.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": half_out,
+            "levels": 1,
+            "dither": "none",
+            "strength": 0.5,
+        }),
+    );
+    let (_, _, half_pixels) = read_ppm(&half_out);
+    assert_eq!(
+        half_pixels,
+        reference_picture(&flat, width as usize, 1, "none", 0.5)
+    );
+
+    // Real RGBA PNG preserves alpha while collapsing RGB to 128.
+    let png_in = home.join("alpha.png");
+    let png_pixels = vec![
+        [0u8, 64, 255, 0],
+        [200, 100, 50, 85],
+        [128, 128, 128, 170],
+        [255, 0, 127, 255],
+    ];
+    write_rgba8_png(&png_in, 2, 2, &png_pixels);
+    let png_out = home.join("alpha-level-one.png");
+    let png_res = cli_ok(
+        &home,
+        &json!({
+            "source": png_in,
+            "output": png_out,
+            "levels": 1,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(png_res["posterize"]["levels"], json!(1));
+    assert_eq!(png_res["alpha"], json!(true));
+    let (pw, ph, written_png) = read_rgba8_png(&png_out);
+    assert_eq!((pw, ph), (2, 2));
+    for (got, orig) in written_png.iter().zip(&png_pixels) {
+        assert_eq!(&got[..3], &[128, 128, 128]);
+        assert_eq!(got[3], orig[3], "alpha must survive levels=1");
+    }
+
+    // Real H.264 clip with keyframes starting at levels=1.
+    let clip = home.join("clip.mp4");
+    let colours = [[200u8, 40, 90], [40, 200, 90], [90, 40, 200]];
+    fs::write(&clip, build_encoded_clip(32, 16, &colours)).unwrap();
+    let clip_out = home.join("level-one-clip.mov");
+    let clip_res = server.call_ok(json!({
+        "source": clip,
+        "output": clip_out,
+        "levels": 1,
+        "dither": "none",
+        "keyframes": [
+            {"time_ms": 0, "levels": 1, "easing": "linear"},
+            {"time_ms": 80, "levels": 4, "easing": "linear"}
+        ],
+    }));
+    assert_eq!(clip_res["posterize"]["levels"], json!(1));
+    assert_eq!(clip_res["posterize"]["keyframes"][0]["levels"], json!(1));
+    assert_eq!(clip_res["posterize"]["frames"], json!(3));
+    assert_eq!(clip_res["posterize"]["active_frames"], json!(3));
+    assert!(clip_out.is_file());
+
+    // Saved defaults accept levels=1 and reject levels=0.
+    let set_one = bin_cmd(&home)
+        .args(["--settings-set", r#"posterize_effect={"levels":1}"#])
+        .output()
+        .expect("run --settings-set for levels=1");
+    assert!(
+        set_one.status.success(),
+        "saved defaults must accept levels=1: stderr={}",
+        String::from_utf8_lossy(&set_one.stderr)
+    );
+    let set_zero = bin_cmd(&home)
+        .args(["--settings-set", r#"posterize_effect={"levels":0}"#])
+        .output()
+        .expect("run --settings-set for levels=0");
+    assert!(
+        !set_zero.status.success(),
+        "saved defaults must reject levels=0"
+    );
 }
 
 /// User levels above 256 are accepted across CLI, served RPC, and keyframes
@@ -1788,8 +2001,11 @@ fn the_merged_surface_keeps_both_sides_wired() {
         .iter()
         .map(|field| field.as_str().expect("a field name"))
         .collect();
-    for field in ["rate_hz:float", "depth_cents:float", "waveform:choice:sine|triangle|smoothed_square"]
-    {
+    for field in [
+        "rate_hz:float",
+        "depth_cents:float",
+        "waveform:choice:sine|triangle|smoothed_square",
+    ] {
         assert!(
             vibrato_fields.contains(&field),
             "the audio vibrato control lost the {field} field: {vibrato_fields:?}"
@@ -1918,7 +2134,9 @@ fn the_merged_surface_keeps_both_sides_wired() {
     let master_side: [(&str, &[&str]); 9] = [
         (
             "kaleidoscope",
-            &["segments", "center_x", "rotation", "zoom", "blend", "sampling"],
+            &[
+                "segments", "center_x", "rotation", "zoom", "blend", "sampling",
+            ],
         ),
         (
             "tilt_shift",
@@ -1943,7 +2161,14 @@ fn the_merged_surface_keeps_both_sides_wired() {
         ),
         (
             "bloom_effect",
-            &["threshold", "softness", "radius", "intensity", "tint", "blend"],
+            &[
+                "threshold",
+                "softness",
+                "radius",
+                "intensity",
+                "tint",
+                "blend",
+            ],
         ),
         (
             "audio_vibrato",
@@ -1963,10 +2188,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
             &["page", "pid", "output_pid", "final_hold_ms"],
         ),
         ("capture_performance", &["action", "thresholds"]),
-        (
-            "audio_stereo_widening",
-            &["width", "mix", "bass_mono_hz"],
-        ),
+        ("audio_stereo_widening", &["width", "mix", "bass_mono_hz"]),
         (
             "generation_loss_detection",
             &["sensitivity", "cut_threshold", "min_repetitions"],
@@ -2024,8 +2246,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "generation_loss_detection",
     ] {
         assert!(
-            rows.iter()
-                .any(|row| row["key"].as_str() == Some(key)),
+            rows.iter().any(|row| row["key"].as_str() == Some(key)),
             "--settings-describe lost the {key} row"
         );
     }

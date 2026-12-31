@@ -1869,6 +1869,7 @@ fn posterize_clip(
         Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
         _ => None,
     };
+    // Two-frame sequential read cache (current + lookahead) matching sibling zero-radius clip painters.
     if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
         let header = reader.header();
         if header.bit_depth > 8 || header.color.is_hdr() {
@@ -1946,12 +1947,15 @@ fn posterize_clip(
 }
 
 /// The moment of the source timeline a frame sits at, in milliseconds.
+///
+/// Saturates at `u64::MAX` when narrowing from `u128` so extreme frame counts
+/// cannot silently wrap around.
 fn frame_time_ms(frame: u64, fps_numerator: u32, fps_denominator: u32) -> u64 {
     if fps_numerator == 0 {
         return 0;
     }
     let millis = frame as u128 * 1000 * u128::from(fps_denominator) / u128::from(fps_numerator);
-    millis.min(u128::from(u64::MAX)) as u64
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// Paint a picture through a watercolour wash and write the result.

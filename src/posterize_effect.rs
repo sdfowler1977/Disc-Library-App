@@ -23,22 +23,19 @@ pub const OPERATION: &str = "posterize_effect";
 pub const DITHER_MODES: &[&str] = &["none", "ordered", "floyd_steinberg"];
 
 /// The curves a keyframe can ease along.
-pub const EASING_MODES: &[&str] = &[
-    "ease_in_out",
-    "linear",
-    "ease_in",
-    "ease_out",
-    "hold",
-];
+pub const EASING_MODES: &[&str] = &["ease_in_out", "linear", "ease_in", "ease_out", "hold"];
 
 /// The fewest levels a channel may be reduced to.
 ///
-/// Mathematical floor (two-level binary quantization): a uniform quantization
-/// ladder spanning `[0, maximum]` has step size `maximum / (levels - 1)`,
-/// which requires at least two levels (`levels >= 2`) so the step denominator
-/// `levels - 1` is positive. No upper ceiling is enforced, so high-depth
-/// sources and arbitrary user-specified level counts above 256 are accepted.
-pub const MIN_LEVELS: u32 = 2;
+/// Exact reference value: `1` (published posterize minimum is 1 level per
+/// channel; 0 levels cannot represent any colour value). At `levels == 1`
+/// every RGB channel quantizes to the single tone midpoint `(maximum * 0.5).round()`
+/// (`128` for 8-bit `[0, 255]`, `32768` for 16-bit `[0, 65535]`). For
+/// `levels >= 2`, the uniform quantization ladder spans `[0, maximum]` with
+/// step `maximum / (levels - 1)`. No upper ceiling is enforced beyond the
+/// `u32` integer width (`u32::MAX = 4_294_967_295`), so levels 1–64, 256,
+/// and higher counts for high-depth sources are all accepted.
+pub const MIN_LEVELS: u32 = 1;
 
 /// The fields one posterize request carries.
 pub const REQUEST_FIELDS: &[&str] = &[
@@ -54,7 +51,9 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "bitrate_kbps",
 ];
 
-/// The ordered dither matrix, eight rows by eight columns, as Bayer values.
+/// The ordered dither matrix, eight rows by eight columns, as Bayer values
+/// (`0..=63`, normalized over `64` cells; Bayer 1973, "An Optimum Method for
+/// Two-Level Rendition of Continuous-Tone Pictures", IEEE ICC 1973).
 const BAYER8: [[f64; 8]; 8] = [
     [0.0, 32.0, 8.0, 40.0, 2.0, 34.0, 10.0, 42.0],
     [48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0],
@@ -209,10 +208,10 @@ impl Keyframe {
                     .as_f64()
                     .filter(|number| number.is_finite())
                     .ok_or_else(|| format!("strength must be a number, got {value}"))?;
+                // Closed unit interval [0.0, 1.0]: standard linear dry/wet blend
+                // factor (0 = original, 1 = quantized).
                 if !(0.0..=1.0).contains(&strength) {
-                    return Err(format!(
-                        "strength stays between 0 and 1, got {strength}"
-                    ));
+                    return Err(format!("strength stays between 0 and 1, got {strength}"));
                 }
                 Some(strength)
             }
@@ -223,14 +222,9 @@ impl Keyframe {
                 let name = value
                     .as_str()
                     .ok_or_else(|| format!("dither must be a name, got {value}"))?;
-                Some(
-                    DitherMode::parse(name).ok_or_else(|| {
-                        format!(
-                            "dither is one of {}, got {name}",
-                            DITHER_MODES.join(", ")
-                        )
-                    })?,
-                )
+                Some(DitherMode::parse(name).ok_or_else(|| {
+                    format!("dither is one of {}, got {name}", DITHER_MODES.join(", "))
+                })?)
             }
         };
         let easing = match object.get("easing") {
@@ -332,14 +326,17 @@ impl Settings {
             let name = value
                 .as_str()
                 .ok_or_else(|| format!("dither must be a name, got {value}"))?;
-            settings.dither = DitherMode::parse(name)
-                .ok_or_else(|| format!("dither is one of {}, got {name}", DITHER_MODES.join(", ")))?;
+            settings.dither = DitherMode::parse(name).ok_or_else(|| {
+                format!("dither is one of {}, got {name}", DITHER_MODES.join(", "))
+            })?;
         }
         if let Some(value) = request.get("strength") {
             let strength = value
                 .as_f64()
                 .filter(|number| number.is_finite())
                 .ok_or_else(|| format!("strength must be a number, got {value}"))?;
+            // Closed unit interval [0.0, 1.0]: standard linear dry/wet blend
+            // factor (0 = original, 1 = quantized).
             if !(0.0..=1.0).contains(&strength) {
                 return Err(format!("strength stays between 0 and 1, got {strength}"));
             }
@@ -365,8 +362,11 @@ impl Settings {
                 .as_f64()
                 .filter(|number| number.is_finite())
                 .ok_or_else(|| format!("start_seconds must be a number, got {value}"))?;
+            // Timeline origin is 0.0 s (frame 0); negative timestamps are outside the clip.
             if seconds < 0.0 {
-                return Err(format!("start_seconds stays at or after zero, got {seconds}"));
+                return Err(format!(
+                    "start_seconds stays at or after zero, got {seconds}"
+                ));
             }
             settings.start_seconds = seconds;
         }
@@ -378,6 +378,7 @@ impl Settings {
                     .as_f64()
                     .filter(|number| number.is_finite())
                     .ok_or_else(|| format!("end_seconds must be a number, got {value}"))?;
+                // Timeline origin is 0.0 s (frame 0); negative timestamps are outside the clip.
                 if seconds < 0.0 {
                     return Err(format!("end_seconds stays at or after zero, got {seconds}"));
                 }
@@ -388,6 +389,7 @@ impl Settings {
             let workers = value
                 .as_u64()
                 .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
+            // Native usize width bound; 0 selects automatic resource-policy scheduling.
             settings.workers = usize::try_from(workers)
                 .map_err(|_| format!("workers carries {workers}, which is out of range"))?;
         }
@@ -419,9 +421,7 @@ impl Settings {
             }
             if let Some(strength) = key.strength {
                 if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
-                    return Err(format!(
-                        "strength stays between 0 and 1, got {strength}"
-                    ));
+                    return Err(format!("strength stays between 0 and 1, got {strength}"));
                 }
             }
         }
@@ -454,6 +454,8 @@ impl Settings {
             };
         }
         FrameSettings {
+            // Preserve the published minimum (`MIN_LEVELS = 1`) after floating-point
+            // interpolation and rounding between validated keyframes.
             levels: self
                 .interpolate(time_ms, f64::from(self.levels), |key| {
                     key.levels.map(f64::from)
@@ -548,6 +550,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
         }
     }
     validate_request_object(fields)?;
+    crate::chroma_key::parse_bitrate_kbps(input)?;
     let settings = Settings::from_json(input)?;
     settings.validate()
 }
@@ -595,6 +598,7 @@ impl PosterizePlane for Bytes<'_> {
     }
 
     fn maximum(&self) -> f64 {
+        // Exact 8-bit unsigned sample ceiling (`u8::MAX = 255`; ISO/IEC 15948 PNG & Netpbm P6).
         255.0
     }
 
@@ -610,6 +614,7 @@ impl PosterizePlane for Bytes<'_> {
 
     fn write(&mut self, row: usize, column: usize, channels: [f64; 4]) {
         let pixel = &mut self.rows[row][column * 4..column * 4 + 4];
+        // Clamp to the exact 8-bit channel domain [0, 255] (`u8::MIN..=u8::MAX`).
         pixel[0] = channels[0].round().clamp(0.0, 255.0) as u8;
         pixel[1] = channels[1].round().clamp(0.0, 255.0) as u8;
         pixel[2] = channels[2].round().clamp(0.0, 255.0) as u8;
@@ -641,6 +646,7 @@ impl PosterizePlane for Samples<'_> {
     }
 
     fn maximum(&self) -> f64 {
+        // Exact 16-bit unsigned sample ceiling (`u16::MAX = 65535`; ISO/IEC 15948 PNG & Netpbm P6).
         65535.0
     }
 
@@ -656,6 +662,7 @@ impl PosterizePlane for Samples<'_> {
 
     fn write(&mut self, row: usize, column: usize, channels: [f64; 4]) {
         let pixel = &mut self.rows[row][column];
+        // Clamp to the exact 16-bit channel domain [0, 65535] (`u16::MIN..=u16::MAX`).
         pixel.r = channels[0].round().clamp(0.0, 65535.0) as u16;
         pixel.g = channels[1].round().clamp(0.0, 65535.0) as u16;
         pixel.b = channels[2].round().clamp(0.0, 65535.0) as u16;
@@ -663,7 +670,16 @@ impl PosterizePlane for Samples<'_> {
     }
 }
 
-/// The ladder a channel value falls on.
+/// The single quantization level for `levels == 1`: the tone midpoint of the
+/// channel sample domain `[0, maximum]`, rounded to the nearest integer sample
+/// (`128` for 8-bit `maximum = 255`, `32768` for 16-bit `maximum = 65535`,
+/// matching 16-to-8-bit narrowing `narrow(32768) == 128`).
+fn single_level(maximum: f64) -> f64 {
+    (maximum * 0.5).round()
+}
+
+/// The ladder a channel value falls on, clamped to the channel sample domain
+/// `[0, maximum]` (`[0, 255]` for 8-bit, `[0, 65535]` for 16-bit).
 fn quantize(value: f64, step: f64, maximum: f64) -> f64 {
     if step <= 0.0 {
         return value.clamp(0.0, maximum);
@@ -671,7 +687,8 @@ fn quantize(value: f64, step: f64, maximum: f64) -> f64 {
     ((value / step).round() * step).clamp(0.0, maximum)
 }
 
-/// The bias an ordered dither gives a pixel before it is quantized.
+/// The bias an ordered dither gives a pixel before it is quantized, using the
+/// 8×8 Bayer matrix (`64` cells, centered to `(-0.5, +0.5)` of one step).
 fn ordered_offset(row: usize, column: usize, step: f64) -> f64 {
     let threshold = BAYER8[row & 7][column & 7];
     ((threshold + 0.5) / 64.0 - 0.5) * step
@@ -689,9 +706,26 @@ fn blend(original: f64, quantized: f64, strength: f64) -> f64 {
 fn posterize_independent<P: PosterizePlane>(plane: &mut P, frame: FrameSettings) -> u64 {
     let width = plane.width();
     let maximum = plane.maximum();
-    let step = maximum / f64::from(frame.levels - 1);
     let top = plane.top();
     let mut changed = 0u64;
+    if frame.levels == 1 {
+        let target = single_level(maximum);
+        for row in 0..plane.height() {
+            for column in 0..width {
+                let channels = plane.read(row, column);
+                let mut out = channels;
+                for channel in 0..3 {
+                    out[channel] = blend(channels[channel], target, frame.strength);
+                }
+                if out != channels {
+                    changed += 1;
+                }
+                plane.write(row, column, out);
+            }
+        }
+        return changed;
+    }
+    let step = maximum / f64::from(frame.levels - 1);
     for row in 0..plane.height() {
         for column in 0..width {
             let channels = plane.read(row, column);
@@ -701,6 +735,7 @@ fn posterize_independent<P: PosterizePlane>(plane: &mut P, frame: FrameSettings)
                     DitherMode::Ordered => ordered_offset(top + row, column, step),
                     _ => 0.0,
                 };
+                // Keep dither-biased samples within the channel domain [0, maximum].
                 let biased = (channels[channel] + offset).clamp(0.0, maximum);
                 let quantized = quantize(biased, step, maximum);
                 out[channel] = blend(channels[channel], quantized, frame.strength);
@@ -714,7 +749,9 @@ fn posterize_independent<P: PosterizePlane>(plane: &mut P, frame: FrameSettings)
     changed
 }
 
-/// Reduce a picture in place, diffusing the quantization residual.
+/// Reduce a picture in place, diffusing the quantization residual using the
+/// published Floyd-Steinberg weights (`7/16`, `3/16`, `5/16`, `1/16`; sum `1.0`,
+/// Floyd & Steinberg 1976).
 ///
 /// The residual of one pixel reaches the next pixel in the row and the row
 /// below, so the whole picture is read in one run.
@@ -723,6 +760,11 @@ fn posterize_diffused<P: PosterizePlane>(
     frame: FrameSettings,
     policy: &BudgetPolicy,
 ) -> R<u64> {
+    if frame.levels == 1 {
+        // A single-level ladder has only one output rung (`single_level(maximum)`),
+        // so quantization residual cannot shift any neighbour to a different rung.
+        return Ok(posterize_independent(plane, frame));
+    }
     let width = plane.width();
     let height = plane.height();
     let maximum = plane.maximum();
@@ -743,11 +785,15 @@ fn posterize_diffused<P: PosterizePlane>(
             let channels = plane.read(row, column);
             let mut out = channels;
             for channel in 0..3 {
-                let source = (channels[channel] + vertical[column][channel] + right[column][channel])
-                    .clamp(0.0, maximum);
+                // Keep error-accumulated samples within the channel domain [0, maximum].
+                let source =
+                    (channels[channel] + vertical[column][channel] + right[column][channel])
+                        .clamp(0.0, maximum);
                 let quantized = quantize(source, step, maximum);
                 out[channel] = blend(channels[channel], quantized, frame.strength);
                 let residual = source - out[channel];
+                // Floyd-Steinberg diffusion kernel: 7/16 right, 3/16 bottom-left,
+                // 5/16 bottom, 1/16 bottom-right (sum = 16/16 = 1.0).
                 if column + 1 < width {
                     right[column + 1][channel] += residual * (7.0 / 16.0);
                 }
@@ -780,7 +826,8 @@ fn posterize_diffused<P: PosterizePlane>(
     Ok(changed)
 }
 
-/// How many workers a posterizer run may use.
+/// How many workers a posterizer run may use (at least `1` execution worker;
+/// `0` delegates to the active resource policy with no artificial cap).
 pub fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
     let workers = if requested == 0 {
         crate::memory_budget::auto_parallel_encodes(policy.mode, policy.runtime_limits().cpu_cores)
@@ -790,7 +837,8 @@ pub fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
     workers.max(1)
 }
 
-/// The rows of every band a picture is read in.
+/// The rows of every band a picture is read in: at least `1` band and at most
+/// `height` bands (minimum 1 row per band so no empty worker band is created).
 fn band_plan(height: usize, workers: usize) -> Vec<usize> {
     if height == 0 {
         return Vec::new();
@@ -874,7 +922,7 @@ pub fn posterize_bytes(
     let started = Instant::now();
     let mut report = Report::default();
     if width == 0 || height == 0 {
-        report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = elapsed_ms(started);
         return Ok(report);
     }
     let pixels = u64::try_from(width)
@@ -885,7 +933,9 @@ pub fn posterize_bytes(
     report.frames = 1;
     report.active_frames = 1;
     if frame.dither == DitherMode::FloydSteinberg {
-        let row_bytes = width.checked_mul(4).ok_or("Picture row byte count overflows")?;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or("Picture row byte count overflows")?;
         let rows: Vec<&mut [u8]> = data.chunks_mut(row_bytes).collect();
         let mut plane = Bytes {
             rows,
@@ -895,7 +945,9 @@ pub fn posterize_bytes(
         report.changed_pixels = posterize_diffused(&mut plane, frame, policy)?;
         report.workers = 1;
     } else {
-        let row_bytes = width.checked_mul(4).ok_or("Picture row byte count overflows")?;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or("Picture row byte count overflows")?;
         let mut rows: Vec<&mut [u8]> = data.chunks_mut(row_bytes).collect();
         let plan = band_plan(height, workers);
         let mut bands: Vec<(Vec<&mut [u8]>, usize)> = Vec::with_capacity(plan.len());
@@ -956,8 +1008,13 @@ pub fn posterize_bytes(
         report.changed_pixels = changed;
         report.workers = spawned.max(1);
     }
-    report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = elapsed_ms(started);
     Ok(report)
+}
+
+/// Saturate `u128` elapsed milliseconds at `u64::MAX` to avoid silent cast wraparound.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Reduce a picture of sixteen bit samples in place.
@@ -978,7 +1035,7 @@ pub fn posterize_samples(
     let started = Instant::now();
     let mut report = Report::default();
     if width == 0 || height == 0 {
-        report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = elapsed_ms(started);
         return Ok(report);
     }
     let pixels = u64::try_from(width)
@@ -1060,7 +1117,7 @@ pub fn posterize_samples(
         report.changed_pixels = changed;
         report.workers = spawned.max(1);
     }
-    report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = elapsed_ms(started);
     Ok(report)
 }
 
@@ -1080,9 +1137,10 @@ pub fn posterize_clip(
     let started = Instant::now();
     let mut report = Report::default();
     if frames.is_empty() || width == 0 || height == 0 {
-        report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = elapsed_ms(started);
         return Ok(report);
     }
+    // Cap worker count at frames.len() (minimum 1 frame per batch) so no empty worker spawns.
     let workers = effective_workers(workers, policy).min(frames.len()).max(1);
     let chunk = frames.len().div_ceil(workers).max(1);
     let mut worker_error: Option<String> = None;
@@ -1106,14 +1164,8 @@ pub fn posterize_clip(
                         batch_report.frames += 1;
                         continue;
                     }
-                    let measured = posterize_bytes(
-                        frame,
-                        width,
-                        height,
-                        frame_settings,
-                        1,
-                        policy,
-                    )?;
+                    let measured =
+                        posterize_bytes(frame, width, height, frame_settings, 1, policy)?;
                     batch_report.frames += 1;
                     batch_report.active_frames += 1;
                     batch_report.pixels += measured.pixels;
@@ -1162,7 +1214,7 @@ pub fn posterize_clip(
         report.merge(&batch_report);
     }
     report.workers = spawned.max(1);
-    report.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = elapsed_ms(started);
     Ok(report)
 }
 
@@ -1212,7 +1264,9 @@ pub fn preview(request: &Value) -> R<Preview> {
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
-    let rgba_bytes = count.checked_mul(4).ok_or("Posterize preview byte count overflows")?;
+    let rgba_bytes = count
+        .checked_mul(4)
+        .ok_or("Posterize preview byte count overflows")?;
     let plane_bytes = crate::color_scopes::frame_resident_bytes(&decoded.frame);
     let lease = reserve_dispatch(&policy, plane_bytes, None)
         .map_err(|err| format!("Posterize preview source planes: {err}"))?;
@@ -1223,6 +1277,8 @@ pub fn preview(request: &Value) -> R<Preview> {
         .map_err(|_| "Posterize preview could not allocate the picture")?;
     let (red, green, blue) = frame.display_rgb();
     for index in 0..count {
+        // Exact 16-bit (0..=65535) to 8-bit (0..=255) rounding scale: 65535 / 255 = 257,
+        // half-up rounding bias 128 = 257 / 2; opaque default = 255 (u8::MAX).
         let alpha = frame
             .alpha
             .as_ref()
@@ -1295,7 +1351,10 @@ mod tests {
         let mut data = flat(1, 1, [100, 100, 100, 255]);
         posterize_bytes(&mut data, 1, 1, frame, 1, &policy).unwrap();
         let value = f64::from(data[0]);
-        assert!((value - 50.0).abs() < 1.5, "half strength halves the move, got {value}");
+        assert!(
+            (value - 50.0).abs() < 1.5,
+            "half strength halves the move, got {value}"
+        );
     }
 
     #[test]
@@ -1345,7 +1404,10 @@ mod tests {
         posterize_bytes(&mut data, 64, 64, frame, 1, &policy).unwrap();
         let after: u64 = data.chunks_exact(4).map(|pixel| u64::from(pixel[0])).sum();
         let drift = (after as f64 - before as f64).abs() / before as f64;
-        assert!(drift < 0.02, "the diffused picture keeps its mean, drifted {drift}");
+        assert!(
+            drift < 0.02,
+            "the diffused picture keeps its mean, drifted {drift}"
+        );
     }
 
     #[test]
@@ -1392,7 +1454,11 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(settings.at(0).levels, 2);
-        assert_eq!(settings.at(500).levels, 5, "the ladder runs between the keyframes");
+        assert_eq!(
+            settings.at(500).levels,
+            5,
+            "the ladder runs between the keyframes"
+        );
         assert_eq!(settings.at(1000).levels, 8);
         assert_eq!(settings.at(5000).levels, 8, "the last keyframe holds");
     }
@@ -1445,15 +1511,9 @@ mod tests {
 
     #[test]
     fn a_request_carries_only_the_fields_the_posterizer_reads() {
-        let fields = serde_json::Map::from_iter([(
-            "levels".to_owned(),
-            json!(4),
-        )]);
+        let fields = serde_json::Map::from_iter([("levels".to_owned(), json!(4))]);
         validate_request_object(&fields).unwrap();
-        let fields = serde_json::Map::from_iter([(
-            "cell_size".to_owned(),
-            json!(4),
-        )]);
+        let fields = serde_json::Map::from_iter([("cell_size".to_owned(), json!(4))]);
         assert!(validate_request_object(&fields).is_err());
     }
 
@@ -1461,8 +1521,11 @@ mod tests {
     fn the_defaults_refuse_a_source_and_an_output() {
         assert!(validate_defaults(&json!({"source": "a.png"})).is_err());
         assert!(validate_defaults(&json!({"output": "b.png"})).is_err());
+        assert!(validate_defaults(&json!({"levels": 1})).is_ok());
         assert!(validate_defaults(&json!({"levels": 8})).is_ok());
-        assert!(validate_defaults(&json!({"levels": 1})).is_err());
+        assert!(validate_defaults(&json!({"levels": 0})).is_err());
+        assert!(validate_defaults(&json!({"bitrate_kbps": 4000})).is_ok());
+        assert!(validate_defaults(&json!({"bitrate_kbps": 0})).is_err());
     }
 
     #[test]
@@ -1547,13 +1610,138 @@ mod tests {
         let max_u32 = Settings::from_json(&json!({"levels": u32::MAX})).unwrap();
         assert_eq!(max_u32.levels, u32::MAX);
 
+        validate_defaults(&json!({"levels": 1})).unwrap();
         validate_defaults(&json!({"levels": 1024})).unwrap();
-        assert!(Settings::from_json(&json!({"levels": 0})).is_err());
-        assert!(Settings::from_json(&json!({"levels": 1})).is_err());
-        assert!(Settings::from_json(&json!({
+        assert_eq!(
+            Settings::from_json(&json!({"levels": 1})).unwrap().levels,
+            1
+        );
+        let one_key = Settings::from_json(&json!({
             "keyframes": [{"time_ms": 0, "levels": 1}]
         }))
+        .unwrap();
+        assert_eq!(one_key.at(0).levels, 1);
+        assert!(Settings::from_json(&json!({"levels": 0})).is_err());
+        assert!(Settings::from_json(&json!({
+            "keyframes": [{"time_ms": 0, "levels": 0}]
+        }))
         .is_err());
+    }
+
+    #[test]
+    fn one_level_quantizes_to_midpoint_across_depths_dithers_and_keyframes() {
+        let policy = crate::memory_budget::shared_system_policy();
+        for dither in [
+            DitherMode::None,
+            DitherMode::Ordered,
+            DitherMode::FloydSteinberg,
+        ] {
+            let frame = FrameSettings {
+                levels: 1,
+                dither,
+                strength: 1.0,
+            };
+            let mut single_worker = vec![
+                0, 64, 255, 200, 128, 128, 128, 42, 10, 200, 240, 255, 255, 0, 127, 0,
+            ];
+            let mut multi_worker = single_worker.clone();
+            let report = posterize_bytes(&mut single_worker, 2, 2, frame, 1, &policy).unwrap();
+            let multi_report = posterize_bytes(&mut multi_worker, 2, 2, frame, 4, &policy).unwrap();
+            assert_eq!(
+                single_worker, multi_worker,
+                "band split agrees for levels=1 ({dither:?})"
+            );
+            assert_eq!(report.frames, 1);
+            assert_eq!(report.pixels, 4);
+            assert_eq!(
+                report.changed_pixels, 3,
+                "the pixel already at [128,128,128] is unchanged"
+            );
+            assert_eq!(multi_report.changed_pixels, 3);
+            let expected_alphas = [200u8, 42, 255, 0];
+            for (pixel, expected_alpha) in single_worker.chunks_exact(4).zip(expected_alphas) {
+                assert_eq!(
+                    &pixel[..3],
+                    &[128, 128, 128],
+                    "levels=1 collapses RGB to midpoint"
+                );
+                assert_eq!(pixel[3], expected_alpha, "alpha is never touched");
+            }
+            // Idempotence: a second pass on the already-collapsed image changes zero pixels.
+            let second = posterize_bytes(&mut single_worker, 2, 2, frame, 1, &policy).unwrap();
+            assert_eq!(second.changed_pixels, 0);
+
+            // 16-bit depth: collapses RGB to 32768 (which narrows to 128 in 8-bit) and keeps alpha.
+            let mut samples = vec![
+                crate::video_filters::Sample16 {
+                    r: 0,
+                    g: 32768,
+                    b: 65535,
+                    a: 12345,
+                },
+                crate::video_filters::Sample16 {
+                    r: 32768,
+                    g: 32768,
+                    b: 32768,
+                    a: 54321,
+                },
+            ];
+            let sample_report = posterize_samples(&mut samples, 2, 1, frame, 2, &policy).unwrap();
+            assert_eq!(sample_report.changed_pixels, 1);
+            for sample in &samples {
+                assert_eq!((sample.r, sample.g, sample.b), (32768, 32768, 32768));
+                assert_eq!(&sample.to_rgba8()[..3], &[128, 128, 128]);
+            }
+            assert_eq!(samples[0].a, 12345);
+            assert_eq!(samples[1].a, 54321);
+        }
+
+        // Strength blending works cleanly at levels=1.
+        let mut blended = vec![0u8, 128, 254, 99];
+        posterize_bytes(
+            &mut blended,
+            1,
+            1,
+            FrameSettings {
+                levels: 1,
+                dither: DitherMode::None,
+                strength: 0.5,
+            },
+            1,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(blended, vec![64, 128, 191, 99]);
+
+        let mut untouched = vec![17u8, 200, 99, 128];
+        let before = untouched.clone();
+        posterize_bytes(
+            &mut untouched,
+            1,
+            1,
+            FrameSettings {
+                levels: 1,
+                dither: DitherMode::None,
+                strength: 0.0,
+            },
+            1,
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(untouched, before);
+
+        // Keyframes interpolate smoothly starting from levels=1.
+        let keyframed = Settings::from_json(&json!({
+            "levels": 1,
+            "keyframes": [
+                {"time_ms": 0, "levels": 1, "easing": "linear"},
+                {"time_ms": 1000, "levels": 5, "easing": "linear"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(keyframed.at(0).levels, 1);
+        assert_eq!(keyframed.at(500).levels, 3);
+        assert_eq!(keyframed.at(1000).levels, 5);
     }
 
     #[test]
@@ -1613,7 +1801,11 @@ mod tests {
     #[test]
     fn eight_bit_bytes_accept_levels_above_256_across_dither_modes() {
         let policy = crate::memory_budget::shared_system_policy();
-        for dither in [DitherMode::None, DitherMode::Ordered, DitherMode::FloydSteinberg] {
+        for dither in [
+            DitherMode::None,
+            DitherMode::Ordered,
+            DitherMode::FloydSteinberg,
+        ] {
             for levels in [257u32, 1024, 65536] {
                 let mut data = flat(4, 2, [73, 149, 211, 200]);
                 let frame = FrameSettings {

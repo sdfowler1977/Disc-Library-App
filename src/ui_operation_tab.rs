@@ -7763,11 +7763,12 @@ fn format_posterize_effect_lines(response: &OperationValue) -> Vec<String> {
     };
     let mut lines = Vec::new();
     let levels = report["levels"].as_u64().unwrap_or(0);
+    let level_word = if levels == 1 { "level" } else { "levels" };
     let dither = report["dither"].as_str().unwrap_or("none");
     let strength = report["strength"].as_f64().unwrap_or(1.0);
     push_wrapped(
         &mut lines,
-        format!("Posterize  ·  {levels} levels  ·  {dither}  ·  strength {strength:.2}"),
+        format!("Posterize  ·  {levels} {level_word}  ·  {dither}  ·  strength {strength:.2}"),
     );
     let frames = report["frames"].as_u64().unwrap_or(0);
     let active = report["active_frames"].as_u64().unwrap_or(0);
@@ -44132,5 +44133,60 @@ mod operation_tests {
             frames.before.rgba, frames.after.rgba,
             "a clip whose range covers the first frame previews the reduction"
         );
+    }
+
+    /// Regression: `levels=1` is a valid published setting and must produce a
+    /// live before/after preview in the operations panel rather than an error.
+    #[test]
+    fn the_posterize_panel_previews_single_level_reduction() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-level-one");
+        let still = data.path.join("still.ppm");
+        let mut ppm = b"P6\n16 8\n255\n".to_vec();
+        for y in 0..8u8 {
+            for x in 0..16u8 {
+                ppm.extend_from_slice(&[x * 16, y * 32, 200]);
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.action("op:field:levels").unwrap();
+        app.input("1");
+        app.draw(&mut canvas);
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["levels"], json!(1), "{payload}");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.posterize_frames.is_none()
+            && app.operation.posterize_preview_error.is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the posterize levels=1 preview never completed"
+            );
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            app.operation.posterize_preview_error.is_empty(),
+            "levels=1 must preview without error: {}",
+            app.operation.posterize_preview_error
+        );
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(frames.before.rgba, frames.after.rgba);
+        for pixel in frames.after.rgba.chunks_exact(4) {
+            assert_eq!(&pixel[..3], &[128, 128, 128], "levels=1 collapses RGB to midpoint");
+            assert_eq!(pixel[3], 255, "alpha is preserved");
+        }
     }
 }
