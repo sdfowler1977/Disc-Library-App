@@ -237,7 +237,7 @@ fn verify_hevc_sample_clean_with_len_size(sample: &[u8], nal_length_size: usize)
     Ok(())
 }
 
-fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>) -> R<()> {
+fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>, isolated: bool) -> R<()> {
     if t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3") {
         let nal_len_size = avcc_nal_length_size(&t.avcc_record);
         let cleaned = strip_non_playback_sei_with_len_size(buf, nal_len_size)?;
@@ -250,12 +250,73 @@ fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>) -> R<()> {
         *buf = cleaned;
     } else if t.is_audio() && t.codec == "mp4a" && t.audio_specific_config != [0, 0] {
         clean_aac_sample(buf)?;
-    } else if t.is_subtitle() && t.codec == "tx3g" && buf.is_empty() {
+    } else if t.is_subtitle() && t.codec == "tx3g" && buf.is_empty() && isolated {
         // A copied gap may be the only sample in a cut. Carry an explicit
-        // zero-length text field so players can parse and clear that cue.
+        // zero-length text field so players can parse and clear that cue. An
+        // interior gap beside real cues stays byte-identical so a wholesale
+        // track copy preserves the source exactly.
         buf.extend_from_slice(&0u16.to_be_bytes());
     }
     Ok(())
+}
+
+#[test]
+fn sanitize_track_sample_clears_only_an_isolated_subtitle_gap() {
+    let track = Mp4Track {
+        handler: *b"subt",
+        language: *b"eng",
+        name: "captions".into(),
+        enabled: true,
+        alternate_group: 0,
+        codec: "tx3g".into(),
+        width: 0,
+        height: 0,
+        sample_rate: 0,
+        channels: 0,
+        avcc_record: Vec::new(),
+        field_order: None,
+        color_primaries: None,
+        transfer_characteristics: None,
+        matrix_coefficients: None,
+        full_range: None,
+        color_nclx: None,
+        color_description: None,
+        color_icc: None,
+        hdr_boxes: Vec::new(),
+        audio_specific_config: [0, 0],
+        audio_specific_config_raw: Vec::new(),
+        alac_cookie: Vec::new(),
+        pcm: None,
+        is_ac3: false,
+        timescale: 1000,
+        pcm_little_endian: false,
+        sample_delta: 0,
+        sample_durations: Vec::new(),
+        duration_ticks: 0,
+        media_start: 0,
+        start_delay_ticks: 0,
+        start_delay_timescale: 1,
+        edit_delay_ticks: 0,
+        movie_timescale: 0,
+        start_delay_ms: 0,
+        sizes: Vec::new(),
+        offsets: Vec::new(),
+        sync_samples: Vec::new(),
+        composition_offsets: Vec::new(),
+    };
+    // A gap a cut leaves alone must be parseable and clearable.
+    let mut isolated = Vec::new();
+    sanitize_track_sample(&track, &mut isolated, true).unwrap();
+    assert_eq!(isolated, [0, 0]);
+    // Interior gaps beside real cues stay byte-identical, so a wholesale
+    // track copy preserves the source exactly.
+    let mut interior = Vec::new();
+    sanitize_track_sample(&track, &mut interior, false).unwrap();
+    assert!(interior.is_empty());
+    // Real cues are never rewritten.
+    let mut cue = vec![0, 5, b'H', b'i'];
+    sanitize_track_sample(&track, &mut cue, true).unwrap();
+    assert_eq!(cue, [0, 5, b'H', b'i']);
 }
 
 fn verify_track_sample_clean(t: &Mp4Track, sample: &[u8]) -> R<()> {
@@ -1037,7 +1098,7 @@ fn copy_tracks(
             match entry {
                 SampleEntry::Copy { index, .. } => {
                     read_sample_into(&mut reader, t, *index, &mut buf)?;
-                    sanitize_track_sample(t, &mut buf)?;
+                    sanitize_track_sample(t, &mut buf, edit.samples.len() == 1)?;
                     let sz = u32::try_from(buf.len()).map_err(|_| "Movie size overflow")?;
                     writer.write_all(&buf).map_err(|e| e.to_string())?;
                     actual_sizes.push(sz);

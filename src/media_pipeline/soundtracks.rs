@@ -230,7 +230,7 @@ pub fn write(
                 check()?;
                 read_sample_into(&mut reader, track, index, &mut sample)?;
                 if track.is_video() {
-                    sanitize_track_sample(track, &mut sample)?;
+                    sanitize_track_sample(track, &mut sample, track.sizes.len() == 1)?;
                 }
                 sizes.push(u32::try_from(sample.len()).map_err(|_| "Movie sample too large")?);
                 writer.write_all(&sample).map_err(|e| e.to_string())?;

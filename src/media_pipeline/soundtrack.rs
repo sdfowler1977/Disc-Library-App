@@ -167,7 +167,7 @@ pub fn write(
             }
             for index in 0..track.sizes.len() {
                 read_sample_into(&mut reader, track, index, &mut buffer)?;
-                sanitize_track_sample(track, &mut buffer)?;
+                sanitize_track_sample(track, &mut buffer, track.sizes.len() == 1)?;
                 packet(&buffer)?;
             }
             tables
