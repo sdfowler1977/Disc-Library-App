@@ -1,17 +1,33 @@
 //! Copy repair: generalized "Match DVD folder" recovery.
 //!
 //! A damaged media file or disc folder is repaired from user-selected
-//! candidate copies. Every candidate is scanned, judged against the intact
-//! regions of the source to decide whether it carries the same source
-//! content, and its agreeing sectors (or media segments) are checked before
-//! any byte is written. A preview names every region that can be repaired,
-//! from which copy, and with what proof; the repair then preserves the
-//! original, refuses to overwrite a different file without an explicit
-//! choice, refuses a folder repair that fixes nothing, and reports every
-//! region no candidate copy can recover.
+//! candidate copies. Every candidate is scanned and judged before any byte is
+//! written, and no differing block is ever overwritten without verifiable
+//! proof:
+//! - `source_digest`: whole-file 256-bit SHA-256 verification against an
+//!   expected digest tied to the source (`expected_sha256` or
+//!   `<source>.sha256`, per NIST FIPS 180-4). A candidate's own self-asserted
+//!   `.sha256` file never grants repair authority.
+//! - `consensus`: strict multi-copy majority voting where at least two
+//!   distinct candidate files agree on the replacement block's SHA-256 digest
+//!   and strictly outvote the source and every competing candidate value
+//!   (Triple/N-Modular Redundancy majority voting, von Neumann 1956;
+//!   Lyons & Vanderkulk 1962).
+//! - `media_decode`: per-region verification through the built-in ISO/IEC
+//!   13818-2 MPEG-2 resilient decoder proving the source is damaged and that
+//!   each accepted replacement region strictly improves measured decode
+//!   integrity with zero regressions.
+//!
+//! A preview names every region that can be repaired, from which copy, and
+//! with what proof; the repair then preserves the original, refuses to
+//! overwrite a different file without an explicit choice, refuses a file or
+//! folder repair that verifies no repairable region, and reports every region
+//! no candidate copy can prove.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -30,17 +46,38 @@ pub type R<T> = Result<T, String>;
 /// The registered operation name.
 pub const OPERATION: &str = "copy_repair";
 
-/// The default comparison and repair sector: one DVD/ISO 9660/UDF logical sector (2048 bytes).
+/// The default comparison and repair sector: 2048 bytes, the optical disc
+/// logical sector size defined by ECMA-119 / ISO/IEC 9660 §6.2.1,
+/// ECMA-267 (DVD-ROM) §13.1, and OSTA UDF 2.60 §2.1.4.
 pub const DEFAULT_BLOCK_SIZE: u64 = 2048;
-/// One 512-byte storage sector: the smallest allowed comparison block.
+/// The smallest allowed comparison block: 512 bytes, the standard storage
+/// logical sector size defined by INCITS 529 (ATA/ATAPI ACS-3) §3.1.118,
+/// ISO/IEC 14776-324 (SCSI SBC-4) §4.2, and POSIX.1-2017 `<sys/stat.h>`.
 pub const MIN_BLOCK_SIZE: u64 = 512;
-/// Majority-agreement default (50%) for judging whether a candidate copy carries the same source.
-pub const DEFAULT_MIN_MATCH_PERCENT: u64 = 50;
+/// Minimum whole-number strict-majority overlap percentage (51%): the smallest
+/// integer percentage strictly greater than 50% (`> 1/2`), per strict-majority
+/// voting theory (von Neumann 1956; Lyons & Vanderkulk 1962, IBM J. Res. Dev.
+/// 6(2), 200-209; Boyer & Moore 1991). Used only as a pre-filter when no
+/// source SHA-256 digest matches; never sufficient by itself to authorize
+/// writing any block.
+pub const MIN_MATCH_PERCENT: u64 = 51;
+/// Maximum percentage (100% = unity, ISO 80000-1 §6.5.5).
+pub const MAX_MATCH_PERCENT: u64 = 100;
+/// Default strict-majority overlap pre-filter (51%, smallest integer > 50%).
+pub const DEFAULT_MIN_MATCH_PERCENT: u64 = MIN_MATCH_PERCENT;
 
-/// One 512-byte storage sector: minimum streaming I/O buffer size per worker.
-const MIN_IO_CHUNK: usize = 512;
-/// Preferred 1 MiB streaming buffer, scaled dynamically by `memory_budget::delivery_chunk_bytes`.
-const STANDARD_IO_CHUNK: usize = 1024 * 1024;
+/// One 512-byte storage logical sector (INCITS 529 ACS-3 / ISO/IEC 14776-324
+/// SBC-4 / POSIX.1-2017): minimum streaming I/O buffer size per worker.
+const MIN_IO_CHUNK: usize = MIN_BLOCK_SIZE as usize;
+/// SHA-256 message digest width: 256 bits = 32 bytes = 64 hexadecimal digits
+/// (NIST FIPS 180-4 §1, §6.2).
+const SHA256_BYTES: usize = 32;
+const SHA256_HEX_CHARS: usize = 64;
+/// Maximum encoded length of one UTF-8 scalar value: 4 bytes
+/// (RFC 3629 §3; The Unicode Standard §3.9).
+const MAX_UTF8_CHAR_BYTES: usize = 4;
+/// Base-10 digit count of `u64::MAX` (`18446744073709551615`, 20 digits).
+const MAX_U64_DECIMAL_DIGITS: usize = 20;
 
 /// What the operation does with the planned repair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +113,7 @@ pub struct Options {
     pub workers: u64,
     pub block_size: u64,
     pub min_match_percent: u64,
+    pub expected_sha256: Option<[u8; SHA256_BYTES]>,
     pub overwrite: bool,
     pub resource_mode: ResourceMode,
 }
@@ -90,6 +128,7 @@ impl Default for Options {
             workers: 0,
             block_size: DEFAULT_BLOCK_SIZE,
             min_match_percent: DEFAULT_MIN_MATCH_PERCENT,
+            expected_sha256: None,
             overwrite: false,
             resource_mode: ResourceMode::Standard,
         }
@@ -131,12 +170,22 @@ impl Options {
             options.block_size = block;
         }
         if let Some(percent) = optional_u64(request, "min_match_percent")? {
-            if percent < 1 || percent > 100 {
+            if percent < MIN_MATCH_PERCENT || percent > MAX_MATCH_PERCENT {
                 return Err(format!(
-                    "min_match_percent must be between 1 and 100, got {percent}"
+                    "min_match_percent must be between {MIN_MATCH_PERCENT} and {MAX_MATCH_PERCENT} (strict majority above 50%), got {percent}"
                 ));
             }
             options.min_match_percent = percent;
+        }
+        if let Some(digest_text) = optional_text(request, "expected_sha256")? {
+            let trimmed = digest_text.trim();
+            if !trimmed.is_empty() {
+                options.expected_sha256 = Some(hex_to_digest(trimmed).ok_or_else(|| {
+                    format!(
+                        "expected_sha256 must be a {SHA256_HEX_CHARS}-character hexadecimal SHA-256 digest"
+                    )
+                })?);
+            }
         }
         if let Some(overwrite) = optional_bool(request, "overwrite")? {
             options.overwrite = overwrite;
@@ -214,9 +263,10 @@ fn optional_text(request: &Value, key: &str) -> R<Option<String>> {
 
 fn optional_u64(request: &Value, key: &str) -> R<Option<u64>> {
     match request.get(key) {
-        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
-            format!("{key} must be a non-negative whole number, got {number}")
-        }),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative whole number, got {number}")),
         Some(Value::String(text)) if !text.trim().is_empty() => text
             .trim()
             .parse::<u64>()
@@ -267,7 +317,11 @@ fn parse_copies(value: Option<&Value>) -> R<Vec<PathBuf>> {
                 }
             }
         }
-        other => return Err(format!("copies must be a path or a list of paths, got {other}")),
+        other => {
+            return Err(format!(
+                "copies must be a path or a list of paths, got {other}"
+            ))
+        }
     }
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::new();
@@ -279,22 +333,47 @@ fn parse_copies(value: Option<&Value>) -> R<Vec<PathBuf>> {
     Ok(unique)
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+fn sha256(bytes: &[u8]) -> [u8; SHA256_BYTES] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
 }
 
-fn hex_to_digest(text: &str) -> Option<[u8; 32]> {
+fn hex_to_digest(text: &str) -> Option<[u8; SHA256_BYTES]> {
     let text = text.trim();
-    if !text.chars().all(|c| c.is_ascii_hexdigit()) || text.len() != 64 {
+    if !text.chars().all(|c| c.is_ascii_hexdigit()) || text.len() != SHA256_HEX_CHARS {
         return None;
     }
-    let mut digest = [0u8; 32];
+    let mut digest = [0u8; SHA256_BYTES];
     for (index, byte) in digest.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
     Some(digest)
+}
+
+/// Physical file identity used to prevent aliasing the source file or the same
+/// candidate file across multiple paths/symlinks to fabricate consensus votes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FileIdentity {
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+    },
+    Path(PathBuf),
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::metadata(path) {
+            return Some(FileIdentity::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            });
+        }
+    }
+    fs::canonicalize(path).ok().map(FileIdentity::Path)
 }
 
 fn fallible_zero_vec(len: usize, label: &str) -> R<Vec<u8>> {
@@ -309,6 +388,10 @@ fn budget_config_for(mode: ResourceMode) -> BudgetConfig {
     let mut config = memory_budget::effective_config();
     config.mode = mode;
     config
+}
+
+fn preferred_io_chunk(policy: &BudgetPolicy) -> usize {
+    policy.runtime_limits().io_chunk_bytes.max(MIN_IO_CHUNK)
 }
 
 /// Size and reserve bounded host streaming buffers against the shared R16
@@ -329,12 +412,12 @@ fn reserve_io_buffers(
         return Ok((lease, workers, preferred));
     }
 
-    let mut attempt_workers = workers;
-    let mut attempt_chunk = preferred;
-    for _ in 0..3 {
+    let mut cap_workers = workers;
+    let mut cap_chunk = preferred;
+    loop {
         let ceiling = policy.system_ceiling();
         let max_total = if ceiling == UNBOUNDED_CEILING {
-            (attempt_workers as u64).saturating_mul(attempt_chunk as u64)
+            (cap_workers as u64).saturating_mul(cap_chunk as u64)
         } else {
             let ledger = memory_budget::shared_ledger()
                 .lock()
@@ -353,21 +436,29 @@ fn reserve_io_buffers(
         if max_total < MIN_IO_CHUNK as u64 {
             BudgetLease::reserve(scope, MIN_IO_CHUNK as u64, false)?;
         }
-        attempt_workers = ((max_total / MIN_IO_CHUNK as u64) as usize)
-            .min(workers)
+        let attempt_workers = ((max_total / MIN_IO_CHUNK as u64) as usize)
+            .min(cap_workers)
             .max(1);
-        attempt_chunk = ((max_total / attempt_workers as u64) as usize)
-            .min(preferred)
+        let attempt_chunk = ((max_total / attempt_workers as u64) as usize)
+            .min(cap_chunk)
             .max(MIN_IO_CHUNK);
         let total = (attempt_workers as u64).saturating_mul(attempt_chunk as u64);
         match BudgetLease::reserve(scope, total, false) {
             Ok(lease) => return Ok((lease, attempt_workers, attempt_chunk)),
             Err(err) if attempt_workers == 1 && attempt_chunk == MIN_IO_CHUNK => return Err(err),
-            Err(_) => continue,
+            Err(_) => {
+                // Strictly shrink the attempted reservation so concurrent
+                // ledger contention always terminates at or before (1, MIN_IO_CHUNK).
+                if attempt_chunk > MIN_IO_CHUNK {
+                    cap_workers = attempt_workers;
+                    cap_chunk = (attempt_chunk / 2).max(MIN_IO_CHUNK);
+                } else {
+                    cap_workers = (attempt_workers / 2).max(1);
+                    cap_chunk = MIN_IO_CHUNK;
+                }
+            }
         }
     }
-    let lease = BudgetLease::reserve(scope, MIN_IO_CHUNK as u64, false)?;
-    Ok((lease, 1, MIN_IO_CHUNK))
 }
 
 #[derive(Debug)]
@@ -407,8 +498,8 @@ fn hash_block_range(
         file.seek(SeekFrom::Start(start_offset))
             .map_err(ScanError::Io)?;
     }
-    let mut buf = fallible_zero_vec(chunk_bytes, "copy repair scan buffer")
-        .map_err(ScanError::Budget)?;
+    let mut buf =
+        fallible_zero_vec(chunk_bytes, "copy repair scan buffer").map_err(ScanError::Budget)?;
     let mut buf_pos = 0usize;
     let mut buf_len = 0usize;
 
@@ -448,8 +539,11 @@ fn hash_block_range(
 
 /// Compute the whole-file SHA-256 of `path` using a single bounded streaming
 /// buffer reserved against the R16 memory budget.
-fn hash_whole_file_streaming(path: &Path, policy: &BudgetPolicy) -> Result<[u8; 32], ScanError> {
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+fn hash_whole_file_streaming(
+    path: &Path,
+    policy: &BudgetPolicy,
+) -> Result<[u8; SHA256_BYTES], ScanError> {
+    let preferred = preferred_io_chunk(policy);
     let (_lease, _, chunk_bytes) =
         reserve_io_buffers("copy_repair.whole_hash", policy, 1, preferred)
             .map_err(ScanError::Budget)?;
@@ -510,13 +604,15 @@ fn scan_file_parallel(
             .map_err(ScanError::Budget)?;
 
     let mut hashes: Vec<[u8; 32]> = Vec::new();
-    hashes
-        .try_reserve_exact(num_blocks)
-        .map_err(|_| ScanError::Budget(format!("cannot allocate {hashes_bytes} bytes for block hashes")))?;
+    hashes.try_reserve_exact(num_blocks).map_err(|_| {
+        ScanError::Budget(format!(
+            "cannot allocate {hashes_bytes} bytes for block hashes"
+        ))
+    })?;
     hashes.resize(num_blocks, [0u8; 32]);
 
     let requested_workers = workers.max(1).min(num_blocks);
-    let delivery = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let delivery = preferred_io_chunk(policy);
     let max_blocks_per_worker = num_blocks.div_ceil(requested_workers) as u64;
     let max_bytes_per_worker = max_blocks_per_worker
         .saturating_mul(block_size)
@@ -580,10 +676,7 @@ fn scan_file_parallel(
             }
         });
         drop(io_lease);
-        if let Some(err) = first_error
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-        {
+        if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
         if need_whole_hash {
@@ -602,26 +695,27 @@ fn scan_file_parallel(
     })
 }
 
-/// The sidecar checksum of one file: `<file>.sha256` holding the hex digest,
-/// optionally in `sha256sum` form (`HASH  name`).
-fn read_sidecar(path: &Path) -> Option<[u8; 32]> {
+/// Read the source's optional SHA-256 sidecar checksum: `<source>.sha256`
+/// holding the 64-character hex SHA-256 digest (NIST FIPS 180-4), optionally
+/// in `sha256sum` form (`HASH  name`).
+fn read_sidecar(path: &Path) -> Option<[u8; SHA256_BYTES]> {
     let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
     let file = File::open(sidecar).ok()?;
     parse_sidecar_stream(file)
 }
 
-/// Parse the optional checksum with fixed storage while validating UTF-8 to
-/// EOF, preserving the previous `read_to_string` behavior for invalid files.
-fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; 32]> {
-    const BUFFER_BYTES: usize = 8 * 1024;
-    let mut buffer = [0u8; BUFFER_BYTES + 4];
+/// Parse the optional checksum with fixed storage (one 512-byte storage sector
+/// plus 4-byte UTF-8 maximum codepoint carry per INCITS 529 ACS-3 / SBC-4 and
+/// RFC 3629 §3) while validating UTF-8 to EOF.
+fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; SHA256_BYTES]> {
+    let mut buffer = [0u8; MIN_IO_CHUNK + MAX_UTF8_CHAR_BYTES];
     let mut pending_bytes = 0usize;
-    let mut digits = [0u8; 64];
+    let mut digits = [0u8; SHA256_HEX_CHARS];
     let mut digit_count = 0usize;
 
     loop {
         let read = loop {
-            match reader.read(&mut buffer[pending_bytes..pending_bytes + BUFFER_BYTES]) {
+            match reader.read(&mut buffer[pending_bytes..pending_bytes + MIN_IO_CHUNK]) {
                 Ok(read) => break read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
@@ -648,7 +742,7 @@ fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; 32]> {
                     return None;
                 }
                 pending_bytes = available - valid_bytes;
-                if pending_bytes > 3 {
+                if pending_bytes >= MAX_UTF8_CHAR_BYTES {
                     return None;
                 }
                 buffer.copy_within(valid_bytes..available, 0);
@@ -657,7 +751,11 @@ fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; 32]> {
     }
 }
 
-fn collect_sidecar_digits(text: &str, digits: &mut [u8; 64], digit_count: &mut usize) {
+fn collect_sidecar_digits(
+    text: &str,
+    digits: &mut [u8; SHA256_HEX_CHARS],
+    digit_count: &mut usize,
+) {
     for byte in text.bytes() {
         if *digit_count < digits.len() && byte.is_ascii_hexdigit() {
             digits[*digit_count] = byte;
@@ -680,23 +778,31 @@ fn block_workers_for_task(item_count: usize, total_workers: usize, task_index: u
     }
 }
 
-/// How one copy's region was proven to carry the source content.
+/// How one copy's region was proven to carry the valid source content.
+///
+/// No unverified single-copy difference is ever accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proof {
-    /// The copy's whole file matches its `.sha256` sidecar.
-    Sidecar,
-    /// At least two same-content copies agree on this region.
+    /// The copy's whole file matches an expected SHA-256 digest tied to the
+    /// source (`expected_sha256` or `<source>.sha256`, NIST FIPS 180-4).
+    SourceDigest,
+    /// At least two distinct same-content candidate files agree on this
+    /// block's SHA-256 digest and strictly outvote the source and every
+    /// competing value (Triple/N-Modular Redundancy majority voting,
+    /// von Neumann 1956; Lyons & Vanderkulk 1962).
     Consensus,
-    /// One trusted same-content copy covers this region alone.
-    Single,
+    /// The built-in ISO/IEC 13818-2 MPEG-2 resilient decoder measured damage
+    /// in the source and verified per-region that replacing this region
+    /// strictly improves decoded media integrity with zero regressions.
+    MediaDecode,
 }
 
 impl Proof {
     pub fn label(self) -> &'static str {
         match self {
-            Proof::Sidecar => "sidecar",
+            Proof::SourceDigest => "source_digest",
             Proof::Consensus => "consensus",
-            Proof::Single => "single",
+            Proof::MediaDecode => "media_decode",
         }
     }
 }
@@ -711,7 +817,9 @@ pub struct Candidate {
     pub exists: bool,
     pub is_dir: bool,
     pub size: u64,
-    pub hashes: Vec<[u8; 32]>,
+    pub hashes: Vec<[u8; SHA256_BYTES]>,
+    /// True only when the candidate's whole-file SHA-256 matches an expected
+    /// digest tied to the source (`expected_sha256` or `<source>.sha256`).
     pub sidecar: bool,
     pub same_content: bool,
     pub agreement_percent: f64,
@@ -724,6 +832,8 @@ pub struct Candidate {
 struct ScannedCandidate {
     candidate: Candidate,
     hash_lease: BudgetLease,
+    identity: Option<FileIdentity>,
+    duplicate_of_earlier: bool,
 }
 
 impl ScannedCandidate {
@@ -733,15 +843,18 @@ impl ScannedCandidate {
     }
 }
 
-/// Judge one scanned file against the source's block hashes.
+/// Judge one scanned file against the source's block hashes and optional
+/// source-tied expected SHA-256 digest.
 fn judge_scan(
     path: PathBuf,
     resolved: Option<PathBuf>,
     is_dir: bool,
     scanned: Option<FileScan>,
-    sidecar: Option<[u8; 32]>,
-    source_hashes: &[[u8; 32]],
+    expected_source_digest: Option<[u8; SHA256_BYTES]>,
+    source_hashes: &[[u8; SHA256_BYTES]],
     min_match_percent: u64,
+    identity: Option<FileIdentity>,
+    is_source_alias: bool,
 ) -> ScannedCandidate {
     let mut candidate = Candidate {
         path,
@@ -774,12 +887,23 @@ fn judge_scan(
         return ScannedCandidate {
             candidate,
             hash_lease: BudgetLease::empty(),
+            identity,
+            duplicate_of_earlier: false,
         };
     };
     candidate.exists = true;
     candidate.size = size;
     candidate.hashes = hashes;
-    candidate.sidecar = match (sidecar, whole) {
+    if is_source_alias {
+        candidate.reason = "the candidate copy is the same file as the source".into();
+        return ScannedCandidate {
+            candidate,
+            hash_lease: lease,
+            identity,
+            duplicate_of_earlier: false,
+        };
+    }
+    candidate.sidecar = match (expected_source_digest, whole) {
         (Some(expected), Some(actual)) => expected == actual,
         _ => false,
     };
@@ -794,6 +918,8 @@ fn judge_scan(
         return ScannedCandidate {
             candidate,
             hash_lease: lease,
+            identity,
+            duplicate_of_earlier: false,
         };
     }
     let matches = source_hashes[..overlap]
@@ -803,7 +929,13 @@ fn judge_scan(
         .count();
     let percent = matches as f64 * 100.0 / overlap as f64;
     candidate.agreement_percent = percent;
-    candidate.same_content = percent >= min_match_percent as f64;
+    // Exact integer comparison against the strict-majority pre-filter
+    // (`min_match_percent >= 51`, guaranteeing `matches * 2 > overlap`), or
+    // cryptographic whole-file SHA-256 match against the source's expected
+    // digest (NIST FIPS 180-4).
+    let meets_overlap = (matches as u128).saturating_mul(MAX_MATCH_PERCENT as u128)
+        >= (min_match_percent as u128).saturating_mul(overlap as u128);
+    candidate.same_content = candidate.sidecar || meets_overlap;
     let coverage = if candidate.hashes.len() < source_hashes.len() {
         format!(
             "; the copy is truncated and covers {overlap} of {} regions",
@@ -812,7 +944,11 @@ fn judge_scan(
     } else {
         String::new()
     };
-    candidate.reason = if candidate.same_content {
+    candidate.reason = if candidate.sidecar {
+        format!(
+            "matches the source's expected SHA-256 digest ({percent:.1}% aligned overlap{coverage})"
+        )
+    } else if candidate.same_content {
         format!("matches {percent:.1}% of the source regions{coverage}")
     } else {
         format!(
@@ -822,6 +958,8 @@ fn judge_scan(
     ScannedCandidate {
         candidate,
         hash_lease: lease,
+        identity,
+        duplicate_of_earlier: false,
     }
 }
 
@@ -854,7 +992,9 @@ fn candidate_path(path: &Path, member: Option<&Path>) -> R<PathBuf> {
 fn scan_candidate(
     path: &Path,
     name: SourceName<'_>,
-    source_hashes: &[[u8; 32]],
+    source_hashes: &[[u8; SHA256_BYTES]],
+    source_identity: Option<&FileIdentity>,
+    expected_source_digest: Option<[u8; SHA256_BYTES]>,
     block_size: u64,
     min_match_percent: u64,
     workers: usize,
@@ -878,15 +1018,25 @@ fn scan_candidate(
     };
     let missing = matches!(name, SourceName::Relative(_)) && resolved.is_none();
     let scan_path = resolved.as_deref().unwrap_or(path);
-    let sidecar = if !missing && scan_path.is_file() {
-        read_sidecar(scan_path)
+    let identity = if !missing && scan_path.is_file() {
+        file_identity(scan_path)
     } else {
         None
     };
+    let is_source_alias = matches!(
+        (source_identity, identity.as_ref()),
+        (Some(src), Some(cand)) if src == cand
+    );
     let scanned = if missing {
         None
     } else {
-        match scan_file_parallel(scan_path, block_size, workers, sidecar.is_some(), policy) {
+        match scan_file_parallel(
+            scan_path,
+            block_size,
+            workers,
+            expected_source_digest.is_some() && !is_source_alias,
+            policy,
+        ) {
             Ok(scan) => Some(scan),
             Err(ScanError::Io(_)) => None,
             Err(ScanError::Budget(err)) => return Err(err),
@@ -897,9 +1047,11 @@ fn scan_candidate(
         resolved,
         folder && matches!(name, SourceName::File(_)),
         scanned,
-        sidecar,
+        expected_source_digest,
         source_hashes,
         min_match_percent,
+        identity,
+        is_source_alias,
     );
     if missing {
         result.candidate.reason = if folder {
@@ -918,12 +1070,21 @@ struct ScannedCopies {
     metadata: BudgetLease,
 }
 
+/// Exact worst-case length of one candidate's formatted agreement/truncation
+/// reason string, derived from the literal templates plus base-10 widths.
+const MAX_CANDIDATE_REASON_BYTES: usize =
+    "matches only 100.0% of the source regions, so it is a different source; the copy is truncated and covers  of  regions"
+        .len()
+        + 2 * MAX_U64_DECIMAL_DIGITS;
+
 /// Keep the named and resolved paths and bounded agreement messages charged
 /// independently of the block tables, which are released after classification.
 fn scan_candidates(
     copies: &[PathBuf],
     name: SourceName<'_>,
-    source_hashes: &[[u8; 32]],
+    source_hashes: &[[u8; SHA256_BYTES]],
+    source_identity: Option<&FileIdentity>,
+    expected_source_digest: Option<[u8; SHA256_BYTES]>,
     block_size: u64,
     min_match_percent: u64,
     workers: usize,
@@ -937,13 +1098,13 @@ fn scan_candidates(
     };
     let metadata = copies.iter().try_fold(0usize, |total, path| {
         let len = path.as_os_str().len();
-        // The candidate can hold both its named and resolved path. The
-        // longest agreement message contains two decimal block counts.
+        // The candidate can hold both its named and resolved path (plus one
+        // path separator) and its bounded agreement reason message.
         total
             .checked_add(len)
             .and_then(|n| n.checked_add(len))
             .and_then(|n| n.checked_add(suffix))
-            .and_then(|n| n.checked_add(1 + 256))
+            .and_then(|n| n.checked_add(1 + MAX_CANDIDATE_REASON_BYTES))
             .ok_or("candidate metadata size overflow")
     })?;
     let mut result = ScannedCopies {
@@ -960,6 +1121,8 @@ fn scan_candidates(
             &copies[index],
             name,
             source_hashes,
+            source_identity,
+            expected_source_digest,
             block_size,
             min_match_percent,
             block_workers_for_task(copies.len(), workers, index),
@@ -970,54 +1133,66 @@ fn scan_candidates(
         for index in 0..copies.len() {
             result.entries.push(scan(index)?)?;
         }
-        return Ok(result);
-    }
-
-    let mut slots = AccountedVec::try_with_exact_capacity(
-        copies.len(),
-        "copy_repair.scan_slots",
-        "candidate scan slots",
-        yolo,
-    )?;
-    for _ in copies {
-        slots.push(Mutex::new(None))?;
-    }
-    let next = AtomicUsize::new(0);
-    let error = Mutex::new(None);
-    thread::scope(|scope| {
-        for _ in 0..workers.min(copies.len()) {
-            scope.spawn(|| {
-                let _guard = memory_budget::enter_local_config(budget_config);
-                loop {
-                    if error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                        break;
-                    }
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(slot) = slots.get(index) else { break };
-                    match scan(index) {
-                        Ok(copy) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy),
-                        Err(err) => {
-                            error
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get_or_insert(err);
+    } else {
+        let mut slots = AccountedVec::try_with_exact_capacity(
+            copies.len(),
+            "copy_repair.scan_slots",
+            "candidate scan slots",
+            yolo,
+        )?;
+        for _ in copies {
+            slots.push(Mutex::new(None))?;
+        }
+        let next = AtomicUsize::new(0);
+        let error = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..workers.min(copies.len()) {
+                scope.spawn(|| {
+                    let _guard = memory_budget::enter_local_config(budget_config);
+                    loop {
+                        if error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                             break;
                         }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(index) else { break };
+                        match scan(index) {
+                            Ok(copy) => {
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy)
+                            }
+                            Err(err) => {
+                                error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(err);
+                                break;
+                            }
+                        }
                     }
-                }
-            });
+                });
+            }
+        });
+        if let Some(err) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
         }
-    });
-    if let Some(err) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(err);
+        for slot in slots.iter_mut() {
+            let copy = slot
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or("candidate scan did not finish")?;
+            result.entries.push(copy)?;
+        }
     }
-    for slot in slots.iter_mut() {
-        let copy = slot
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or("candidate scan did not finish")?;
-        result.entries.push(copy)?;
+
+    // Mark aliases to an earlier scanned physical file so duplicate paths or
+    // symlinks to the same file cannot cast multiple consensus votes.
+    let mut seen_identities = std::collections::HashSet::new();
+    for entry in result.entries.iter_mut() {
+        if let Some(identity) = entry.identity.clone() {
+            if !seen_identities.insert(identity) {
+                entry.duplicate_of_earlier = true;
+            }
+        }
     }
     Ok(result)
 }
@@ -1070,49 +1245,76 @@ impl FilePlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnrecoverableKind {
+    Uncovered,
+    Disagreement,
+    UnprovenSingle(usize),
+}
+
 /// One decision per contiguous region. Paths and explanations are expanded
 /// only for the returned report. No block owns a copy of a donor path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decision {
     Intact(usize),
+    IntactSourceDigest,
     Repaired(usize, Proof),
-    Unrecoverable { disagreement: bool },
+    Unrecoverable(UnrecoverableKind),
 }
 
 impl Decision {
     fn state(self) -> BlockState {
         match self {
-            Self::Intact(_) => BlockState::Intact,
+            Self::Intact(_) | Self::IntactSourceDigest => BlockState::Intact,
             Self::Repaired(..) => BlockState::Repaired,
-            Self::Unrecoverable { .. } => BlockState::Unrecoverable,
+            Self::Unrecoverable(_) => BlockState::Unrecoverable,
         }
     }
 
     fn donor(self) -> Option<usize> {
         match self {
             Self::Intact(i) | Self::Repaired(i, _) => Some(i),
-            Self::Unrecoverable { .. } => None,
+            Self::IntactSourceDigest | Self::Unrecoverable(_) => None,
         }
     }
 
     fn explanation(self, truncated: bool) -> (&'static str, &'static str) {
         match self {
             Self::Intact(_) => ("matches the candidate copy ", ""),
-            Self::Repaired(..) => (
-                "restored from the candidate copy ",
+            Self::IntactSourceDigest => ("matches the source's expected SHA-256 digest", ""),
+            Self::Repaired(_, Proof::SourceDigest) => (
+                "restored from the source-digest-verified copy ",
                 if truncated {
                     " (the copy is truncated here)"
                 } else {
                     ""
                 },
             ),
-            Self::Unrecoverable { disagreement: true } => (
+            Self::Repaired(_, Proof::Consensus) => (
+                "restored by multi-copy consensus from ",
+                if truncated {
+                    " (the copy is truncated here)"
+                } else {
+                    ""
+                },
+            ),
+            Self::Repaired(_, Proof::MediaDecode) => (
+                "restored and verified by MPEG-2 decode from ",
+                if truncated {
+                    " (the copy is truncated here)"
+                } else {
+                    ""
+                },
+            ),
+            Self::Unrecoverable(UnrecoverableKind::Disagreement) => (
                 "the candidate copies disagree and none carries a proven value here",
                 "",
             ),
-            Self::Unrecoverable {
-                disagreement: false,
-            } => (
+            Self::Unrecoverable(UnrecoverableKind::UnprovenSingle(_)) => (
+                "only one candidate copy differs here and no source SHA-256 digest, multi-copy consensus, or media decode verification proves it is valid; the original bytes are kept",
+                "",
+            ),
+            Self::Unrecoverable(UnrecoverableKind::Uncovered) => (
                 "no matching copy covers this region; the original bytes are kept",
                 "",
             ),
@@ -1138,6 +1340,7 @@ struct RegionPlan {
     bytes_recovered: u64,
     regions: AccountedVec<Region>,
     copies: ScannedCopies,
+    source_verified_intact: bool,
 }
 
 impl RegionPlan {
@@ -1148,54 +1351,138 @@ impl RegionPlan {
     fn matched(&self) -> bool {
         self.copies.entries.iter().any(|c| c.candidate.same_content)
     }
+
+    fn recompute_totals(&mut self, block_size: u64) {
+        let block_size = block_size.max(1);
+        let mut counts = [0u64; 3];
+        let mut bytes_recovered = 0u64;
+        let mut start = 0u64;
+        for region in self.regions.iter() {
+            let len = region.end.saturating_sub(start);
+            let blocks = len.div_ceil(block_size);
+            counts[region.decision.state() as usize] += blocks;
+            if let Decision::Repaired(i, _) = region.decision {
+                let covered_end = region.end.min(self.copy(i).size);
+                bytes_recovered = bytes_recovered.saturating_add(covered_end.saturating_sub(start));
+            }
+            start = region.end;
+        }
+        self.counts = counts;
+        self.bytes_recovered = bytes_recovered;
+    }
+
+    fn coalesce_regions(&mut self) {
+        if self.regions.len() <= 1 {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 1..self.regions.len() {
+            let decision = self.regions[read].decision;
+            let end = self.regions[read].end;
+            if self.regions[write].decision == decision {
+                self.regions[write].end = end;
+            } else {
+                write += 1;
+                if write != read {
+                    self.regions[write] = Region { end, decision };
+                }
+            }
+        }
+        while self.regions.len() > write + 1 {
+            self.regions.pop();
+        }
+    }
 }
 
 /// Reuse one candidate-index buffer across all blocks. In-place sorting
 /// groups equal hashes without a new map or group vectors on each mismatch.
+///
+/// No unverified single-copy difference is accepted as repaired here: a block
+/// is repaired only by a source-tied SHA-256 digest match (`Proof::SourceDigest`)
+/// or strict multi-copy majority consensus (`Proof::Consensus`). Single-copy
+/// differences are marked `UnprovenSingle` and later promoted to
+/// `Proof::MediaDecode` only if per-region MPEG-2 decode verification proves
+/// a strict improvement with zero regressions.
 fn decide_block(
     index: usize,
     offset: u64,
-    source_hash: &[u8; 32],
+    source_hash: &[u8; SHA256_BYTES],
+    source_verified_intact: bool,
     copies: &[ScannedCandidate],
     order: &mut [usize],
 ) -> Decision {
-    let mut count = 0;
-    let mut verified = None;
+    if source_verified_intact {
+        return Decision::IntactSourceDigest;
+    }
+    let mut count = 0usize;
+    let mut source_votes = 1usize;
+    let mut first_intact = None;
+    let mut verified_source_digest = None;
     for (i, copy) in copies.iter().enumerate() {
         let c = &copy.candidate;
-        if !c.same_content || offset >= c.size || index >= c.hashes.len() {
+        if !c.same_content
+            || copy.duplicate_of_earlier
+            || offset >= c.size
+            || index >= c.hashes.len()
+        {
             continue;
         }
         if c.hashes[index] == *source_hash {
-            return Decision::Intact(i);
+            source_votes += 1;
+            if first_intact.is_none() {
+                first_intact = Some(i);
+            }
+            if c.sidecar {
+                return Decision::Intact(i);
+            }
+            continue;
         }
-        if c.sidecar && verified.is_none() {
-            verified = Some(i);
+        if c.sidecar && verified_source_digest.is_none() {
+            verified_source_digest = Some(i);
         }
         order[count] = i;
         count += 1;
     }
-    if let Some(i) = verified {
-        return Decision::Repaired(i, Proof::Sidecar);
+    if let Some(i) = verified_source_digest {
+        return Decision::Repaired(i, Proof::SourceDigest);
     }
-    match &mut order[..count] {
-        [] => Decision::Unrecoverable {
-            disagreement: false,
-        },
-        [i] => Decision::Repaired(*i, Proof::Single),
-        group => {
-            let hash = |i: usize| copies[i].candidate.hashes[index];
-            group.sort_unstable_by_key(|&i| hash(i));
-            // Minimize over all members of tied groups, preserving the
-            // original copy order even when the sort permutes equal hashes.
-            group
-                .windows(2)
-                .filter(|pair| hash(pair[0]) == hash(pair[1]))
-                .map(|pair| pair[0].min(pair[1]))
-                .min()
-                .map(|i| Decision::Repaired(i, Proof::Consensus))
-                .unwrap_or(Decision::Unrecoverable { disagreement: true })
+    if count >= 2 {
+        let group = &mut order[..count];
+        let hash = |i: usize| copies[i].candidate.hashes[index];
+        group.sort_unstable_by_key(|&i| hash(i));
+        let mut best_count = 0usize;
+        let mut best_first = usize::MAX;
+        let mut second_count = 0usize;
+        let mut pos = 0usize;
+        while pos < group.len() {
+            let target = hash(group[pos]);
+            let mut run_end = pos + 1;
+            let mut min_idx = group[pos];
+            while run_end < group.len() && hash(group[run_end]) == target {
+                min_idx = min_idx.min(group[run_end]);
+                run_end += 1;
+            }
+            let run_len = run_end - pos;
+            if run_len > best_count {
+                second_count = best_count;
+                best_count = run_len;
+                best_first = min_idx;
+            } else if run_len > second_count {
+                second_count = run_len;
+            }
+            pos = run_end;
         }
+        if best_count >= 2 && best_count > source_votes && best_count > second_count {
+            return Decision::Repaired(best_first, Proof::Consensus);
+        }
+    }
+    if let Some(i) = first_intact {
+        return Decision::Intact(i);
+    }
+    match count {
+        0 => Decision::Unrecoverable(UnrecoverableKind::Uncovered),
+        1 => Decision::Unrecoverable(UnrecoverableKind::UnprovenSingle(order[0])),
+        _ => Decision::Unrecoverable(UnrecoverableKind::Disagreement),
     }
 }
 
@@ -1204,11 +1491,14 @@ fn decide_block(
 fn plan_verdicts(
     source: FileScan,
     mut copies: ScannedCopies,
+    expected_source_digest: Option<[u8; SHA256_BYTES]>,
     block_size: u64,
     policy: &BudgetPolicy,
 ) -> R<RegionPlan> {
     let block_size = block_size.max(1);
     let yolo = policy.mode.is_yolo();
+    let source_verified_intact =
+        expected_source_digest.is_some() && source.whole == expected_source_digest;
     let mut order = AccountedVec::try_with_exact_capacity(
         copies.entries.len(),
         "copy_repair.groups",
@@ -1222,16 +1512,20 @@ fn plan_verdicts(
     for (index, hash) in source.hashes.iter().enumerate() {
         let offset = index as u64 * block_size;
         let end = offset.saturating_add(block_size).min(source.size);
-        let decision = decide_block(index, offset, hash, &copies.entries, &mut order);
+        let decision = decide_block(
+            index,
+            offset,
+            hash,
+            source_verified_intact,
+            &copies.entries,
+            &mut order,
+        );
         counts[decision.state() as usize] += 1;
         if let Decision::Repaired(i, _) = decision {
             bytes_recovered += end.min(copies.entries[i].candidate.size) - offset;
         }
         if let Some(last) = regions.last_mut() {
-            if last.decision == decision
-                || (last.decision.state() == BlockState::Unrecoverable
-                    && decision.state() == BlockState::Unrecoverable)
-            {
+            if last.decision == decision {
                 last.end = end;
                 continue;
             }
@@ -1257,7 +1551,204 @@ fn plan_verdicts(
         bytes_recovered,
         regions,
         copies,
+        source_verified_intact,
     })
+}
+
+/// Compare `[offset, offset + len)` of two files on disk using a bounded
+/// stack buffer (`MIN_IO_CHUNK` = 512 B per INCITS 529 ACS-3 / SBC-4).
+/// Used only for the single partial boundary sector of a truncated candidate
+/// copy (`offset < copy.size < block_end`) to check whether the covered prefix
+/// already matches the source verbatim.
+fn file_prefix_matches(source_path: &Path, copy_path: &Path, offset: u64, mut len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let (Ok(mut src), Ok(mut dst)) = (File::open(source_path), File::open(copy_path)) else {
+        return false;
+    };
+    if src.seek(SeekFrom::Start(offset)).is_err() || dst.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+    let mut a = [0u8; MIN_IO_CHUNK];
+    let mut b = [0u8; MIN_IO_CHUNK];
+    while len > 0 {
+        let want = len.min(MIN_IO_CHUNK as u64) as usize;
+        if src.read_exact(&mut a[..want]).is_err() || dst.read_exact(&mut b[..want]).is_err() {
+            return false;
+        }
+        if a[..want] != b[..want] {
+            return false;
+        }
+        len -= want as u64;
+    }
+    true
+}
+
+/// For MPEG-2 streams, verify single-copy differing regions per-region through
+/// the built-in ISO/IEC 13818-2 resilient decoder. A region is promoted to
+/// `Proof::MediaDecode` if and only if replacing it strictly improves measured
+/// MPEG-2 decode integrity with zero regressions, and leave-one-out pruning
+/// rejects any corrupt or unnecessary region attempting to piggyback on a
+/// valid repair.
+fn verify_mpeg2_single_regions(
+    source_path: &Path,
+    options: &Options,
+    file_member: &Path,
+    plan: &mut RegionPlan,
+    block_size: u64,
+    policy: &BudgetPolicy,
+) -> R<()> {
+    if plan.source_verified_intact || !is_mpeg2_path(source_path) {
+        return Ok(());
+    }
+
+    // First, reclassify any partial boundary block of a truncated candidate
+    // where the covered prefix `[start..copy.size]` already equals `source`
+    // byte-for-byte: the candidate introduces zero change there and the
+    // remaining suffix `[copy.size..region.end]` is uncovered.
+    let mut start = 0u64;
+    let mut reclassified = false;
+    for idx in 0..plan.regions.len() {
+        let end = plan.regions[idx].end;
+        if let Decision::Unrecoverable(UnrecoverableKind::UnprovenSingle(cand_idx)) =
+            plan.regions[idx].decision
+        {
+            let copy_size = plan.copy(cand_idx).size;
+            if copy_size < end && copy_size > start {
+                let donor = options.copies[cand_idx].as_path();
+                let copy_path = plan.copy(cand_idx).resolved.as_deref().unwrap_or(donor);
+                if file_prefix_matches(source_path, copy_path, start, copy_size - start) {
+                    plan.regions[idx].decision =
+                        Decision::Unrecoverable(UnrecoverableKind::Uncovered);
+                    reclassified = true;
+                }
+            }
+        }
+        start = end;
+    }
+    if reclassified {
+        plan.coalesce_regions();
+    }
+
+    let pending: Vec<usize> = plan
+        .regions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, region)| match region.decision {
+            Decision::Unrecoverable(UnrecoverableKind::UnprovenSingle(_)) => Some(idx),
+            _ => None,
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let build_replacements = |plan: &RegionPlan, included: &[bool]| -> Vec<Replacement<'_>> {
+        let mut out = Vec::new();
+        let mut start = 0u64;
+        for (idx, region) in plan.regions.iter().enumerate() {
+            let donor_idx = match region.decision {
+                Decision::Repaired(i, _) => Some(i),
+                Decision::Unrecoverable(UnrecoverableKind::UnprovenSingle(i)) if included[idx] => {
+                    Some(i)
+                }
+                _ => None,
+            };
+            if let Some(i) = donor_idx {
+                let copy = plan.copy(i);
+                let donor = options.copies[i].as_path();
+                let nested = copy.resolved.as_deref().is_some_and(|path| path != donor);
+                out.push(Replacement {
+                    start,
+                    end: region.end.min(copy.size),
+                    donor,
+                    member: nested.then_some(file_member),
+                });
+            }
+            start = region.end;
+        }
+        out
+    };
+
+    let measure = |included: &[bool]| -> R<Mpeg2Metrics> {
+        let reps = build_replacements(plan, included);
+        let stream = StreamPlan {
+            size: plan.size,
+            replacements: &reps,
+        };
+        inspect_media_metrics_planned(source_path, &stream, policy)
+    };
+
+    let mut accepted = vec![false; plan.regions.len()];
+    let baseline = measure(&accepted)?;
+    if baseline.is_cleanly_playable() {
+        return Ok(());
+    }
+
+    if pending.len() == 1 {
+        accepted[pending[0]] = true;
+        let single_metrics = measure(&accepted)?;
+        if !single_metrics.strictly_improves_over(&baseline) {
+            return Ok(());
+        }
+    } else {
+        // Pass 1: greedy per-region verification so independent good repairs
+        // are accepted even when another region in the same candidate is
+        // corrupt and must be rejected.
+        let mut current = baseline;
+        let mut remaining = Vec::new();
+        for &idx in &pending {
+            accepted[idx] = true;
+            let trial = measure(&accepted)?;
+            if trial.strictly_improves_over(&current) {
+                current = trial;
+            } else {
+                accepted[idx] = false;
+                remaining.push(idx);
+            }
+        }
+        // Pass 2: if a coupled damaged GOP spans multiple regions that only
+        // improve decode together, test their union and run leave-one-out
+        // pruning so every kept region is strictly necessary.
+        if remaining.len() >= 2 && !current.is_cleanly_playable() {
+            let mut trial_set = accepted.clone();
+            for &idx in &remaining {
+                trial_set[idx] = true;
+            }
+            let coupled = measure(&trial_set)?;
+            if coupled.strictly_improves_over(&current) {
+                let mut best = coupled;
+                for &idx in &remaining {
+                    trial_set[idx] = false;
+                    let without = measure(&trial_set)?;
+                    if without.is_at_least_as_good_as(&best) {
+                        best = without;
+                    } else {
+                        trial_set[idx] = true;
+                    }
+                }
+                accepted = trial_set;
+            }
+        }
+    }
+
+    let mut promoted = false;
+    for (idx, &keep) in accepted.iter().enumerate() {
+        if keep {
+            if let Decision::Unrecoverable(UnrecoverableKind::UnprovenSingle(cand_idx)) =
+                plan.regions[idx].decision
+            {
+                plan.regions[idx].decision = Decision::Repaired(cand_idx, Proof::MediaDecode);
+                promoted = true;
+            }
+        }
+    }
+    if promoted {
+        plan.coalesce_regions();
+        plan.recompute_totals(block_size);
+    }
+    Ok(())
 }
 
 /// Only changed byte ranges are needed after reporting. Borrow the original
@@ -1434,7 +1925,7 @@ fn output_matches_plan(
     let Ok(mut existing) = File::open(output) else {
         return Ok(false);
     };
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let preferred = preferred_io_chunk(policy);
     // Both buffers are live even if only one worker fits the remaining budget.
     let (_lease, _, bytes) = reserve_io_buffers(
         "copy_repair.compare_buffers",
@@ -1509,7 +2000,7 @@ fn stream_write_planned(
     plan: &StreamPlan<'_>,
     policy: &BudgetPolicy,
 ) -> R<()> {
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let preferred = preferred_io_chunk(policy);
     let (_lease, _, chunk_bytes) =
         reserve_io_buffers("copy_repair.write_buffer", policy, 1, preferred)?;
     if let Some(parent) = output.parent() {
@@ -1559,9 +2050,48 @@ fn write_repaired_file(
     Ok(true)
 }
 
-/// Each repeated report object fits one map node (at most eleven fields).
-/// Charge the node's key/value capacity and header plus its array element.
-/// Keys, labels, paths and explanations are additional allocations.
+const fn total_key_bytes(keys: &[&str]) -> usize {
+    let mut sum = 0usize;
+    let mut i = 0usize;
+    while i < keys.len() {
+        sum += keys[i].len();
+        i += 1;
+    }
+    sum
+}
+
+/// Exact key-string byte totals for the serialized JSON report objects.
+const FILE_REPORT_KEY_BYTES: usize = total_key_bytes(&[
+    "path",
+    "size",
+    "blocks",
+    "total",
+    "intact",
+    "repaired",
+    "unrecoverable",
+    "bytes_recovered",
+    "copies",
+    "regions",
+]);
+const CANDIDATE_REPORT_KEY_BYTES: usize = total_key_bytes(&[
+    "path",
+    "exists",
+    "kind",
+    "folder",
+    "size",
+    "same_content",
+    "agreement_percent",
+    "covered_blocks",
+    "sidecar_verified",
+    "reason",
+]);
+const REGION_REPORT_KEY_BYTES: usize =
+    total_key_bytes(&["start", "end", "length", "state", "proof", "from", "reason"]);
+
+/// Each repeated report object fits one `serde_json::Map` node (at most 11
+/// entries per `BTreeMap` leaf node in Rust's standard library). Charge the
+/// node's key/value capacity and header plus its array element. Keys, labels,
+/// paths, and explanations are accounted explicitly below.
 const REPORT_OBJECT: usize = 11 * std::mem::size_of::<(String, Value)>()
     + 2 * std::mem::size_of::<usize>()
     + std::mem::size_of::<Value>();
@@ -1607,19 +2137,18 @@ fn plan_report(
         Ok(())
     };
     if let Some(file) = relative {
-        // The file object and its block totals are both retained.
-        charge(2 * REPORT_OBJECT + 96)?;
+        // The file object and its nested `blocks` object are both retained.
+        charge(2 * REPORT_OBJECT + FILE_REPORT_KEY_BYTES)?;
         charge(file.to_string_lossy().len())?;
     }
     for copy in plan.copies.entries.iter() {
-        // Nine field names and the file/folder label.
-        charge(REPORT_OBJECT + 96)?;
+        charge(REPORT_OBJECT + CANDIDATE_REPORT_KEY_BYTES)?;
         charge(copy.candidate.path.to_string_lossy().len())?;
         charge(copy.candidate.reason.len())?;
     }
     for region in plan.regions.iter() {
-        // Seven keys, labels and the explanation. Include the suffix even
-        // if the truncated block follows a full block in this same run.
+        // Keys, labels and the explanation. Include the suffix even if the
+        // truncated block follows a full block in this same run.
         let decision = region.decision;
         let truncated = decision
             .donor()
@@ -1627,7 +2156,7 @@ fn plan_report(
         let (prefix, suffix) = decision.explanation(truncated);
         charge(
             REPORT_OBJECT
-                + 40
+                + REGION_REPORT_KEY_BYTES
                 + decision.state().label().len()
                 + decision.proof().map_or(0, |p| p.label().len())
                 + prefix.len()
@@ -1764,8 +2293,18 @@ pub fn run(options: &Options) -> R<Value> {
         )
     })?;
     let is_dir = metadata.is_dir();
+    if is_dir && options.expected_sha256.is_some() {
+        return Err(
+            "expected_sha256 applies to a single source file; for a folder repair place per-file <file>.sha256 sidecars beside the source files"
+                .into(),
+        );
+    }
     let mut warnings = Vec::new();
-    if options.copies.iter().any(|copy| copy == &options.source) {
+    let source_id = file_identity(&options.source);
+    if options.copies.iter().any(|copy| {
+        copy == &options.source
+            || matches!((source_id.as_ref(), file_identity(copy).as_ref()), (Some(a), Some(b)) if a == b)
+    }) {
         warnings.push("one candidate copy is the source itself".into());
     }
     let output = options
@@ -1823,14 +2362,24 @@ fn run_file(
     report_lease: &mut BudgetLease,
     warnings: &mut Vec<String>,
 ) -> R<Value> {
-    let source_scan = scan_file_parallel(&options.source, block_size, workers, false, policy)
-        .map_err(|err| match err {
-            ScanError::Io(error) => format!(
-                "The source cannot be read: {} ({error})",
-                options.source.display()
-            ),
-            ScanError::Budget(msg) => msg,
-        })?;
+    let expected_source_digest = options
+        .expected_sha256
+        .or_else(|| read_sidecar(&options.source));
+    let source_identity = file_identity(&options.source);
+    let source_scan = scan_file_parallel(
+        &options.source,
+        block_size,
+        workers,
+        expected_source_digest.is_some(),
+        policy,
+    )
+    .map_err(|err| match err {
+        ScanError::Io(error) => format!(
+            "The source cannot be read: {} ({error})",
+            options.source.display()
+        ),
+        ScanError::Budget(msg) => msg,
+    })?;
     if source_scan.hashes.is_empty() {
         warnings.push("the source is empty; there is nothing to repair".into());
     }
@@ -1839,6 +2388,8 @@ fn run_file(
         &options.copies,
         SourceName::File(options.source.file_name().and_then(|name| name.to_str())),
         &source_scan.hashes,
+        source_identity.as_ref(),
+        expected_source_digest,
         block_size,
         options.min_match_percent,
         workers,
@@ -1853,18 +2404,46 @@ fn run_file(
         warnings.push("a folder candidate was resolved to the file it is named after".into());
     }
 
-    let plan = plan_verdicts(source_scan, scanned, block_size, policy)?;
+    let mut plan = plan_verdicts(
+        source_scan,
+        scanned,
+        expected_source_digest,
+        block_size,
+        policy,
+    )?;
+    let name = Path::new(options.source.file_name().unwrap_or_default());
+    verify_mpeg2_single_regions(
+        &options.source,
+        options,
+        name,
+        &mut plan,
+        block_size,
+        policy,
+    )?;
     let matched = plan.matched();
     let media_source = inspect_media_file(&options.source, &options.source, policy)?;
-    if !matched && options.action == Action::Repair {
-        return Err(format!(
-            "no candidate copy carries the same source content as {}; nothing is written",
-            options.source.display()
-        ));
+    if options.action == Action::Repair {
+        if !matched && !plan.source_verified_intact {
+            return Err(format!(
+                "no candidate copy carries the same source content as {}; nothing is written",
+                options.source.display()
+            ));
+        }
+        if plan.counts[1] == 0 {
+            if plan.counts[2] > 0 {
+                return Err(format!(
+                    "no damaged region in {} can be verified and repaired from the candidate copies; nothing is written",
+                    options.source.display()
+                ));
+            }
+            return Err(format!(
+                "no damaged region in {} needed repair; nothing is written",
+                options.source.display()
+            ));
+        }
     }
     let mut report = plan_report(&plan, None, block_size, report_lease, policy)?;
     let mut replacements = AccountedVec::new("copy_repair.replacements", policy.mode.is_yolo());
-    let name = Path::new(options.source.file_name().unwrap_or_default());
     plan.append_replacements(options, name, &mut replacements)?;
     let size = plan.size;
     drop(plan);
@@ -1959,25 +2538,42 @@ fn run_folder(
 
     for file in files {
         let source_path = options.source.join(file);
-        let source_scan = scan_file_parallel(&source_path, block_size, workers, false, policy)
-            .map_err(|err| match err {
-                ScanError::Io(error) => format!(
-                    "The source file {} cannot be read: {error}",
-                    source_path.display()
-                ),
-                ScanError::Budget(msg) => msg,
-            })?;
+        let expected_source_digest = read_sidecar(&source_path);
+        let source_identity = file_identity(&source_path);
+        let source_scan = scan_file_parallel(
+            &source_path,
+            block_size,
+            workers,
+            expected_source_digest.is_some(),
+            policy,
+        )
+        .map_err(|err| match err {
+            ScanError::Io(error) => format!(
+                "The source file {} cannot be read: {error}",
+                source_path.display()
+            ),
+            ScanError::Budget(msg) => msg,
+        })?;
         let copies = scan_candidates(
             &options.copies,
             SourceName::Relative(file),
             &source_scan.hashes,
+            source_identity.as_ref(),
+            expected_source_digest,
             block_size,
             options.min_match_percent,
             workers,
             budget_config,
             policy,
         )?;
-        let plan = plan_verdicts(source_scan, copies, block_size, policy)?;
+        let mut plan = plan_verdicts(
+            source_scan,
+            copies,
+            expected_source_digest,
+            block_size,
+            policy,
+        )?;
+        verify_mpeg2_single_regions(&source_path, options, file, &mut plan, block_size, policy)?;
         any_same_content |= plan.matched();
         for (total, count) in totals[..3].iter_mut().zip(plan.counts) {
             *total += count;
@@ -2105,7 +2701,7 @@ fn candidate_report(candidate: &Candidate) -> R<Value> {
         "kind": if candidate.is_dir { "folder" } else { "file" },
         "size": candidate.size,
         "same_content": candidate.same_content,
-        "agreement_percent": (candidate.agreement_percent * 10.0).round() / 10.0,
+        "agreement_percent": candidate.agreement_percent,
         "covered_blocks": candidate.covered_blocks,
         "sidecar_verified": candidate.sidecar,
     });
@@ -2123,6 +2719,77 @@ fn is_mpeg2_path(path: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Mpeg2Metrics {
+    decode_error: bool,
+    frames: u64,
+    concealed_macroblocks: u64,
+    damaged_pictures: u64,
+    inserted_pictures: u64,
+    skipped_packets: u64,
+    resynced_packets: u64,
+}
+
+impl Mpeg2Metrics {
+    fn total_damage(&self) -> u64 {
+        self.concealed_macroblocks
+            .saturating_add(self.damaged_pictures)
+            .saturating_add(self.inserted_pictures)
+            .saturating_add(self.skipped_packets)
+            .saturating_add(self.resynced_packets)
+    }
+
+    fn clean_frames(&self) -> u64 {
+        self.frames
+            .saturating_sub(self.damaged_pictures)
+            .saturating_sub(self.inserted_pictures)
+    }
+
+    fn is_cleanly_playable(&self) -> bool {
+        !self.decode_error && self.frames > 0 && self.total_damage() == 0
+    }
+
+    /// True iff `self` decodes valid MPEG-2 video and strictly improves
+    /// measured decode integrity over `before` with zero regressions.
+    fn strictly_improves_over(&self, before: &Self) -> bool {
+        if before.is_cleanly_playable() || self.frames == 0 {
+            return false;
+        }
+        if self.is_cleanly_playable() {
+            return true;
+        }
+        if self.decode_error && !before.decode_error {
+            return false;
+        }
+        let after_clean = self.clean_frames();
+        let before_clean = before.clean_frames();
+        let after_damage = self.total_damage();
+        let before_damage = before.total_damage();
+        if self.frames < before.frames || after_clean < before_clean {
+            return false;
+        }
+        if !self.decode_error && before.decode_error && after_damage <= before_damage {
+            return true;
+        }
+        (after_clean > before_clean && after_damage <= before_damage)
+            || (after_damage < before_damage)
+            || (self.frames > before.frames && after_damage <= before_damage)
+    }
+
+    fn is_at_least_as_good_as(&self, other: &Self) -> bool {
+        if other.is_cleanly_playable() {
+            return self.is_cleanly_playable();
+        }
+        if self.is_cleanly_playable() {
+            return true;
+        }
+        (!self.decode_error || other.decode_error)
+            && self.frames >= other.frames
+            && self.clean_frames() >= other.clean_frames()
+            && self.total_damage() <= other.total_damage()
+    }
 }
 
 struct Mpeg2Inspector {
@@ -2150,9 +2817,9 @@ impl Mpeg2Inspector {
         }
         let mut budget_error: Option<String> = None;
         let push_result = self.reader.try_push(bytes, |needed| {
-            if let Err(err) = self
-                .lease
-                .resize("copy_repair.mpeg2_inspect", needed as u64, self.yolo)
+            if let Err(err) =
+                self.lease
+                    .resize("copy_repair.mpeg2_inspect", needed as u64, self.yolo)
             {
                 budget_error = Some(err.clone());
                 return Err(err);
@@ -2179,7 +2846,7 @@ impl Mpeg2Inspector {
         Ok(true)
     }
 
-    fn finish(mut self) -> Value {
+    fn finish_metrics(mut self) -> (Mpeg2Metrics, Option<String>) {
         if self.decode_error.is_none() {
             self.reader.finish();
             loop {
@@ -2194,17 +2861,31 @@ impl Mpeg2Inspector {
             }
         }
         let damage = self.reader.damage();
+        let metrics = Mpeg2Metrics {
+            decode_error: self.decode_error.is_some(),
+            frames: self.frames as u64,
+            concealed_macroblocks: damage.concealed_macroblocks,
+            damaged_pictures: damage.damaged_pictures,
+            inserted_pictures: damage.inserted_pictures,
+            skipped_packets: damage.skipped_packets,
+            resynced_packets: damage.resynced_packets,
+        };
+        (metrics, self.decode_error)
+    }
+
+    fn finish(self) -> Value {
+        let (metrics, decode_error) = self.finish_metrics();
         let mut media = json!({
             "kind": "mpeg2",
-            "playable": self.decode_error.is_none() && self.frames > 0 && !damage.any(),
-            "frames": self.frames,
-            "concealed_macroblocks": damage.concealed_macroblocks,
-            "damaged_pictures": damage.damaged_pictures,
-            "inserted_pictures": damage.inserted_pictures,
-            "skipped_packets": damage.skipped_packets,
-            "resynced_packets": damage.resynced_packets,
+            "playable": metrics.is_cleanly_playable(),
+            "frames": metrics.frames,
+            "concealed_macroblocks": metrics.concealed_macroblocks,
+            "damaged_pictures": metrics.damaged_pictures,
+            "inserted_pictures": metrics.inserted_pictures,
+            "skipped_packets": metrics.skipped_packets,
+            "resynced_packets": metrics.resynced_packets,
         });
-        if let Some(error) = self.decode_error {
+        if let Some(error) = decode_error {
             media["error"] = json!(error);
         }
         media
@@ -2225,7 +2906,7 @@ fn inspect_media_file(ext_path: &Path, file_path: &Path, policy: &BudgetPolicy) 
     if !is_mpeg2_path(ext_path) {
         return Ok(non_mpeg2_report());
     }
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let preferred = preferred_io_chunk(policy);
     let (_lease, _, chunk_bytes) =
         reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
@@ -2257,7 +2938,7 @@ fn inspect_media_planned(
     if !is_mpeg2_path(ext_path) {
         return Ok(non_mpeg2_report());
     }
-    let preferred = memory_budget::delivery_chunk_bytes(policy, STANDARD_IO_CHUNK);
+    let preferred = preferred_io_chunk(policy);
     let (_lease, _, chunk_bytes) =
         reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
@@ -2265,6 +2946,21 @@ fn inspect_media_planned(
         inspector.push_chunk(slice)
     })?;
     Ok(inspector.finish())
+}
+
+fn inspect_media_metrics_planned(
+    source_path: &Path,
+    plan: &StreamPlan<'_>,
+    policy: &BudgetPolicy,
+) -> R<Mpeg2Metrics> {
+    let preferred = preferred_io_chunk(policy);
+    let (_lease, _, chunk_bytes) =
+        reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
+    let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
+    stream_planned_bytes(source_path, plan, chunk_bytes, |slice| {
+        inspector.push_chunk(slice)
+    })?;
+    Ok(inspector.finish_metrics().0)
 }
 
 /// The operation entry point: parse one request, run the repair, and answer

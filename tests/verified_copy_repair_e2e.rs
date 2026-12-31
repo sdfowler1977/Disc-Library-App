@@ -356,7 +356,7 @@ fn the_command_line_previews_a_repair_and_writes_nothing() {
         "the default output sits beside the source"
     );
     assert_eq!(answer["block_size"], json!(BLOCK));
-    assert_eq!(answer["min_match_percent"], json!(50));
+    assert_eq!(answer["min_match_percent"], json!(51));
     assert!(answer["workers"].as_u64().unwrap_or(0) > 0);
     assert_eq!(answer["resource_mode"], json!("standard"));
     assert_eq!(
@@ -706,6 +706,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         "workers",
         "block_size",
         "min_match_percent",
+        "expected_sha256",
         "overwrite",
         "resource_mode",
     ] {
@@ -743,8 +744,11 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         properties["block_size"].get("maximum").is_none(),
         "the operation does not publish an artificial block-size ceiling"
     );
-    assert_eq!(properties["min_match_percent"]["minimum"], json!(1));
+    assert_eq!(properties["min_match_percent"]["minimum"], json!(51));
     assert_eq!(properties["min_match_percent"]["maximum"], json!(100));
+    assert_eq!(properties["expected_sha256"]["type"], json!("string"));
+    assert_eq!(properties["expected_sha256"]["minLength"], json!(64));
+    assert_eq!(properties["expected_sha256"]["maxLength"], json!(64));
 
     // The direct and wrapped alternatives are disjoint, and the wrapped form
     // carries the same contract.
@@ -946,4 +950,88 @@ fn a_disc_folder_is_repaired_file_by_file() {
         .len();
     assert_eq!(answer["media"]["repaired_playable"], json!(true));
     assert_eq!(answer["media"]["repaired_frames"], json!(frames as u64));
+}
+
+#[test]
+fn verified_route_refuses_unproven_corrupt_candidates_and_self_consistent_sidecars() {
+    use sha2::{Digest, Sha256};
+
+    let scratch = Scratch::new("verified-proof-integrity");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let source_bytes = vec![0x00u8; 4 * 2048];
+    let mut corrupt = vec![0x00u8; 4 * 2048];
+    corrupt[2048..4096].fill(0xff);
+    let source = write(&root.join("source.bin"), &source_bytes);
+    let copy = write(&root.join("copy.bin"), &corrupt);
+    let corrupt_hex: String = Sha256::digest(&corrupt)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        root.join("copy.bin.sha256"),
+        format!("{corrupt_hex}  copy.bin\n"),
+    )
+    .unwrap();
+    let out = root.join("never-written.bin");
+
+    let preview = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "output": out.to_string_lossy(),
+            "action": "preview",
+        }),
+    );
+    assert_eq!(preview["operation"], json!("verified_copy_repair"));
+    assert_eq!(preview["copies"][0]["sidecar_verified"], json!(false));
+    assert_eq!(preview["blocks"]["repaired"], json!(0));
+    assert_eq!(preview["bytes_recovered"], json!(0));
+
+    let refused = cli_fails(
+        &data,
+        &[
+            "--verified-copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [copy.to_string_lossy()],
+                "output": out.to_string_lossy(),
+                "action": "repair",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refused.contains("can be verified and repaired"),
+        "{refused}"
+    );
+    assert!(!out.exists());
+
+    // Adversarial MPEG-2 copy with one good repair region and one corrupt block:
+    // verified_copy_repair restores only the genuinely damaged region.
+    let intact = clip(100);
+    let mid_start = (intact.len() / 2 / 2048) * 2048;
+    let mid_end = (mid_start + 4096).min(intact.len());
+    let damaged = zeroed(&intact, &[(mid_start, mid_end)]);
+    let mut mixed_copy = intact.clone();
+    mixed_copy[2048..4096].fill(0xff);
+    let mpg_source = write(&root.join("clip.mpg"), &damaged);
+    let mpg_copy = write(&root.join("clip-mixed.mpg"), &mixed_copy);
+    let mpg_out = root.join("clip-repaired.mpg");
+
+    let repaired = repair_cli(
+        &data,
+        json!({
+            "source": mpg_source.to_string_lossy(),
+            "copies": [mpg_copy.to_string_lossy()],
+            "output": mpg_out.to_string_lossy(),
+            "action": "repair",
+        }),
+    );
+    assert_eq!(repaired["operation"], json!("verified_copy_repair"));
+    assert_eq!(repaired["written"], json!(true));
+    assert_eq!(repaired["media"]["playable"], json!(true));
+    assert_eq!(fs::read(&mpg_out).unwrap(), intact);
 }

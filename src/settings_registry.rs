@@ -7853,12 +7853,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "copy_repair",
-        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, overwrite, resource_mode)",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
         "{}",
     ),
     (
         "verified_copy_repair",
-        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, overwrite, resource_mode)",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
         "{}",
     ),
 ];
@@ -9608,12 +9608,12 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "copy_repair.block_size", "Size in bytes of the sectors measured during copy repair (at least 512)", ValueType::Int, Unit::Bytes,
+        "copy_repair.block_size", "Sector comparison size in bytes (default 2048 per ECMA-119/ISO 9660, ECMA-267 DVD-ROM, OSTA UDF 2.60; minimum 512 per INCITS 529 ACS-3, ISO/IEC 14776-324 SBC-4, POSIX.1-2017)", ValueType::Int, Unit::Bytes,
         DefaultSpec::Int(2048), Rule::MinInt { min: 512 }, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "copy_repair.min_match_percent", "Percentage of aligned block agreement that proves a candidate copy carries the same source content", ValueType::Int, Unit::None,
-        DefaultSpec::Int(50), Rule::BoundedInt { min: 1, max: 100 }, BOTH_MODES, 2,
+        "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,
+        DefaultSpec::Int(51), Rule::BoundedInt { min: 51, max: 100 }, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,

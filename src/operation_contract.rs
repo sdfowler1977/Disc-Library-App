@@ -803,13 +803,19 @@ fn properties_copy_repair(_name: &str, props: &mut Value) {
     props["block_size"] = json!({
         "type": "integer",
         "minimum": 512,
-        "description": "The measured sector size in bytes."
+        "description": "The measured sector size in bytes (default 2048 per ECMA-119/ISO 9660, ECMA-267 DVD-ROM, OSTA UDF 2.60; minimum 512 per INCITS 529 ACS-3, ISO/IEC 14776-324 SBC-4, POSIX.1-2017)."
     });
     props["min_match_percent"] = json!({
         "type": "integer",
-        "minimum": 1,
+        "minimum": 51,
         "maximum": 100,
-        "description": "The aligned-block agreement that proves a copy carries the same source content."
+        "description": "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches."
+    });
+    props["expected_sha256"] = json!({
+        "type": "string",
+        "minLength": 64,
+        "maxLength": 64,
+        "description": "Optional 64-character hexadecimal SHA-256 digest (NIST FIPS 180-4) of the intact single source file."
     });
     props["overwrite"] = json!({
         "type": "boolean",
