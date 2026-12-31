@@ -1093,7 +1093,7 @@ pub fn normalize_soundtrack(
             // compressor, so re-measure and apply the residual to land on the
             // target instead of a few LU below it.
             let residual_db =
-                match measure_soundtrack_for(&compressed, channels, sample_rate, positions)
+                match measure_soundtrack_for(&compressed, channels, sample_rate, positions)?
                     .integrated
                 {
                     Some(loudness) => settings.target_lufs - loudness,
@@ -1826,6 +1826,21 @@ mod audio_loudness_tests {
             .collect()
     }
 
+    /// The weight one declared speaker position asks its channel to carry.
+    fn declared_weight(
+        position: &disc_library::audio_restoration::LoudnessChannelPosition,
+    ) -> f64 {
+        if position.low_frequency_effect {
+            0.0
+        } else if position.elevation_degrees.abs() < 30.0
+            && (60.0..=120.0).contains(&position.azimuth_degrees.abs())
+        {
+            1.41
+        } else {
+            1.0
+        }
+    }
+
     /// An interleaved eleven-channel tone at the given amplitude.
     fn eleven_channel_tone(frames: usize, sample_rate: u32, amplitude: f64) -> Vec<f64> {
         let mut out = Vec::with_capacity(frames * 11);
@@ -1848,15 +1863,16 @@ mod audio_loudness_tests {
         let measured = measure_soundtrack_for(&signal, 11, 48000, Some(&positions)).unwrap();
         let loudness = measured.integrated.expect("the layout has loudness");
         assert!(
-            measured.true_peak > -6.0,
-            "the true peak reads {}",
+            (measured.true_peak - 20.0 * 0.4f64.log10()).abs() < 0.5,
+            "an eleven-channel tone at 0.4 full scale must read near {} dBTP, it reads {}",
+            20.0 * 0.4f64.log10(),
             measured.true_peak
         );
 
-        // Eleven speakers spread round the listener carry the same weight as
-        // eleven at the front, so both declarations read alike; what they
-        // cannot be is the eight-channel standard order, which the standard
-        // weights refuse to guess at.
+        // The same eleven speakers placed straight ahead carry less, because
+        // the ones this layout spreads round the listener sit in the middle
+        // layer. What the two declarations read apart is the ratio of the
+        // weights they declare, and nothing else.
         let front = vec![
             LoudnessChannelPosition {
                 azimuth_degrees: 0.0,
@@ -1865,11 +1881,15 @@ mod audio_loudness_tests {
             };
             11
         ];
-        let equal = measure_soundtrack_for(&signal, 11, 48000, Some(&front)).unwrap();
+        let ahead = measure_soundtrack_for(&signal, 11, 48000, Some(&front)).unwrap();
+        let declared = |list: &Vec<LoudnessChannelPosition>| {
+            list.iter().map(declared_weight).sum::<f64>()
+        };
+        let apart = 10.0 * (declared(&positions) / declared(&front)).log10();
         assert!(
-            (loudness - equal.integrated.unwrap()).abs() < 1e-9,
-            "the spread layout reads {loudness}, the front one {}",
-            equal.integrated.unwrap()
+            (loudness - ahead.integrated.unwrap() - apart).abs() < 0.05,
+            "the spread layout reads {loudness}, the one ahead {} reads {apart} LU quieter",
+            ahead.integrated.unwrap()
         );
         assert!(
             measure_soundtrack(&signal, 11, 48000).is_err(),

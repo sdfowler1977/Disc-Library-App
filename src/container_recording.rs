@@ -16635,4 +16635,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A live capture stamps its last picture with the compositor time taken
+    /// when that frame started, while the device keeps delivering sound until
+    /// the stop is observed. The finished recording must not end its picture
+    /// track short of the sound track it already wrote.
+    #[test]
+    fn a_live_capture_holds_its_final_picture_over_the_soundtrack() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-container-held-picture-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("held-picture.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            1_500,
+            Some((48_000, 2)),
+        );
+        opts.cfr = true;
+        let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+
+        // Nine and nine-tenths seconds of picture, as a stopped capture holds.
+        let frame = test_frame_bgra(64, 48, 0);
+        for slot in 0..297u64 {
+            sink.push_capture_picture(&frame, slot * 1_000 / 30)
+                .unwrap();
+        }
+        // Nine and ninety-eight hundredths of a second of sound.
+        let second = test_tone_f32(48_000, 2);
+        for _ in 0..10 {
+            sink.push_audio(&second).unwrap();
+        }
+
+        let (num, den) = sink.options.fps;
+        let rate = u128::from(sink.output_rate) * u128::from(den.max(1));
+        let held = (u128::from(sink.audio_samples_emitted) * u128::from(num.max(1)) + rate - 1)
+            / rate;
+        assert!(
+            u128::from(sink.segment_frames) < held,
+            "the recording must start with a picture track shorter than its sound track"
+        );
+
+        sink.hold_picture_over_soundtrack().unwrap();
+
+        assert!(
+            u128::from(sink.segment_frames) >= held,
+            "the picture track must reach the sound track: {} pictures for {} samples",
+            sink.segment_frames,
+            sink.audio_samples_emitted
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
