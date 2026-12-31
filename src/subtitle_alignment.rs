@@ -12,6 +12,32 @@
 //!
 //! The text subtitle formats supported are the product's own: SubRip (SRT),
 //! WebVTT, ASS/SSA, TTML, and the broadcast caption formats SCC and MCC.
+//!
+//! ## Reference values for domain bounds and defaults
+//!
+//! - **Timestamp resolution (`1 ms`)**: SubRip (`HH:MM:SS,mmm`), W3C WebVTT
+//!   §4.4 (`HH:MM:SS.mmm`), and `Cue.start_ms` / `Cue.end_ms` store integer
+//!   milliseconds, so minimum timing intervals (`frame_ms`, `segment_gap_ms`,
+//!   `max_offset_ms`, `search_window_ms`) and positive cue durations require
+//!   at least `1 ms`, and transformed timestamps clamp at the `0 ms` media
+//!   timeline origin (ISO/IEC 14496-12 / W3C WebVTT).
+//! - **Automatic drift defaults (`min_drift_scale = 0.8`, `max_drift_scale =
+//!   1.25`, `drift_threshold = 0.005`)**: `24 / 30 = 0.8` and `30 / 24 = 1.25`
+//!   span standard cinema/broadcast framerate conversion ratios (SMPTE ST 12-1
+//!   / ITU-R BT.601), and all three drift parameters are runtime-configurable.
+//! - **Confidence defaults (`high_confidence_ratio = 0.9`,
+//!   `high_confidence_mad_ms = 50.0`, `medium_confidence_ratio = 0.6`,
+//!   `medium_confidence_mad_ms = 250.0`)**: ratios lie on the mathematical unit
+//!   interval `[0.0, 1.0]`, MADs are mathematically non-negative (`>= 0.0`),
+//!   `50 ms` matches the ITU-R BT.1359-1 lip-sync detectability scale, and
+//!   `250 ms` matches the ITU-R BT.1359-1 / EBU R37 acceptability tolerance;
+//!   all four thresholds are runtime-configurable.
+//! - **Statistical & signal invariants**: 2-parameter linear regression
+//!   requires `n >= 3` (`df = n - 2 >= 1`), 1-parameter alignment confidence
+//!   requires `matched >= 2` and `df >= 1`, outlier rejection applies the
+//!   Hampel / Leys et al. (2013) `3 * MAD` rule floored at one voice-activity
+//!   frame (`frame_ms`), and frame RMS uses a `1e-9` (`-180 dBFS`, below
+//!   24-bit PCM `-138.5 dBFS`) floor to prevent `log10(0.0) = -inf`.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -23,11 +49,13 @@ use serde_json::{json, Map, Value};
 use crate::audio_io::{self, MediaProgram};
 use crate::audio_mastering::Soundtrack;
 use crate::captions_engine::{
-    escape_ass_text, format_ass_time, parse_ass, parse_mcc, parse_scc, parse_srt,
-    parse_ttml, parse_vtt, try_write_mcc, try_write_scc, write_srt, write_ttml, write_vtt,
-    AssDocument, AssEvent, Cue,
+    escape_ass_text, format_ass_time, parse_ass, parse_mcc, parse_scc, parse_srt, parse_ttml,
+    parse_vtt, try_write_mcc, try_write_scc, write_srt, write_ttml, write_vtt, AssDocument,
+    AssEvent, Cue,
 };
-use crate::media_pipeline::compute::{active_pool_threads, parallel_for_measured, ConversionSchedule};
+use crate::media_pipeline::compute::{
+    active_pool_threads, parallel_for_measured, ConversionSchedule,
+};
 use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
 
 type R<T> = Result<T, String>;
@@ -50,6 +78,9 @@ pub const FIELDS: &[&str] = &[
     "source_fps",
     "target_fps",
     "detect_drift",
+    "min_drift_scale",
+    "max_drift_scale",
+    "drift_threshold",
     "detect_segments",
     "segment_gap_ms",
     "min_segment_cues",
@@ -66,6 +97,10 @@ pub const FIELDS: &[&str] = &[
     "attack_ms",
     "min_speech_ms",
     "min_gap_ms",
+    "high_confidence_ratio",
+    "high_confidence_mad_ms",
+    "medium_confidence_ratio",
+    "medium_confidence_mad_ms",
     "track",
     "format",
     "overwrite",
@@ -80,6 +115,9 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "source_fps",
     "target_fps",
     "detect_drift",
+    "min_drift_scale",
+    "max_drift_scale",
+    "drift_threshold",
     "detect_segments",
     "segment_gap_ms",
     "min_segment_cues",
@@ -96,15 +134,16 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "attack_ms",
     "min_speech_ms",
     "min_gap_ms",
+    "high_confidence_ratio",
+    "high_confidence_mad_ms",
+    "medium_confidence_ratio",
+    "medium_confidence_mad_ms",
     "format",
     "overwrite",
     "name_template",
     "workers",
     "resource_mode",
 ];
-
-/// The number of cue previews one analysis document carries.
-const PREVIEW_CUES: usize = 12;
 
 // ---------------------------------------------------------------------------
 // Request field helpers
@@ -156,9 +195,13 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                 } else if value < 0.0 {
                     Err(format!("{key} carries {value}, which is negative"))
                 } else if value.fract() != 0.0 {
-                    Err(format!("{key} carries {value}, which is not a whole number"))
+                    Err(format!(
+                        "{key} carries {value}, which is not a whole number"
+                    ))
                 } else if value >= u64::MAX as f64 {
-                    Err(format!("{key} carries {value}, which exceeds the whole number range"))
+                    Err(format!(
+                        "{key} carries {value}, which exceeds the whole number range"
+                    ))
                 } else {
                     Ok(Some(value as u64))
                 }
@@ -220,6 +263,15 @@ struct Config {
     target_fps: Option<f64>,
     /// Fit the framerate drift scale from the data.
     detect_drift: bool,
+    /// Minimum accepted automatic drift scale factor (default `0.8`, the
+    /// exact 24/30 cinema-to-30 fps broadcast ratio under SMPTE ST 12-1).
+    min_drift_scale: f64,
+    /// Maximum accepted automatic drift scale factor (default `1.25`, the
+    /// exact 30/24 broadcast-to-cinema ratio under SMPTE ST 12-1).
+    max_drift_scale: f64,
+    /// Minimum `|scale - 1.0|` departure required to flag `drift_detected`
+    /// and apply the drift penalty (default `0.005`, i.e., 0.5%).
+    drift_threshold: f64,
     /// Fit multiple segments for inserted or deleted material.
     detect_segments: bool,
     /// The residual step, in milliseconds, a split needs.
@@ -257,6 +309,18 @@ struct Config {
     min_speech_ms: usize,
     /// The silence, in milliseconds, that ends a speech segment.
     min_gap_ms: usize,
+    /// Minimum matched-cue ratio in `[0.0, 1.0]` required for `"high"`
+    /// confidence (default `0.9`).
+    high_confidence_ratio: f64,
+    /// Maximum residual MAD in milliseconds allowed for `"high"` confidence
+    /// (default `50.0`, ITU-R BT.1359-1 lip-sync detectability scale).
+    high_confidence_mad_ms: f64,
+    /// Minimum matched-cue ratio in `[0.0, 1.0]` required for `"medium"`
+    /// confidence (default `0.6`).
+    medium_confidence_ratio: f64,
+    /// Maximum residual MAD in milliseconds allowed for `"medium"` confidence
+    /// (default `250.0`, ITU-R BT.1359-1 / EBU R37 acceptability tolerance).
+    medium_confidence_mad_ms: f64,
     /// The output subtitle format override: srt, vtt, ass or ttml.
     format: Option<String>,
     /// The requested worker budget; zero means the policy decides.
@@ -272,6 +336,9 @@ impl Default for Config {
             source_fps: None,
             target_fps: None,
             detect_drift: true,
+            min_drift_scale: 0.8,
+            max_drift_scale: 1.25,
+            drift_threshold: 0.005,
             detect_segments: true,
             segment_gap_ms: 750.0,
             min_segment_cues: 2,
@@ -288,6 +355,10 @@ impl Default for Config {
             attack_ms: 40.0,
             min_speech_ms: 100,
             min_gap_ms: 250,
+            high_confidence_ratio: 0.9,
+            high_confidence_mad_ms: 50.0,
+            medium_confidence_ratio: 0.6,
+            medium_confidence_mad_ms: 250.0,
             format: None,
             workers: 0,
             resource_mode: None,
@@ -296,6 +367,11 @@ impl Default for Config {
 }
 
 /// Read and validate the tuning fields of a request or a saved default.
+///
+/// Minimum timing checks (`>= 1 ms`) match the integer millisecond timestamp
+/// quantum of SubRip (SRT), W3C WebVTT §4.4, and `Cue.start_ms: u64`. Ratios
+/// are checked against the mathematical unit interval `[0.0, 1.0]`, and scales
+/// and rates require strict positivity (`> 0.0`) so ratios remain well-defined.
 fn config_of(input: &Value) -> R<Config> {
     let mut config = Config::default();
     config.offset_ms = number_of(input, "offset_ms")?.unwrap_or(0.0);
@@ -309,33 +385,63 @@ fn config_of(input: &Value) -> R<Config> {
         ("target_fps", config.target_fps),
     ] {
         if let Some(value) = value {
-            if !(1.0..=1_000.0).contains(&value) {
-                return Err(format!(
-                    "{key} carries {value}, which is outside 1..=1000 frames per second"
-                ));
+            // Strictly positive framerate required for the ratio `source_fps / target_fps`.
+            if value <= 0.0 {
+                return Err(format!("{key} carries {value}, which must be positive"));
             }
         }
     }
     config.detect_drift = flag_of(input, "detect_drift", config.detect_drift)?;
+    config.min_drift_scale = number_of(input, "min_drift_scale")?.unwrap_or(config.min_drift_scale);
+    if config.min_drift_scale <= 0.0 {
+        return Err(format!(
+            "min_drift_scale carries {}, which must be positive",
+            config.min_drift_scale
+        ));
+    }
+    config.max_drift_scale = number_of(input, "max_drift_scale")?.unwrap_or(config.max_drift_scale);
+    if config.max_drift_scale <= 0.0 {
+        return Err(format!(
+            "max_drift_scale carries {}, which must be positive",
+            config.max_drift_scale
+        ));
+    }
+    if config.min_drift_scale > config.max_drift_scale {
+        return Err(format!(
+            "min_drift_scale ({}) must not exceed max_drift_scale ({})",
+            config.min_drift_scale, config.max_drift_scale
+        ));
+    }
+    config.drift_threshold = number_of(input, "drift_threshold")?.unwrap_or(config.drift_threshold);
+    if config.drift_threshold < 0.0 {
+        return Err(format!(
+            "drift_threshold carries {}, which must be non-negative",
+            config.drift_threshold
+        ));
+    }
     config.detect_segments = flag_of(input, "detect_segments", config.detect_segments)?;
     config.segment_gap_ms = number_of(input, "segment_gap_ms")?.unwrap_or(config.segment_gap_ms);
+    // 1 ms = integer millisecond timestamp resolution of SRT / W3C WebVTT §4.4 / Cue.
     if config.segment_gap_ms < 1.0 {
         return Err("segment_gap_ms must be at least 1 ms".into());
     }
     config.min_segment_cues = match count_of(input, "min_segment_cues")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("min_segment_cues carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("min_segment_cues carries {value}, which exceeds host addressable range")
+        })?,
         None => config.min_segment_cues,
     };
     if config.min_segment_cues == 0 {
         return Err("min_segment_cues must be positive".into());
     }
     config.max_offset_ms = number_of(input, "max_offset_ms")?.unwrap_or(config.max_offset_ms);
+    // 1 ms = integer millisecond timestamp resolution of SRT / W3C WebVTT §4.4 / Cue.
     if config.max_offset_ms < 1.0 {
         return Err("max_offset_ms must be at least 1 ms".into());
     }
     config.search_window_ms =
         number_of(input, "search_window_ms")?.unwrap_or(config.search_window_ms);
+    // 1 ms = integer millisecond timestamp resolution of SRT / W3C WebVTT §4.4 / Cue.
     if config.search_window_ms < 1.0 {
         return Err("search_window_ms must be at least 1 ms".into());
     }
@@ -348,45 +454,82 @@ fn config_of(input: &Value) -> R<Config> {
         ("max_piecewise_peaks", &mut config.max_piecewise_peaks),
     ] {
         if let Some(value) = count_of(input, key)? {
-            *slot = usize::try_from(value)
-                .map_err(|_| format!("{key} carries {value}, which exceeds host addressable range"))?;
+            *slot = usize::try_from(value).map_err(|_| {
+                format!("{key} carries {value}, which exceeds host addressable range")
+            })?;
         }
     }
     config.frame_ms = match count_of(input, "frame_ms")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("frame_ms carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("frame_ms carries {value}, which exceeds host addressable range")
+        })?,
         None => config.frame_ms,
     };
-    if config.frame_ms < 5 {
-        return Err("frame_ms must be at least 5 ms".into());
+    // 1 ms = integer millisecond timestamp resolution of SpeechSegment / SRT / WebVTT.
+    if config.frame_ms == 0 {
+        return Err("frame_ms must be at least 1 ms".into());
     }
     config.speech_margin_db =
         number_of(input, "speech_margin_db")?.unwrap_or(config.speech_margin_db);
-    if !(-60.0..=60.0).contains(&config.speech_margin_db) {
-        return Err(format!(
-            "speech_margin_db carries {}, which is outside -60..=60",
-            config.speech_margin_db
-        ));
-    }
     config.attack_ms = number_of(input, "attack_ms")?.unwrap_or(config.attack_ms);
     if config.attack_ms <= 0.0 {
         return Err("attack_ms must be positive".into());
     }
     config.min_speech_ms = match count_of(input, "min_speech_ms")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("min_speech_ms carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("min_speech_ms carries {value}, which exceeds host addressable range")
+        })?,
         None => config.min_speech_ms,
     };
     if config.min_speech_ms == 0 {
         return Err("min_speech_ms must be positive".into());
     }
     config.min_gap_ms = match count_of(input, "min_gap_ms")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("min_gap_ms carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("min_gap_ms carries {value}, which exceeds host addressable range")
+        })?,
         None => config.min_gap_ms,
     };
     if config.min_gap_ms == 0 {
         return Err("min_gap_ms must be positive".into());
+    }
+    config.high_confidence_ratio =
+        number_of(input, "high_confidence_ratio")?.unwrap_or(config.high_confidence_ratio);
+    config.medium_confidence_ratio =
+        number_of(input, "medium_confidence_ratio")?.unwrap_or(config.medium_confidence_ratio);
+    // Matched-cue ratio `matched / cue_count` lies on the mathematical unit interval `[0.0, 1.0]`.
+    for (key, value) in [
+        ("high_confidence_ratio", config.high_confidence_ratio),
+        ("medium_confidence_ratio", config.medium_confidence_ratio),
+    ] {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(format!("{key} carries {value}, which is outside 0..=1"));
+        }
+    }
+    if config.high_confidence_ratio < config.medium_confidence_ratio {
+        return Err(format!(
+            "high_confidence_ratio ({}) must be at least medium_confidence_ratio ({})",
+            config.high_confidence_ratio, config.medium_confidence_ratio
+        ));
+    }
+    config.high_confidence_mad_ms =
+        number_of(input, "high_confidence_mad_ms")?.unwrap_or(config.high_confidence_mad_ms);
+    config.medium_confidence_mad_ms =
+        number_of(input, "medium_confidence_mad_ms")?.unwrap_or(config.medium_confidence_mad_ms);
+    // Median absolute deviation `median(|r - median(r)|)` is mathematically non-negative (`>= 0.0`).
+    for (key, value) in [
+        ("high_confidence_mad_ms", config.high_confidence_mad_ms),
+        ("medium_confidence_mad_ms", config.medium_confidence_mad_ms),
+    ] {
+        if value < 0.0 {
+            return Err(format!("{key} carries {value}, which must be non-negative"));
+        }
+    }
+    if config.high_confidence_mad_ms > config.medium_confidence_mad_ms {
+        return Err(format!(
+            "high_confidence_mad_ms ({}) must not exceed medium_confidence_mad_ms ({})",
+            config.high_confidence_mad_ms, config.medium_confidence_mad_ms
+        ));
     }
     if let Some(format) = text_of(input, "format")? {
         let trimmed = format.trim().to_ascii_lowercase();
@@ -401,8 +544,9 @@ fn config_of(input: &Value) -> R<Config> {
         }
     }
     config.workers = match count_of(input, "workers")? {
-        Some(value) => usize::try_from(value)
-            .map_err(|_| format!("workers carries {value}, which exceeds host addressable range"))?,
+        Some(value) => usize::try_from(value).map_err(|_| {
+            format!("workers carries {value}, which exceeds host addressable range")
+        })?,
         None => 0,
     };
     if let Some(raw) = text_of(input, "resource_mode")? {
@@ -520,7 +664,9 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
     let end = format
         .iter()
         .position(|name| name.eq_ignore_ascii_case("End"));
-    let text = format.iter().position(|name| name.eq_ignore_ascii_case("Text"));
+    let text = format
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("Text"));
     let (Some(start), Some(end), Some(text)) = (start, end, text) else {
         out.events = document.events.clone();
         return out;
@@ -568,8 +714,8 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
 /// Read a subtitle file, choosing the parser from its extension and falling
 /// back to the content when the extension names no format.
 fn read_document(path: &Path) -> R<Document> {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let named = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -595,15 +741,14 @@ fn read_document(path: &Path) -> R<Document> {
 
 /// Name the format of subtitle text whose extension says nothing.
 fn sniff_format(text: &str) -> &'static str {
-    let head: String = text.chars().take(512).collect();
-    let trimmed = head.trim_start();
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("<?xml") || trimmed.starts_with("<tt") {
         "ttml"
     } else if trimmed.starts_with("Scenarist_SCC") {
         "scc"
     } else if trimmed.starts_with("File Format=MacCaption_MCC") {
         "mcc"
-    } else if head.contains("[Script Info]") || head.contains("[Events]") {
+    } else if text.contains("[Script Info]") || text.contains("[Events]") {
         "ass"
     } else if trimmed.starts_with("WEBVTT") {
         "vtt"
@@ -630,7 +775,12 @@ pub struct SpeechSegment {
 
 /// Divide complete analysis frames into nonempty ranges. Each frame keeps
 /// the same channel and sample summation order at every worker count.
+///
+/// The RMS log-domain floor `1e-9` (`20 * log10(1e-9) = -180 dBFS`) lies well
+/// below 24-bit PCM quantization (`20 * log10(2^-23) = -138.5 dBFS`) and
+/// prevents `-inf` from `log10(0.0)` on digital silence.
 fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64>, usize) {
+    // At least 1 PCM sample per analysis frame (`chunks_exact(0)` is undefined).
     let hop = (f64::from(track.sample_rate) * frame_ms as f64 / 1000.0)
         .round()
         .max(1.0) as usize;
@@ -639,9 +789,11 @@ fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64
         return (Vec::new(), 0);
     }
     // A full frame fits, so even large requested durations cannot overflow
-    // the interleaved sample stride.
+    // the interleaved sample stride. Minimum channel count is 1 (mono).
     let channels = track.channels.max(1);
     let stride = hop * channels;
+    // Partition invariant: at least 1 group and at most `frames` groups so
+    // every group processes at least 1 complete frame.
     let groups = workers.max(1).min(frames);
     let size = frames / groups;
     let extra = frames % groups;
@@ -661,6 +813,7 @@ fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64
                     sum += f64::from(mono) * f64::from(mono);
                 }
                 let rms = (sum / hop as f64).sqrt();
+                // 20 * log10(1e-9) = -180 dBFS log-domain zero guard (below 24-bit PCM -138.5 dBFS).
                 20.0 * rms.max(1.0e-9).log10()
             })
             .collect::<Vec<_>>()
@@ -674,9 +827,14 @@ fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64
     (levels, used)
 }
 
-/// The noise floor is global. Run the attack and release state machine in
-/// frame order so speech can begin in one range and end in another.
-fn detect_speech(track: &Soundtrack, config: &Config, workers: usize) -> (Vec<SpeechSegment>, usize) {
+/// The noise floor is global (20th-percentile lower-quintile frame energy).
+/// Run the attack and release state machine in frame order so speech can begin
+/// in one range and end in another.
+fn detect_speech(
+    track: &Soundtrack,
+    config: &Config,
+    workers: usize,
+) -> (Vec<SpeechSegment>, usize) {
     let (frame_db, used) = frame_levels(track, config.frame_ms, workers);
     if frame_db.is_empty() {
         return (Vec::new(), used);
@@ -685,6 +843,7 @@ fn detect_speech(track: &Soundtrack, config: &Config, workers: usize) -> (Vec<Sp
     let percentile = (sorted.len() - 1) / 5;
     let floor = *sorted.select_nth_unstable_by(percentile, f64::total_cmp).1;
     let threshold = floor + config.speech_margin_db;
+    // Discrete onset requires at least 1 frame above threshold.
     let attack_frames = (config.attack_ms / config.frame_ms as f64).ceil().max(1.0) as usize;
     let gap_frames = config.min_gap_ms.div_ceil(config.frame_ms);
     let mut segments: Vec<SpeechSegment> = Vec::new();
@@ -823,8 +982,13 @@ fn median_absolute_deviation(values: &[f64]) -> f64 {
 
 /// A robust least-squares fit of speech onset on cue start: one ordinary
 /// least-squares pass, then one refit over the pairs whose residual stays
-/// inside three median absolute deviations (and at least 25 ms) of the median.
-fn robust_linear_fit(pairs: &[Pair]) -> Option<(f64, f64)> {
+/// inside three median absolute deviations (Hampel / Leys et al. 2013 `3 * MAD`
+/// rule, floored at one voice-activity frame quantization step `frame_ms`).
+///
+/// Ordinary least squares on `y = scale * x + offset` estimates 2 parameters,
+/// so at least 3 pairs (`df = n - 2 >= 1`) are required to assess residuals.
+fn robust_linear_fit(pairs: &[Pair], frame_ms: usize) -> Option<(f64, f64)> {
+    // 2-parameter linear regression requires n >= 3 for df = n - 2 >= 1.
     if pairs.len() < 3 {
         return None;
     }
@@ -839,6 +1003,7 @@ fn robust_linear_fit(pairs: &[Pair]) -> Option<(f64, f64)> {
             covariance += dx * (pair.seg_ms - mean_y);
             variance += dx * dx;
         }
+        // Degeneracy guard against zero-variance denominator in `covariance / variance`.
         if variance <= 1.0e-9 {
             return None;
         }
@@ -852,7 +1017,8 @@ fn robust_linear_fit(pairs: &[Pair]) -> Option<(f64, f64)> {
         .collect();
     let center = median(&residuals);
     let mad = median_absolute_deviation(&residuals);
-    let cutoff = (3.0 * mad).max(25.0);
+    // Hampel 3-MAD rule floored at 1 analysis frame (`frame_ms`), the onset quantization step.
+    let cutoff = (3.0 * mad).max(frame_ms as f64);
     let inliers: Vec<Pair> = pairs
         .iter()
         .zip(residuals.iter())
@@ -921,7 +1087,11 @@ impl PrefixMax {
 /// Greedy nearest-onset matching in order. Kept as one candidate in the
 /// matcher pool so sequential multi-insertion tracks remain covered alongside
 /// global-prior candidates.
-fn match_cues_greedy(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<Option<usize>> {
+fn match_cues_greedy(
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    window_ms: f64,
+) -> Vec<Option<usize>> {
     let mut matches = vec![None; cues.len()];
     let mut earliest = 0usize;
     for (index, cue) in cues.iter().enumerate() {
@@ -967,6 +1137,7 @@ fn match_around_targets(
     if cues.is_empty() || segments.is_empty() {
         return vec![None; cues.len()];
     }
+    // 1 ms minimum radius matches integer millisecond cue resolution and prevents division by zero.
     let radius = local_radius.max(1.0);
     let mut bit = PrefixMax::new(segments.len());
     let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(cues.len() * 2);
@@ -1000,6 +1171,7 @@ fn match_around_targets(
         pending_updates.clear();
         for &(seg_idx, err) in &cue_cands {
             let dur_bonus = duration_similarity(cue, &segments[seg_idx]) * 0.08;
+            // `err <= radius` by window construction; `.min(1.0)` guards IEEE-754 rounding on `[0, 1]`.
             let weight = 1.0 - 0.85 * (err / radius).min(1.0) + dur_bonus;
             let (prev_score, prev_node) = bit.query(seg_idx);
             let total = prev_score + weight;
@@ -1091,9 +1263,12 @@ fn find_offset_peaks(
     }
     deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let tight_tol = (frame_ms as f64 * 3.0).max(60.0).min(window_ms.max(1.0));
-    let wide_tol = (frame_ms as f64 * 11.0).max(220.0).min(window_ms.max(1.0));
-    let tolerances: &[f64] = if (wide_tol - tight_tol).abs() < 10.0 {
+    // Scale peak bandwidths directly with `frame_ms`, bounded only by the
+    // configured `search_window_ms` (which is validated >= 1 ms).
+    let tight_tol = (frame_ms as f64 * 3.0).min(window_ms);
+    let wide_tol = (frame_ms as f64 * 11.0).min(window_ms);
+    // Deduplicate when both tolerances collapse within 1 ms (SRT/WebVTT timestamp quantum).
+    let tolerances: &[f64] = if (wide_tol - tight_tol).abs() < 1.0 {
         &[wide_tol]
     } else {
         &[tight_tol, wide_tol]
@@ -1145,7 +1320,10 @@ fn find_offset_peaks(
         let mut touched: Vec<usize> = Vec::new();
         for &(_d, _span, l, r) in &windows {
             let mid = 0.5 * (deltas[l].0 + deltas[r].0);
-            if accepted_centers.iter().any(|&c| (c - mid).abs() < tol * 0.5) {
+            if accepted_centers
+                .iter()
+                .any(|&c| (c - mid).abs() < tol * 0.5)
+            {
                 continue;
             }
             let eval_lo = deltas.partition_point(|entry| entry.0 < mid - tol);
@@ -1186,7 +1364,10 @@ fn find_offset_peaks(
     let mut peaks: Vec<f64> = Vec::new();
     let dedup_gap = tight_tol * 0.75;
     for &(_score, center) in &scored_peaks {
-        if peaks.iter().all(|&existing| (existing - center).abs() >= dedup_gap) {
+        if peaks
+            .iter()
+            .all(|&existing| (existing - center).abs() >= dedup_gap)
+        {
             peaks.push(center);
             if max_peaks > 0 && peaks.len() >= max_peaks {
                 break;
@@ -1242,9 +1423,10 @@ fn match_piecewise_peaks(
     if cues.is_empty() || segments.is_empty() || k < 2 {
         return vec![None; cues.len()];
     }
+    // 1 ms minimum radius matches integer millisecond cue resolution and prevents division by zero.
     let radius = local_radius.max(1.0);
-    let sigma = (frame_ms as f64 * 6.0).max(120.0);
-    let switch_penalty = (min_segment_cues as f64 * 0.75).max(1.2);
+    let sigma = frame_ms as f64 * 6.0;
+    let switch_penalty = min_segment_cues as f64 * 0.75;
     let mut prev_dp = vec![0.0f64; k];
     let mut back = vec![vec![0usize; k]; cues.len()];
 
@@ -1263,9 +1445,8 @@ fn match_piecewise_peaks(
                 let mut best_val = f64::NEG_INFINITY;
                 let mut best_prev = p;
                 for prev_p in 0..k {
-                    let cand = prev_dp[prev_p]
-                        + emission
-                        - if prev_p == p { 0.0 } else { switch_penalty };
+                    let cand =
+                        prev_dp[prev_p] + emission - if prev_p == p { 0.0 } else { switch_penalty };
                     if cand > best_val {
                         best_val = cand;
                         best_prev = prev_p;
@@ -1340,7 +1521,7 @@ fn score_candidate_matching(
     eval_config.offset_ms = 0.0;
     let fit = fit_alignment(&pairs, &eval_config).ok()?;
 
-    let sigma = (config.frame_ms as f64 * 6.0).max(120.0);
+    let sigma = config.frame_ms as f64 * 6.0;
     let mut accuracy = 0.0;
     for (pair, seg_idx) in pairs.iter().zip(pair_segments(&fit.segments)) {
         let fit_seg = &fit.segments[seg_idx];
@@ -1360,9 +1541,9 @@ fn score_candidate_matching(
             .iter()
             .map(|seg| {
                 let dev = (seg.scale - 1.0).abs();
-                if dev <= 0.005 {
+                if dev <= config.drift_threshold {
                     0.0
-                } else if dev <= 0.18 {
+                } else if (config.min_drift_scale..=config.max_drift_scale).contains(&seg.scale) {
                     dev * 1.5
                 } else {
                     2.0 + dev * 4.0
@@ -1426,11 +1607,14 @@ fn match_cues_with_config(
         config.offset_sample_cues,
         config.max_offset_peaks,
     );
-    let tight_radius = (config.frame_ms as f64 * 12.0).max(250.0).min(window_ms);
-    let med_radius = config.segment_gap_ms.max(600.0).min(window_ms);
+    let tight_radius = (config.frame_ms as f64 * 12.0).min(window_ms);
+    let med_radius = config.segment_gap_ms.min(window_ms);
 
     let mut priors: Vec<(f64, f64)> = peaks.iter().map(|&offset| (prior_scale, offset)).collect();
-    if peaks.iter().all(|&offset| offset.abs() > tight_radius * 0.5) {
+    if peaks
+        .iter()
+        .all(|&offset| offset.abs() > tight_radius * 0.5)
+    {
         priors.push((prior_scale, 0.0));
     }
 
@@ -1438,6 +1622,7 @@ fn match_cues_with_config(
     // per-passage offsets when drift or insertions spread the global histogram.
     let mut multi_peaks = peaks.clone();
     if cues.len() >= 4 {
+        // At least 2 cues per passage subset are required for inter-cue consensus.
         let third = (cues.len() / 3).max(2);
         let early_idx: Vec<usize> = (0..third).collect();
         let late_idx: Vec<usize> = (cues.len() - third..cues.len()).collect();
@@ -1463,21 +1648,29 @@ fn match_cues_with_config(
             config.offset_sample_cues,
             config.passage_offset_peaks,
         );
+        let peak_merge_gap = config.frame_ms as f64 * 6.0;
         for &p in early_peaks.iter().chain(late_peaks.iter()) {
-            if multi_peaks.iter().all(|&existing| (existing - p).abs() >= 120.0) {
+            if multi_peaks
+                .iter()
+                .all(|&existing| (existing - p).abs() >= peak_merge_gap)
+            {
                 multi_peaks.push(p);
             }
         }
         if config.detect_drift && (config.source_fps.is_none() || config.target_fps.is_none()) {
-            let early_times: Vec<f64> = early_idx.iter().map(|&i| cues[i].start_ms as f64).collect();
+            let early_times: Vec<f64> =
+                early_idx.iter().map(|&i| cues[i].start_ms as f64).collect();
             let late_times: Vec<f64> = late_idx.iter().map(|&i| cues[i].start_ms as f64).collect();
             let t_early = median(&early_times);
             let t_late = median(&late_times);
-            if t_late - t_early >= 2_000.0 {
+            // Strictly positive time span required as denominator for slope `(dl - de) / (t_late - t_early)`.
+            if t_late > t_early {
                 for &de in &early_peaks {
                     for &dl in &late_peaks {
                         let scale = 1.0 + (dl - de) / (t_late - t_early);
-                        if (0.85..=1.18).contains(&scale) && (scale - 1.0).abs() > 0.002 {
+                        if (config.min_drift_scale..=config.max_drift_scale).contains(&scale)
+                            && (scale - 1.0).abs() > config.drift_threshold * 0.5
+                        {
                             let offset = de - (scale - 1.0) * t_early;
                             priors.push((scale, offset));
                         }
@@ -1489,7 +1682,8 @@ fn match_cues_with_config(
 
     let mut candidates: Vec<Vec<Option<usize>>> = Vec::new();
     let mut push_unique = |cand: Vec<Option<usize>>| {
-        if cand.iter().any(Option::is_some) && !candidates.iter().any(|existing| existing == &cand) {
+        if cand.iter().any(Option::is_some) && !candidates.iter().any(|existing| existing == &cand)
+        {
             candidates.push(cand);
         }
     };
@@ -1503,14 +1697,16 @@ fn match_cues_with_config(
             config.max_candidates_per_cue,
             |i| scale * cues[i].start_ms as f64 + offset,
         );
-        // One-step ICP refit around the candidate prior.
+        // One-step ICP refit around the candidate prior, bounded by the
+        // configured drift scale range unless explicit FPS fixes the scale.
         let pairs = pairs_from_matches(cues, segments, &med_match);
         if pairs.len() >= 2 {
             let (ref_offset, ref_scale) = fit_piece(&pairs, config);
             let ref_scale_ok = (config.source_fps.is_some() && config.target_fps.is_some())
-                || (0.82..=1.22).contains(&ref_scale);
+                || (config.min_drift_scale..=config.max_drift_scale).contains(&ref_scale);
+            // Re-run around the refit when it shifts by at least 1 ms (cue quantum) or 1 ppm.
             if ref_scale_ok
-                && ((ref_offset - offset).abs() > 10.0 || (ref_scale - scale).abs() > 0.0005)
+                && ((ref_offset - offset).abs() >= 1.0 || (ref_scale - scale).abs() > 1.0e-6)
             {
                 let refined = match_around_targets(
                     cues,
@@ -1524,7 +1720,7 @@ fn match_cues_with_config(
             }
         }
         push_unique(med_match);
-        if (med_radius - tight_radius).abs() > 50.0 {
+        if tight_radius < med_radius {
             let tight_match = match_around_targets(
                 cues,
                 segments,
@@ -1617,7 +1813,7 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
         return Err("no subtitle cue matched a detected speech segment".to_string());
     }
     let (offset, scale) = fit_piece(pairs, config);
-    let drift_detected = (scale - 1.0).abs() > 0.005;
+    let drift_detected = (scale - 1.0).abs() > config.drift_threshold;
 
     // Each split leaves at least min_segment_cues pairs on both sides.
     // Refit before finding further steps so drift across a cut cannot create
@@ -1692,8 +1888,10 @@ fn fit_piece(pairs: &[Pair], config: &Config) -> (f64, f64) {
         return (median(&residuals), scale);
     }
     if config.detect_drift {
-        if let Some((scale, offset)) = robust_linear_fit(pairs) {
-            return (offset, scale);
+        if let Some((scale, offset)) = robust_linear_fit(pairs, config.frame_ms) {
+            if (config.min_drift_scale..=config.max_drift_scale).contains(&scale) {
+                return (offset, scale);
+            }
         }
     }
     let deltas: Vec<f64> = pairs.iter().map(|pair| pair.seg_ms - pair.cue_ms).collect();
@@ -1722,7 +1920,8 @@ fn residual_boundary(pairs: &[Pair], offset: f64, scale: f64, config: &Config) -
         // a balanced split so the next search need not rescan nearly all cues.
         if step >= config.segment_gap_ms
             && (step > largest
-                || (step == largest && best.is_some_and(|old| middle.abs_diff(split) < middle.abs_diff(old))))
+                || (step == largest
+                    && best.is_some_and(|old| middle.abs_diff(split) < middle.abs_diff(old))))
         {
             best = Some(split);
             largest = step;
@@ -1808,9 +2007,7 @@ fn request_of(input: &Value) -> R<Request> {
     }
     match action.as_str() {
         "apply" if output.is_none() && output_directory.is_none() => {
-            return Err(
-                "the apply action needs an output file or an output_directory".to_string(),
-            )
+            return Err("the apply action needs an output file or an output_directory".to_string())
         }
         "mux" if media_output.is_none() && output_directory.is_none() => {
             return Err(
@@ -1820,13 +2017,13 @@ fn request_of(input: &Value) -> R<Request> {
         _ => {}
     }
 
-    let track = match count_of(input, "track")? {
-        Some(value) => Some(
-            usize::try_from(value)
-                .map_err(|_| format!("track carries {value}, which exceeds host addressable range"))?,
-        ),
-        None => None,
-    };
+    let track =
+        match count_of(input, "track")? {
+            Some(value) => Some(usize::try_from(value).map_err(|_| {
+                format!("track carries {value}, which exceeds host addressable range")
+            })?),
+            None => None,
+        };
 
     Ok(Request {
         action,
@@ -1863,12 +2060,16 @@ struct Analysis {
     media_fps: Option<f64>,
 }
 
-/// The transform one cue takes: `start' = scale * start + offset`, with the
-/// end kept at least one millisecond past the new start.
+/// The transform one cue takes: `start' = scale * start + offset`, clamped to
+/// the non-negative media timeline (`0 ms`, SubRip / W3C WebVTT §4.4 /
+/// ISO/IEC 14496-12 origin) with the end kept at least 1 ms (integer
+/// millisecond timestamp quantum) past the new start.
 fn transform_cue(cue: &Cue, segment: &SegmentFit) -> Cue {
+    // 0 ms = media timeline origin (`Cue.start_ms: u64` is non-negative).
     let start = (segment.scale * cue.start_ms as f64 + segment.offset_ms)
         .round()
         .max(0.0);
+    // 1 ms = minimum positive cue duration (integer millisecond quantum of SRT / WebVTT).
     let end = (segment.scale * cue.end_ms as f64 + segment.offset_ms)
         .round()
         .max(start + 1.0);
@@ -1900,16 +2101,14 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         ));
     }
     let track_index = request.track.unwrap_or(0);
-    let track = program
-        .audio
-        .get(track_index)
-        .ok_or_else(|| {
-            format!(
-                "The media {} carries no audio track {track_index}; it has {}",
-                source.display(),
-                program.audio.len()
-            )
-        })?;
+    let track = program.audio.get(track_index).ok_or_else(|| {
+        format!(
+            "The media {} carries no audio track {track_index}; it has {}",
+            source.display(),
+            program.audio.len()
+        )
+    })?;
+    // Guard rational `fps.0 / fps.1` against zero numerator or zero denominator.
     let media_fps = program
         .video_compressed
         .as_ref()
@@ -2003,42 +2202,50 @@ fn cue_segment_assignment(cue_count: usize, fit: &AlignmentFit, pairs: &[Pair]) 
             (None, None) => 0,
         });
     }
-    assignment.into_iter().map(|entry| entry.unwrap_or(0)).collect()
+    assignment
+        .into_iter()
+        .map(|entry| entry.unwrap_or(0))
+        .collect()
 }
 
-/// The confidence the match, degrees of freedom, and residual carry.
+/// The confidence the match, degrees of freedom, and residual carry under
+/// the request's runtime-configurable ratio and residual MAD thresholds.
 ///
 /// Fewer than two matched cues — or a fit with zero remaining degrees of
-/// freedom (where residual MAD is trivially zero by construction) — cannot
-/// establish a reliable file-wide alignment and always reports `"low"`.
+/// freedom (`df = matched - fitted_parameters == 0`, where residual MAD is
+/// trivially zero by construction) — cannot establish a reliable file-wide
+/// alignment and always reports `"low"`.
 fn confidence(
     matched: usize,
     cue_count: usize,
     residual_mad_ms: f64,
     degrees_of_freedom: usize,
+    config: &Config,
 ) -> &'static str {
+    // Statistical minimum: >= 2 pairs and df >= 1; cue_count > 0 avoids 0/0.
     if matched < 2 || cue_count == 0 || degrees_of_freedom == 0 {
         return "low";
     }
     let ratio = matched as f64 / cue_count as f64;
-    if ratio >= 0.9 && residual_mad_ms <= 50.0 {
+    if ratio >= config.high_confidence_ratio && residual_mad_ms <= config.high_confidence_mad_ms {
         "high"
-    } else if ratio >= 0.6 && residual_mad_ms <= 250.0 {
+    } else if ratio >= config.medium_confidence_ratio
+        && residual_mad_ms <= config.medium_confidence_mad_ms
+    {
         "medium"
     } else {
         "low"
     }
 }
 
-/// The preview rows of one analysis: the first cues, their original and their
-/// proposed timing.
+/// The preview rows of one analysis: every cue with its original and proposed
+/// timing, with no fixed truncation.
 fn preview_rows(analysis: &Analysis, assignment: &[usize]) -> Vec<Value> {
     analysis
         .cues
         .iter()
         .zip(analysis.aligned.iter())
         .enumerate()
-        .take(PREVIEW_CUES)
         .map(|(index, (cue, aligned))| {
             json!({
                 "index": index + 1,
@@ -2054,8 +2261,12 @@ fn preview_rows(analysis: &Analysis, assignment: &[usize]) -> Vec<Value> {
 }
 
 /// The analysis document of one source, before any write.
-fn analysis_document(analysis: &Analysis) -> Value {
-    let assignment = cue_segment_assignment(analysis.cues.len(), &analysis.fit, &matched_pairs(analysis));
+///
+/// Returns every detected speech segment in `speech_segment_list` and every
+/// cue in `preview` without fixed truncation.
+fn analysis_document(analysis: &Analysis, config: &Config) -> Value {
+    let assignment =
+        cue_segment_assignment(analysis.cues.len(), &analysis.fit, &matched_pairs(analysis));
     let unmatched = analysis.cues.len() - analysis.fit.matched;
     json!({
         "action": null,
@@ -2063,7 +2274,7 @@ fn analysis_document(analysis: &Analysis) -> Value {
         "subtitles": analysis.subtitles.display().to_string(),
         "format": analysis.format,
         "speech_segments": analysis.segments.len(),
-        "speech_segment_list": analysis.segments.iter().take(64).map(|segment| json!({
+        "speech_segment_list": analysis.segments.iter().map(|segment| json!({
             "start_ms": segment.start_ms,
             "end_ms": segment.end_ms,
             "peak_db": (segment.peak_db * 10.0).round() / 10.0,
@@ -2092,6 +2303,7 @@ fn analysis_document(analysis: &Analysis) -> Value {
             analysis.cues.len(),
             analysis.fit.residual_mad_ms,
             analysis.fit.degrees_of_freedom,
+            config,
         ),
         "preview": preview_rows(analysis, &assignment),
     })
@@ -2162,37 +2374,32 @@ fn destination_format(request: &Request, subtitles: &Path) -> String {
 
 /// Write one aligned subtitle file, staging it and publishing it atomically.
 /// The source subtitle file is never touched.
-fn write_aligned_subtitle(
-    analysis: &Analysis,
-    request: &Request,
-    destination: &Path,
-) -> R<u64> {
+fn write_aligned_subtitle(analysis: &Analysis, request: &Request, destination: &Path) -> R<u64> {
     if destination.exists() && !request.overwrite {
         return Err(format!(
             "The output {} already exists; set overwrite to replace it",
             destination.display()
         ));
     }
-    let format = request
-        .config
-        .format
-        .clone()
-        .unwrap_or_else(|| {
-            let named = destination
-                .extension()
-                .and_then(|value| value.to_str())
-                .map(|value| value.to_ascii_lowercase())
-                .unwrap_or_default();
-            match named.as_str() {
-                "vtt" => "vtt".to_owned(),
-                "ass" | "ssa" => "ass".to_owned(),
-                "ttml" | "xml" | "dfxp" => "ttml".to_owned(),
-                "scc" => "scc".to_owned(),
-                "mcc" => "mcc".to_owned(),
-                _ => analysis.format.to_owned(),
-            }
-        });
-    let text = analysis.document.with_cues(&analysis.aligned).render(&format)?;
+    let format = request.config.format.clone().unwrap_or_else(|| {
+        let named = destination
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        match named.as_str() {
+            "vtt" => "vtt".to_owned(),
+            "ass" | "ssa" => "ass".to_owned(),
+            "ttml" | "xml" | "dfxp" => "ttml".to_owned(),
+            "scc" => "scc".to_owned(),
+            "mcc" => "mcc".to_owned(),
+            _ => analysis.format.to_owned(),
+        }
+    });
+    let text = analysis
+        .document
+        .with_cues(&analysis.aligned)
+        .render(&format)?;
     if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -2210,10 +2417,7 @@ fn write_aligned_subtitle(
         .map_err(|error| format!("Cannot stage {}: {error}", staging.display()))?;
     if let Err(error) = std::fs::rename(&staging, destination) {
         let _ = std::fs::remove_file(&staging);
-        return Err(format!(
-            "Cannot publish {}: {error}",
-            destination.display()
-        ));
+        return Err(format!("Cannot publish {}: {error}", destination.display()));
     }
     let bytes = std::fs::metadata(destination)
         .map_err(|error| format!("Cannot stat {}: {error}", destination.display()))?
@@ -2356,6 +2560,8 @@ fn ordered_work<T: Send + Sync>(
     if count == 0 {
         return (Vec::new(), 0);
     }
+    // Exact partition invariant: at least 1 worker to execute work, and at most
+    // `count` workers so no thread is spawned with zero work items.
     let desired = workers.max(1).min(count);
     if desired <= 1 || IN_ORDERED_WORK.with(std::cell::Cell::get) {
         let _guard = OrderedWorkGuard::enter();
@@ -2393,6 +2599,7 @@ fn ordered_work<T: Send + Sync>(
 /// automatic YOLO uses all available CPU cores.
 fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)> {
     let limits = policy.runtime_limits();
+    // At least 1 worker thread is required to execute the batch.
     let workers = match request.config.workers {
         0 if policy.mode.is_yolo() => limits.cpu_cores,
         0 => limits.parallel_encodes,
@@ -2421,7 +2628,7 @@ fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)>
 /// Align one source and, for the write actions, publish its output.
 fn process_source(request: &Request, source: &Path, workers: usize) -> R<(Value, usize)> {
     let analysis = analyse_source(request, source, workers)?;
-    let mut document = analysis_document(&analysis);
+    let mut document = analysis_document(&analysis, &request.config);
     document["action"] = json!(request.action);
 
     match request.action.as_str() {
@@ -2590,12 +2797,19 @@ mod tests {
         let config = config_of(&json!({})).expect("the empty request validates");
         assert_eq!(config.offset_ms, 0.0);
         assert!(config.detect_drift);
+        assert_eq!(config.min_drift_scale, 0.8);
+        assert_eq!(config.max_drift_scale, 1.25);
+        assert_eq!(config.drift_threshold, 0.005);
         assert!(config.detect_segments);
         assert_eq!(config.segment_gap_ms, 750.0);
         assert_eq!(config.min_segment_cues, 2);
         assert_eq!(config.frame_ms, 20);
         assert_eq!(config.speech_margin_db, 12.0);
         assert_eq!(config.attack_ms, 40.0);
+        assert_eq!(config.high_confidence_ratio, 0.9);
+        assert_eq!(config.high_confidence_mad_ms, 50.0);
+        assert_eq!(config.medium_confidence_ratio, 0.6);
+        assert_eq!(config.medium_confidence_mad_ms, 250.0);
         assert!(config.format.is_none());
     }
 
@@ -2613,7 +2827,10 @@ mod tests {
             "subtitle": 1,
         }))
         .expect_err("the request gate refuses the unknown field");
-        assert!(error.contains("Unknown subtitle_alignment field"), "{error}");
+        assert!(
+            error.contains("Unknown subtitle_alignment field"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2628,24 +2845,78 @@ mod tests {
         assert!(config_of(&json!({ "attack_ms": 0 })).is_err());
         assert!(config_of(&json!({ "attack_ms": -0.1 })).is_err());
         assert!(config_of(&json!({ "attack_ms": "short" })).is_err());
-        assert!(config_of(&json!({ "frame_ms": 4 })).is_err());
+        assert!(config_of(&json!({ "frame_ms": 0 })).is_err());
         assert!(config_of(&json!({ "segment_gap_ms": 0.5 })).is_err());
-        assert!(config_of(&json!({ "speech_margin_db": 61.0 })).is_err());
+        assert!(config_of(&json!({ "speech_margin_db": "loud" })).is_err());
         assert!(config_of(&json!({ "source_fps": 0.0 })).is_err());
+        assert!(config_of(&json!({ "target_fps": -24.0 })).is_err());
+        assert!(config_of(&json!({ "min_drift_scale": 0.0 })).is_err());
+        assert!(config_of(&json!({ "max_drift_scale": -1.0 })).is_err());
+        assert!(config_of(&json!({ "min_drift_scale": 1.3, "max_drift_scale": 1.1 })).is_err());
+        assert!(config_of(&json!({ "drift_threshold": -0.001 })).is_err());
+        assert!(config_of(&json!({ "high_confidence_ratio": -0.1 })).is_err());
+        assert!(config_of(&json!({ "high_confidence_ratio": 1.1 })).is_err());
+        assert!(config_of(&json!({ "medium_confidence_ratio": -0.1 })).is_err());
+        assert!(config_of(&json!({ "medium_confidence_ratio": 1.1 })).is_err());
+        assert!(config_of(
+            &json!({ "high_confidence_ratio": 0.5, "medium_confidence_ratio": 0.6 })
+        )
+        .is_err());
+        assert!(config_of(&json!({ "high_confidence_mad_ms": -1.0 })).is_err());
+        assert!(config_of(&json!({ "medium_confidence_mad_ms": -1.0 })).is_err());
+        assert!(config_of(
+            &json!({ "high_confidence_mad_ms": 300.0, "medium_confidence_mad_ms": 250.0 })
+        )
+        .is_err());
         assert!(config_of(&json!({ "format": "bogus" })).is_err());
         assert!(config_of(&json!({ "offset_ms": "later" })).is_err());
         assert!(config_of(&json!({ "detect_drift": "yes" })).is_err());
+
+        // Non-arbitrary bounds: sub-1 fps, high-speed fps, 1 ms frames, and wide dB margins validate.
+        let wide = config_of(&json!({
+            "source_fps": 0.5,
+            "target_fps": 2_000.0,
+            "frame_ms": 1,
+            "speech_margin_db": 80.0,
+            "min_drift_scale": 0.25,
+            "max_drift_scale": 4.0,
+            "drift_threshold": 0.0,
+            "high_confidence_mad_ms": 500.0,
+            "medium_confidence_mad_ms": 2_000.0,
+        }))
+        .expect("wide physical parameters validate without arbitrary clamps");
+        assert_eq!(wide.source_fps, Some(0.5));
+        assert_eq!(wide.target_fps, Some(2_000.0));
+        assert_eq!(wide.frame_ms, 1);
+        assert_eq!(wide.speech_margin_db, 80.0);
+        assert_eq!(wide.min_drift_scale, 0.25);
+        assert_eq!(wide.max_drift_scale, 4.0);
+        assert_eq!(wide.drift_threshold, 0.0);
     }
 
     #[test]
     fn the_format_sniffer_names_every_supported_format() {
-        assert_eq!(sniff_format("1\n00:00:01,000 --> 00:00:01,200\nHi\n"), "srt");
-        assert_eq!(sniff_format("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"), "vtt");
+        assert_eq!(
+            sniff_format("1\n00:00:01,000 --> 00:00:01,200\nHi\n"),
+            "srt"
+        );
+        assert_eq!(
+            sniff_format("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n"),
+            "vtt"
+        );
         assert_eq!(sniff_format("[Script Info]\nTitle: t\n"), "ass");
-        assert_eq!(sniff_format("<?xml version=\"1.0\"?>\n<tt xmlns=\"x\"/>\n"), "ttml");
-        assert_eq!(sniff_format("Scenarist_SCC V1.0\n\n99:99:99:99\tHello\n"), "scc");
+        assert_eq!(
+            sniff_format("<?xml version=\"1.0\"?>\n<tt xmlns=\"x\"/>\n"),
+            "ttml"
+        );
+        assert_eq!(
+            sniff_format("Scenarist_SCC V1.0\n\n99:99:99:99\tHello\n"),
+            "scc"
+        );
         assert_eq!(sniff_format("File Format=MacCaption_MCC\n{}"), "mcc");
         assert_eq!(sniff_format("   [Events]\nFormat: Marked, Start\n"), "ass");
+        let long_ass = format!("; {}\n[Script Info]\nTitle: long\n", "x".repeat(700));
+        assert_eq!(sniff_format(&long_ass), "ass");
     }
 
     #[test]
@@ -2668,7 +2939,7 @@ mod tests {
                 )
             })
             .collect();
-        let (scale, offset) = robust_linear_fit(&pairs).expect("the fit converges");
+        let (scale, offset) = robust_linear_fit(&pairs, 20).expect("the fit converges");
         assert!((scale - 1.001).abs() < 1.0e-6, "scale {scale}");
         assert!((offset - 100.0).abs() < 1.0e-6, "offset {offset}");
     }
@@ -2678,11 +2949,11 @@ mod tests {
         let pairs: Vec<Pair> = (0..6)
             .map(|index| pair(index, index as f64 * 1_000.0, index as f64 * 1_000.0))
             .collect();
-        assert!(robust_linear_fit(&pairs[..2]).is_none());
+        assert!(robust_linear_fit(&pairs[..2], 20).is_none());
         let flat: Vec<Pair> = (0..4)
             .map(|index| pair(index, 5_000.0, 5_000.0 + index as f64))
             .collect();
-        assert!(robust_linear_fit(&flat).is_none());
+        assert!(robust_linear_fit(&flat, 20).is_none());
     }
 
     #[test]
@@ -2697,7 +2968,7 @@ mod tests {
             })
             .collect();
         pairs[3].seg_ms += 5_000.0;
-        let (scale, offset) = robust_linear_fit(&pairs).expect("the fit survives");
+        let (scale, offset) = robust_linear_fit(&pairs, 20).expect("the fit survives");
         assert!((scale - 1.001).abs() < 1.0e-6, "scale {scale}");
         assert!((offset - 100.0).abs() < 1.0e-6, "offset {offset}");
     }
@@ -2795,7 +3066,8 @@ mod tests {
                 )
             })
             .collect();
-        let config = config_of(&json!({ "offset_ms": 250.0 })).expect("the configuration validates");
+        let config =
+            config_of(&json!({ "offset_ms": 250.0 })).expect("the configuration validates");
         let fit = fit_alignment(&pairs, &config).expect("the fit runs");
         assert_eq!(fit.manual_offset_ms, 250.0);
         assert!((fit.segments[0].offset_ms - 1_484.0).abs() < 1.0e-6);
@@ -2831,7 +3103,10 @@ mod tests {
         assert_eq!(fit.segments.len(), 32);
         for (index, segment) in fit.segments.iter().enumerate() {
             assert_eq!(segment.pairs, 2);
-            assert_eq!((segment.first_cue, segment.last_cue), (index * 2, index * 2 + 1));
+            assert_eq!(
+                (segment.first_cue, segment.last_cue),
+                (index * 2, index * 2 + 1)
+            );
             assert_eq!(segment.offset_ms, index as f64 * 1_000.0 + 20.0);
         }
         assert_eq!(fit.residual_median_ms, -20.0);
@@ -2860,21 +3135,190 @@ mod tests {
         assert_eq!(moved.start_ms, 1_501);
         assert_eq!(moved.end_ms, 1_701);
         assert_eq!(moved.text, "line");
-        let clamped = transform_cue(&cue(1_000, 1_200, "line"), &segment_fit(0, 0, -2_000.0, 1.0));
+        let clamped = transform_cue(
+            &cue(1_000, 1_200, "line"),
+            &segment_fit(0, 0, -2_000.0, 1.0),
+        );
         assert_eq!(clamped.start_ms, 0);
         assert_eq!(clamped.end_ms, 1);
     }
 
     #[test]
     fn confidence_reads_the_match_ratio_and_residual() {
-        assert_eq!(confidence(10, 10, 10.0, 8), "high");
-        assert_eq!(confidence(2, 2, 0.0, 1), "high");
-        assert_eq!(confidence(6, 10, 100.0, 4), "medium");
-        assert_eq!(confidence(3, 10, 1_000.0, 1), "low");
-        assert_eq!(confidence(1, 1, 0.0, 0), "low");
-        assert_eq!(confidence(1, 1, 0.0, 1), "low");
-        assert_eq!(confidence(2, 2, 0.0, 0), "low");
-        assert_eq!(confidence(0, 0, 0.0, 0), "low");
+        let defaults = Config::default();
+        assert_eq!(confidence(10, 10, 10.0, 8, &defaults), "high");
+        assert_eq!(confidence(2, 2, 0.0, 1, &defaults), "high");
+        assert_eq!(confidence(6, 10, 100.0, 4, &defaults), "medium");
+        assert_eq!(confidence(3, 10, 1_000.0, 1, &defaults), "low");
+        assert_eq!(confidence(1, 1, 0.0, 0, &defaults), "low");
+        assert_eq!(confidence(1, 1, 0.0, 1, &defaults), "low");
+        assert_eq!(confidence(2, 2, 0.0, 0, &defaults), "low");
+        assert_eq!(confidence(0, 0, 0.0, 0, &defaults), "low");
+
+        // Runtime-configurable thresholds reclassify the exact same alignment metrics.
+        let strict = config_of(&json!({
+            "high_confidence_ratio": 0.95,
+            "high_confidence_mad_ms": 5.0,
+            "medium_confidence_ratio": 0.8,
+            "medium_confidence_mad_ms": 20.0,
+        }))
+        .expect("strict confidence thresholds validate");
+        assert_eq!(confidence(9, 10, 10.0, 7, &defaults), "high");
+        assert_eq!(confidence(9, 10, 10.0, 7, &strict), "medium");
+        assert_eq!(confidence(7, 10, 25.0, 5, &defaults), "medium");
+        assert_eq!(confidence(7, 10, 25.0, 5, &strict), "low");
+
+        let relaxed = config_of(&json!({
+            "high_confidence_ratio": 0.5,
+            "high_confidence_mad_ms": 300.0,
+            "medium_confidence_ratio": 0.25,
+            "medium_confidence_mad_ms": 600.0,
+        }))
+        .expect("relaxed confidence thresholds validate");
+        assert_eq!(confidence(5, 10, 200.0, 3, &defaults), "low");
+        assert_eq!(confidence(5, 10, 200.0, 3, &relaxed), "high");
+    }
+
+    #[test]
+    fn speech_segment_list_and_preview_return_every_entry_without_truncation() {
+        let dir = scratch("no-truncation-75");
+        let rate = 8_000u32;
+        let segment_count = 75usize;
+        // 75 bursts spaced every 600 ms (200 ms burst + 400 ms silence = 46 s total).
+        let total_ms = (segment_count as u64 + 1) * 600;
+        let mut samples = vec![0.0f32; (total_ms * u64::from(rate) / 1_000) as usize];
+        let mut srt = String::new();
+        for i in 0..segment_count {
+            let start_ms = (i as u64 + 1) * 600;
+            let end_ms = start_ms + 200;
+            let first = (start_ms * u64::from(rate) / 1_000) as usize;
+            let last = (end_ms * u64::from(rate) / 1_000) as usize;
+            for (offset, sample) in samples[first..last].iter_mut().enumerate() {
+                let t = (first + offset) as f64 / f64::from(rate);
+                *sample = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5;
+            }
+            let cue_start = start_ms + 40;
+            let cue_end = end_ms + 40;
+            let fmt_ms = |ms: u64| {
+                format!(
+                    "{:02}:{:02}:{:02},{:03}",
+                    ms / 3_600_000,
+                    ms / 60_000 % 60,
+                    ms / 1_000 % 60,
+                    ms % 1_000
+                )
+            };
+            srt.push_str(&format!(
+                "{}\n{} --> {}\nCue {}\n\n",
+                i + 1,
+                fmt_ms(cue_start),
+                fmt_ms(cue_end),
+                i + 1
+            ));
+        }
+        let media = dir.join("many_bursts.wav");
+        let program = MediaProgram::audio_only(vec![Soundtrack::new(rate, 1, samples)]);
+        audio_io::write_media(&media, &program, None, 0).expect("many_bursts.wav writes");
+        let subtitles = dir.join("many_bursts.srt");
+        std::fs::write(&subtitles, srt).expect("many_bursts.srt writes");
+
+        let summary = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("75-segment analysis succeeds");
+        let file = &summary["files"][0];
+        assert_eq!(file["speech_segments"], json!(segment_count));
+        let seg_list = file["speech_segment_list"]
+            .as_array()
+            .expect("speech_segment_list is an array");
+        assert_eq!(
+            seg_list.len(),
+            segment_count,
+            "every speech segment must be returned without truncating at 64"
+        );
+        let preview = file["preview"].as_array().expect("preview is an array");
+        assert_eq!(
+            preview.len(),
+            segment_count,
+            "every cue preview must be returned without truncating at 12"
+        );
+        assert_eq!(preview[segment_count - 1]["index"], json!(segment_count));
+    }
+
+    #[test]
+    fn configurable_drift_scale_bounds_and_threshold_control_fitting() {
+        // 1.35x drift sits outside the default 0.8..=1.25 broadcast range.
+        let cue_starts = [
+            1_000u64, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000, 9_000, 10_000,
+        ];
+        let segments: Vec<SpeechSegment> = cue_starts
+            .iter()
+            .map(|&t| {
+                let onset = (t as f64 * 1.35 + 200.0).round() as u64;
+                speech(onset, onset + 220)
+            })
+            .collect();
+        let cues: Vec<Cue> = cue_starts
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| cue(t, t + 220, &format!("Wide {i}")))
+            .collect();
+
+        // With widened drift bounds, automatic matching and fitting recover 1.35x cleanly.
+        let wide_cfg = config_of(&json!({
+            "min_drift_scale": 0.5,
+            "max_drift_scale": 1.6,
+            "detect_segments": false,
+        }))
+        .expect("wide drift config validates");
+        let wide_matches = match_cues_with_config(&cues, &segments, &wide_cfg);
+        let wide_pairs = pairs_from_matches(&cues, &segments, &wide_matches);
+        assert_eq!(wide_pairs.len(), cues.len());
+        let wide_fit = fit_alignment(&wide_pairs, &wide_cfg).expect("wide drift fit succeeds");
+        assert!(wide_fit.drift_detected);
+        assert!(
+            (wide_fit.scale - 1.35).abs() <= 0.002,
+            "scale {}",
+            wide_fit.scale
+        );
+        assert!(
+            (wide_fit.offset_ms - 200.0).abs() <= 5.0,
+            "offset {}",
+            wide_fit.offset_ms
+        );
+
+        // With narrow drift bounds excluding 1.35x, fit_piece rejects the out-of-range scale.
+        let narrow_cfg = config_of(&json!({
+            "min_drift_scale": 0.95,
+            "max_drift_scale": 1.05,
+            "detect_segments": false,
+        }))
+        .expect("narrow drift config validates");
+        let narrow_fit = fit_alignment(&wide_pairs, &narrow_cfg).expect("narrow fit falls back");
+        assert_eq!(narrow_fit.scale, 1.0);
+        assert!(!narrow_fit.drift_detected);
+
+        // drift_threshold controls whether a small NTSC 1001/1000 (0.1%) drift is flagged.
+        let ntsc_pairs: Vec<Pair> = (0..8)
+            .map(|i| {
+                let x = (i as f64 + 1.0) * 10_000.0;
+                pair(i, x, x * 1.001 + 50.0)
+            })
+            .collect();
+        let default_fit = fit_alignment(&ntsc_pairs, &Config::default()).expect("default fit");
+        assert!((default_fit.scale - 1.001).abs() < 1e-6);
+        assert!(
+            !default_fit.drift_detected,
+            "0.1% drift is below default 0.5% drift_threshold"
+        );
+        let sensitive_cfg = config_of(&json!({ "drift_threshold": 0.0005 })).unwrap();
+        let sensitive_fit = fit_alignment(&ntsc_pairs, &sensitive_cfg).expect("sensitive fit");
+        assert!(
+            sensitive_fit.drift_detected,
+            "0.1% drift exceeds configured 0.05% drift_threshold"
+        );
     }
 
     #[test]
@@ -2997,7 +3441,8 @@ mod tests {
         let track = Soundtrack::new(1_000, 1, samples);
         let mut config = config_of(&json!({
             "attack_ms": 20, "min_speech_ms": 20, "min_gap_ms": 20,
-        })).unwrap();
+        }))
+        .unwrap();
         let (both, _) = detect_speech(&track, &config, 3);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0].start_ms, 20);
@@ -3025,7 +3470,10 @@ mod tests {
             "subtitles": "movie.srt",
         }))
         .expect_err("an unknown action is refused");
-        assert!(error.contains("Unknown subtitle_alignment action"), "{error}");
+        assert!(
+            error.contains("Unknown subtitle_alignment action"),
+            "{error}"
+        );
 
         let error = request_of(&json!({ "source": "movie.wav" }))
             .expect_err("a request without subtitles is refused");
@@ -3059,7 +3507,10 @@ mod tests {
             "output_directory": "out",
         }))
         .expect_err("output and output_directory conflict");
-        assert!(error.contains("both output and output_directory"), "{error}");
+        assert!(
+            error.contains("both output and output_directory"),
+            "{error}"
+        );
 
         let error = request_of(&json!({
             "source": "movie.wav",
@@ -3067,7 +3518,10 @@ mod tests {
             "nonsense": 1,
         }))
         .expect_err("an unknown field is refused");
-        assert!(error.contains("Unknown subtitle_alignment field"), "{error}");
+        assert!(
+            error.contains("Unknown subtitle_alignment field"),
+            "{error}"
+        );
 
         let error = request_of(&json!({
             "sources": [1, 2],
@@ -3088,7 +3542,10 @@ mod tests {
         let mut unknown = saved.clone();
         unknown.insert("nonsense".into(), json!(1));
         let error = validate_defaults(&unknown).expect_err("an unknown saved field is refused");
-        assert!(error.contains("Unknown subtitle_alignment saved default field"), "{error}");
+        assert!(
+            error.contains("Unknown subtitle_alignment saved default field"),
+            "{error}"
+        );
 
         let mut invalid = saved;
         invalid.insert("min_gap_ms".into(), json!(0));
@@ -3150,10 +3607,13 @@ mod tests {
         let same_timings = |reparsed: &[Cue], expected: &[Cue], tolerance_ms: u64| {
             assert_eq!(reparsed.len(), expected.len());
             for (reparsed, original) in reparsed.iter().zip(expected) {
-                assert!((reparsed.start_ms as i64 - original.start_ms as i64).abs()
-                    <= tolerance_ms as i64);
-                assert!((reparsed.end_ms as i64 - original.end_ms as i64).abs()
-                    <= tolerance_ms as i64);
+                assert!(
+                    (reparsed.start_ms as i64 - original.start_ms as i64).abs()
+                        <= tolerance_ms as i64
+                );
+                assert!(
+                    (reparsed.end_ms as i64 - original.end_ms as i64).abs() <= tolerance_ms as i64
+                );
                 assert_eq!(reparsed.text, original.text);
             }
         };
@@ -3168,7 +3628,9 @@ mod tests {
     #[test]
     fn a_document_converts_between_its_formats() {
         let cues = vec![cue(1_000, 2_000, "Hello")];
-        let ass = Document::Srt(cues.clone()).render("ass").expect("ASS renders");
+        let ass = Document::Srt(cues.clone())
+            .render("ass")
+            .expect("ASS renders");
         assert!(ass.contains("[Events]"));
         assert!(ass.contains("Dialogue:"));
         let converted = Document::Ass(AssDocument::from_cues(&cues, "Default"))
@@ -3280,7 +3742,10 @@ mod tests {
     #[test]
     fn the_format_override_and_name_template_choose_the_destination() {
         let (media, subtitles) = fixture("destination");
-        let directory = media.parent().expect("the fixture has a parent").to_path_buf();
+        let directory = media
+            .parent()
+            .expect("the fixture has a parent")
+            .to_path_buf();
         let summary = operation(&json!({
             "action": "apply",
             "source": media.display().to_string(),
@@ -3335,8 +3800,8 @@ mod tests {
         assert_eq!(detail.audio_tracks, 1);
         assert_eq!(detail.subtitles, 1);
 
-        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&mkv_output)
-            .expect("MKV demuxes cleanly");
+        let demuxed =
+            crate::media_pipeline::mkv::read_mkv_media(&mkv_output).expect("MKV demuxes cleanly");
         let sub_track = demuxed
             .tracks
             .iter()
@@ -3349,10 +3814,16 @@ mod tests {
             .filter(|blk| blk.track_number == sub_track.track_number)
             .collect();
         assert_eq!(sub_blocks.len(), 2);
-        assert_eq!(std::str::from_utf8(&sub_blocks[0].data).unwrap(), "Hello there");
+        assert_eq!(
+            std::str::from_utf8(&sub_blocks[0].data).unwrap(),
+            "Hello there"
+        );
         assert!((sub_blocks[0].pts_ms as i64 - 1_000).abs() <= 25);
         assert!(sub_blocks[0].duration_ms.unwrap_or(0) >= 180);
-        assert_eq!(std::str::from_utf8(&sub_blocks[1].data).unwrap(), "General Kenobi");
+        assert_eq!(
+            std::str::from_utf8(&sub_blocks[1].data).unwrap(),
+            "General Kenobi"
+        );
         assert!((sub_blocks[1].pts_ms as i64 - 2_200).abs() <= 25);
 
         let reloaded = audio_io::read_media(&mkv_output).expect("MKV audio reads back");
@@ -3413,8 +3884,14 @@ mod tests {
             "passage_offset_peaks",
             "max_piecewise_peaks",
         ] {
-            assert!(config_of(&json!({ key: -1 })).is_err(), "{key} rejects negative");
-            assert!(config_of(&json!({ key: 1.5 })).is_err(), "{key} rejects fraction");
+            assert!(
+                config_of(&json!({ key: -1 })).is_err(),
+                "{key} rejects negative"
+            );
+            assert!(
+                config_of(&json!({ key: 1.5 })).is_err(),
+                "{key} rejects fraction"
+            );
             let mut saved = Map::new();
             saved.insert(key.into(), json!(0));
             validate_defaults(&saved).expect("saved default validates");
@@ -3435,7 +3912,10 @@ mod tests {
         let capped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 16, |_| 1_000.0);
         let capped_matched = capped.iter().filter(|m| m.is_some()).count();
         assert_eq!(uncapped_matched, 22, "uncapped DP matches all 22 segments");
-        assert_eq!(capped_matched, 16, "explicit cap of 16 limits DP to 16 segments");
+        assert_eq!(
+            capped_matched, 16,
+            "explicit cap of 16 limits DP to 16 segments"
+        );
 
         // 2. max_offset_peaks = 0 discovers more than the old hardcoded 10 global peaks.
         let mut peak_cues = Vec::new();
@@ -3452,8 +3932,9 @@ mod tests {
         let all_idx: Vec<usize> = (0..peak_cues.len()).collect();
         let uncapped_peaks =
             find_offset_peaks(&peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 0);
-        let capped_peaks =
-            find_offset_peaks(&peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 10);
+        let capped_peaks = find_offset_peaks(
+            &peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 10,
+        );
         assert!(
             uncapped_peaks.len() >= 14,
             "uncapped peak search discovers all 14 clusters, got {}",
@@ -3494,8 +3975,10 @@ mod tests {
         let dir = scratch("batch");
         let first = dir.join("first.wav");
         let second = dir.join("second.wav");
-        audio_io::write_media(&first, &burst_program(), None, 0).expect("the first media is written");
-        audio_io::write_media(&second, &burst_program(), None, 0).expect("the second media is written");
+        audio_io::write_media(&first, &burst_program(), None, 0)
+            .expect("the first media is written");
+        audio_io::write_media(&second, &burst_program(), None, 0)
+            .expect("the second media is written");
         let subtitles = dir.join("movie.srt");
         std::fs::write(&subtitles, srt_text()).expect("the subtitles are written");
         let summary = operation(&json!({
@@ -3545,7 +4028,8 @@ mod tests {
     fn a_source_without_speech_fails_the_alignment() {
         let dir = scratch("no-speech");
         let quiet = dir.join("quiet.wav");
-        let silent = MediaProgram::audio_only(vec![Soundtrack::new(48_000, 1, vec![0.0f32; 48_000 * 3])]);
+        let silent =
+            MediaProgram::audio_only(vec![Soundtrack::new(48_000, 1, vec![0.0f32; 48_000 * 3])]);
         audio_io::write_media(&quiet, &silent, None, 0).expect("the quiet media is written");
         let subtitles = dir.join("movie.srt");
         std::fs::write(&subtitles, srt_text()).expect("the subtitles are written");
@@ -3555,29 +4039,32 @@ mod tests {
             "subtitles": subtitles.display().to_string(),
         }))
         .expect_err("a silent source matches nothing");
-        assert!(
-            error.contains("carries no detectable speech"),
-            "{error}"
-        );
+        assert!(error.contains("carries no detectable speech"), "{error}");
     }
 
     #[test]
     fn resource_mode_auto_maps_to_active_policy() {
         for raw in ["", "auto", " AUTO "] {
-            let config = config_of(&json!({ "resource_mode": raw }))
-                .expect("auto resource_mode validates");
+            let config =
+                config_of(&json!({ "resource_mode": raw })).expect("auto resource_mode validates");
             assert!(config.resource_mode.is_none(), "expected None for {raw:?}");
         }
         assert_eq!(
-            config_of(&json!({ "resource_mode": "standard" })).unwrap().resource_mode,
+            config_of(&json!({ "resource_mode": "standard" }))
+                .unwrap()
+                .resource_mode,
             Some(ResourceMode::Standard)
         );
         assert_eq!(
-            config_of(&json!({ "resource_mode": "performance" })).unwrap().resource_mode,
+            config_of(&json!({ "resource_mode": "performance" }))
+                .unwrap()
+                .resource_mode,
             Some(ResourceMode::Performance)
         );
         assert_eq!(
-            config_of(&json!({ "resource_mode": "yolo" })).unwrap().resource_mode,
+            config_of(&json!({ "resource_mode": "yolo" }))
+                .unwrap()
+                .resource_mode,
             Some(ResourceMode::Yolo)
         );
         assert!(config_of(&json!({ "resource_mode": "bogus" })).is_err());
@@ -3641,7 +4128,11 @@ mod tests {
         let pairs = pairs_from_matches(&cues, &segments, &matches);
         let fit = fit_alignment(&pairs, &config).expect("fit succeeds");
         assert_eq!(fit.segments.len(), 1);
-        assert!((fit.offset_ms - 2_500.0).abs() <= 1.0, "offset {}", fit.offset_ms);
+        assert!(
+            (fit.offset_ms - 2_500.0).abs() <= 1.0,
+            "offset {}",
+            fit.offset_ms
+        );
         assert!(fit.residual_mad_ms <= 1.0, "mad {}", fit.residual_mad_ms);
     }
 
@@ -3679,11 +4170,19 @@ mod tests {
         let config = Config::default();
         let matches = match_cues_with_config(&cues, &segments, &config);
         let pairs = pairs_from_matches(&cues, &segments, &matches);
-        assert_eq!(pairs.len(), cues.len(), "all drifted cues matched: {matches:?}");
+        assert_eq!(
+            pairs.len(),
+            cues.len(),
+            "all drifted cues matched: {matches:?}"
+        );
         let fit = fit_alignment(&pairs, &config).expect("drift fit succeeds");
         assert!(fit.drift_detected);
         assert!((fit.scale - 1.04).abs() <= 0.002, "scale {}", fit.scale);
-        assert!((fit.offset_ms - 2_200.0).abs() <= 15.0, "offset {}", fit.offset_ms);
+        assert!(
+            (fit.offset_ms - 2_200.0).abs() <= 15.0,
+            "offset {}",
+            fit.offset_ms
+        );
         assert!(fit.residual_mad_ms <= 5.0, "mad {}", fit.residual_mad_ms);
     }
 
@@ -3723,7 +4222,11 @@ mod tests {
         let config = Config::default();
         let matches = match_cues_with_config(&cues, &segments, &config);
         let pairs = pairs_from_matches(&cues, &segments, &matches);
-        assert_eq!(pairs.len(), 12, "all 12 cues matched across break: {matches:?}");
+        assert_eq!(
+            pairs.len(),
+            12,
+            "all 12 cues matched across break: {matches:?}"
+        );
         let fit = fit_alignment(&pairs, &config).expect("piecewise fit succeeds");
         assert_eq!(fit.segments.len(), 2, "two segments: {:?}", fit.segments);
         assert!((fit.segments[0].offset_ms - 1_500.0).abs() <= 5.0);

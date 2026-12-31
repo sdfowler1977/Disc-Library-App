@@ -102,12 +102,9 @@ fn combined(output: &Output) -> String {
 
 /// Run one alignment request and answer with its JSON summary.
 fn operation(data: &Path, request: Value) -> Value {
-    let output = command(
-        data,
-        &["--subtitle-alignment", &request.to_string()],
-    )
-    .output()
-    .expect("the product binary runs");
+    let output = command(data, &["--subtitle-alignment", &request.to_string()])
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the request {} succeeds: {}",
@@ -121,12 +118,9 @@ fn operation(data: &Path, request: Value) -> Value {
 
 /// Run one alignment request that must fail, and answer with what it said.
 fn operation_fails(data: &Path, request: Value) -> String {
-    let output = command(
-        data,
-        &["--subtitle-alignment", &request.to_string()],
-    )
-    .output()
-    .expect("the product binary runs");
+    let output = command(data, &["--subtitle-alignment", &request.to_string()])
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the request {} fails: {}",
@@ -179,7 +173,12 @@ fn burst_wav(path: &Path, total_ms: u64, bursts: &[(u64, u64)]) {
 
 /// A silent programme of the same length.
 fn silent_wav(path: &Path, total_ms: u64) {
-    write_wav(path, &vec![0i16; (total_ms * RATE / 1000) as usize], 1, RATE as u32);
+    write_wav(
+        path,
+        &vec![0i16; (total_ms * RATE / 1000) as usize],
+        1,
+        RATE as u32,
+    );
 }
 
 /// One millisecond as the `HH:MM:SS,mmm` time an SRT block carries.
@@ -231,10 +230,7 @@ fn constant_offset_pair(dir: &Path) -> (PathBuf, PathBuf) {
     burst_wav(&media, 5_000, &[(1_000, 1_300), (3_000, 3_300)]);
     fs::write(
         &subtitles,
-        srt_text(&[
-            (1_250, 1_550, "First line"),
-            (3_250, 3_550, "Second line"),
-        ]),
+        srt_text(&[(1_250, 1_550, "First line"), (3_250, 3_550, "Second line")]),
     )
     .expect("the subtitle fixture is written");
     (media, subtitles)
@@ -249,7 +245,12 @@ fn drift_pair(dir: &Path) -> (PathBuf, PathBuf) {
     burst_wav(
         &media,
         10_000,
-        &[(2_020, 2_320), (4_040, 4_340), (6_060, 6_360), (8_080, 8_380)],
+        &[
+            (2_020, 2_320),
+            (4_040, 4_340),
+            (6_060, 6_360),
+            (8_080, 8_380),
+        ],
     );
     fs::write(
         &subtitles,
@@ -326,10 +327,16 @@ fn a_short_source_only_counts_workers_with_complete_frames() {
     assert_eq!(serial["files"][0]["preview"][0]["new_start_ms"], 20);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let auto_used = automatic["workers"].as_u64().unwrap() as usize;
-    assert!((cores.min(2)..=cores.min(4)).contains(&auto_used), "{automatic}");
+    assert!(
+        (cores.min(2)..=cores.min(4)).contains(&auto_used),
+        "{automatic}"
+    );
     assert_eq!(automatic["files"], serial["files"]);
     let wide_used = wide["workers"].as_u64().unwrap() as usize;
-    assert_eq!(wide_used, 4, "explicit workers bounded by complete frames: {wide}");
+    assert_eq!(
+        wide_used, 4,
+        "explicit workers bounded by complete frames: {wide}"
+    );
     assert_eq!(wide["files"], serial["files"]);
 }
 
@@ -349,9 +356,12 @@ fn long_alignment_intervals_reach_the_detector_and_matcher() {
     let saved = settings_set(&data, &settings.to_string());
     assert!(saved.status.success(), "{}", combined(&saved));
     let output = dir.join("aligned.srt");
-    let result = operation(&data, json!({
-        "action": "apply", "source": source, "subtitles": subtitles, "output": output,
-    }));
+    let result = operation(
+        &data,
+        json!({
+            "action": "apply", "source": source, "subtitles": subtitles, "output": output,
+        }),
+    );
     assert_eq!(result["files"][0]["offset_ms"], -90_000_000.0);
     let cues = parse_srt(&fs::read_to_string(output).unwrap()).unwrap();
     assert_eq!((cues[0].start_ms, cues[0].end_ms), (1_000, 13_000));
@@ -373,13 +383,19 @@ fn repeated_insertions_align_every_passage_in_the_written_file() {
     }
     burst_wav(&source, 36_000, &bursts);
     fs::write(&subtitles, srt_text(&cues)).unwrap();
-    let result = operation(&dir.data(), json!({
-        "action": "apply", "source": source, "subtitles": subtitles, "output": output,
-        "detect_drift": false, "min_segment_cues": 2,
-    }));
+    let result = operation(
+        &dir.data(),
+        json!({
+            "action": "apply", "source": source, "subtitles": subtitles, "output": output,
+            "detect_drift": false, "min_segment_cues": 2,
+        }),
+    );
     assert_eq!(result["files"][0]["segments"].as_array().unwrap().len(), 12);
     let written = parse_srt(&fs::read_to_string(output).unwrap()).unwrap();
-    let times: Vec<_> = written.iter().map(|cue| (cue.start_ms, cue.end_ms)).collect();
+    let times: Vec<_> = written
+        .iter()
+        .map(|cue| (cue.start_ms, cue.end_ms))
+        .collect();
     assert_eq!(times, bursts);
 }
 
@@ -412,17 +428,23 @@ fn the_cli_analyzes_a_real_pair_and_reports_the_offset() {
 
     let file = &summary["files"][0];
     assert_eq!(file["action"], json!("analyze"));
-    assert!(
-        file["source"].as_str().expect("the source reads").ends_with("movie.wav")
-    );
-    assert!(
-        file["subtitles"].as_str().expect("the subtitles read").ends_with("movie.srt")
-    );
+    assert!(file["source"]
+        .as_str()
+        .expect("the source reads")
+        .ends_with("movie.wav"));
+    assert!(file["subtitles"]
+        .as_str()
+        .expect("the subtitles read")
+        .ends_with("movie.srt"));
     assert_eq!(file["format"], json!("srt"), "the document is read as SRT");
     assert_eq!(file["cues"], json!(2));
     assert_eq!(file["matched"], json!(2), "every cue finds its speech");
     assert_eq!(file["unmatched"], json!(0));
-    assert_eq!(file["speech_segments"], json!(2), "both bursts are detected");
+    assert_eq!(
+        file["speech_segments"],
+        json!(2),
+        "both bursts are detected"
+    );
     assert_eq!(file["confidence"], json!("high"));
     assert!(
         (file["offset_ms"].as_f64().expect("the offset reads") + 250.0).abs() <= 25.0,
@@ -445,11 +467,21 @@ fn the_cli_analyzes_a_real_pair_and_reports_the_offset() {
     let preview = file["preview"].as_array().expect("the preview reads");
     assert_eq!(preview.len(), 2, "both cues are previewed");
     assert!(
-        (preview[0]["new_start_ms"].as_u64().expect("a preview reads") as i64 - 1_000).abs() <= 25,
+        (preview[0]["new_start_ms"]
+            .as_u64()
+            .expect("a preview reads") as i64
+            - 1_000)
+            .abs()
+            <= 25,
         "the preview lands the first cue on its speech: {preview:?}"
     );
     assert!(
-        (preview[1]["new_start_ms"].as_u64().expect("a preview reads") as i64 - 3_000).abs() <= 25,
+        (preview[1]["new_start_ms"]
+            .as_u64()
+            .expect("a preview reads") as i64
+            - 3_000)
+            .abs()
+            <= 25,
         "the preview lands the second cue on its speech: {preview:?}"
     );
     assert_eq!(preview[0]["matched"], json!(true));
@@ -499,12 +531,10 @@ fn the_apply_action_writes_aligned_subtitles_and_leaves_the_sources_alone() {
 
     assert_eq!(summary["action"], json!("apply"));
     assert!(aligned.exists(), "the aligned file is written");
-    assert!(
-        summary["files"][0]["output"]
-            .as_str()
-            .expect("the output path reads")
-            .ends_with("aligned.srt")
-    );
+    assert!(summary["files"][0]["output"]
+        .as_str()
+        .expect("the output path reads")
+        .ends_with("aligned.srt"));
     assert!(summary["files"][0]["bytes"].as_u64().expect("bytes read") > 0);
 
     // The delivered file is taken apart by the product's own SRT parser and
@@ -558,14 +588,15 @@ fn the_format_override_and_the_name_template_choose_the_destination() {
         written_path.exists(),
         "the templated destination is written: {summary}"
     );
-    assert!(
-        summary["files"][0]["output"]
-            .as_str()
-            .expect("the output path reads")
-            .contains("movie_aligned.vtt")
-    );
+    assert!(summary["files"][0]["output"]
+        .as_str()
+        .expect("the output path reads")
+        .contains("movie_aligned.vtt"));
     let text = fs::read_to_string(&written_path).expect("the output reads");
-    assert!(text.starts_with("WEBVTT"), "the output is a WebVTT document");
+    assert!(
+        text.starts_with("WEBVTT"),
+        "the output is a WebVTT document"
+    );
     let written = parse_vtt(&text).expect("the aligned WebVTT parses");
     assert_eq!(written.len(), 2);
     assert!(
@@ -591,7 +622,11 @@ fn the_alignment_detects_framerate_drift_and_corrects_it() {
     );
     let file = &summary["files"][0];
     assert_eq!(file["matched"], json!(4));
-    assert_eq!(file["drift_detected"], json!(true), "the one percent drift is detected: {file}");
+    assert_eq!(
+        file["drift_detected"],
+        json!(true),
+        "the one percent drift is detected: {file}"
+    );
     assert!(
         (file["scale"].as_f64().expect("the scale reads") - 1.01).abs() <= 0.005,
         "the fitted scale is the one percent drift: {file}"
@@ -636,15 +671,27 @@ fn a_content_insertion_splits_the_timeline_into_segments() {
     );
     let file = &summary["files"][0];
     assert_eq!(file["matched"], json!(8), "every cue finds its speech");
-    assert_eq!(file["speech_segments"], json!(8), "all eight bursts are detected");
+    assert_eq!(
+        file["speech_segments"],
+        json!(8),
+        "all eight bursts are detected"
+    );
 
     let segments = file["segments"].as_array().expect("the segments read");
-    assert_eq!(segments.len(), 2, "the five second insertion splits the timeline: {file}");
+    assert_eq!(
+        segments.len(),
+        2,
+        "the five second insertion splits the timeline: {file}"
+    );
     assert_eq!(segments[0]["first_cue"], json!(1));
     assert_eq!(segments[0]["last_cue"], json!(4));
     assert_eq!(segments[0]["pairs"], json!(4));
     assert!(
-        segments[0]["offset_ms"].as_f64().expect("an offset reads").abs() <= 25.0,
+        segments[0]["offset_ms"]
+            .as_f64()
+            .expect("an offset reads")
+            .abs()
+            <= 25.0,
         "the first passage needs no shift: {segments:?}"
     );
     assert_eq!(segments[1]["first_cue"], json!(5));
@@ -707,11 +754,21 @@ fn a_manual_offset_shifts_every_segment() {
     );
     let preview = file["preview"].as_array().expect("the preview reads");
     assert!(
-        (preview[0]["new_start_ms"].as_u64().expect("a preview reads") as i64 - 1_250).abs() <= 1,
+        (preview[0]["new_start_ms"]
+            .as_u64()
+            .expect("a preview reads") as i64
+            - 1_250)
+            .abs()
+            <= 1,
         "the manual offset moves the first cue back to where it was written: {preview:?}"
     );
     assert!(
-        (preview[1]["new_start_ms"].as_u64().expect("a preview reads") as i64 - 3_250).abs() <= 1,
+        (preview[1]["new_start_ms"]
+            .as_u64()
+            .expect("a preview reads") as i64
+            - 3_250)
+            .abs()
+            <= 1,
         "the manual offset moves the second cue back to where it was written: {preview:?}"
     );
 
@@ -751,10 +808,7 @@ fn a_batch_aligns_every_source_against_its_own_audio() {
     let subtitles = dir.join("shared.srt");
     fs::write(
         &subtitles,
-        srt_text(&[
-            (1_250, 1_550, "First line"),
-            (3_250, 3_550, "Second line"),
-        ]),
+        srt_text(&[(1_250, 1_550, "First line"), (3_250, 3_550, "Second line")]),
     )
     .expect("the subtitle fixture is written");
     let out = dir.join("batch");
@@ -779,29 +833,25 @@ fn a_batch_aligns_every_source_against_its_own_audio() {
             .ends_with("movie_a.wav"),
         "the batch keeps the request order: {files:?}"
     );
-    assert!(
-        files[1]["source"]
-            .as_str()
-            .expect("the source reads")
-            .ends_with("movie_b.wav")
-    );
+    assert!(files[1]["source"]
+        .as_str()
+        .expect("the source reads")
+        .ends_with("movie_b.wav"));
     assert_eq!(files[0]["matched"], json!(2));
     assert_eq!(files[1]["matched"], json!(2));
 
-    let first_out = parse_srt(
-        &fs::read_to_string(out.join("movie_a.srt")).expect("the first output reads"),
-    )
-    .expect("the first aligned SRT parses");
+    let first_out =
+        parse_srt(&fs::read_to_string(out.join("movie_a.srt")).expect("the first output reads"))
+            .expect("the first aligned SRT parses");
     assert!(
         (first_out[0].start_ms as i64 - 1_000).abs() <= 25
             && (first_out[1].start_ms as i64 - 3_000).abs() <= 25,
         "the first source is aligned against its own audio: {:?}",
         first_out
     );
-    let second_out = parse_srt(
-        &fs::read_to_string(out.join("movie_b.srt")).expect("the second output reads"),
-    )
-    .expect("the second aligned SRT parses");
+    let second_out =
+        parse_srt(&fs::read_to_string(out.join("movie_b.srt")).expect("the second output reads"))
+            .expect("the second aligned SRT parses");
     assert!(
         (second_out[0].start_ms as i64 - 2_000).abs() <= 25
             && (second_out[1].start_ms as i64 - 4_000).abs() <= 25,
@@ -831,14 +881,23 @@ fn the_mux_writes_a_new_media_file_and_leaves_the_source_alone() {
 
     assert_eq!(summary["action"], json!("mux"));
     assert!(muxed.exists(), "the muxed media is written");
-    assert!(summary["files"][0]["media_bytes"].as_u64().expect("bytes read") > 0);
+    assert!(
+        summary["files"][0]["media_bytes"]
+            .as_u64()
+            .expect("bytes read")
+            > 0
+    );
     assert_eq!(
         summary["files"][0]["subtitle_samples"],
         json!(2),
         "both aligned cues ride the new media"
     );
     let bytes = fs::read(&muxed).expect("the muxed media reads");
-    assert_eq!(&bytes[4..8], b"ftyp", "the delivery is an ISO base media file");
+    assert_eq!(
+        &bytes[4..8],
+        b"ftyp",
+        "the delivery is an ISO base media file"
+    );
 
     // The new media re-measured by the product itself: its audio survived,
     // and the subtitles still align against it.
@@ -851,7 +910,11 @@ fn the_mux_writes_a_new_media_file_and_leaves_the_source_alone() {
         }),
     );
     let file = &replay["files"][0];
-    assert_eq!(file["speech_segments"], json!(2), "the muxed media carries its audio");
+    assert_eq!(
+        file["speech_segments"],
+        json!(2),
+        "the muxed media carries its audio"
+    );
     assert_eq!(file["matched"], json!(2));
 
     assert_eq!(fs::read(&media).expect("the media reads"), media_before);
@@ -866,9 +929,12 @@ fn the_mux_writes_a_new_media_file_and_leaves_the_source_alone() {
 // ---------------------------------------------------------------------------
 
 fn settings_set(data: &Path, value: &str) -> Output {
-    command(data, &["--settings-set", &format!("subtitle_alignment={value}")])
-        .output()
-        .expect("the product binary runs")
+    command(
+        data,
+        &["--settings-set", &format!("subtitle_alignment={value}")],
+    )
+    .output()
+    .expect("the product binary runs")
 }
 
 fn settings_get(data: &Path) -> Value {
@@ -888,7 +954,8 @@ fn speech_attack_is_saved_and_an_explicit_request_can_shorten_it() {
     let dir = scratch("attack");
     let data = dir.data();
     let (media, subtitles) = constant_offset_pair(&dir);
-    let defaults: Value = serde_json::from_str(settings_get(&data)["value"].as_str().unwrap()).unwrap();
+    let defaults: Value =
+        serde_json::from_str(settings_get(&data)["value"].as_str().unwrap()).unwrap();
     assert_eq!(defaults["attack_ms"], 40);
     let saved = settings_set(&data, r#"{"attack_ms":301}"#);
     assert!(saved.status.success(), "{}", combined(&saved));
@@ -912,7 +979,9 @@ fn the_saved_settings_reach_later_requests_and_the_request_outranks_them() {
     // An untouched install carries the operation's own defaults.
     let untouched = settings_get(&data);
     let defaults: Value = serde_json::from_str(
-        untouched["value"].as_str().expect("the untouched default reads"),
+        untouched["value"]
+            .as_str()
+            .expect("the untouched default reads"),
     )
     .expect("the built-in default is JSON");
     assert!(
@@ -941,7 +1010,8 @@ fn the_saved_settings_reach_later_requests_and_the_request_outranks_them() {
     );
     let file = &shifted["files"][0];
     assert_eq!(
-        file["manual_offset_ms"], json!(250.0),
+        file["manual_offset_ms"],
+        json!(250.0),
         "the saved offset reaches the request that does not name one: {file}"
     );
 
@@ -1058,7 +1128,10 @@ impl Serve {
 
     fn tools_list(&self) -> Vec<Value> {
         let result = self.rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
-        result["tools"].as_array().expect("the tools list reads").clone()
+        result["tools"]
+            .as_array()
+            .expect("the tools list reads")
+            .clone()
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
@@ -1095,8 +1168,12 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     let tool = tools
         .iter()
         .find(|tool| tool["name"] == json!("subtitle_alignment"))
-        .unwrap_or_else(|| panic!("the served surface publishes subtitle_alignment among {:?}",
-            tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>()));
+        .unwrap_or_else(|| {
+            panic!(
+                "the served surface publishes subtitle_alignment among {:?}",
+                tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>()
+            )
+        });
 
     // The published schema carries the operation's own fields, its actions
     // and its choices, taken from the operations widget declaration.
@@ -1120,6 +1197,17 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(props["offset_ms"]["type"], json!("number"));
     assert_eq!(props["attack_ms"]["type"], json!("number"));
     assert_eq!(props["detect_drift"]["type"], json!("boolean"));
+    for key in [
+        "min_drift_scale",
+        "max_drift_scale",
+        "drift_threshold",
+        "high_confidence_ratio",
+        "high_confidence_mad_ms",
+        "medium_confidence_ratio",
+        "medium_confidence_mad_ms",
+    ] {
+        assert_eq!(props[key]["type"], json!("number"), "{key}");
+    }
     assert_eq!(props["min_segment_cues"]["type"], json!("integer"));
     assert_eq!(props["min_segment_cues"]["minimum"], json!(0));
     for key in [
@@ -1151,15 +1239,21 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(analyzed["files"][0]["confidence"], json!("high"));
 
     let output = dir.join("unmatched.srt");
-    let rejected = server.call("subtitle_alignment", json!({
-        "action": "apply", "source": media, "subtitles": subtitles,
-        "attack_ms": 300.5, "output": output,
-    }));
+    let rejected = server.call(
+        "subtitle_alignment",
+        json!({
+            "action": "apply", "source": media, "subtitles": subtitles,
+            "attack_ms": 300.5, "output": output,
+        }),
+    );
     assert_eq!(rejected["isError"], true, "{rejected}");
     assert!(rejected.to_string().contains("no detectable speech"));
     assert!(!output.exists());
     let measured = dir.join("measured.wav");
-    server.structured("audio_loudness", json!({"source": media, "output": measured}));
+    server.structured(
+        "audio_loudness",
+        json!({"source": media, "output": measured}),
+    );
     assert!(fs::metadata(measured).unwrap().len() > 44);
 
     // A request the operation does not carry is refused over the wire, and
@@ -1198,7 +1292,10 @@ fn the_served_surface_publishes_and_runs_the_operation() {
 
 /// The digest of the widget document, which is its own content hash.
 fn widget_digest(document: &Value) -> String {
-    let mut canonical = document.as_object().expect("a widget is a document").clone();
+    let mut canonical = document
+        .as_object()
+        .expect("a widget is a document")
+        .clone();
     canonical.remove("content_digest");
     let encoded = serde_json::to_string(&canonical).expect("the document is encoded");
     format!("sha256:{:x}", Sha256::digest(encoded.as_bytes()))
@@ -1211,9 +1308,24 @@ fn sample_value(name: &str) -> Value {
         "detect_drift" | "detect_segments" | "overwrite" => json!(true),
         "format" | "resource_mode" => json!("auto"),
         "name_template" => json!("{name}"),
-        "offset_ms" | "source_fps" | "target_fps" | "segment_gap_ms" | "max_offset_ms"
-        | "search_window_ms" | "frame_ms" | "speech_margin_db" | "attack_ms" | "min_speech_ms"
-        | "min_gap_ms" => json!(4),
+        "min_drift_scale"
+        | "max_drift_scale"
+        | "drift_threshold"
+        | "high_confidence_ratio"
+        | "medium_confidence_ratio" => json!(0.8),
+        "offset_ms"
+        | "source_fps"
+        | "target_fps"
+        | "segment_gap_ms"
+        | "max_offset_ms"
+        | "search_window_ms"
+        | "frame_ms"
+        | "speech_margin_db"
+        | "attack_ms"
+        | "min_speech_ms"
+        | "min_gap_ms"
+        | "high_confidence_mad_ms"
+        | "medium_confidence_mad_ms" => json!(4),
         "min_segment_cues"
         | "max_candidates_per_cue"
         | "offset_pair_budget"
@@ -1301,6 +1413,9 @@ fn the_operations_widget_carries_the_control_and_a_valid_digest() {
         "source_fps",
         "target_fps",
         "detect_drift",
+        "min_drift_scale",
+        "max_drift_scale",
+        "drift_threshold",
         "detect_segments",
         "segment_gap_ms",
         "min_segment_cues",
@@ -1317,6 +1432,10 @@ fn the_operations_widget_carries_the_control_and_a_valid_digest() {
         "attack_ms",
         "min_speech_ms",
         "min_gap_ms",
+        "high_confidence_ratio",
+        "high_confidence_mad_ms",
+        "medium_confidence_ratio",
+        "medium_confidence_mad_ms",
         "track",
         "format",
         "overwrite",
@@ -1396,7 +1515,10 @@ fn a_scoped_failure_names_what_it_will_not_do_and_writes_nothing() {
 
     // A request without a source, and one without subtitles.
     let error = operation_fails(&data, json!({"subtitles": subtitles.to_string_lossy()}));
-    assert!(error.contains("no source"), "the refusal names the missing source: {error}");
+    assert!(
+        error.contains("no source"),
+        "the refusal names the missing source: {error}"
+    );
     let error = operation_fails(&data, json!({"source": media.to_string_lossy()}));
     assert!(
         error.contains("no subtitle file"),
@@ -1750,8 +1872,8 @@ fn dense_speech_on_real_spoken_audio_recovers_true_global_offset() {
     // Part 2: Dense WAV bursts spaced 600..900 ms apart with a +2,600 ms shift.
     let dense_wav = dir.join("dense.wav");
     let bursts: Vec<(u64, u64)> = [
-        600u64, 1_240, 1_960, 2_580, 3_340, 3_960, 4_820, 5_460, 6_360, 7_020, 7_900, 8_640,
-        9_300, 10_220, 10_860, 11_780,
+        600u64, 1_240, 1_960, 2_580, 3_340, 3_960, 4_820, 5_460, 6_360, 7_020, 7_900, 8_640, 9_300,
+        10_220, 10_860, 11_780,
     ]
     .iter()
     .map(|&s| (s, s + 240))
@@ -1920,18 +2042,33 @@ fn the_mux_writes_matroska_with_embedded_subtitles_and_preserved_audio() {
 
     assert_eq!(summary["action"], json!("mux"));
     assert!(muxed.exists(), "the muxed MKV is written");
-    assert!(summary["files"][0]["media_bytes"].as_u64().expect("bytes read") > 0);
+    assert!(
+        summary["files"][0]["media_bytes"]
+            .as_u64()
+            .expect("bytes read")
+            > 0
+    );
     assert_eq!(summary["files"][0]["subtitle_samples"], json!(2));
 
     let bytes = fs::read(&muxed).expect("the muxed MKV reads");
-    assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "EBML Matroska header");
+    assert_eq!(
+        &bytes[..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "EBML Matroska header"
+    );
     assert!(
-        bytes.windows(b"S_TEXT/UTF8".len()).any(|w| w == b"S_TEXT/UTF8"),
+        bytes
+            .windows(b"S_TEXT/UTF8".len())
+            .any(|w| w == b"S_TEXT/UTF8"),
         "MKV carries S_TEXT/UTF8 subtitle track"
     );
     assert!(
-        bytes.windows(b"First line".len()).any(|w| w == b"First line")
-            && bytes.windows(b"Second line".len()).any(|w| w == b"Second line"),
+        bytes
+            .windows(b"First line".len())
+            .any(|w| w == b"First line")
+            && bytes
+                .windows(b"Second line".len())
+                .any(|w| w == b"Second line"),
         "MKV carries aligned subtitle text payloads"
     );
 
@@ -1952,7 +2089,11 @@ fn the_mux_writes_matroska_with_embedded_subtitles_and_preserved_audio() {
     let real_mp3 = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/spoken_language/english_speech.mp3");
     let one_cue = dir.join("one.srt");
-    fs::write(&one_cue, srt_text(&[(1_000, 2_000, "Spoken dialogue line")])).unwrap();
+    fs::write(
+        &one_cue,
+        srt_text(&[(1_000, 2_000, "Spoken dialogue line")]),
+    )
+    .unwrap();
     let real_mkv = dir.join("english_aligned.mkv");
     let real_summary = operation(
         &data,
@@ -1977,4 +2118,252 @@ fn the_mux_writes_matroska_with_embedded_subtitles_and_preserved_audio() {
         fs::read(&subtitles).expect("the subtitles read"),
         subtitles_before
     );
+}
+
+#[test]
+fn every_speech_segment_and_preview_cue_is_returned_without_truncation() {
+    let dir = scratch("no-truncation");
+    let data = dir.data();
+    let media = dir.join("eighty_bursts.wav");
+    let subtitles = dir.join("eighty_bursts.srt");
+
+    // 80 distinct speech bursts spaced 600 ms apart (past the old 64-segment truncation).
+    let count = 80u64;
+    let bursts: Vec<(u64, u64)> = (0..count)
+        .map(|i| {
+            let start = (i + 1) * 600;
+            (start, start + 200)
+        })
+        .collect();
+    burst_wav(&media, (count + 2) * 600, &bursts);
+
+    // 20 cues (past the old 12-cue preview truncation) shifted by +100 ms.
+    let cue_count = 20usize;
+    let cue_owned: Vec<(u64, u64, String)> = bursts
+        .iter()
+        .take(cue_count)
+        .enumerate()
+        .map(|(i, &(s, e))| (s + 100, e + 100, format!("Cue {}", i + 1)))
+        .collect();
+    let cue_refs: Vec<(u64, u64, &str)> = cue_owned
+        .iter()
+        .map(|(s, e, t)| (*s, *e, t.as_str()))
+        .collect();
+    fs::write(&subtitles, srt_text(&cue_refs)).unwrap();
+
+    let summary = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    let file = &summary["files"][0];
+    assert_eq!(file["speech_segments"], json!(count));
+    let seg_list = file["speech_segment_list"]
+        .as_array()
+        .expect("speech_segment_list reads");
+    assert_eq!(
+        seg_list.len() as u64,
+        count,
+        "all 80 speech segments must be returned without truncating at 64"
+    );
+    assert!(
+        (seg_list[(count - 1) as usize]["start_ms"].as_u64().unwrap() as i64
+            - (count * 600) as i64)
+            .abs()
+            <= 25
+    );
+    let preview = file["preview"].as_array().expect("preview reads");
+    assert_eq!(
+        preview.len(),
+        cue_count,
+        "all 20 cue previews must be returned without truncating at 12"
+    );
+    assert_eq!(preview[cue_count - 1]["index"], json!(cue_count));
+}
+
+#[test]
+fn drift_and_confidence_settings_are_configurable_across_cli_settings_and_rpc() {
+    let dir = scratch("drift-confidence");
+    let data = dir.data();
+
+    // 1. Wide drift (1.35x) outside the default 0.8..=1.25 range recovers when max_drift_scale is widened.
+    let wide_media = dir.join("wide_drift.wav");
+    let wide_srt = dir.join("wide_drift.srt");
+    let cue_starts = [1_000u64, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000];
+    let bursts: Vec<(u64, u64)> = cue_starts
+        .iter()
+        .map(|&t| {
+            let onset = ((t as f64 * 1.35).round() as u64 / 20) * 20;
+            (onset, onset + 220)
+        })
+        .collect();
+    burst_wav(&wide_media, 13_000, &bursts);
+    let wide_cues: Vec<(u64, u64, &str)> = cue_starts
+        .iter()
+        .map(|&t| (t, t + 220, "Drifted line"))
+        .collect();
+    fs::write(&wide_srt, srt_text(&wide_cues)).unwrap();
+
+    let widened = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": wide_media.to_string_lossy(),
+            "subtitles": wide_srt.to_string_lossy(),
+            "detect_segments": false,
+            "min_drift_scale": 0.5,
+            "max_drift_scale": 1.5,
+            "drift_threshold": 0.01,
+        }),
+    );
+    let wf = &widened["files"][0];
+    assert_eq!(wf["matched"], json!(8));
+    assert_eq!(wf["drift_detected"], json!(true), "{wf}");
+    assert!(
+        (wf["scale"].as_f64().unwrap() - 1.35).abs() <= 0.01,
+        "recovered 1.35x drift with widened max_drift_scale: {wf}"
+    );
+
+    // Raising drift_threshold above 0.35 flips drift_detected to false on the same media.
+    let high_thresh = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": wide_media.to_string_lossy(),
+            "subtitles": wide_srt.to_string_lossy(),
+            "detect_segments": false,
+            "min_drift_scale": 0.5,
+            "max_drift_scale": 1.5,
+            "drift_threshold": 0.5,
+        }),
+    );
+    assert_eq!(high_thresh["files"][0]["drift_detected"], json!(false));
+
+    // 2. Runtime-configurable confidence thresholds reclassify the same real-speech alignment.
+    let real_media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let probe_srt = dir.join("probe.srt");
+    fs::write(&probe_srt, srt_text(&[(1_000, 2_000, "Probe")])).unwrap();
+    let probe = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": probe_srt.to_string_lossy(),
+        }),
+    );
+    let segs = probe["files"][0]["speech_segment_list"]
+        .as_array()
+        .expect("real speech segments");
+    assert_eq!(
+        segs.len() as u64,
+        probe["files"][0]["speech_segments"].as_u64().unwrap()
+    );
+    // Build 5 cues: 4 aligned to real speech segments + 1 unmatched far beyond search_window_ms -> 80% match ratio.
+    let mut mixed_cues: Vec<(u64, u64, String)> = segs
+        .iter()
+        .take(4)
+        .enumerate()
+        .map(|(i, seg)| {
+            (
+                seg["start_ms"].as_u64().unwrap(),
+                seg["end_ms"].as_u64().unwrap(),
+                format!("Real speech {}", i + 1),
+            )
+        })
+        .collect();
+    mixed_cues.push((90_000, 91_000, "Unmatched far cue".to_owned()));
+    let mixed_refs: Vec<(u64, u64, &str)> = mixed_cues
+        .iter()
+        .map(|(s, e, t)| (*s, *e, t.as_str()))
+        .collect();
+    let mixed_srt = dir.join("mixed.srt");
+    fs::write(&mixed_srt, srt_text(&mixed_refs)).unwrap();
+
+    // Default thresholds (high >= 0.9, medium >= 0.6) classify 4/5 = 0.8 as "medium".
+    let default_cls = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "search_window_ms": 2_000,
+        }),
+    );
+    assert_eq!(default_cls["files"][0]["matched"], json!(4));
+    assert_eq!(default_cls["files"][0]["confidence"], json!("medium"));
+
+    // Save stricter thresholds in settings registry so 0.8 classifies as "low".
+    let saved = settings_set(
+        &data,
+        r#"{"high_confidence_ratio":0.95,"medium_confidence_ratio":0.85,"min_drift_scale":0.7,"max_drift_scale":1.4}"#,
+    );
+    assert!(saved.status.success(), "{}", combined(&saved));
+    let from_saved = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "search_window_ms": 2_000,
+        }),
+    );
+    assert_eq!(from_saved["files"][0]["confidence"], json!("low"));
+
+    // Request overrides outrank saved defaults: lowering high_confidence_ratio to 0.75 yields "high".
+    let overridden = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "search_window_ms": 2_000,
+            "high_confidence_ratio": 0.75,
+            "medium_confidence_ratio": 0.5,
+        }),
+    );
+    assert_eq!(overridden["files"][0]["confidence"], json!("high"));
+
+    // 3. Served RPC honors runtime confidence & drift settings and rejects inverted bounds cleanly.
+    let server = Serve::start_in(&dir.join("rpc-data"));
+    let rpc_high = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "search_window_ms": 2_000,
+            "high_confidence_ratio": 0.75,
+            "medium_confidence_ratio": 0.5,
+        }),
+    );
+    assert_eq!(rpc_high["files"][0]["confidence"], json!("high"));
+
+    let rpc_bad = server.call(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "min_drift_scale": 1.4,
+            "max_drift_scale": 0.8,
+        }),
+    );
+    assert_eq!(rpc_bad["isError"], json!(true), "{rpc_bad}");
+    assert!(rpc_bad.to_string().contains("min_drift_scale"), "{rpc_bad}");
+
+    // Server remains completely healthy after the scoped validation error.
+    let rpc_after = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": real_media.to_string_lossy(),
+            "subtitles": mixed_srt.to_string_lossy(),
+            "search_window_ms": 2_000,
+        }),
+    );
+    assert_eq!(rpc_after["files"][0]["confidence"], json!("medium"));
 }

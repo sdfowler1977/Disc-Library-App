@@ -3962,6 +3962,7 @@ pub fn encode_mkv_bytes_with_subtitles(
     for s in subtitles {
         for pkt in &s.packets {
             let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
             let pkt_dur = pkt.duration_ms.max(1);
             total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
@@ -4172,6 +4173,7 @@ pub fn encode_mkv_bytes_with_subtitles(
                 mux_order_ms: rebased_pts,
                 seq,
                 pts_ms: rebased_pts,
+                // RFC 9559 §5.1.4.1.24 positive BlockDuration (>= 1 tick at 1 ms TimestampScale).
                 explicit_duration_ms: Some(pkt.duration_ms.max(1)),
                 keyframe: true,
                 data: pkt.data.clone(),

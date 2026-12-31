@@ -22088,6 +22088,13 @@ impl App {
                 } else if self.operation.kind == "subtitle_alignment" {
                     match key {
                         "attack_ms" => "Speech attack (ms)",
+                        "min_drift_scale" => "Min drift scale",
+                        "max_drift_scale" => "Max drift scale",
+                        "drift_threshold" => "Drift threshold",
+                        "high_confidence_ratio" => "High confidence ratio",
+                        "high_confidence_mad_ms" => "High confidence MAD (ms)",
+                        "medium_confidence_ratio" => "Medium confidence ratio",
+                        "medium_confidence_mad_ms" => "Medium confidence MAD (ms)",
                         "max_candidates_per_cue" => "Candidates per cue (0=uncapped)",
                         "offset_pair_budget" => "Offset pair budget (0=uncapped)",
                         "offset_sample_cues" => "Offset sample cues (0=uncapped)",
@@ -34568,6 +34575,75 @@ mod operation_tests {
         let response = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(response["files"][0]["matched"], 1);
         assert_eq!(response["files"][0]["confidence"], "low");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_exposes_configurable_drift_and_confidence_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-drift-confidence");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(
+            &subtitles,
+            "1\n00:00:00,600 --> 00:00:01,200\nFirst line\n\n\
+             2\n00:00:01,800 --> 00:00:02,400\nSecond line\n\n\
+             3\n00:00:03,000 --> 00:00:03,600\nThird line\n\n\
+             4\n00:00:04,500 --> 00:00:05,100\nFourth line\n\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("min_drift_scale", "0.5"),
+            ("max_drift_scale", "1.6"),
+            ("drift_threshold", "0.001"),
+            ("high_confidence_ratio", "0.5"),
+            ("high_confidence_mad_ms", "1000"),
+            ("medium_confidence_ratio", "0.25"),
+            ("medium_confidence_mad_ms", "2000"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["min_drift_scale"], 0.5);
+        assert_eq!(payload["max_drift_scale"], 1.6);
+        assert_eq!(payload["drift_threshold"], 0.001);
+        assert_eq!(payload["high_confidence_ratio"], 0.5);
+        assert_eq!(payload["high_confidence_mad_ms"], 1000.0);
+        assert_eq!(payload["medium_confidence_ratio"], 0.25);
+        assert_eq!(payload["medium_confidence_mad_ms"], 2000.0);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["confidence"], "high");
+        let speech_count = response["files"][0]["speech_segments"].as_u64().unwrap() as usize;
+        assert_eq!(
+            response["files"][0]["speech_segment_list"].as_array().unwrap().len(),
+            speech_count
+        );
     }
 
     #[test]

@@ -782,6 +782,7 @@ fn write_isobmff(
             enabled: true,
         });
         for (start_ms, end_ms, text) in cues {
+            // 3GPP TS 26.245 §5.17 tx3g timed-text sample begins with a 16-bit big-endian byte length.
             let length = u16::try_from(text.len()).map_err(|_| {
                 format!(
                     "The subtitle line at {start_ms} ms is wider than the timed-text record carries"
@@ -790,6 +791,7 @@ fn write_isobmff(
             let mut sample = Vec::with_capacity(2 + text.len());
             sample.extend_from_slice(&length.to_be_bytes());
             sample.extend_from_slice(text.as_bytes());
+            // ISO/IEC 14496-12 stts requires a positive sample duration (>= 1 tick at 1000 Hz timescale).
             let duration = end_ms.saturating_sub(*start_ms).max(1);
             writer.write_subtitle_sample(idx, *start_ms, duration, &sample)?;
         }
@@ -886,6 +888,7 @@ fn write_matroska(
     if let Some((sub_name, cues)) = subtitle {
         let mut packets = Vec::with_capacity(cues.len());
         for (start_ms, end_ms, text) in cues {
+            // RFC 9559 §5.1.4.1.24 Matroska BlockDuration is positive (>= 1 tick at 1 ms TimestampScale).
             let duration_ms = end_ms.saturating_sub(*start_ms).max(1);
             packets.push(MkvPacket {
                 timestamp_ms: *start_ms,
