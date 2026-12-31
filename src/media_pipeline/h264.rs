@@ -4144,6 +4144,7 @@ impl SliceScratch {
         st.cbf_luma_4x4[r0 * w4..r1 * w4].fill(0);
         st.cbf_chroma_ac_u[c0 * w2..c1 * w2].fill(0);
         st.cbf_chroma_ac_v[c0 * w2..c1 * w2].fill(0);
+        st.i4_modes[r0 * w4..r1 * w4].fill(2);
     }
 }
 
@@ -5550,6 +5551,7 @@ impl RealH264Encoder {
         self.pictures_coded = snap.pictures_coded;
         self.display_index = snap.display_index;
         self.poc_base = snap.poc_base;
+        self.recon_display.take();
     }
 
     /// Encode a minimal ITU-T H.264 spec-compliant Intra_16x16 DC-only IDR slice
@@ -8848,9 +8850,9 @@ impl RealH264Encoder {
             let (mv_l0x, mv_l0y, sad_l0) = mvs_l0[idx];
             let (mv_l1x, mv_l1y, sad_l1) = mvs_l1[idx];
             let (mvp_l0x, mvp_l0y) =
-                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
+                predict_mv_16x16_b_list(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
             let (mvp_l1x, mvp_l1y) =
-                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
+                predict_mv_16x16_b_list(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
             let cost_l0 = u64::from(sad_l0)
                 + lambda * mvd_bits(mv_l0x - mvp_l0x, mv_l0y - mvp_l0y);
             let cost_l1 = u64::from(sad_l1)
@@ -9117,10 +9119,91 @@ fn predict_skip_mv(
 
 /// ITU-T H.264 §8.4.1.3.1 median luma motion vector prediction.
 ///
-/// A neighbouring macroblock only offers its motion vector to the reference
-/// list it was predicted from, so a macroblock that took the other list
-/// counts as absent for this one.
+/// ITU-T H.264 §8.4.1.3.1 median MV prediction for 16x16 P-slice macroblocks.
+///
+/// `mb_refs[i]` is the neighbour's `ref_idx_l0` (`0` or `1`, or `-1` for intra).
+/// Every L0-predicted neighbour contributes its motion vector to the median even
+/// when its `ref_idx_l0` differs from `cur_ref`; only the single-match shortcut
+/// tests `ref == cur_ref`.
 fn predict_mv_16x16_ref(
+    mb_mvs: &[(i32, i32)],
+    mb_refs: &[i8],
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    cur_ref: i8,
+    slice_top: usize,
+) -> (i32, i32) {
+    let avail_a = mbx > 0;
+    let avail_b = mby > slice_top;
+    let avail_c = mby > slice_top && (mbx + 1) < mb_w;
+    let avail_d = mby > slice_top && mbx > 0;
+
+    let idx_a = if avail_a { Some(mby * mb_w + mbx - 1) } else { None };
+    let idx_b = if avail_b { Some((mby - 1) * mb_w + mbx) } else { None };
+    let idx_c = if avail_c {
+        Some((mby - 1) * mb_w + mbx + 1)
+    } else if avail_d {
+        Some((mby - 1) * mb_w + mbx - 1)
+    } else {
+        None
+    };
+
+    let mut mv_a = (0i32, 0i32);
+    let mut ref_a = -1i8;
+    let mut mv_b = (0i32, 0i32);
+    let mut ref_b = -1i8;
+    let mut mv_c = (0i32, 0i32);
+    let mut ref_c = -1i8;
+    if let Some(i) = idx_a {
+        if mb_refs[i] >= 0 {
+            mv_a = mb_mvs[i];
+            ref_a = mb_refs[i];
+        }
+    }
+    if let Some(i) = idx_b {
+        if mb_refs[i] >= 0 {
+            mv_b = mb_mvs[i];
+            ref_b = mb_refs[i];
+        }
+    }
+    if let Some(i) = idx_c {
+        if mb_refs[i] >= 0 {
+            mv_c = mb_mvs[i];
+            ref_c = mb_refs[i];
+        }
+    }
+
+    // ITU-T H.264 §8.4.1.3.1: when B and C are unavailable and A is available,
+    // use A's MV directly regardless of ref_idx.
+    if !avail_b && idx_c.is_none() && avail_a {
+        return mv_a;
+    }
+
+    let matches_a = ref_a == cur_ref;
+    let matches_b = ref_b == cur_ref;
+    let matches_c = ref_c == cur_ref;
+    let count = usize::from(matches_a) + usize::from(matches_b) + usize::from(matches_c);
+    if count == 1 {
+        if matches_a {
+            mv_a
+        } else if matches_b {
+            mv_b
+        } else {
+            mv_c
+        }
+    } else {
+        (median3(mv_a.0, mv_b.0, mv_c.0), median3(mv_a.1, mv_b.1, mv_c.1))
+    }
+}
+
+/// ITU-T H.264 §8.4.1.3.1 median MV prediction for unipred 16x16 B-slice
+/// macroblocks where each list has a single reference (`ref_idx = 0`).
+///
+/// `mb_refs[i]` is the neighbour's chosen list (`0` = L0, `1` = L1). A
+/// neighbouring macroblock predicted from the other list has `ref = -1` and
+/// `mv = (0, 0)` on `cur_list`.
+fn predict_mv_16x16_b_list(
     mb_mvs: &[(i32, i32)],
     mb_refs: &[i8],
     mb_w: usize,
@@ -9144,9 +9227,6 @@ fn predict_mv_16x16_ref(
         None
     };
 
-    // The motion vector and the reference index of a neighbouring partition
-    // that is absent, that is coded as an intra macroblock, or that did not
-    // use this reference list.
     let mut mv_a = (0i32, 0i32);
     let mut ref_a = -1i8;
     let mut mv_b = (0i32, 0i32);
@@ -9172,13 +9252,8 @@ fn predict_mv_16x16_ref(
         }
     }
 
-    // When the second and the third neighbour are absent and the first one is
-    // there, the first one stands in for both of them.
     if !avail_b && idx_c.is_none() && avail_a {
-        mv_b = mv_a;
-        ref_b = ref_a;
-        mv_c = mv_a;
-        ref_c = ref_a;
+        return mv_a;
     }
 
     let matches_a = ref_a == 0;
@@ -10602,8 +10677,10 @@ fn rd_motion_search(
         return (mvp_x, mvp_y, mvp_sad);
     }
 
-    // Full-pel search window around the predictor (kept inside the
-    // vertical vector range of every level).
+    // Full-pel search window around the predictor: ITU-T H.264 Table A-1
+    // Level 3.1+ specifies MaxVmvR = +/-512 full-pel (+/-2048 qpel), and
+    // horizontal vectors stay within +/-2048 full-pel; +/-500 full-pel
+    // leaves headroom for the +/-3 qpel sub-pel refinement pass.
     let cx0 = (mvp_x + 2) >> 2;
     let cy0 = (mvp_y + 2) >> 2;
     let lo_x = (cx0 - range).max(-bx - 64).max(-2048);
@@ -10619,7 +10696,7 @@ fn rd_motion_search(
     let mut best_dx = cx0.clamp(lo_x, hi_x);
     let mut best_dy = cy0.clamp(lo_y, hi_y);
     let (mut best_cost, mut best_raw) = cost_int(best_dx, best_dy);
-    let mut try_int = |dx: i32, dy: i32, best_dx: &mut i32, best_dy: &mut i32, best_cost: &mut u32, best_raw: &mut u32| -> bool {
+    let try_int = |dx: i32, dy: i32, best_dx: &mut i32, best_dy: &mut i32, best_cost: &mut u32, best_raw: &mut u32| -> bool {
         if !in_window(dx, dy) || (dx == *best_dx && dy == *best_dy) {
             return false;
         }
@@ -11749,8 +11826,6 @@ struct Intra4x4Plan {
     predicted: [u8; 16],
     /// Quantised coefficients per block in zig-zag order, raster block order.
     coeffs: [[i32; 16]; 16],
-    /// Non-zero flag per block, raster order.
-    nz: [bool; 16],
     /// Reconstructed 16x16 luma.
     recon: [u8; 256],
     cbp_luma: u8,
@@ -11790,7 +11865,6 @@ fn analyse_intra_4x4(
         modes: [2; 16],
         predicted: [2; 16],
         coeffs: [[0; 16]; 16],
-        nz: [false; 16],
         recon: [0; 256],
         cbp_luma: 0,
         cost: 24 * lambda,
@@ -11920,7 +11994,6 @@ fn analyse_intra_4x4(
             plan.coeffs[ri][z] = c;
             any |= c != 0;
         }
-        plan.nz[ri] = any;
         if any {
             plan.cbp_luma |= 1 << ((blk_y / 2) * 2 + blk_x / 2);
             let idct = inverse_dct_4x4(&dequantize_4x4(&q, qp));
@@ -23940,6 +24013,87 @@ mod tests {
                 luma, full.y,
                 "luma-only decode diverged from full decode on frame {f}"
             );
+        }
+    }
+
+    #[test]
+    fn multi_ref_cabac_and_cropped_non16_roundtrip_have_zero_drift() {
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+        let make_frame = |w: usize, h: usize, f: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let (cw, ch) = (w / 2, h / 2);
+            let mut y = vec![0u8; w * h];
+            let mut u = vec![128u8; cw * ch];
+            let mut v = vec![128u8; cw * ch];
+            let bx = (f * 10) % w.saturating_sub(32).max(1);
+            let by = (f * 7) % h.saturating_sub(24).max(1);
+            for r in 0..h {
+                for c in 0..w {
+                    let mut l = 36 + ((c * 48 / w) + (r * 48 / h)) / 2;
+                    if (c / 4 + r / 4) % 2 == 0 {
+                        l += 8;
+                    }
+                    if c >= bx && c < bx + 32 && r >= by && r < by + 24 {
+                        l = 220;
+                    }
+                    y[r * w + c] = l.clamp(16, 235) as u8;
+                }
+            }
+            for r in 0..ch {
+                for c in 0..cw {
+                    let p = (c / 8 + r / 8 + f) % 4;
+                    u[r * cw + c] = (108 + p * 12) as u8;
+                    v[r * cw + c] = (148 - p * 12) as u8;
+                }
+            }
+            (y, u, v)
+        };
+
+        // 1. Multi-ref CABAC P-slices (High profile with 8x8 + Main profile) must match bit-for-bit.
+        for &(profile, qp) in &[(100u8, 1u8), (100, 20), (77, 1)] {
+            let (w, h) = (160usize, 128usize);
+            let mut cfg = H264EncoderConfig::new(w, h, 25, 4000);
+            cfg.rate_control = RateControlMode::Cqp { qp };
+            cfg.profile_idc = Some(profile);
+            cfg.use_cabac = true;
+            cfg.max_ref_frames = 2;
+            cfg.b_frames = 0;
+            cfg.keyframe_interval = 12;
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let avcc = enc.avcc_record();
+            let mut dec = BaselineH264Decoder::from_avcc(&avcc).unwrap();
+            for f in 0..6usize {
+                let (y, u, v) = make_frame(w, h, f);
+                let out = enc.encode_picture(&topo, &y, &u, &v, f as u64 * 40_000, f == 0);
+                for (cf, _) in out {
+                    let d = dec.decode_avcc_sample(&cf.avcc_sample).unwrap();
+                    let (ry, ru, rv) = enc.recon_planes();
+                    assert_eq!(d.y, ry, "luma drift profile={profile} qp={qp} frame={f}");
+                    assert_eq!(d.u, ru, "chroma U drift profile={profile} qp={qp} frame={f}");
+                    assert_eq!(d.v, rv, "chroma V drift profile={profile} qp={qp} frame={f}");
+                }
+            }
+        }
+
+        // 2. Non-16-divisible cropped size (190x106) must round-trip with zero encoder/decoder drift.
+        {
+            let (w, h) = (190usize, 106usize);
+            let mut cfg = H264EncoderConfig::new(w, h, 30, 2500);
+            cfg.rate_control = RateControlMode::Crf { crf: 23 };
+            cfg.profile_idc = Some(100);
+            cfg.use_cabac = true;
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let avcc = enc.avcc_record();
+            let mut dec = BaselineH264Decoder::from_avcc(&avcc).unwrap();
+            for f in 0..6usize {
+                let (y, u, v) = make_frame(w, h, f);
+                let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f as u64 * 33_333, f == 0);
+                let d = dec.decode_avcc_sample(&cf.avcc_sample).unwrap();
+                let (ry, ru, rv) = enc.recon_planes();
+                assert_eq!((d.width, d.height), (w, h));
+                assert_eq!(d.y, ry, "cropped luma drift frame={f}");
+                assert_eq!(d.u, ru, "cropped U drift frame={f}");
+                assert_eq!(d.v, rv, "cropped V drift frame={f}");
+            }
         }
     }
 }
