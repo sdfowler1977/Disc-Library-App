@@ -1,8 +1,8 @@
-use super::media::{MkvSound, stream_mp4_mpeg2_frames};
+use super::media::{stream_mp4_mpeg2_frames, MkvSound};
 use super::*;
 use crate::audio_codecs::flac;
 use crate::media_pipeline::{
-    MediaTags, analysis,
+    analysis,
     compute::ComputeTopology,
     h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder},
     hevc::HevcPrecisionIntraEncoder,
@@ -12,7 +12,7 @@ use crate::media_pipeline::{
     mpeg2::{self, Mpeg2ClipSpec, VideoAspect},
     profile::Colour,
     types::MemoryPolicy,
-    video_track,
+    video_track, MediaTags,
 };
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 use std::fs::{self, File};
@@ -28,11 +28,9 @@ fn frame(n: u64, level: u8, amplitude: f64) -> Picture {
             u: vec![128; 48 * 32],
             v: vec![128; 48 * 32],
         },
-        audio: vec![
-            (0..1600)
-                .map(|i| if i % 2 == 0 { amplitude } else { -amplitude })
-                .collect(),
-        ],
+        audio: vec![(0..1600)
+            .map(|i| if i % 2 == 0 { amplitude } else { -amplitude })
+            .collect()],
         _lease: BudgetLease::empty(),
     }
 }
@@ -441,49 +439,39 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
     assert_eq!(demux.tracks[1].sample_rate, 32000);
 
     // Validation catches incompatible combinations
-    assert!(
-        Settings {
-            video_codec: VideoCodec::ProRes,
-            container: Container::Mp4,
-            ..Settings::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        Settings {
-            video_codec: VideoCodec::H264,
-            output_depth: OutputDepth::Bits10,
-            ..Settings::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        Settings {
-            rate_control: RateControl::Vbr,
-            video_bitrate_kbps: 0,
-            ..Settings::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        Settings {
-            keyframe_interval: 0,
-            ..Settings::default()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        Settings {
-            quality: 60.0,
-            ..Settings::default()
-        }
-        .validate()
-        .is_err()
-    );
+    assert!(Settings {
+        video_codec: VideoCodec::ProRes,
+        container: Container::Mp4,
+        ..Settings::default()
+    }
+    .validate()
+    .is_err());
+    assert!(Settings {
+        video_codec: VideoCodec::H264,
+        output_depth: OutputDepth::Bits10,
+        ..Settings::default()
+    }
+    .validate()
+    .is_err());
+    assert!(Settings {
+        rate_control: RateControl::Vbr,
+        video_bitrate_kbps: 0,
+        ..Settings::default()
+    }
+    .validate()
+    .is_err());
+    assert!(Settings {
+        keyframe_interval: 0,
+        ..Settings::default()
+    }
+    .validate()
+    .is_err());
+    assert!(Settings {
+        quality: 60.0,
+        ..Settings::default()
+    }
+    .validate()
+    .is_err());
 
     for mode in [RateControl::Crf, RateControl::Vbr, RateControl::Cbr] {
         let error = Settings {
@@ -498,17 +486,15 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
             "{mode:?}: {error}"
         );
     }
-    assert!(
-        Settings {
-            video_codec: VideoCodec::Av1,
-            rate_control: RateControl::Cqp,
-            max_bitrate_kbps: 1200,
-            ..Settings::default()
-        }
-        .validate()
-        .unwrap_err()
-        .contains("max_bitrate_kbps")
-    );
+    assert!(Settings {
+        video_codec: VideoCodec::Av1,
+        rate_control: RateControl::Cqp,
+        max_bitrate_kbps: 1200,
+        ..Settings::default()
+    }
+    .validate()
+    .unwrap_err()
+    .contains("max_bitrate_kbps"));
 
     for codec in [VideoCodec::ProRes, VideoCodec::Dnxhr] {
         for mode in [
@@ -529,15 +515,13 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
                 "{codec:?} {mode:?}: {error}"
             );
         }
-        assert!(
-            Settings {
-                video_codec: codec,
-                rate_control: RateControl::Cqp,
-                ..Settings::default()
-            }
-            .validate()
-            .is_ok()
-        );
+        assert!(Settings {
+            video_codec: codec,
+            rate_control: RateControl::Cqp,
+            ..Settings::default()
+        }
+        .validate()
+        .is_ok());
     }
 
     for mode in [
@@ -558,15 +542,13 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
             "{mode:?}: {error}"
         );
     }
-    assert!(
-        Settings {
-            video_codec: VideoCodec::Ffv1,
-            rate_control: RateControl::Lossless,
-            ..Settings::default()
-        }
-        .validate()
-        .is_ok()
-    );
+    assert!(Settings {
+        video_codec: VideoCodec::Ffv1,
+        rate_control: RateControl::Lossless,
+        ..Settings::default()
+    }
+    .validate()
+    .is_ok());
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -722,7 +704,11 @@ fn ten_bit_hevc_prores_422_and_mkv_ffv1_flac_inputs_preserve_precision() {
         .map(|i| {
             let frame_idx = i / 1600;
             let amp = if frame_idx == 4 { 0.8 } else { 0.01 };
-            if i % 2 == 0 { amp } else { -amp }
+            if i % 2 == 0 {
+                amp
+            } else {
+                -amp
+            }
         })
         .collect();
     let pcm_track = crate::audio_codecs::PcmTrack {
@@ -854,32 +840,21 @@ fn matroska_audio_windows_keep_timestamps_gaps_and_default_selection() {
         .unwrap();
     writer.finish(Some(140)).unwrap();
 
-    let index = mkv::index_mkv_media(&source).unwrap();
-    let secondary = index
+    let header = mkv::read_mkv_stream_header(&source, false).unwrap();
+    let secondary = header
         .tracks
         .iter()
         .find(|track| track.track_number == 1)
         .unwrap();
-    let primary = index
+    let primary = header
         .tracks
         .iter()
         .find(|track| track.track_number == 2)
         .unwrap();
-    let secondary_blocks = index
-        .blocks
-        .iter()
-        .filter(|block| block.track_number == 1)
-        .cloned()
-        .collect();
-    let primary_blocks = index
-        .blocks
-        .iter()
-        .filter(|block| block.track_number == 2)
-        .cloned()
-        .collect();
     let (mut secondary_sound, secondary_format) =
-        MkvSound::from_track(secondary, secondary_blocks).unwrap();
-    let (_, primary_format) = MkvSound::from_track(primary, primary_blocks).unwrap();
+        MkvSound::from_track(secondary, mkv::MkvBlockCursor::new(&header), false).unwrap();
+    let (_, primary_format) =
+        MkvSound::from_track(primary, mkv::MkvBlockCursor::new(&header), false).unwrap();
     assert!(!secondary_format.enabled);
     assert!(primary_format.enabled);
 
@@ -985,9 +960,9 @@ fn matroska_pcm_residency_tracks_the_current_window_not_recording_duration() {
     }
     writer.finish(Some(block_count * 10)).unwrap();
 
-    let index = mkv::index_mkv_media(&source).unwrap();
-    assert_eq!(index.blocks.len() as u64, block_count);
-    let (mut sound, _) = MkvSound::from_track(&index.tracks[0], index.blocks).unwrap();
+    let header = mkv::read_mkv_stream_header(&source, false).unwrap();
+    let (mut sound, _) =
+        MkvSound::from_track(&header.tracks[0], mkv::MkvBlockCursor::new(&header), false).unwrap();
     let mut file = File::open(&source).unwrap();
     let mut largest_resident_window = 0usize;
     for block in 0..block_count {
@@ -1307,21 +1282,12 @@ fn matroska_pcm_input_decodes_8bit_and_32bit_and_rejects_unsupported_depths() {
         .unwrap();
     writer.finish(Some(10)).unwrap();
 
-    let index = mkv::index_mkv_media(&source).unwrap();
+    let header = mkv::read_mkv_stream_header(&source, false).unwrap();
     let mut file = File::open(&source).unwrap();
 
-    let blocks_for = |num: u64| {
-        index
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == num)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-
-    let t1 = index.tracks.iter().find(|t| t.track_number == 1).unwrap();
+    let t1 = header.tracks.iter().find(|t| t.track_number == 1).unwrap();
     assert_eq!(t1.bit_depth, 8);
-    let (mut s1, _) = MkvSound::from_track(t1, blocks_for(1)).unwrap();
+    let (mut s1, _) = MkvSound::from_track(t1, mkv::MkvBlockCursor::new(&header), false).unwrap();
     let out1 = s1.slice(&mut file, 0, 10).unwrap();
     assert_eq!(out1.len(), 80);
     assert!((out1[0] - 0.5).abs() < 1e-12);
@@ -1331,9 +1297,14 @@ fn matroska_pcm_input_decodes_8bit_and_32bit_and_rejects_unsupported_depths() {
 
     let expected_fine = f64::from(0x4000_0001_i32) / 2_147_483_648.0;
     for num in [2u64, 3u64] {
-        let track = index.tracks.iter().find(|t| t.track_number == num).unwrap();
+        let track = header
+            .tracks
+            .iter()
+            .find(|t| t.track_number == num)
+            .unwrap();
         assert_eq!(track.bit_depth, 32);
-        let (mut sound, fmt) = MkvSound::from_track(track, blocks_for(num)).unwrap();
+        let (mut sound, fmt) =
+            MkvSound::from_track(track, mkv::MkvBlockCursor::new(&header), false).unwrap();
         assert_eq!(
             fmt.spec.codec,
             mp4::AudioCodec::Pcm {
@@ -1363,7 +1334,7 @@ fn matroska_pcm_input_decodes_8bit_and_32bit_and_rejects_unsupported_depths() {
         let mut bad_track = t1.clone();
         bad_track.codec_id = codec_id.into();
         bad_track.bit_depth = bad_depth;
-        let err = MkvSound::from_track(&bad_track, Vec::new())
+        let err = MkvSound::from_track(&bad_track, mkv::MkvBlockCursor::new(&header), false)
             .err()
             .expect("unsupported Matroska PCM bit depth must error");
         assert!(err.contains(&bad_depth.to_string()), "{err}");
@@ -1699,6 +1670,575 @@ fn matroska_oversized_bit_depth_is_rejected_without_narrowing_wrap() {
     .expect("9-octet EBML BitDepth must be rejected during process");
     assert!(proc_err.contains("8-octet"), "{proc_err}");
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn write_sparse_void_elem(file: &mut File, payload_len: usize) {
+    use std::io::{Seek, SeekFrom, Write};
+    file.write_all(&[0xEC]).unwrap();
+    file.write_all(&ebml_vint_size(payload_len)).unwrap();
+    if payload_len > 0 {
+        file.seek(SeekFrom::Current((payload_len - 1) as i64))
+            .unwrap();
+        file.write_all(&[0u8]).unwrap();
+    }
+}
+
+fn write_ebml_header_only(file: &mut File, id: u32, payload_len: usize) {
+    use std::io::Write;
+    let id_bytes = id.to_be_bytes();
+    let first = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+    file.write_all(&id_bytes[first..]).unwrap();
+    file.write_all(&ebml_vint_size(payload_len)).unwrap();
+}
+
+fn mkv_stream_ledger_entries(prefix: &str) -> Vec<(String, u64)> {
+    let ledger = memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ledger
+        .resident_modules()
+        .into_iter()
+        .filter(|m| m.name.starts_with(prefix))
+        .map(|m| (m.name, m.system_bytes))
+        .collect()
+}
+
+#[test]
+fn matroska_metadata_over_32_mib_succeeds_in_standard_and_yolo_modes() {
+    use crate::memory_budget::{
+        enter_local_config, shared_budget_test_lock, BudgetConfig, Ceiling, ResourceMode,
+    };
+    use std::io::Write;
+
+    let _lock = shared_budget_test_lock();
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-large-metadata");
+    let source = dir.join("over_32mib_meta.mkv");
+    let cancel = AtomicBool::new(false);
+
+    let w = 32usize;
+    let h = 32usize;
+    let mut ffv1 = Ffv1Encoder::new(w, h, 8).unwrap();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let dark = ffv1
+        .encode_yuv420p_8bit(&vec![24u8; w * h], &uv, &uv)
+        .unwrap();
+    let bright = ffv1
+        .encode_yuv420p_8bit(&vec![232u8; w * h], &uv, &uv)
+        .unwrap();
+
+    // 33 MiB Void elements inside Info, Tracks, and Chapters push each metadata
+    // element past the former uncited 32 MiB ceiling without bloating disk blocks.
+    let void_payload = 33 * 1024 * 1024usize;
+    let void_elem_len = 1 + ebml_vint_size(void_payload).len() + void_payload;
+
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_elem(0x4282, b"matroska"));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4287, 4));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4285, 2));
+    let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
+
+    let mut info_tail = Vec::new();
+    info_tail.extend_from_slice(&ebml_uint_elem(0x2AD7_B1, 1_000_000));
+    info_tail.extend_from_slice(&ebml_elem(0x4489, &600.0f64.to_be_bytes()));
+    let info_body_len = void_elem_len + info_tail.len();
+    let info_elem_len = 4 + ebml_vint_size(info_body_len).len() + info_body_len;
+
+    let mut v_settings = Vec::new();
+    v_settings.extend_from_slice(&ebml_uint_elem(0xB0, w as u64));
+    v_settings.extend_from_slice(&ebml_uint_elem(0xBA, h as u64));
+    let mut v_entry = Vec::new();
+    v_entry.extend_from_slice(&ebml_uint_elem(0xD7, 1));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x83, 1));
+    v_entry.extend_from_slice(&ebml_elem(0x86, b"V_FFV1"));
+    v_entry.extend_from_slice(&ebml_elem(0x63A2, ffv1.configuration_record()));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x23E383, 100_000_000));
+    v_entry.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+
+    let mut a_settings = Vec::new();
+    a_settings.extend_from_slice(&ebml_elem(0xB5, &8000.0f64.to_be_bytes()));
+    a_settings.extend_from_slice(&ebml_uint_elem(0x9F, 1));
+    a_settings.extend_from_slice(&ebml_uint_elem(0x6264, 16));
+    let mut a_entry = Vec::new();
+    a_entry.extend_from_slice(&ebml_uint_elem(0xD7, 2));
+    a_entry.extend_from_slice(&ebml_uint_elem(0x83, 2));
+    a_entry.extend_from_slice(&ebml_elem(0x86, b"A_PCM/INT/LIT"));
+    a_entry.extend_from_slice(&ebml_elem(0xE1, &a_settings));
+
+    let mut tracks_tail = Vec::new();
+    tracks_tail.extend_from_slice(&ebml_elem(0xAE, &v_entry));
+    tracks_tail.extend_from_slice(&ebml_elem(0xAE, &a_entry));
+    let tracks_body_len = void_elem_len + tracks_tail.len();
+    let tracks_elem_len = 4 + ebml_vint_size(tracks_body_len).len() + tracks_body_len;
+
+    let mut chap_disp = Vec::new();
+    chap_disp.extend_from_slice(&ebml_elem(0x85, b"Opening"));
+    let mut chap_atom = Vec::new();
+    chap_atom.extend_from_slice(&ebml_uint_elem(0x91, 0));
+    chap_atom.extend_from_slice(&ebml_uint_elem(0x92, 600_000_000));
+    chap_atom.extend_from_slice(&ebml_elem(0x80, &chap_disp));
+    let edition = ebml_elem(0x45B9, &ebml_elem(0xB6, &chap_atom));
+    let chapters_body_len = void_elem_len + edition.len();
+    let chapters_elem_len = 4 + ebml_vint_size(chapters_body_len).len() + chapters_body_len;
+
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint_elem(0xE7, 0));
+    let quiet_pcm = vec![0u8; 800 * 2];
+    for n in 0..6u64 {
+        let rel = ((n * 100) as i16).to_be_bytes();
+        let mut v_blk = vec![0x81, rel[0], rel[1], 0x80];
+        v_blk.extend_from_slice(if n == 3 { &bright } else { &dark });
+        cluster_body.extend_from_slice(&ebml_elem(0xA3, &v_blk));
+        let mut a_blk = vec![0x82, rel[0], rel[1], 0x80];
+        a_blk.extend_from_slice(&quiet_pcm);
+        cluster_body.extend_from_slice(&ebml_elem(0xA3, &a_blk));
+    }
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    let seg_body_len = info_elem_len + tracks_elem_len + chapters_elem_len + cluster.len();
+    let mut f = File::create(&source).unwrap();
+    f.write_all(&ebml_hdr).unwrap();
+    write_ebml_header_only(&mut f, 0x1853_8067, seg_body_len);
+    write_ebml_header_only(&mut f, 0x1549_A966, info_body_len);
+    write_sparse_void_elem(&mut f, void_payload);
+    f.write_all(&info_tail).unwrap();
+    write_ebml_header_only(&mut f, 0x1654_AE6B, tracks_body_len);
+    write_sparse_void_elem(&mut f, void_payload);
+    f.write_all(&tracks_tail).unwrap();
+    write_ebml_header_only(&mut f, 0x1043_A770, chapters_body_len);
+    write_sparse_void_elem(&mut f, void_payload);
+    f.write_all(&edition).unwrap();
+    f.write_all(&cluster).unwrap();
+    drop(f);
+
+    assert!(fs::metadata(&source).unwrap().len() > 99 * 1024 * 1024);
+
+    // Both streaming header parsing and full indexing must accept >32 MiB metadata.
+    let header = mkv::read_mkv_stream_header(&source, false).unwrap();
+    assert_eq!(header.tracks.len(), 2);
+    assert_eq!(header.chapters.len(), 1);
+    assert_eq!(header.chapters[0].label, "Opening");
+    drop(header);
+
+    let idx = mkv::index_mkv_media(&source).unwrap();
+    assert_eq!(idx.tracks.len(), 2);
+    assert_eq!(idx.blocks.len(), 12);
+    assert_eq!(idx.chapters[0].label, "Opening");
+    drop(idx);
+
+    // End-to-end highlight processing succeeds in both Standard and YOLO modes.
+    for (label, yolo) in [("std", false), ("yolo", true)] {
+        let out = dir.join(format!("out_{label}"));
+        fs::create_dir_all(&out).unwrap();
+        let report = process(
+            &source,
+            &out,
+            Settings {
+                prefix: format!("Meta_{label}"),
+                pre_roll_ms: 100,
+                post_roll_ms: 100,
+                merge_gap_ms: 0,
+                workers: 1,
+                yolo,
+                container: Container::Mkv,
+                video_codec: VideoCodec::Ffv1,
+                audio_codec: AudioFormat::Pcm,
+                ..Settings::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(report.clips.len(), 1, "{label}");
+        let clip_hdr = mkv::read_mkv_stream_header(&report.clips[0].path, yolo).unwrap();
+        assert_eq!(clip_hdr.chapters.len(), 1, "{label}");
+        assert_eq!(clip_hdr.chapters[0].label, "Opening", "{label}");
+    }
+
+    // Retained large track metadata honors the Standard R16 ceiling and lifts it in YOLO.
+    let big_name_path = dir.join("large_track_name.mkv");
+    let big_name = "N".repeat(128 * 1024);
+    let specs = vec![MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_FFV1".into(),
+        codec_private: ffv1.configuration_record().to_vec(),
+        language: *b"und",
+        name: big_name.clone(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: w as u32,
+            height: h as u32,
+            default_duration_ns: 100_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    }];
+    let mut writer = MkvWriter::create(&big_name_path, "", &specs).unwrap();
+    writer
+        .write_block_with_duration(1, 0, Some(100), true, &dark)
+        .unwrap();
+    writer.finish(Some(100)).unwrap();
+
+    // Standard mode with a flat 32 KiB ceiling must refuse the 128 KiB TrackName.
+    {
+        let _tight = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(32 * 1024),
+            reserve: None,
+        });
+        let err = mkv::read_mkv_stream_header(&big_name_path, false)
+            .expect_err("tight Standard ceiling must refuse 128 KiB TrackName");
+        assert!(err.contains("resident memory"), "{err}");
+    }
+    // Sufficient Standard ceiling retains the TrackName lease while alive and releases it on drop.
+    {
+        let hdr = mkv::read_mkv_stream_header(&big_name_path, false).unwrap();
+        assert_eq!(hdr.tracks[0].name.len(), big_name.len());
+        let name_entries = mkv_stream_ledger_entries("mkv_stream:track_name:");
+        assert!(
+            name_entries
+                .iter()
+                .any(|(_, b)| *b >= big_name.len() as u64),
+            "live TrackName must be accounted in ledger: {name_entries:?}"
+        );
+        let retained_names: Vec<String> = name_entries
+            .into_iter()
+            .filter(|(_, b)| *b >= big_name.len() as u64)
+            .map(|(n, _)| n)
+            .collect();
+        drop(hdr);
+        let after = mkv_stream_ledger_entries("mkv_stream:track_name:");
+        assert!(
+            retained_names
+                .iter()
+                .all(|n| !after.iter().any(|(live, _)| live == n)),
+            "dropping MkvStreamHeader must release TrackName lease"
+        );
+    }
+    // YOLO mode lifts the flat 32 KiB ceiling and succeeds.
+    {
+        let _yolo = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(32 * 1024),
+            reserve: None,
+        });
+        let hdr = mkv::read_mkv_stream_header(&big_name_path, true).unwrap();
+        assert_eq!(hdr.tracks[0].name.len(), big_name.len());
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matroska_streaming_and_laced_blocks_honor_memory_budget_without_full_index_growth() {
+    use crate::memory_budget::{
+        enter_local_config, shared_budget_test_lock, BudgetConfig, Ceiling, ResourceMode,
+    };
+    use std::io::Write;
+
+    let _lock = shared_budget_test_lock();
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-stream-budget");
+    let cancel = AtomicBool::new(false);
+
+    let w = 32usize;
+    let h = 32usize;
+    let mut ffv1 = Ffv1Encoder::new(w, h, 8).unwrap();
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let dark = ffv1
+        .encode_yuv420p_8bit(&vec![24u8; w * h], &uv, &uv)
+        .unwrap();
+    let bright = ffv1
+        .encode_yuv420p_8bit(&vec![232u8; w * h], &uv, &uv)
+        .unwrap();
+
+    // Part A: 4,000 video + 4,000 audio blocks (8,000 total). Full-file block
+    // indexing accounts > 500 KiB in `mkv_stream:blocks` and refuses under a
+    // flat 256 KiB Standard ceiling, whereas streaming header + process_mkv
+    // never allocates a full block span vector.
+    let long_source = dir.join("long_stream.mkv");
+    let specs = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_FFV1".into(),
+            codec_private: ffv1.configuration_record().to_vec(),
+            language: *b"und",
+            name: "Video".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 10_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "Audio".into(),
+            default_track: true,
+            kind: MkvTrackKind::AudioPcm {
+                sample_rate: 8000,
+                channels: 1,
+                bit_depth: 16,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&long_source, "", &specs).unwrap();
+    let quiet_audio = vec![0u8; 80 * 2];
+    let frame_count = 4000u64;
+    for n in 0..frame_count {
+        let pkt = if n == 2000 { &bright } else { &dark };
+        writer
+            .write_block_with_duration(1, n * 10, Some(10), true, pkt)
+            .unwrap();
+        writer
+            .write_block_with_duration(2, n * 10, Some(10), true, &quiet_audio)
+            .unwrap();
+    }
+    writer.finish(Some(frame_count * 10)).unwrap();
+
+    let min_index_bytes = (frame_count as usize * 2) * std::mem::size_of::<mkv::MkvBlockSpan>();
+    assert!(
+        min_index_bytes > 400 * 1024,
+        "full block index ({min_index_bytes} bytes) must exceed 256 KiB test ceiling"
+    );
+
+    // 1. Full block indexing accounts its block span vector in the shared ledger
+    //    and releases it immediately when dropped.
+    {
+        let idx = mkv::index_mkv_media(&long_source).unwrap();
+        assert_eq!(idx.blocks.len() as u64, frame_count * 2);
+        let block_entries = mkv_stream_ledger_entries("mkv_stream:blocks:");
+        let matched: Vec<String> = block_entries
+            .iter()
+            .filter(|(_, b)| *b >= min_index_bytes as u64)
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert!(
+            !matched.is_empty(),
+            "index_mkv_media must reserve mkv_stream:blocks >= {min_index_bytes} bytes: {block_entries:?}"
+        );
+        drop(idx);
+        let after = mkv_stream_ledger_entries("mkv_stream:blocks:");
+        assert!(
+            matched
+                .iter()
+                .all(|n| !after.iter().any(|(live, _)| live == n)),
+            "dropping MkvStreamIndex must release mkv_stream:blocks lease"
+        );
+    }
+
+    // 2. Under a flat 256 KiB Standard ceiling, full block indexing must refuse.
+    {
+        let _tight = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(256 * 1024),
+            reserve: None,
+        });
+        let index_err = mkv::index_mkv_media(&long_source)
+            .expect_err("full block span indexing must refuse under 256 KiB ceiling");
+        assert!(index_err.contains("resident memory"), "{index_err}");
+    }
+
+    // 3. Streaming header + streaming process_mkv never builds a block span index.
+    {
+        let hdr = mkv::read_mkv_stream_header(&long_source, false).unwrap();
+        assert_eq!(hdr.tracks.len(), 2);
+        assert!(
+            mkv_stream_ledger_entries("mkv_stream:blocks:")
+                .iter()
+                .all(|(_, b)| *b < min_index_bytes as u64),
+            "read_mkv_stream_header must not allocate a full block span vector"
+        );
+        drop(hdr);
+
+        let stream_out = dir.join("stream_out");
+        fs::create_dir_all(&stream_out).unwrap();
+        let report = process(
+            &long_source,
+            &stream_out,
+            Settings {
+                prefix: "Streamed".into(),
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                merge_gap_ms: 0,
+                workers: 1,
+                yolo: false,
+                container: Container::Mkv,
+                video_codec: VideoCodec::Ffv1,
+                audio_codec: AudioFormat::Pcm,
+                ..Settings::default()
+            },
+            &cancel,
+        )
+        .expect("streaming process_mkv must process 4,000 frames cleanly");
+        assert_eq!(report.frames, frame_count);
+        assert_eq!(report.clips.len(), 1);
+    }
+
+    // Part B: Laced Matroska block (Xiph lacing, 2 x 80 KiB = 160 KiB) must be
+    // accounted under R16 in Standard mode and lifted in YOLO mode.
+    let laced_source = dir.join("laced_audio.mkv");
+    let frame_a = vec![0u8; 80 * 1024];
+    let frame_b = vec![0u8; 80 * 1024];
+    let mut xiph_block = Vec::new();
+    xiph_block.extend_from_slice(&[0x82, 0x00, 0x00, 0x82]); // track 2, rel 0, keyframe + Xiph lacing (0x02)
+    xiph_block.push(1); // 2 laced frames (count - 1 = 1)
+    let mut rem = frame_a.len();
+    while rem >= 255 {
+        xiph_block.push(255);
+        rem -= 255;
+    }
+    xiph_block.push(rem as u8);
+    xiph_block.extend_from_slice(&frame_a);
+    xiph_block.extend_from_slice(&frame_b);
+
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_elem(0x4282, b"matroska"));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4287, 4));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4285, 2));
+    let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
+
+    let mut info_body = Vec::new();
+    info_body.extend_from_slice(&ebml_uint_elem(0x2AD7_B1, 1_000_000));
+    info_body.extend_from_slice(&ebml_elem(0x4489, &600.0f64.to_be_bytes()));
+    let info = ebml_elem(0x1549_A966, &info_body);
+
+    let mut v_settings = Vec::new();
+    v_settings.extend_from_slice(&ebml_uint_elem(0xB0, w as u64));
+    v_settings.extend_from_slice(&ebml_uint_elem(0xBA, h as u64));
+    let mut v_entry = Vec::new();
+    v_entry.extend_from_slice(&ebml_uint_elem(0xD7, 1));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x83, 1));
+    v_entry.extend_from_slice(&ebml_elem(0x86, b"V_FFV1"));
+    v_entry.extend_from_slice(&ebml_elem(0x63A2, ffv1.configuration_record()));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x23E383, 100_000_000));
+    v_entry.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+
+    let mut a_settings = Vec::new();
+    a_settings.extend_from_slice(&ebml_elem(0xB5, &8000.0f64.to_be_bytes()));
+    a_settings.extend_from_slice(&ebml_uint_elem(0x9F, 1));
+    a_settings.extend_from_slice(&ebml_uint_elem(0x6264, 16));
+    let mut a_entry = Vec::new();
+    a_entry.extend_from_slice(&ebml_uint_elem(0xD7, 2));
+    a_entry.extend_from_slice(&ebml_uint_elem(0x83, 2));
+    a_entry.extend_from_slice(&ebml_elem(0x86, b"A_PCM/INT/LIT"));
+    a_entry.extend_from_slice(&ebml_elem(0xE1, &a_settings));
+
+    let mut tracks_body = Vec::new();
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_entry));
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &a_entry));
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint_elem(0xE7, 0));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &xiph_block));
+    for n in 0..6u64 {
+        let rel = ((n * 100) as i16).to_be_bytes();
+        let mut v_blk = vec![0x81, rel[0], rel[1], 0x80];
+        v_blk.extend_from_slice(if n == 3 { &bright } else { &dark });
+        cluster_body.extend_from_slice(&ebml_elem(0xA3, &v_blk));
+    }
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    seg_body.extend_from_slice(&cluster);
+    let segment = ebml_elem(0x1853_8067, &seg_body);
+    let mut f = File::create(&laced_source).unwrap();
+    f.write_all(&ebml_hdr).unwrap();
+    f.write_all(&segment).unwrap();
+    drop(f);
+
+    let laced_index = mkv::index_mkv_media(&laced_source).unwrap();
+    let laced_span = laced_index
+        .blocks
+        .iter()
+        .find(|b| b.track_number == 2)
+        .cloned()
+        .expect("laced audio block");
+    assert!(laced_span.laced);
+    drop(laced_index);
+
+    // Flat 64 KiB Standard ceiling must refuse the 160 KiB laced block in both
+    // `read_mkv_block_span_frames` and `process`.
+    let laced_tight = 64 * 1024;
+    {
+        let _tight = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(laced_tight),
+            reserve: None,
+        });
+        let mut file = File::open(&laced_source).unwrap();
+        let mut frames = Vec::new();
+        let err = mkv::read_mkv_block_span_frames(&mut file, &laced_span, &mut frames)
+            .expect_err("160 KiB laced block must refuse under 64 KiB Standard ceiling");
+        assert!(err.contains("resident memory"), "{err}");
+
+        let out_std = dir.join("laced_std");
+        fs::create_dir_all(&out_std).unwrap();
+        let proc_err = process(
+            &laced_source,
+            &out_std,
+            Settings {
+                prefix: "LacedStd".into(),
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                merge_gap_ms: 0,
+                workers: 1,
+                yolo: false,
+                container: Container::Mkv,
+                video_codec: VideoCodec::Ffv1,
+                audio_codec: AudioFormat::Pcm,
+                ..Settings::default()
+            },
+            &cancel,
+        )
+        .expect_err("process_mkv must refuse 160 KiB laced block under 64 KiB Standard ceiling");
+        assert!(proc_err.contains("resident memory"), "{proc_err}");
+        assert_eq!(fs::read_dir(&out_std).unwrap().count(), 0);
+
+        // YOLO mode lifts software ceilings and processes the laced block cleanly.
+        let out_yolo = dir.join("laced_yolo");
+        fs::create_dir_all(&out_yolo).unwrap();
+        let report = process(
+            &laced_source,
+            &out_yolo,
+            Settings {
+                prefix: "LacedYolo".into(),
+                pre_roll_ms: 0,
+                post_roll_ms: 0,
+                merge_gap_ms: 0,
+                workers: 1,
+                yolo: true,
+                container: Container::Mkv,
+                video_codec: VideoCodec::Ffv1,
+                audio_codec: AudioFormat::Pcm,
+                ..Settings::default()
+            },
+            &cancel,
+        )
+        .expect("YOLO mode must lift the 64 KiB ceiling for the 160 KiB laced block");
+        assert_eq!(report.clips.len(), 1);
+    }
+    {
+        let _yolo = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(laced_tight),
+            reserve: None,
+        });
+        let mut file = File::open(&laced_source).unwrap();
+        let mut frames = Vec::new();
+        mkv::read_mkv_block_span_frames(&mut file, &laced_span, &mut frames)
+            .expect("YOLO mode must read 160 KiB laced block");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), 80 * 1024);
+        assert_eq!(frames[1].len(), 80 * 1024);
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

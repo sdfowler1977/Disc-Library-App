@@ -7,7 +7,6 @@ use crate::audio_codecs::{
     flac, mpeg_audio,
 };
 use crate::media_pipeline::{
-    MediaTags,
     aac::{AacEncoder, AacPcmStream},
     aac_lc::AacLcStreamDecoder,
     ac3::{Ac3StreamDecoder, Ac3StreamEncoder},
@@ -19,7 +18,7 @@ use crate::media_pipeline::{
         BaselineH264Decoder, DecodedYuvFrame, H264EncoderConfig, RateControlMode, RealH264Encoder,
         YuvChromaFormat,
     },
-    hevc::{HevcPrecisionIntraEncoder, dec::HvccStreamDecoder},
+    hevc::{dec::HvccStreamDecoder, HevcPrecisionIntraEncoder},
     mezzanine::{self, DnxhrEncoder, DnxhrProfile, Ffv1Encoder, ProResEncoder, ProResProfile},
     mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter},
     mp2::Mp2Decoder,
@@ -31,6 +30,7 @@ use crate::media_pipeline::{
     types::MemoryPolicy,
     video_track, vp8,
     vp9::Vp9Decoder,
+    MediaTags,
 };
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 use std::borrow::Cow;
@@ -1401,18 +1401,24 @@ impl Writer {
                 // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum non-zero segment duration is 1 ms.
                 let total_ms = end_ms.saturating_sub(start_ms).max(1);
                 writer.finish_with_chapters(Some(total_ms), &chapters)?;
-                let index = mkv::index_mkv_media(&self.stage.0)?;
-                let video = index
+                let yolo = self.topology.memory.policy == MemoryPolicy::Yolo;
+                let header = mkv::read_mkv_stream_header(&self.stage.0, yolo)?;
+                let video = header
                     .tracks
                     .iter()
                     .find(|t| t.track_type == 1)
                     .ok_or("Missing clip picture track")?;
-                let video_blocks = index
-                    .blocks
-                    .iter()
-                    .filter(|b| b.track_number == video.track_number)
-                    .count() as u64;
-                let audio: Vec<_> = index.tracks.iter().filter(|t| t.track_type == 2).collect();
+                let mut cursor = mkv::MkvBlockCursor::new(&header);
+                let verify_file = File::open(&self.stage.0).map_err(|e| e.to_string())?;
+                let mut verify_reader = std::io::BufReader::new(verify_file);
+                let mut video_blocks = 0u64;
+                while cursor
+                    .next_block(&mut verify_reader, Some(video.track_number))?
+                    .is_some()
+                {
+                    video_blocks = video_blocks.saturating_add(1);
+                }
+                let audio: Vec<_> = header.tracks.iter().filter(|t| t.track_type == 2).collect();
                 if video.width as usize != self.clip.width
                     || video.height as usize != self.clip.height
                     || video_blocks != self.clip.frames
@@ -2332,24 +2338,30 @@ pub(super) fn stream_mp4_mpeg2_frames(
 pub(super) struct MkvAudioChunk {
     start_sample: u64,
     pub(super) samples: Vec<f64>,
+    _lease: BudgetLease,
 }
 
-/// One Matroska audio decoder and a rolling sample window. Only packets needed
-/// by the current video interval remain resident, so RAM does not grow with
-/// recording duration.
+/// One streaming Matroska audio decoder and a budgeted rolling sample window.
+/// Blocks are read on demand from an O(1) cursor and only decoded packets
+/// overlapping the current video interval remain resident, so RAM stays
+/// bounded regardless of recording duration.
 pub(super) struct MkvSound {
+    track_number: u64,
     sample_rate: u32,
     channels: u16,
     decoder: Decoder,
-    blocks: Vec<mkv::MkvBlockSpan>,
-    next_block: usize,
+    cursor: mkv::MkvBlockCursor,
+    peeked: Option<mkv::MkvBlockSpan>,
+    raw: memory_budget::AccountedVec<u8>,
+    yolo: bool,
     pub(super) chunks: std::collections::VecDeque<MkvAudioChunk>,
 }
 
 impl MkvSound {
     pub(super) fn from_track(
         track: &mkv::MkvDemuxTrack,
-        blocks: Vec<mkv::MkvBlockSpan>,
+        cursor: mkv::MkvBlockCursor,
+        yolo: bool,
     ) -> R<(Self, SoundFormat)> {
         let rate = track.sample_rate;
         let ch = track.channels as usize;
@@ -2440,11 +2452,14 @@ impl MkvSound {
         );
         Ok((
             Self {
+                track_number: track.track_number,
                 sample_rate: rate,
                 channels: track.channels,
                 decoder,
-                blocks,
-                next_block: 0,
+                cursor,
+                peeked: None,
+                raw: memory_budget::AccountedVec::new("live_highlight_clips:mkv_audio_block", yolo),
+                yolo,
                 chunks: std::collections::VecDeque::new(),
             },
             SoundFormat {
@@ -2462,24 +2477,46 @@ impl MkvSound {
             .ok()
             .and_then(|n| n.checked_mul(ch))
             .ok_or("Audio size overflow")?;
-        while self.next_block < self.blocks.len() && self.blocks[self.next_block].pts_ms < end_ms {
-            let block = self.blocks[self.next_block].clone();
+        loop {
+            if self.peeked.is_none() {
+                self.peeked = self.cursor.next_block(file, Some(self.track_number))?;
+            }
+            let Some(next_pts) = self.peeked.as_ref().map(|b| b.pts_ms) else {
+                break;
+            };
+            if next_pts >= end_ms {
+                break;
+            }
+            let block = self.peeked.take().unwrap();
             let block_start = rescale(block.pts_ms, 1000, self.sample_rate);
-            let mut frames = Vec::new();
-            mkv::read_mkv_block_span_frames(file, &block, &mut frames)?;
             let mut frame_offset = 0u64;
-            for encoded in frames {
+            let decoder = &mut self.decoder;
+            let sample_rate = self.sample_rate;
+            let yolo = self.yolo;
+            let chunks = &mut self.chunks;
+            mkv::for_each_mkv_block_frame(file, &block, &mut self.raw, |_, _, encoded| {
                 if encoded.is_empty() {
-                    continue;
+                    return Ok(());
                 }
+                let est_bytes = match decoder {
+                    Decoder::RawPcm(fmt) => {
+                        let bps = match fmt {
+                            RawPcmFormat::UInt8 => 1usize,
+                            RawPcmFormat::Int16 { .. } => 2,
+                            RawPcmFormat::Int24 { .. } => 3,
+                            RawPcmFormat::Int32 { .. } | RawPcmFormat::Float32 { .. } => 4,
+                            RawPcmFormat::Float64 { .. } => 8,
+                        };
+                        (encoded.len() / bps)
+                            .checked_mul(size_of::<f64>())
+                            .ok_or("Audio chunk size overflow")? as u64
+                    }
+                    _ => 0,
+                };
+                let mut chunk_lease =
+                    BudgetLease::reserve("live_highlight_clips:mkv_audio_chunk", est_bytes, yolo)?;
                 let mut samples = Vec::new();
-                decode_audio_packet(
-                    &mut self.decoder,
-                    &encoded,
-                    ch,
-                    self.sample_rate,
-                    &mut samples,
-                )?;
+                decode_audio_packet(decoder, encoded, ch, sample_rate, &mut samples)?;
                 if !samples.is_empty() {
                     if samples.len() % ch != 0 || samples.iter().any(|s| !s.is_finite()) {
                         return Err("Invalid audio packet in recording".into());
@@ -2487,15 +2524,26 @@ impl MkvSound {
                     let sample_count = samples.len() / ch;
                     let chunk_start = block_start.saturating_add(frame_offset);
                     if chunk_start.saturating_add(sample_count as u64) > from {
-                        self.chunks.push_back(MkvAudioChunk {
+                        let live_bytes = samples
+                            .capacity()
+                            .checked_mul(size_of::<f64>())
+                            .ok_or("Audio chunk size overflow")?
+                            as u64;
+                        chunk_lease.resize(
+                            "live_highlight_clips:mkv_audio_chunk",
+                            live_bytes,
+                            yolo,
+                        )?;
+                        chunks.push_back(MkvAudioChunk {
                             start_sample: chunk_start,
                             samples,
+                            _lease: chunk_lease,
                         });
                     }
                     frame_offset = frame_offset.saturating_add(sample_count as u64);
                 }
-            }
-            self.next_block += 1;
+                Ok(())
+            })?;
         }
         let mut out = vec![0.0f64; count];
         for chunk in &self.chunks {
@@ -2649,24 +2697,52 @@ fn mkv_frame_timing(
     )
 }
 
+fn decoded_yuv_frame_bytes(frame: &DecodedYuvFrame) -> u64 {
+    let mut bytes = frame
+        .y
+        .capacity()
+        .saturating_add(frame.u.capacity())
+        .saturating_add(frame.v.capacity());
+    bytes = bytes.saturating_add(
+        frame
+            .y16
+            .capacity()
+            .saturating_add(frame.u16_plane.capacity())
+            .saturating_add(frame.v16_plane.capacity())
+            .saturating_mul(size_of::<u16>()),
+    );
+    if let Some(ref hbd) = frame.high_bit_depth {
+        bytes = bytes.saturating_add(
+            hbd.y
+                .capacity()
+                .saturating_add(hbd.u.capacity())
+                .saturating_add(hbd.v.capacity())
+                .saturating_mul(size_of::<u16>()),
+        );
+    }
+    bytes as u64
+}
+
 fn emit_lowest_mkv_frame(
-    pending: &mut Vec<(u64, u64, Option<u64>, DecodedYuvFrame)>,
+    pending: &mut Vec<(u64, u64, Option<u64>, DecodedYuvFrame, BudgetLease)>,
     on_frame: &mut impl FnMut(u64, Option<u64>, DecodedYuvFrame) -> R<()>,
 ) -> R<()> {
     let lowest = pending
         .iter()
         .enumerate()
-        .min_by_key(|(_, (pts_ms, sequence, _, _))| (*pts_ms, *sequence))
+        .min_by_key(|(_, (pts_ms, sequence, _, _, _))| (*pts_ms, *sequence))
         .map(|(index, _)| index)
         .ok_or("Matroska reorder window is empty")?;
-    let (pts_ms, _, duration_ms, frame) = pending.swap_remove(lowest);
+    let (pts_ms, _, duration_ms, frame, lease) = pending.swap_remove(lowest);
+    drop(lease);
     on_frame(pts_ms, duration_ms, frame)
 }
 
 fn decode_mkv_video(
+    scan_reader: &mut std::io::BufReader<File>,
     file: &mut File,
     video: &mkv::MkvDemuxTrack,
-    blocks: &[mkv::MkvBlockSpan],
+    mut cursor: mkv::MkvBlockCursor,
     default_delta_ms: u64,
     yolo: bool,
     cancel: &AtomicBool,
@@ -2674,7 +2750,8 @@ fn decode_mkv_video(
 ) -> R<u64> {
     use std::collections::BTreeMap;
 
-    let mut payloads = Vec::new();
+    let mut raw =
+        memory_budget::AccountedVec::<u8>::new("live_highlight_clips:mkv_video_block", yolo);
     let mut pending_pts = BTreeMap::<(u64, u64), Option<u64>>::new();
     let mut sequence = 0u64;
     let mut decoded = 0u64;
@@ -2683,43 +2760,47 @@ fn decode_mkv_video(
             let mut decoder = BaselineH264Decoder::from_avcc(&video.codec_private)?;
             let mut pending = Vec::with_capacity(H264_MAX_DPB_FRAMES + 1);
             let mut sequence = 0u64;
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                let frame_count =
-                    u64::try_from(payloads.len()).map_err(|_| "Matroska lace count overflow")?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let (pts_ms, duration_ms) =
-                        mkv_frame_timing(block, index, frame_count, default_delta_ms);
-                    let (frame, _, _) = decoder.decode_avcc_sample_with_poc(packet)?;
-                    pending.push((pts_ms, sequence, duration_ms, frame));
-                    sequence = sequence
-                        .checked_add(1)
-                        .ok_or("Matroska picture sequence exceeds addressable timestamps")?;
-                    if pending.len() > H264_MAX_DPB_FRAMES {
-                        emit_lowest_mkv_frame(&mut pending, &mut on_frame)?;
-                        decoded = decoded.saturating_add(1);
-                    }
-                }
+                mkv::for_each_mkv_block_frame(
+                    file,
+                    &block,
+                    &mut raw,
+                    |index, frame_count, packet| {
+                        let (pts_ms, duration_ms) =
+                            mkv_frame_timing(&block, index, frame_count, default_delta_ms);
+                        let (frame, _, _) = decoder.decode_avcc_sample_with_poc(packet)?;
+                        let dpb_lease = BudgetLease::reserve(
+                            "live_highlight_clips:mkv_dpb",
+                            decoded_yuv_frame_bytes(&frame),
+                            yolo,
+                        )?;
+                        pending.push((pts_ms, sequence, duration_ms, frame, dpb_lease));
+                        sequence = sequence
+                            .checked_add(1)
+                            .ok_or("Matroska picture sequence exceeds addressable timestamps")?;
+                        if pending.len() > H264_MAX_DPB_FRAMES {
+                            emit_lowest_mkv_frame(&mut pending, &mut on_frame)?;
+                            decoded = decoded.saturating_add(1);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
-            pending.sort_by_key(|(pts_ms, sequence, _, _)| (*pts_ms, *sequence));
-            for (pts_ms, _, duration_ms, frame) in pending {
+            pending.sort_by_key(|(pts_ms, sequence, _, _, _)| (*pts_ms, *sequence));
+            for (pts_ms, _, duration_ms, frame, lease) in pending {
+                drop(lease);
                 on_frame(pts_ms, duration_ms, frame)?;
                 decoded = decoded.saturating_add(1);
             }
         }
         "V_MPEGH/ISO/HEVC" => {
             let mut decoder = HvccStreamDecoder::from_hvcc(&video.codec_private)?;
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                let count =
-                    u64::try_from(payloads.len()).map_err(|_| "Matroska lace count overflow")?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     remember_mkv_pts(&mut pending_pts, &mut sequence, pts_ms, duration)?;
                     for decoded_frame in decoder.push_sample(packet)? {
                         deliver_ordered_mkv_frame(
@@ -2729,7 +2810,8 @@ fn decode_mkv_video(
                             hevc_frame_to_decoded(decoded_frame),
                         )?;
                     }
-                }
+                    Ok(())
+                })?;
             }
             for decoded_frame in decoder.flush() {
                 deliver_ordered_mkv_frame(
@@ -2752,52 +2834,42 @@ fn decode_mkv_video(
             } else {
                 Av1SoftwareDecoder::from_av1c(&video.codec_private)?
             };
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let count = u64::try_from(payloads.len())
-                        .map_err(|_| "Matroska lace count overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     if let Some(frame) = decoder.decode_obu_sample(packet)? {
                         on_frame(pts_ms, duration, frame)?;
                         decoded = decoded.saturating_add(1);
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         "V_VP9" => {
             let mut decoder = Vp9Decoder::new();
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let count = u64::try_from(payloads.len())
-                        .map_err(|_| "Matroska lace count overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     on_frame(
                         pts_ms,
                         duration,
                         vp9_frame_to_decoded(decoder.decode_packet(packet)?),
                     )?;
                     decoded = decoded.saturating_add(1);
-                }
+                    Ok(())
+                })?;
             }
         }
         "V_VP8" => {
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let count = u64::try_from(payloads.len())
-                        .map_err(|_| "Matroska lace count overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     let (width, height, y, u, v) = vp8::decode_vp8_keyframe(packet)?;
                     on_frame(
                         pts_ms,
@@ -2812,19 +2884,16 @@ fn decode_mkv_video(
                         ),
                     )?;
                     decoded = decoded.saturating_add(1);
-                }
+                    Ok(())
+                })?;
             }
         }
         "V_FFV1" => {
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let count = u64::try_from(payloads.len())
-                        .map_err(|_| "Matroska lace count overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     let planar = mezzanine::decode_ffv1_frame(
                         &video.codec_private,
                         video.width as usize,
@@ -2833,21 +2902,18 @@ fn decode_mkv_video(
                     )?;
                     on_frame(pts_ms, duration, planar_frame_to_decoded(planar))?;
                     decoded = decoded.saturating_add(1);
-                }
+                    Ok(())
+                })?;
             }
         }
         "V_MPEG2" | "V_MPEG1" => {
             let mut decoder = mpeg2::Mpeg2Reader::new();
             let mut lease = BudgetLease::empty();
-            for block in blocks {
+            while let Some(block) = cursor.next_block(scan_reader, Some(video.track_number))? {
                 check_cancel(cancel)?;
-                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
-                for (index, packet) in payloads.iter().enumerate() {
-                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
-                    let count = u64::try_from(payloads.len())
-                        .map_err(|_| "Matroska lace count overflow")?;
+                mkv::for_each_mkv_block_frame(file, &block, &mut raw, |index, count, packet| {
                     let (pts_ms, duration) =
-                        mkv_frame_timing(block, index, count, default_delta_ms);
+                        mkv_frame_timing(&block, index, count, default_delta_ms);
                     remember_mkv_pts(&mut pending_pts, &mut sequence, pts_ms, duration)?;
                     decoder.try_push(packet, |bytes| {
                         lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
@@ -2876,7 +2942,8 @@ fn decode_mkv_video(
                             )?;
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
             decoder.finish();
             loop {
@@ -2919,71 +2986,93 @@ fn decode_mkv_video(
     Ok(decoded)
 }
 
+fn probe_mkv_video_delta(
+    source: &Path,
+    header: &mkv::MkvStreamHeader,
+    video: &mkv::MkvDemuxTrack,
+) -> R<u64> {
+    let file = File::open(source).map_err(|error| error.to_string())?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut cursor = mkv::MkvBlockCursor::new(header);
+    if video.default_duration_ns > 0 {
+        if cursor
+            .next_block(&mut reader, Some(video.track_number))?
+            .is_none()
+        {
+            return Err("Recording has no timed pictures".into());
+        }
+        // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum positive frame delta is 1 ms.
+        return Ok((video.default_duration_ns / 1_000_000).max(1));
+    }
+    // Probe one H.264 MaxDpbFrames reorder window (ITU-T H.264 Annex A §A.3.1 = 16)
+    // plus two frames on the stack so B-frame reordered streams infer the true
+    // inter-frame spacing in O(1) memory without indexing the full recording.
+    let mut sample_pts = [0u64; H264_MAX_DPB_FRAMES + 2];
+    let mut count = 0usize;
+    while count < sample_pts.len() {
+        let Some(block) = cursor.next_block(&mut reader, Some(video.track_number))? else {
+            break;
+        };
+        sample_pts[count] = block.pts_ms;
+        count += 1;
+    }
+    if count == 0 {
+        return Err("Recording has no timed pictures".into());
+    }
+    sample_pts[..count].sort_unstable();
+    if let Some(delta) = sample_pts[..count]
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .find(|&delta| delta > 0)
+    {
+        return Ok(delta);
+    }
+    let first = sample_pts[0];
+    while let Some(block) = cursor.next_block(&mut reader, Some(video.track_number))? {
+        let delta = block.pts_ms.abs_diff(first);
+        if delta > 0 {
+            return Ok(delta);
+        }
+    }
+    // 30 fps fallback (1000 / 30 = 33 ms at Matroska 1 ms timescale) when
+    // DefaultDuration and inter-frame spacing are both absent.
+    Ok(33)
+}
+
 fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &AtomicBool) -> R<Report> {
-    let index = mkv::index_mkv_media(source)?;
-    let tracks = index.tracks;
-    let video = tracks
+    let yolo = settings.yolo;
+    let header = mkv::read_mkv_stream_header(source, yolo)?;
+    let video = header
+        .tracks
         .iter()
         .find(|track| track.track_type == 1)
         .cloned()
         .ok_or("Recording has no picture track")?;
-    let audio_tracks = tracks
+    let audio_tracks = header
+        .tracks
         .iter()
         .filter(|track| track.track_type == 2)
         .cloned()
         .collect::<Vec<_>>();
-    let mut audio_indices = std::collections::HashMap::new();
-    for (index, track) in audio_tracks.iter().enumerate() {
-        audio_indices.insert(track.track_number, index);
-    }
-    let mut video_blocks = Vec::new();
-    let mut audio_blocks = vec![Vec::new(); audio_tracks.len()];
-    for block in index.blocks {
-        if block.track_number == video.track_number {
-            video_blocks.push(block);
-        } else if let Some(&audio_index) = audio_indices.get(&block.track_number) {
-            audio_blocks[audio_index].push(block);
-        }
-    }
-    if video_blocks.is_empty() {
-        return Err("Recording has no timed pictures".into());
-    }
-    let mut ordered_pts = video_blocks
-        .iter()
-        .map(|block| block.pts_ms)
-        .collect::<Vec<_>>();
-    ordered_pts.sort_unstable();
-    // 30 fps fallback (1000 / 30 = 33 ms at Matroska 1 ms timescale) when
-    // DefaultDuration and inter-frame spacing are both absent.
-    let inferred_delta = ordered_pts
-        .windows(2)
-        .map(|pair| pair[1].saturating_sub(pair[0]))
-        .find(|&delta| delta > 0)
-        .unwrap_or(33);
-    let default_delta_ms = if video.default_duration_ns > 0 {
-        // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum positive frame delta is 1 ms.
-        (video.default_duration_ns / 1_000_000).max(1)
-    } else {
-        inferred_delta
-    };
+    let default_delta_ms = probe_mkv_video_delta(source, &header, &video)?;
     let delta_u32 = u32::try_from(default_delta_ms)
         .map_err(|_| "Matroska picture duration exceeds ISO/IEC 14496-12 32-bit sample_delta")?;
 
     let mut mkv_sounds = Vec::with_capacity(audio_tracks.len());
     let mut audio_formats = Vec::with_capacity(audio_tracks.len());
-    for (track, blocks) in audio_tracks.iter().zip(audio_blocks) {
-        let (sound, format) = MkvSound::from_track(track, blocks)?;
+    for track in &audio_tracks {
+        let (sound, format) = MkvSound::from_track(track, mkv::MkvBlockCursor::new(&header), yolo)?;
         mkv_sounds.push(sound);
         audio_formats.push(format);
     }
 
-    let mut chapters = index.chapters;
+    let mut chapters = header.chapters.clone();
     if let Some(last) = chapters.last_mut() {
         if last.end_ms == 0 {
-            last.end_ms = index.duration_ms;
+            last.end_ms = header.duration_ms.unwrap_or(u64::MAX);
         }
     }
-    let yolo = settings.yolo;
+    let video_cursor = mkv::MkvBlockCursor::new(&header);
     let schedule = settings.schedule()?;
     let mut session: Option<Session> = None;
     let mut pending_audio = Some(audio_formats);
@@ -2991,6 +3080,7 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
     let mut pending_settings = Some(settings);
     let mut audio_file = File::open(source).map_err(|error| error.to_string())?;
     let mut video_file = File::open(source).map_err(|error| error.to_string())?;
+    let mut video_scan = std::io::BufReader::new(File::open(source).map_err(|e| e.to_string())?);
 
     let mut on_timed_frame = |start: u64, end: u64, frame: DecodedYuvFrame| -> R<()> {
         check_cancel(cancel)?;
@@ -3081,9 +3171,10 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
     };
     let decoded = schedule.run(|| {
         decode_mkv_video(
+            &mut video_scan,
             &mut video_file,
             &video,
-            &video_blocks,
+            video_cursor,
             default_delta_ms,
             yolo,
             cancel,
@@ -3111,5 +3202,6 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
             session.report.frames
         ));
     }
+    drop(header);
     session.finish(cancel)
 }

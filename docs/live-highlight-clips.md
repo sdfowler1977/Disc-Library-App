@@ -43,15 +43,25 @@ FFV1, MPEG-2 (streamed frame by frame in both MP4/MOV and Matroska), and DV.
 Supported input audio codecs include PCM (MP4/MOV 16/24-bit signed integer and
 32/64-bit IEEE float; Matroska 8-bit unsigned integer, 16/24/32-bit signed
 little/big-endian integer, and 32/64-bit IEEE float per RFC 9559), AAC-LC,
-AC-3, ALAC, FLAC, Opus, MP2, and MP3. Matroska `BitDepth` (`0x6264`, RFC 9559
+AC-3, ALAC, FLAC, Opus, MP2, and MP3. Matroska/WebM inputs stream Segment `Info`, `Tracks`, `Chapters`, and cluster
+blocks directly from disk under the active R16 memory budget without collecting
+full-file block indexes into RAM or imposing a fixed metadata-size cap; single
+blocks and laced frames share a reusable budgeted buffer. EBML element IDs
+(`1`–`4` octets, RFC 8794 §5), VINT data sizes (`1`–`8` octets, RFC 8794 §4),
+unsigned integers (`0`–`8` octets, RFC 8794 §7.2), floats (`0`/`4`/`8` octets,
+RFC 8794 §7.3), and Matroska Block/SimpleBlock headers (`4`–`11` octets, RFC
+9559 §10.1/§10.2) follow their specification widths, and Matroska audio tracks
+require positive `SamplingFrequency` and `Channels >= 1` (RFC 9559
+§5.1.4.1.30.1, §5.1.4.1.30.3). Matroska `BitDepth` (`0x6264`, RFC 9559
 §5.1.4.1.30.5) is parsed and validated at full RFC 8794 §7.2 `u64` width (0–8
 octets) without narrowing, so oversized values (such as `65552` or `65536`) and
 unsupported PCM bit depths are rejected rather than wrapping or misdecoding.
 The reader follows presentation order and the source clock (positive
 `sample_delta >= 1` tick per ISO/IEC 14496-12 §8.6.1.2, and minimum `1` ms
 block/segment ticks at the RFC 9559 Matroska `TimestampScale = 1_000_000` ns
-millisecond clock, falling back to `33` ms / 30 fps on single-frame Matroska
-tracks without `DefaultDuration`). The file path retains all sound tracks,
+millisecond clock; when `DefaultDuration` is absent, Matroska timing probes a
+stack window of `MaxDpbFrames + 2` (`18`) timestamps derived from ITU-T H.264
+Annex A §A.3.1 before falling back to `33` ms / 30 fps on single-frame tracks). The file path retains all sound tracks,
 their channel counts, default selections and language codes. Clip chapters use
 the new time origin. The live feed uses the selected program mix.
 

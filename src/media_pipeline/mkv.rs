@@ -730,7 +730,8 @@ impl MkvWriter {
                 atom.extend_from_slice(&elem_uint(0x73C4, (idx + 1) as u64)); // ChapterUID
                 atom.extend_from_slice(&elem_uint(0x91, ch.start_ms.saturating_mul(1_000_000))); // ChapterTimeStart (ns)
                 if ch.end_ms > ch.start_ms {
-                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000))); // ChapterTimeEnd (ns)
+                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000)));
+                    // ChapterTimeEnd (ns)
                 }
                 let mut disp = Vec::new();
                 let name = if ch.label.trim().is_empty() {
@@ -2207,9 +2208,10 @@ pub fn stream_mkv_file(
                                 }
                             }
                             0xA0 => {
-                                let len = usize::try_from(bend.saturating_sub(pos)).map_err(
-                                    |_| "Matroska block group exceeds addressable memory",
-                                )?;
+                                let len =
+                                    usize::try_from(bend.saturating_sub(pos)).map_err(|_| {
+                                        "Matroska block group exceeds addressable memory"
+                                    })?;
                                 let mut grp = vec![0u8; len];
                                 r.read_exact(&mut grp).map_err(|e| e.to_string())?;
                                 pos = bend;
@@ -2828,13 +2830,224 @@ pub struct MkvBlockSpan {
     pub laced: bool,
 }
 
-/// Streamed Matroska header, track descriptors, chapters, and block byte spans.
+/// Streamed Matroska header, track descriptors, chapters, and block byte spans,
+/// retaining R16 [`crate::memory_budget::BudgetLease`] reservations for all
+/// indexed allocations until dropped.
 #[derive(Clone, Debug)]
 pub struct MkvStreamIndex {
     pub tracks: Vec<MkvDemuxTrack>,
     pub blocks: Vec<MkvBlockSpan>,
     pub chapters: Vec<super::types::MarkerSpan>,
     pub duration_ms: u64,
+    _leases: std::sync::Arc<Vec<crate::memory_budget::BudgetLease>>,
+}
+
+/// Streamed Matroska header metadata without collecting cluster block spans into
+/// memory. Retains R16 [`crate::memory_budget::BudgetLease`] reservations for
+/// parsed tracks and chapters until dropped.
+#[derive(Debug)]
+pub struct MkvStreamHeader {
+    pub tracks: Vec<MkvDemuxTrack>,
+    pub chapters: Vec<super::types::MarkerSpan>,
+    pub timestamp_scale: u64,
+    pub duration_ms: Option<u64>,
+    pub segment_start: u64,
+    pub segment_end: u64,
+    pub segment_unknown: bool,
+    _leases: Vec<crate::memory_budget::BudgetLease>,
+}
+
+/// O(1)-memory streaming cursor over Matroska blocks inside one Segment.
+#[derive(Clone, Debug)]
+pub struct MkvBlockCursor {
+    segment_end: u64,
+    segment_unknown: bool,
+    timestamp_scale: u64,
+    seg_pos: u64,
+    in_cluster: bool,
+    cluster_pos: u64,
+    cluster_end: u64,
+    cluster_unknown: bool,
+    cluster_ts_ms: u64,
+}
+
+impl MkvBlockCursor {
+    /// Start a forward block cursor at the beginning of the streamed Segment.
+    pub fn new(header: &MkvStreamHeader) -> Self {
+        Self {
+            segment_end: header.segment_end,
+            segment_unknown: header.segment_unknown,
+            timestamp_scale: header.timestamp_scale,
+            seg_pos: header.segment_start,
+            in_cluster: false,
+            cluster_pos: 0,
+            cluster_end: 0,
+            cluster_unknown: false,
+            cluster_ts_ms: 0,
+        }
+    }
+
+    /// Advance to the next Matroska block, optionally skipping tracks whose
+    /// `track_number` differs from `track_filter` without reading their payloads.
+    pub fn next_block<T: Read + Seek>(
+        &mut self,
+        reader: &mut T,
+        track_filter: Option<u64>,
+    ) -> R<Option<MkvBlockSpan>> {
+        loop {
+            if !self.in_cluster {
+                if self.seg_pos >= self.segment_end {
+                    return Ok(None);
+                }
+                let elem_start = self.seg_pos;
+                reader
+                    .seek(SeekFrom::Start(elem_start))
+                    .map_err(|e| format!("Seek Matroska child: {e}"))?;
+                let Some(cid) = stream_vint_id_reader(reader, &mut self.seg_pos, self.segment_end)?
+                else {
+                    self.seg_pos = self.segment_end;
+                    return Ok(None);
+                };
+                if self.segment_unknown && cid == 0x1A45_DFA3 {
+                    self.seg_pos = self.segment_end;
+                    return Ok(None);
+                }
+                let Some(csz) =
+                    stream_vint_size_reader(reader, &mut self.seg_pos, self.segment_end)?
+                else {
+                    self.seg_pos = self.segment_end;
+                    return Ok(None);
+                };
+                let cdata = self.seg_pos;
+                let cend = csz
+                    .map(|s| cdata.saturating_add(s).min(self.segment_end))
+                    .unwrap_or(self.segment_end);
+                if cid == 0x1F43_B675 {
+                    self.in_cluster = true;
+                    self.cluster_pos = cdata;
+                    self.cluster_end = cend;
+                    self.cluster_unknown = csz.is_none();
+                    self.cluster_ts_ms = 0;
+                    self.seg_pos = cend;
+                } else {
+                    if cend <= elem_start {
+                        self.seg_pos = self.segment_end;
+                        return Ok(None);
+                    }
+                    self.seg_pos = cend;
+                }
+                continue;
+            }
+
+            if self.cluster_pos >= self.cluster_end {
+                self.in_cluster = false;
+                continue;
+            }
+            let child_start = self.cluster_pos;
+            reader
+                .seek(SeekFrom::Start(child_start))
+                .map_err(|e| format!("Seek Matroska cluster child: {e}"))?;
+            let Some(bid) = stream_vint_id_reader(reader, &mut self.cluster_pos, self.cluster_end)?
+            else {
+                self.in_cluster = false;
+                continue;
+            };
+            if self.cluster_unknown && terminates_unknown_cluster(bid) {
+                self.in_cluster = false;
+                self.seg_pos = child_start;
+                continue;
+            }
+            let Some(bsz) =
+                stream_vint_size_reader(reader, &mut self.cluster_pos, self.cluster_end)?
+            else {
+                self.in_cluster = false;
+                continue;
+            };
+            let bdata = self.cluster_pos;
+            let bend = bsz
+                .map(|s| bdata.saturating_add(s).min(self.cluster_end))
+                .unwrap_or(self.cluster_end);
+            if bend <= child_start {
+                self.in_cluster = false;
+                continue;
+            }
+            self.cluster_pos = bend;
+            match bid {
+                0xE7 => {
+                    let raw_ts = read_ebml_uint_reader(reader, bdata, bend, "Cluster Timestamp")?;
+                    self.cluster_ts_ms = raw_ts.saturating_mul(self.timestamp_scale) / 1_000_000;
+                }
+                0xA3 | 0xA1 => {
+                    if let Some(span) = index_mkv_block_header(
+                        reader,
+                        bdata,
+                        bend,
+                        self.cluster_ts_ms,
+                        self.timestamp_scale,
+                    )? {
+                        if track_filter.is_none_or(|target| span.track_number == target) {
+                            return Ok(Some(span));
+                        }
+                    }
+                }
+                0xA0 => {
+                    let mut gp = bdata;
+                    let mut span_opt: Option<MkvBlockSpan> = None;
+                    let mut dur_ms: Option<u64> = None;
+                    let mut has_ref = false;
+                    while gp < bend {
+                        let gstart = gp;
+                        reader
+                            .seek(SeekFrom::Start(gstart))
+                            .map_err(|e| format!("Seek Matroska block group: {e}"))?;
+                        let Some(gid) = stream_vint_id_reader(reader, &mut gp, bend)? else {
+                            break;
+                        };
+                        let Some(gsz) = stream_vint_size_reader(reader, &mut gp, bend)? else {
+                            break;
+                        };
+                        let gdata = gp;
+                        let gend = gsz
+                            .map(|s| gdata.saturating_add(s).min(bend))
+                            .unwrap_or(bend);
+                        if gend <= gstart {
+                            break;
+                        }
+                        match gid {
+                            0xA1 => {
+                                span_opt = index_mkv_block_header(
+                                    reader,
+                                    gdata,
+                                    gend,
+                                    self.cluster_ts_ms,
+                                    self.timestamp_scale,
+                                )?;
+                            }
+                            0x9B => {
+                                let raw_d =
+                                    read_ebml_uint_reader(reader, gdata, gend, "BlockDuration")?;
+                                dur_ms =
+                                    Some(raw_d.saturating_mul(self.timestamp_scale) / 1_000_000);
+                            }
+                            0xFB => {
+                                has_ref = true;
+                            }
+                            _ => {}
+                        }
+                        gp = gend;
+                    }
+                    if let Some(mut span) = span_opt {
+                        span.duration_ms = dur_ms;
+                        span.keyframe = !has_ref;
+                        if track_filter.is_none_or(|target| span.track_number == target) {
+                            return Ok(Some(span));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn stream_vint_id_reader<T: Read>(reader: &mut T, pos: &mut u64, limit: u64) -> R<Option<u32>> {
@@ -2850,6 +3063,7 @@ fn stream_vint_id_reader<T: Read>(reader: &mut T, pos: &mut u64, limit: u64) -> 
     if lead == 0 {
         return Ok(None);
     }
+    // RFC 8794 §5: EBML Element IDs are 1..=4 octets.
     let len = lead.leading_zeros() as usize + 1;
     if len > 4 || *pos + (len as u64 - 1) > limit {
         return Ok(None);
@@ -2885,6 +3099,7 @@ fn stream_vint_size_reader<T: Read>(
     if lead == 0 {
         return Ok(None);
     }
+    // RFC 8794 §4: EBML Variable-Size Integer Data Sizes are 1..=8 octets.
     let len = lead.leading_zeros() as usize + 1;
     if len > 8 || *pos + (len as u64 - 1) > limit {
         return Ok(None);
@@ -2908,27 +3123,538 @@ fn stream_vint_size_reader<T: Read>(
     Ok(Some(if all_ones { None } else { Some(val) }))
 }
 
-fn read_small_slice<T: Read + Seek>(
+fn read_ebml_uint_reader<T: Read + Seek>(
     reader: &mut T,
     start: u64,
     end: u64,
-    max_bytes: usize,
-) -> R<Vec<u8>> {
-    let len = usize::try_from(end.saturating_sub(start))
-        .map_err(|_| "Matroska element size exceeds host memory".to_string())?;
-    if len > max_bytes {
+    element_name: &str,
+) -> R<u64> {
+    let raw_len = end.saturating_sub(start);
+    // RFC 8794 §7.2: EBML Unsigned Integer Elements declare a length from 0 to 8 octets.
+    if raw_len > 8 {
         return Err(format!(
-            "Matroska metadata element ({len} bytes) exceeds limit ({max_bytes} bytes)"
+            "Matroska {element_name} element length {raw_len} exceeds RFC 8794 8-octet uinteger limit"
         ));
+    }
+    let len = raw_len as usize;
+    if len == 0 {
+        return Ok(0);
     }
     reader
         .seek(SeekFrom::Start(start))
-        .map_err(|e| format!("Seek Matroska metadata: {e}"))?;
-    let mut buf = vec![0u8; len];
+        .map_err(|e| format!("Seek Matroska {element_name}: {e}"))?;
+    let mut buf = [0u8; 8];
     reader
-        .read_exact(&mut buf)
-        .map_err(|e| format!("Read Matroska metadata: {e}"))?;
-    Ok(buf)
+        .read_exact(&mut buf[..len])
+        .map_err(|e| format!("Read Matroska {element_name}: {e}"))?;
+    Ok(read_ebml_uint_slice(&buf[..len]))
+}
+
+fn read_ebml_f64_reader<T: Read + Seek>(reader: &mut T, start: u64, end: u64) -> R<f64> {
+    let raw_len = end.saturating_sub(start);
+    // RFC 8794 §7.3: EBML Float Elements are 0, 4 (IEEE 754 binary32), or 8 (binary64) octets.
+    if raw_len != 4 && raw_len != 8 {
+        return Ok(0.0);
+    }
+    let len = raw_len as usize;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Seek Matroska float: {e}"))?;
+    let mut buf = [0u8; 8];
+    reader
+        .read_exact(&mut buf[..len])
+        .map_err(|e| format!("Read Matroska float: {e}"))?;
+    Ok(read_ebml_f64_slice(&buf[..len]))
+}
+
+fn read_reader_bytes_accounted<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    scope: &'static str,
+    what: &str,
+    yolo: bool,
+) -> R<(Vec<u8>, crate::memory_budget::BudgetLease)> {
+    let len = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| format!("Matroska {what} exceeds host memory"))?;
+    if len == 0 {
+        return Ok((Vec::new(), crate::memory_budget::BudgetLease::empty()));
+    }
+    let mut acc =
+        crate::memory_budget::AccountedVec::<u8>::try_with_exact_capacity(len, scope, what, yolo)?;
+    acc.resize_filled(len, 0, what)?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Seek Matroska {what}: {e}"))?;
+    reader
+        .read_exact(acc.as_mut_slice())
+        .map_err(|e| format!("Read Matroska {what}: {e}"))?;
+    Ok(acc.into_parts())
+}
+
+fn read_reader_utf8_accounted<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    scope: &'static str,
+    what: &str,
+    yolo: bool,
+) -> R<(String, crate::memory_budget::BudgetLease)> {
+    let (raw, raw_lease) = read_reader_bytes_accounted(reader, start, end, scope, what, yolo)?;
+    match String::from_utf8(raw) {
+        Ok(text) => Ok((text, raw_lease)),
+        Err(err) => {
+            let bytes = err.into_bytes();
+            let lossy = String::from_utf8_lossy(&bytes);
+            let mut accounted = crate::memory_budget::AccountedVec::<u8>::try_with_exact_capacity(
+                lossy.len(),
+                scope,
+                what,
+                yolo,
+            )?;
+            accounted.extend_from_slice(lossy.as_bytes())?;
+            drop(bytes);
+            drop(raw_lease);
+            let (vec, lease) = accounted.into_parts();
+            let text =
+                String::from_utf8(vec).map_err(|e| format!("Decode Matroska {what} UTF-8: {e}"))?;
+            Ok((text, lease))
+        }
+    }
+}
+
+fn stream_mkv_info<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    timestamp_scale: &mut u64,
+    duration_raw: &mut f64,
+) -> R<()> {
+    let mut pos = start;
+    while pos < end {
+        let elem_start = pos;
+        reader
+            .seek(SeekFrom::Start(elem_start))
+            .map_err(|e| format!("Seek Matroska Info child: {e}"))?;
+        let Some(iid) = stream_vint_id_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let Some(isz) = stream_vint_size_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let idata = pos;
+        let iend = isz.map(|s| idata.saturating_add(s).min(end)).unwrap_or(end);
+        if iend <= elem_start {
+            break;
+        }
+        match iid {
+            0x2AD7_B1 => {
+                *timestamp_scale =
+                    read_ebml_uint_reader(reader, idata, iend, "TimestampScale")?.max(1);
+            }
+            0x4489 => {
+                *duration_raw = read_ebml_f64_reader(reader, idata, iend)?;
+            }
+            _ => {}
+        }
+        pos = iend;
+    }
+    Ok(())
+}
+
+fn stream_mkv_tracks<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    yolo: bool,
+) -> R<(Vec<MkvDemuxTrack>, Vec<crate::memory_budget::BudgetLease>)> {
+    let mut tracks =
+        crate::memory_budget::AccountedVec::<MkvDemuxTrack>::new("mkv_stream:tracks", yolo);
+    let mut leases = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        let elem_start = pos;
+        reader
+            .seek(SeekFrom::Start(elem_start))
+            .map_err(|e| format!("Seek Matroska Tracks child: {e}"))?;
+        let Some(id) = stream_vint_id_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let Some(sz) = stream_vint_size_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let data_start = pos;
+        let data_end = sz
+            .map(|s| data_start.saturating_add(s).min(end))
+            .unwrap_or(end);
+        if data_end <= elem_start {
+            break;
+        }
+        if id == 0xAE {
+            let mut tr = MkvDemuxTrack {
+                track_number: 0,
+                track_type: 0,
+                codec_id: String::new(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: String::new(),
+                default_track: true,
+                default_duration_ns: 0,
+                width: 0,
+                height: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 16,
+            };
+            let mut entry_leases = Vec::new();
+            let mut ep = data_start;
+            while ep < data_end {
+                let e_start = ep;
+                reader
+                    .seek(SeekFrom::Start(e_start))
+                    .map_err(|e| format!("Seek Matroska TrackEntry child: {e}"))?;
+                let Some(eid) = stream_vint_id_reader(reader, &mut ep, data_end)? else {
+                    break;
+                };
+                let Some(esz) = stream_vint_size_reader(reader, &mut ep, data_end)? else {
+                    break;
+                };
+                let edata = ep;
+                let eend = esz
+                    .map(|s| edata.saturating_add(s).min(data_end))
+                    .unwrap_or(data_end);
+                if eend <= e_start {
+                    break;
+                }
+                match eid {
+                    0xD7 => {
+                        tr.track_number =
+                            read_ebml_uint_reader(reader, edata, eend, "TrackNumber")?;
+                    }
+                    0x83 => {
+                        tr.track_type = read_ebml_uint_reader(reader, edata, eend, "TrackType")?;
+                    }
+                    0x86 => {
+                        let (text, lease) = read_reader_utf8_accounted(
+                            reader,
+                            edata,
+                            eend,
+                            "mkv_stream:codec_id",
+                            "CodecID",
+                            yolo,
+                        )?;
+                        tr.codec_id = text;
+                        if lease.reserved_bytes() > 0 {
+                            entry_leases.push(lease);
+                        }
+                    }
+                    0x63A2 => {
+                        let (bytes, lease) = read_reader_bytes_accounted(
+                            reader,
+                            edata,
+                            eend,
+                            "mkv_stream:codec_private",
+                            "CodecPrivate",
+                            yolo,
+                        )?;
+                        tr.codec_private = bytes;
+                        if lease.reserved_bytes() > 0 {
+                            entry_leases.push(lease);
+                        }
+                    }
+                    0x22B59C if eend.saturating_sub(edata) >= 3 => {
+                        reader
+                            .seek(SeekFrom::Start(edata))
+                            .map_err(|e| format!("Seek Matroska Language: {e}"))?;
+                        let mut lang = [0u8; 3];
+                        reader
+                            .read_exact(&mut lang)
+                            .map_err(|e| format!("Read Matroska Language: {e}"))?;
+                        tr.language = lang;
+                    }
+                    0x536E => {
+                        let (text, lease) = read_reader_utf8_accounted(
+                            reader,
+                            edata,
+                            eend,
+                            "mkv_stream:track_name",
+                            "TrackName",
+                            yolo,
+                        )?;
+                        tr.name = text;
+                        if lease.reserved_bytes() > 0 {
+                            entry_leases.push(lease);
+                        }
+                    }
+                    0x88 => {
+                        tr.default_track =
+                            read_ebml_uint_reader(reader, edata, eend, "FlagDefault")? != 0;
+                    }
+                    0x23E383 => {
+                        tr.default_duration_ns =
+                            read_ebml_uint_reader(reader, edata, eend, "DefaultDuration")?;
+                    }
+                    0xE0 => {
+                        let mut vp = edata;
+                        while vp < eend {
+                            let v_start = vp;
+                            reader
+                                .seek(SeekFrom::Start(v_start))
+                                .map_err(|e| format!("Seek Matroska Video child: {e}"))?;
+                            let Some(vid) = stream_vint_id_reader(reader, &mut vp, eend)? else {
+                                break;
+                            };
+                            let Some(vs) = stream_vint_size_reader(reader, &mut vp, eend)? else {
+                                break;
+                            };
+                            let vd = vp;
+                            let ve = vs.map(|s| vd.saturating_add(s).min(eend)).unwrap_or(eend);
+                            if ve <= v_start {
+                                break;
+                            }
+                            match vid {
+                                0xB0 => {
+                                    let w = read_ebml_uint_reader(reader, vd, ve, "PixelWidth")?;
+                                    tr.width = u32::try_from(w).map_err(|_| {
+                                        format!("Matroska PixelWidth {w} exceeds u32 range")
+                                    })?;
+                                }
+                                0xBA => {
+                                    let h = read_ebml_uint_reader(reader, vd, ve, "PixelHeight")?;
+                                    tr.height = u32::try_from(h).map_err(|_| {
+                                        format!("Matroska PixelHeight {h} exceeds u32 range")
+                                    })?;
+                                }
+                                _ => {}
+                            }
+                            vp = ve;
+                        }
+                    }
+                    0xE1 => {
+                        let mut ap = edata;
+                        while ap < eend {
+                            let a_start = ap;
+                            reader
+                                .seek(SeekFrom::Start(a_start))
+                                .map_err(|e| format!("Seek Matroska Audio child: {e}"))?;
+                            let Some(aid) = stream_vint_id_reader(reader, &mut ap, eend)? else {
+                                break;
+                            };
+                            let Some(asz) = stream_vint_size_reader(reader, &mut ap, eend)? else {
+                                break;
+                            };
+                            let ad = ap;
+                            let ae = asz.map(|s| ad.saturating_add(s).min(eend)).unwrap_or(eend);
+                            if ae <= a_start {
+                                break;
+                            }
+                            match aid {
+                                0xB5 => {
+                                    tr.sample_rate =
+                                        read_ebml_f64_reader(reader, ad, ae)?.round() as u32;
+                                }
+                                0x9F => {
+                                    let ch = read_ebml_uint_reader(reader, ad, ae, "Channels")?;
+                                    tr.channels = u16::try_from(ch).map_err(|_| {
+                                        format!("Matroska Channels {ch} exceeds u16 range")
+                                    })?;
+                                }
+                                0x6264 => {
+                                    tr.bit_depth =
+                                        read_ebml_uint_reader(reader, ad, ae, "BitDepth")?;
+                                }
+                                _ => {}
+                            }
+                            ap = ae;
+                        }
+                    }
+                    _ => {}
+                }
+                ep = eend;
+            }
+            if tr.track_number > 0 {
+                tracks.push(tr)?;
+                leases.extend(entry_leases);
+            }
+        }
+        pos = data_end;
+    }
+    let (tracks_vec, tracks_lease) = tracks.into_parts();
+    if tracks_lease.reserved_bytes() > 0 {
+        leases.push(tracks_lease);
+    }
+    Ok((tracks_vec, leases))
+}
+
+fn stream_mkv_chapters<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    yolo: bool,
+) -> R<(
+    Vec<super::types::MarkerSpan>,
+    Vec<crate::memory_budget::BudgetLease>,
+)> {
+    let mut chapters = crate::memory_budget::AccountedVec::<super::types::MarkerSpan>::new(
+        "mkv_stream:chapters",
+        yolo,
+    );
+    let mut label_bytes = 0u64;
+    let mut label_lease = crate::memory_budget::BudgetLease::empty();
+    let mut pos = start;
+    while pos < end {
+        let elem_start = pos;
+        reader
+            .seek(SeekFrom::Start(elem_start))
+            .map_err(|e| format!("Seek Matroska Chapters child: {e}"))?;
+        let Some(id) = stream_vint_id_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let Some(sz) = stream_vint_size_reader(reader, &mut pos, end)? else {
+            break;
+        };
+        let ed_start = pos;
+        let ed_end = sz
+            .map(|s| ed_start.saturating_add(s).min(end))
+            .unwrap_or(end);
+        if ed_end <= elem_start {
+            break;
+        }
+        if id == 0x45B9 {
+            let mut ep = ed_start;
+            while ep < ed_end {
+                let e_start = ep;
+                reader
+                    .seek(SeekFrom::Start(e_start))
+                    .map_err(|e| format!("Seek Matroska EditionEntry child: {e}"))?;
+                let Some(eid) = stream_vint_id_reader(reader, &mut ep, ed_end)? else {
+                    break;
+                };
+                let Some(esz) = stream_vint_size_reader(reader, &mut ep, ed_end)? else {
+                    break;
+                };
+                let atom_start = ep;
+                let atom_end = esz
+                    .map(|s| atom_start.saturating_add(s).min(ed_end))
+                    .unwrap_or(ed_end);
+                if atom_end <= e_start {
+                    break;
+                }
+                if eid == 0xB6 {
+                    let mut ap = atom_start;
+                    let mut start_ms = 0u64;
+                    let mut end_ms = 0u64;
+                    let mut label = String::new();
+                    while ap < atom_end {
+                        let a_start = ap;
+                        reader
+                            .seek(SeekFrom::Start(a_start))
+                            .map_err(|e| format!("Seek Matroska ChapterAtom child: {e}"))?;
+                        let Some(aid) = stream_vint_id_reader(reader, &mut ap, atom_end)? else {
+                            break;
+                        };
+                        let Some(asz) = stream_vint_size_reader(reader, &mut ap, atom_end)? else {
+                            break;
+                        };
+                        let ad = ap;
+                        let ae = asz
+                            .map(|s| ad.saturating_add(s).min(atom_end))
+                            .unwrap_or(atom_end);
+                        if ae <= a_start {
+                            break;
+                        }
+                        match aid {
+                            0x91 => {
+                                start_ms =
+                                    read_ebml_uint_reader(reader, ad, ae, "ChapterTimeStart")?
+                                        / 1_000_000;
+                            }
+                            0x92 => {
+                                end_ms = read_ebml_uint_reader(reader, ad, ae, "ChapterTimeEnd")?
+                                    / 1_000_000;
+                            }
+                            0x80 => {
+                                let mut dp = ad;
+                                while dp < ae {
+                                    let d_start = dp;
+                                    reader.seek(SeekFrom::Start(d_start)).map_err(|e| {
+                                        format!("Seek Matroska ChapterDisplay: {e}")
+                                    })?;
+                                    let Some(did) = stream_vint_id_reader(reader, &mut dp, ae)?
+                                    else {
+                                        break;
+                                    };
+                                    let Some(dsz) = stream_vint_size_reader(reader, &mut dp, ae)?
+                                    else {
+                                        break;
+                                    };
+                                    let dd = dp;
+                                    let de =
+                                        dsz.map(|s| dd.saturating_add(s).min(ae)).unwrap_or(ae);
+                                    if de <= d_start {
+                                        break;
+                                    }
+                                    if did == 0x85 && label.is_empty() {
+                                        let (raw_label, _tmp_lease) = read_reader_utf8_accounted(
+                                            reader,
+                                            dd,
+                                            de,
+                                            "mkv_stream:chapter_label",
+                                            "ChapString",
+                                            yolo,
+                                        )?;
+                                        let trimmed = raw_label.trim();
+                                        let mut out_label = String::new();
+                                        out_label
+                                            .try_reserve_exact(trimmed.len())
+                                            .map_err(|e| format!("Allocate chapter label: {e}"))?;
+                                        out_label.push_str(trimmed);
+                                        label = out_label;
+                                    }
+                                    dp = de;
+                                }
+                            }
+                            _ => {}
+                        }
+                        ap = ae;
+                    }
+                    let idx = chapters.len() + 1;
+                    let final_label = if label.is_empty() {
+                        format!("Chapter {idx}")
+                    } else {
+                        label
+                    };
+                    label_bytes = label_bytes.saturating_add(final_label.capacity() as u64);
+                    label_lease.resize("mkv_stream:chapter_labels", label_bytes, yolo)?;
+                    chapters.push(super::types::MarkerSpan {
+                        start_ms,
+                        end_ms,
+                        kind: super::types::MarkerKind::Chapter,
+                        label: final_label,
+                    })?;
+                }
+                ep = atom_end;
+            }
+            if !chapters.is_empty() {
+                break;
+            }
+        }
+        pos = ed_end;
+    }
+    let (mut chapters_vec, chapters_lease) = chapters.into_parts();
+    for i in 0..chapters_vec.len().saturating_sub(1) {
+        if chapters_vec[i].end_ms <= chapters_vec[i].start_ms {
+            chapters_vec[i].end_ms = chapters_vec[i + 1].start_ms;
+        }
+    }
+    let mut leases = Vec::new();
+    if chapters_lease.reserved_bytes() > 0 {
+        leases.push(chapters_lease);
+    }
+    if label_lease.reserved_bytes() > 0 {
+        leases.push(label_lease);
+    }
+    Ok((chapters_vec, leases))
 }
 
 fn index_mkv_block_header<T: Read + Seek>(
@@ -2938,13 +3664,17 @@ fn index_mkv_block_header<T: Read + Seek>(
     cluster_ts_ms: u64,
     timestamp_scale: u64,
 ) -> R<Option<MkvBlockSpan>> {
+    // RFC 9559 §10.1 / §10.2 Block / SimpleBlock header: 1..=8 byte EBML VINT
+    // track number (RFC 8794 §4) + 2-byte int16 timestamp + 1-byte flags = 4..=11 bytes.
+    const MKV_BLOCK_HEADER_MIN_BYTES: usize = 4;
+    const MKV_BLOCK_HEADER_MAX_BYTES: usize = 11;
     let block_len = usize::try_from(block_end.saturating_sub(block_start))
         .map_err(|_| "Matroska block exceeds addressable size".to_string())?;
-    if block_len < 4 {
+    if block_len < MKV_BLOCK_HEADER_MIN_BYTES {
         return Ok(None);
     }
-    let header_read = block_len.min(16);
-    let mut hdr = [0u8; 16];
+    let header_read = block_len.min(MKV_BLOCK_HEADER_MAX_BYTES);
+    let mut hdr = [0u8; MKV_BLOCK_HEADER_MAX_BYTES];
     reader
         .seek(SeekFrom::Start(block_start))
         .map_err(|e| format!("Seek Matroska block: {e}"))?;
@@ -2983,10 +3713,51 @@ fn index_mkv_block_header<T: Read + Seek>(
     }))
 }
 
+/// Read one Matroska block into the reusable accounted buffer `raw` and invoke
+/// `on_frame(frame_index, frame_count, frame_bytes)` for each unlaced frame
+/// without cloning frame payloads.
+pub fn for_each_mkv_block_frame(
+    file: &mut File,
+    span: &MkvBlockSpan,
+    raw: &mut crate::memory_budget::AccountedVec<u8>,
+    mut on_frame: impl FnMut(u64, u64, &[u8]) -> R<()>,
+) -> R<()> {
+    if !span.laced {
+        raw.resize_filled(span.payload_len, 0, "Matroska block payload")?;
+        file.seek(SeekFrom::Start(span.payload_offset))
+            .map_err(|e| format!("Seek Matroska block payload: {e}"))?;
+        file.read_exact(raw.as_mut_slice())
+            .map_err(|e| format!("Read Matroska block payload: {e}"))?;
+        return on_frame(0, 1, raw.as_slice());
+    }
+    raw.resize_filled(span.block_len, 0, "laced Matroska block")?;
+    file.seek(SeekFrom::Start(span.block_offset))
+        .map_err(|e| format!("Seek laced Matroska block: {e}"))?;
+    file.read_exact(raw.as_mut_slice())
+        .map_err(|e| format!("Read laced Matroska block: {e}"))?;
+    let (track_number, _, _, frames) =
+        parse_block_frames(raw.as_slice()).ok_or("Invalid laced Matroska block")?;
+    if track_number != span.track_number {
+        return Err("Matroska block track changed after indexing".into());
+    }
+    let count = u64::try_from(frames.len()).map_err(|_| "Matroska lace count overflow")?;
+    for (index, frame) in frames.into_iter().enumerate() {
+        let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+        on_frame(index, count, frame)?;
+    }
+    Ok(())
+}
+
 /// Read the decoded payload bytes for one indexed Matroska block from an open file.
 pub fn read_mkv_block_span(file: &mut File, span: &MkvBlockSpan, out: &mut Vec<u8>) -> R<()> {
+    let yolo = crate::memory_budget::effective_config().mode.is_yolo();
     out.clear();
     if !span.laced {
+        let _lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv_stream:block_payload",
+            span.payload_len as u64,
+            yolo,
+        )?;
         file.seek(SeekFrom::Start(span.payload_offset))
             .map_err(|e| format!("Seek Matroska block payload: {e}"))?;
         out.try_reserve_exact(span.payload_len)
@@ -2996,27 +3767,47 @@ pub fn read_mkv_block_span(file: &mut File, span: &MkvBlockSpan, out: &mut Vec<u
             .map_err(|e| format!("Read Matroska block payload: {e}"))?;
         return Ok(());
     }
+    let mut raw = crate::memory_budget::AccountedVec::<u8>::try_with_exact_capacity(
+        span.block_len,
+        "mkv_stream:laced_block",
+        "laced Matroska block",
+        yolo,
+    )?;
+    raw.resize_filled(span.block_len, 0, "laced Matroska block")?;
     file.seek(SeekFrom::Start(span.block_offset))
         .map_err(|e| format!("Seek laced Matroska block: {e}"))?;
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(span.block_len)
-        .map_err(|e| format!("Allocate laced Matroska block: {e}"))?;
-    raw.resize(span.block_len, 0);
-    file.read_exact(&mut raw)
+    file.read_exact(raw.as_mut_slice())
         .map_err(|e| format!("Read laced Matroska block: {e}"))?;
-    let blk = decode_mkv_block_header(&raw, span.pts_ms, 1_000_000)
-        .ok_or("Invalid laced Matroska block")?;
-    *out = blk.data;
+    let (track_number, _, _, frames) =
+        parse_block_frames(raw.as_slice()).ok_or("Invalid laced Matroska block")?;
+    if track_number != span.track_number {
+        return Err("Matroska block track changed after indexing".into());
+    }
+    let total_len: usize = frames
+        .iter()
+        .try_fold(0usize, |acc, frame| acc.checked_add(frame.len()))
+        .ok_or("Laced Matroska block payload length overflow")?;
+    let _out_lease = crate::memory_budget::BudgetLease::reserve(
+        "mkv_stream:block_payload",
+        total_len as u64,
+        yolo,
+    )?;
+    out.try_reserve_exact(total_len)
+        .map_err(|e| format!("Allocate laced Matroska payload: {e}"))?;
+    for frame in frames {
+        out.extend_from_slice(frame);
+    }
     Ok(())
 }
 
-/// Read one indexed Matroska block as its individual laced frames. The caller
-/// reuses `out`, so retained media memory is limited to the current block.
+/// Read one indexed Matroska block as its individual laced frames while
+/// accounting for temporary block and output frame allocations under R16.
 pub fn read_mkv_block_span_frames(
     file: &mut File,
     span: &MkvBlockSpan,
     out: &mut Vec<Vec<u8>>,
 ) -> R<()> {
+    let yolo = crate::memory_budget::effective_config().mode.is_yolo();
     out.clear();
     if !span.laced {
         let mut frame = Vec::new();
@@ -3024,45 +3815,75 @@ pub fn read_mkv_block_span_frames(
         out.push(frame);
         return Ok(());
     }
+    let mut raw = crate::memory_budget::AccountedVec::<u8>::try_with_exact_capacity(
+        span.block_len,
+        "mkv_stream:laced_block",
+        "laced Matroska block",
+        yolo,
+    )?;
+    raw.resize_filled(span.block_len, 0, "laced Matroska block")?;
     file.seek(SeekFrom::Start(span.block_offset))
         .map_err(|e| format!("Seek laced Matroska block: {e}"))?;
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(span.block_len)
-        .map_err(|e| format!("Allocate laced Matroska block: {e}"))?;
-    raw.resize(span.block_len, 0);
-    file.read_exact(&mut raw)
+    file.read_exact(raw.as_mut_slice())
         .map_err(|e| format!("Read laced Matroska block: {e}"))?;
     let (track_number, _, _, frames) =
-        parse_block_frames(&raw).ok_or("Invalid laced Matroska block")?;
+        parse_block_frames(raw.as_slice()).ok_or("Invalid laced Matroska block")?;
     if track_number != span.track_number {
         return Err("Matroska block track changed after indexing".into());
     }
+    let frame_bytes: usize = frames
+        .iter()
+        .try_fold(0usize, |acc, frame| acc.checked_add(frame.len()))
+        .ok_or("Laced Matroska frames length overflow")?;
+    let vec_table_bytes = frames
+        .len()
+        .checked_mul(std::mem::size_of::<Vec<u8>>())
+        .ok_or("Laced Matroska frame table overflow")?;
+    let out_bytes = frame_bytes
+        .checked_add(vec_table_bytes)
+        .ok_or("Laced Matroska frame allocation overflow")?;
+    let _out_lease = crate::memory_budget::BudgetLease::reserve(
+        "mkv_stream:laced_frames",
+        out_bytes as u64,
+        yolo,
+    )?;
     out.try_reserve(frames.len())
         .map_err(|e| format!("Allocate laced Matroska frames: {e}"))?;
-    out.extend(frames.iter().map(|frame| frame.to_vec()));
+    for frame in frames {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(frame.len())
+            .map_err(|e| format!("Allocate laced Matroska frame: {e}"))?;
+        copy.extend_from_slice(frame);
+        out.push(copy);
+    }
     Ok(())
 }
 
-/// Stream-index tracks, chapters, and block byte offsets from a Matroska (`.mkv`)
-/// file without reading media payloads into RAM.
-pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
-    const MAX_META_BYTES: usize = 32 * 1024 * 1024;
+/// Stream Matroska Segment Info, Tracks, and Chapters directly from disk
+/// without collecting cluster block spans into memory or imposing a fixed
+/// metadata-size cap.
+pub fn read_mkv_stream_header(path: &Path, yolo: bool) -> R<MkvStreamHeader> {
     let file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|e| format!("Stat Matroska {}: {e}", path.display()))?
         .len();
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::new(file);
     let mut timestamp_scale = 1_000_000u64;
     let mut duration_raw = 0f64;
     let mut tracks = Vec::new();
-    let mut blocks = Vec::new();
     let mut chapters = Vec::new();
+    let mut track_leases = Vec::new();
+    let mut chapter_leases = Vec::new();
+    let mut segment_start = 0u64;
+    let mut segment_end = 0u64;
+    let mut segment_unknown = false;
 
     let mut pos = 0u64;
     while pos < file_len {
+        let top_start = pos;
         reader
-            .seek(SeekFrom::Start(pos))
+            .seek(SeekFrom::Start(top_start))
             .map_err(|e| format!("Seek Matroska segment: {e}"))?;
         let Some(id) = stream_vint_id_reader(&mut reader, &mut pos, file_len)? else {
             break;
@@ -3075,152 +3896,152 @@ pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
             .map(|s| data_start.saturating_add(s).min(file_len))
             .unwrap_or(file_len);
         if id != 0x1853_8067 {
+            if end <= top_start {
+                break;
+            }
             pos = end;
             continue;
         }
+        segment_start = data_start;
+        segment_end = end;
+        segment_unknown = sz.is_none();
         let mut child = data_start;
-        while child < end {
+        while child < segment_end {
+            let elem_start = child;
             reader
-                .seek(SeekFrom::Start(child))
+                .seek(SeekFrom::Start(elem_start))
                 .map_err(|e| format!("Seek Matroska child: {e}"))?;
-            let Some(cid) = stream_vint_id_reader(&mut reader, &mut child, end)? else {
+            let Some(cid) = stream_vint_id_reader(&mut reader, &mut child, segment_end)? else {
                 break;
             };
-            let Some(csz) = stream_vint_size_reader(&mut reader, &mut child, end)? else {
+            if segment_unknown && cid == 0x1A45_DFA3 {
+                segment_end = elem_start;
+                break;
+            }
+            let Some(csz) = stream_vint_size_reader(&mut reader, &mut child, segment_end)? else {
                 break;
             };
             let cdata = child;
-            let cend = csz.map(|s| cdata.saturating_add(s).min(end)).unwrap_or(end);
+            let cend = csz
+                .map(|s| cdata.saturating_add(s).min(segment_end))
+                .unwrap_or(segment_end);
+            if cend <= elem_start {
+                break;
+            }
             match cid {
                 0x1549_A966 => {
-                    let info = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
-                    let mut ip = 0usize;
-                    while let Some((iid, ai)) = read_vint_id_slice(&info, ip) {
-                        let Some((isz, idata)) = read_vint_size_slice(&info, ai) else {
-                            break;
-                        };
-                        let iend = isz
-                            .map(|s| idata.saturating_add(s as usize).min(info.len()))
-                            .unwrap_or(info.len());
-                        match iid {
-                            0x2AD7_B1 => {
-                                timestamp_scale = read_ebml_uint_slice(&info[idata..iend]).max(1)
-                            }
-                            0x4489 => duration_raw = read_ebml_f64_slice(&info[idata..iend]),
-                            _ => {}
-                        }
-                        ip = iend;
-                    }
+                    stream_mkv_info(
+                        &mut reader,
+                        cdata,
+                        cend,
+                        &mut timestamp_scale,
+                        &mut duration_raw,
+                    )?;
+                    child = cend;
                 }
                 0x1654_AE6B => {
-                    let track_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
-                    tracks = parse_mkv_track_entries(&track_bytes)?;
+                    let (parsed_tracks, parsed_leases) =
+                        stream_mkv_tracks(&mut reader, cdata, cend, yolo)?;
+                    tracks = parsed_tracks;
+                    track_leases = parsed_leases;
+                    child = cend;
                 }
-                0x1F43_B675 => {
+                0x1043_A770 => {
+                    let (parsed_chapters, parsed_leases) =
+                        stream_mkv_chapters(&mut reader, cdata, cend, yolo)?;
+                    chapters = parsed_chapters;
+                    chapter_leases = parsed_leases;
+                    child = cend;
+                }
+                0x1F43_B675 if csz.is_none() => {
                     let mut cp = cdata;
-                    let mut cluster_ts_ms = 0u64;
-                    while cp < cend {
+                    while cp < segment_end {
+                        let c_elem = cp;
                         reader
-                            .seek(SeekFrom::Start(cp))
+                            .seek(SeekFrom::Start(c_elem))
                             .map_err(|e| format!("Seek Matroska cluster child: {e}"))?;
-                        let Some(bid) = stream_vint_id_reader(&mut reader, &mut cp, cend)? else {
+                        let Some(bid) = stream_vint_id_reader(&mut reader, &mut cp, segment_end)?
+                        else {
+                            cp = segment_end;
                             break;
                         };
-                        let Some(bsz) = stream_vint_size_reader(&mut reader, &mut cp, cend)? else {
+                        if terminates_unknown_cluster(bid) {
+                            cp = c_elem;
+                            break;
+                        }
+                        let Some(bsz) = stream_vint_size_reader(&mut reader, &mut cp, segment_end)?
+                        else {
+                            cp = segment_end;
                             break;
                         };
-                        let bdata = cp;
-                        let bend = bsz
-                            .map(|s| bdata.saturating_add(s).min(cend))
-                            .unwrap_or(cend);
-                        match bid {
-                            0xE7 => {
-                                let ts_bytes = read_small_slice(&mut reader, bdata, bend, 16)?;
-                                let raw_ts = read_ebml_uint_slice(&ts_bytes);
-                                cluster_ts_ms =
-                                    (raw_ts.saturating_mul(timestamp_scale)) / 1_000_000;
-                            }
-                            0xA3 | 0xA1 => {
-                                if let Some(span) = index_mkv_block_header(
-                                    &mut reader,
-                                    bdata,
-                                    bend,
-                                    cluster_ts_ms,
-                                    timestamp_scale,
-                                )? {
-                                    blocks.push(span);
-                                }
-                            }
-                            0xA0 => {
-                                let mut gp = bdata;
-                                let mut span_opt: Option<MkvBlockSpan> = None;
-                                let mut dur_ms: Option<u64> = None;
-                                while gp < bend {
-                                    reader
-                                        .seek(SeekFrom::Start(gp))
-                                        .map_err(|e| format!("Seek Matroska block group: {e}"))?;
-                                    let Some(gid) =
-                                        stream_vint_id_reader(&mut reader, &mut gp, bend)?
-                                    else {
-                                        break;
-                                    };
-                                    let Some(gsz) =
-                                        stream_vint_size_reader(&mut reader, &mut gp, bend)?
-                                    else {
-                                        break;
-                                    };
-                                    let gdata = gp;
-                                    let gend = gsz
-                                        .map(|s| gdata.saturating_add(s).min(bend))
-                                        .unwrap_or(bend);
-                                    if gid == 0xA1 {
-                                        span_opt = index_mkv_block_header(
-                                            &mut reader,
-                                            gdata,
-                                            gend,
-                                            cluster_ts_ms,
-                                            timestamp_scale,
-                                        )?;
-                                    } else if gid == 0x9B {
-                                        let dur_bytes =
-                                            read_small_slice(&mut reader, gdata, gend, 16)?;
-                                        let raw_d = read_ebml_uint_slice(&dur_bytes);
-                                        dur_ms =
-                                            Some(raw_d.saturating_mul(timestamp_scale) / 1_000_000);
-                                    }
-                                    gp = gend;
-                                }
-                                if let Some(mut span) = span_opt {
-                                    span.duration_ms = dur_ms;
-                                    blocks.push(span);
-                                }
-                            }
-                            _ => {}
+                        let Some(bval) = bsz else {
+                            cp = segment_end;
+                            break;
+                        };
+                        let bend = cp.saturating_add(bval).min(segment_end);
+                        if bend <= c_elem {
+                            cp = segment_end;
+                            break;
                         }
                         cp = bend;
                     }
+                    child = cp;
                 }
-                0x1043_A770 => {
-                    let chap_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
-                    chapters = parse_mkv_chapters(&chap_bytes);
+                _ => {
+                    child = cend;
                 }
-                _ => {}
             }
-            child = cend;
         }
         break;
     }
 
     let duration_ms = if duration_raw > 0.0 {
-        (duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64
+        Some((duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64)
     } else {
-        blocks.iter().map(|b| b.pts_ms).max().unwrap_or(0)
+        None
     };
-    Ok(MkvStreamIndex {
+    let mut leases = track_leases;
+    leases.extend(chapter_leases);
+    Ok(MkvStreamHeader {
         tracks,
-        blocks,
         chapters,
+        timestamp_scale,
         duration_ms,
+        segment_start,
+        segment_end,
+        segment_unknown,
+        _leases: leases,
+    })
+}
+
+/// Stream-index tracks, chapters, and block byte offsets from a Matroska (`.mkv`)
+/// file without reading media payloads into RAM, accounting for all retained
+/// metadata and block spans under the active R16 memory budget.
+pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
+    let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+    let header = read_mkv_stream_header(path, yolo)?;
+    let mut cursor = MkvBlockCursor::new(&header);
+    let file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut blocks_acc =
+        crate::memory_budget::AccountedVec::<MkvBlockSpan>::new("mkv_stream:blocks", yolo);
+    let mut max_pts_ms = 0u64;
+    while let Some(span) = cursor.next_block(&mut reader, None)? {
+        max_pts_ms = max_pts_ms.max(span.pts_ms);
+        blocks_acc.push(span)?;
+    }
+    let (blocks, blocks_lease) = blocks_acc.into_parts();
+    let duration_ms = header.duration_ms.unwrap_or(max_pts_ms);
+    let mut leases = header._leases;
+    if blocks_lease.reserved_bytes() > 0 {
+        leases.push(blocks_lease);
+    }
+    Ok(MkvStreamIndex {
+        tracks: header.tracks,
+        blocks,
+        chapters: header.chapters,
+        duration_ms,
+        _leases: std::sync::Arc::new(leases),
     })
 }
 
@@ -4021,7 +4842,11 @@ pub fn strip_hevc_non_playback_sei(sample: &[u8]) -> Vec<u8> {
         }
         pos += 4 + len;
     }
-    if out.is_empty() { sample.to_vec() } else { out }
+    if out.is_empty() {
+        sample.to_vec()
+    } else {
+        out
+    }
 }
 
 fn hevc_sei_has_unregistered_user_data(rbsp_src: &[u8]) -> bool {
@@ -7007,8 +7832,8 @@ mod playback_tests {
     #[test]
     fn budgeted_mkv_indexer_accounts_large_codec_id_during_parse_and_while_resident() {
         use crate::memory_budget::{
-            BudgetConfig, BudgetLease, Ceiling, ResourceMode, enter_local_config,
-            shared_budget_test_lock, shared_status,
+            enter_local_config, shared_budget_test_lock, shared_status, BudgetConfig, BudgetLease,
+            Ceiling, ResourceMode,
         };
         let _test_lock = shared_budget_test_lock();
 
