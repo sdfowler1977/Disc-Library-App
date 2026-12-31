@@ -11408,16 +11408,21 @@ fn operation_result_lines(
 ) -> Option<(Vec<String>, &'static str)> {
     if kind == "audio_bitcrusher" && response.is_none() && raw_result.is_empty() {
         return Some((vec![
-            "A divisor of 4 captures one sample every four frames. Playback speed stays the same.".into(),
-            "Mix runs from 0 (original) to 1 (effect only).".into(),
-            "Dither adds noise before rounding. Rect is rectangular, Tri is triangular and HP Tri is high-pass triangular.".into(),
+            "Adjust continuous bit depth (>= 1), rate divisor or downsample Hz, and wet mix (0–1).".into(),
+            "Low-bit mode handles sub-resolution detail: Truncate, Preserve, or Noise.".into(),
+            "Page 2 adds input/output gain, smoothing, mu-law scale, clock jitter, HP/LP filters, and bit ops.".into(),
             "Leave track blank to render all tracks or preview the first.".into(),
         ], "Audio bitcrusher"));
     }
     if let Some(resp) = response {
         if kind == "audio_bitcrusher" {
-            let mut lines = vec![format!("{} bits  ·  {}× hold  ·  {:.1}% wet  ·  Dither {}",
-                resp["bit_depth"], resp["rate_divisor"], resp["mix"].as_f64().unwrap_or_default() * 100.0,
+            let rate_label = match resp["downsample_hz"].as_f64() {
+                Some(hz) if hz > 0.0 => format!("{} Hz target", resp["downsample_hz"]),
+                _ => format!("{}× hold", resp["rate_divisor"]),
+            };
+            let mut lines = vec![format!("{} bits  ·  {rate_label}  ·  {:.1}% wet  ·  Mode {}  ·  Dither {}",
+                resp["bit_depth"], resp["mix"].as_f64().unwrap_or_default() * 100.0,
+                resp["low_bit_mode"].as_str().unwrap_or("truncate"),
                 resp["dither"].as_str().unwrap_or_default())];
             if let Some(path) = resp["output"].as_str() {
                 let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
@@ -19020,6 +19025,8 @@ impl App {
                 "output" => "New media file".into(),
                 "track" if self.operation.action == "preview" => "First track".into(),
                 "track" => "All tracks".into(),
+                "downsample_hz" if saved == 0 => "Use rate divisor (0)".into(),
+                "hp_cutoff_hz" | "lp_cutoff_hz" | "bit_mask" if saved == 0 => "Off (0)".into(),
                 "workers" | "buffer_frames" | "bitrate_kbps" if saved == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {saved}"),
             }
@@ -21371,6 +21378,8 @@ impl App {
                         ("audio_vibrato", "format") => "Output format".into(),
                         ("audio_bitcrusher", "resource_mode") => "Resource mode".into(),
                         ("audio_bitcrusher", "dither") => "Dither".into(),
+                        ("audio_bitcrusher", "low_bit_mode") => "Low-bit mode".into(),
+                        ("audio_bitcrusher", "bit_op") => "Bit operation".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -21563,8 +21572,11 @@ impl App {
                     let choice_label = if self.operation.kind == "audio_bitcrusher" {
                         match *choice {
                             "off" => "Off", "rectangular" => "Rect", "triangular" => "Tri",
-                            "highpass" => "HP Tri", "auto" => "Auto", "standard" => "Std",
-                            "performance" => "Perf", "yolo" => "YOLO", other => other,
+                            "highpass" => "HP Tri", "truncate" => "Trunc", "preserve" => "Keep",
+                            "noise" => "Noise", "none" => "Off", "invert" => "Invert",
+                            "zero" => "Zero", "copy" => "Copy", "auto" => "Auto",
+                            "standard" => "Std", "performance" => "Perf", "yolo" => "YOLO",
+                            other => other,
                         }
                     } else if self.operation.kind == "teletext_subtitles" {
                         match *choice {
@@ -21736,8 +21748,14 @@ impl App {
                 let label = if self.operation.kind == "audio_bitcrusher" {
                     match key {
                         "source" => "Source audio or video", "output" => "Output file",
-                        "bit_depth" => "Bit depth (1–255)", "rate_divisor" => "Rate divisor (1 or more)",
-                        "mix" => "Wet mix (0–1)", "seed" => "Dither seed", "track" => "Track index (from 0)",
+                        "bit_depth" => "Bit depth (>= 1)", "rate_divisor" => "Rate divisor (>= 1)",
+                        "downsample_hz" => "Downsample Hz (0 = divisor)",
+                        "mix" => "Wet mix (0–1)", "smooth" => "Smoothing (0–1)",
+                        "in_gain_db" => "Input gain (dB)", "out_gain_db" => "Output gain (dB)",
+                        "scale" => "Amplitude scale (0–1)", "jitter" => "Clock jitter (0–1)",
+                        "hp_cutoff_hz" => "High-pass cutoff (Hz)", "lp_cutoff_hz" => "Low-pass cutoff (Hz)",
+                        "bit_mask" => "Bit mask (0 = off)", "bit_copy_source" => "Bit copy source",
+                        "seed" => "Random seed", "track" => "Track index (from 0)",
                         "workers" => "CPU workers", "buffer_frames" => "Frames per buffer",
                         "bitrate_kbps" => "Lossy audio bitrate (kbps)", _ => key,
                     }.to_owned()
@@ -34757,20 +34775,32 @@ mod operation_tests {
         for hit in [
             "op:field:source","op:field:output","op:pick:source","op:pick:output",
             "op:action:render","op:action:preview",
-            "op:field:mix","op:field:rate_divisor","op:field:bit_depth","op:field:seed",
-            "op:choice:dither:triangular","op:choice:dither:highpass","op:field:track",
+            "op:field:mix","op:field:rate_divisor","op:field:downsample_hz","op:field:bit_depth",
+            "op:choice:dither:triangular","op:choice:dither:highpass",
+            "op:choice:low_bit_mode:preserve","op:choice:low_bit_mode:noise",
+            "op:field:smooth","op:field:in_gain_db","op:field:out_gain_db",
+            "op:field:scale","op:field:jitter","op:field:hp_cutoff_hz","op:field:lp_cutoff_hz",
+            "op:choice:bit_op:invert","op:choice:bit_op:zero","op:choice:bit_op:copy",
+            "op:field:bit_mask","op:field:bit_copy_source","op:field:seed","op:field:track",
             "op:toggle:overwrite","op:toggle:hardware","op:field:workers",
             "op:choice:resource_mode:yolo","op:field:buffer_frames","op:field:bitrate_kbps",
         ] {
             assert!(reached.contains(hit), "Missing {hit}");
         }
         app.action("op:fields:0").unwrap();
-        for (key, value) in [("source", source.to_str().unwrap()), ("bit_depth","6"),
-            ("rate_divisor","3.25"), ("mix","0.8"), ("seed","19")] {
+        for (key, value) in [("source", source.to_str().unwrap()), ("bit_depth","5.5"),
+            ("rate_divisor","3.25"), ("mix","0.8"), ("smooth","0.4")] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
         }
         app.action("op:choice:dither:triangular").unwrap();
+        app.action("op:choice:low_bit_mode:preserve").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.action("op:field:lp_cutoff_hz").unwrap();
+        app.input("7500");
+        app.action("op:field:seed").unwrap();
+        app.input("19");
+        app.action("op:fields:0").unwrap();
         execute(&mut app,&mut canvas);
         let preview = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(preview["monitor"]["hardware_active"], false);
@@ -34779,7 +34809,7 @@ mod operation_tests {
         app.action("op:action:render").unwrap();
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
-        app.action("op:fields:1").unwrap();
+        app.action("op:fields:2").unwrap();
         app.action("op:field:workers").unwrap();
         app.input("3");
         app.action("op:fields:0").unwrap();
@@ -34793,10 +34823,13 @@ mod operation_tests {
         assert_eq!(result["video_preserved"], true);
         assert_eq!(result["workers_used"], 3);
         assert_eq!(result["dither"], "triangular");
+        assert_eq!(result["low_bit_mode"], "preserve");
+        assert_eq!(result["smooth"], 0.4);
+        assert_eq!(result["lp_cutoff_hz"], 7500.0);
         assert_eq!(result["mix"], 0.8);
         assert_eq!(result["rate_divisor"], 3.25);
         assert_eq!(result["seed"], 19);
-        assert_eq!(result["bit_depth"], 6);
+        assert_eq!(result["bit_depth"], 5.5);
         assert_eq!(result["tracks"][0]["frames"], 19 * 1024);
         assert!(result["tracks"][0]["changed_samples"].as_u64().unwrap() > 0);
         let movie = crate::footage::read(&output).unwrap();
@@ -34804,7 +34837,7 @@ mod operation_tests {
         assert_eq!(movie.audio.len(),1);
         assert_eq!(movie.audio[0].frames(), 19 * 1024);
         if let Some(dir) = std::env::var_os("DISC_BITCRUSHER_SNAPSHOTS") {
-            for (page,name) in [(0,"effect"),(1,"resources")] {
+            for (page,name) in [(0,"effect"),(1,"shaping"),(2,"resources")] {
                 app.action(&format!("op:fields:{page}")).unwrap();
                 app.draw(&mut canvas);
                 let path = PathBuf::from(&dir).join(format!("bitcrusher-{name}.png"));

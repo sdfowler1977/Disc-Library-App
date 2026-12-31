@@ -43,20 +43,25 @@ const LAYER_KEY: &str = "cap.basic.motion_threshold";
 fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
     let mut registry = SettingsRegistry::new();
     let key = "audio_bitcrusher";
-    let good = r#"{"bit_depth":1,"rate_divisor":2.75,"mix":0.45,"dither":"highpass","seed":7,"hardware":false,"buffer_frames":2048,"workers":129,"resource_mode":"yolo","bitrate_kbps":160}"#;
+    let good = r#"{"bit_depth":4.5,"rate_divisor":2.75,"downsample_hz":8000,"mix":0.45,"dither":"highpass","low_bit_mode":"preserve","bit_op":"invert","bit_mask":128,"bit_copy_source":7,"in_gain_db":3.5,"out_gain_db":-1.5,"smooth":0.6,"scale":0.75,"jitter":0.25,"hp_cutoff_hz":120,"lp_cutoff_hz":6000,"seed":7,"hardware":false,"buffer_frames":2048,"workers":129,"resource_mode":"yolo","bitrate_kbps":160}"#;
     registry.set_user(key, SettingValue::Text(good.into())).unwrap();
     for bad in [
         r#"{"output":"mix.wav"}"#, r#"{"track":1}"#, r#"{"overwrite":true}"#,
-        r#"{"dither":"wrong"}"#, r#"{"bit_depth":256}"#, r#"{"bit_depth":0}"#,
-        r#"{"rate_divisor":0.5}"#,
-        r#"{"mix":1.01}"#, r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
+        r#"{"dither":"wrong"}"#, r#"{"low_bit_mode":"wrong"}"#, r#"{"bit_op":"wrong"}"#,
+        r#"{"bit_depth":0}"#, r#"{"bit_depth":0.5}"#, r#"{"bit_depth":-1}"#,
+        r#"{"rate_divisor":0.5}"#, r#"{"downsample_hz":-10}"#,
+        r#"{"mix":1.01}"#, r#"{"smooth":-0.1}"#, r#"{"scale":1.5}"#, r#"{"jitter":2}"#,
+        r#"{"hp_cutoff_hz":-1}"#, r#"{"lp_cutoff_hz":-1}"#,
+        r#"{"workers":-1}"#, r#"{"seed":1.5}"#,
     ] {
         assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
     }
     for deep in [
+        r#"{"bit_depth":1.5}"#,
         r#"{"bit_depth":33}"#,
         r#"{"bit_depth":64}"#,
-        r#"{"bit_depth":255}"#,
+        r#"{"bit_depth":256}"#,
+        r#"{"bit_depth":2048}"#,
     ] {
         registry.set_user(key, SettingValue::Text(deep.into())).unwrap();
         assert_eq!(registry.get_text(key).unwrap(), deep);

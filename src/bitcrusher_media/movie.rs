@@ -83,7 +83,9 @@ pub(super) fn render(
         if sound.frames() < count {
             return Err("Movie audio is shorter than its time table".into());
         }
-        // The last compressed access unit can contain codec padding.
+        // The last compressed access unit can contain codec padding:
+        // ISO/IEC 14496-3 AAC-LC = 1024, ATSC A/52 AC-3 = 1536,
+        // ISO/IEC 11172-3 MPEG Layer II/III = 1152 samples per frame.
         let unit = match track.codec.as_str() {
             "mp4a" => 1024,
             "ac-3" => 1536,
@@ -163,6 +165,8 @@ fn encode(session: &Session, track: Soundtrack, block: usize, mov: bool) -> R<Re
     let channels = u16::try_from(track.channels).map_err(|_| "Invalid movie channel count")?;
     let mut packets = Vec::new();
     let spec = if mov {
+        // ISO/IEC 14496-12 stsz stores per-sample byte counts as u32 (max u32::MAX bytes;
+        // 8 bytes/sample for IEEE 754 binary64 PCM).
         let count = block.min(u32::MAX as usize / (track.channels * 8)) * track.channels;
         let depth = if let Some(exact) = track.source_f64_samples {
             for part in exact.chunks(count) {

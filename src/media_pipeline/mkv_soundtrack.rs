@@ -18,8 +18,9 @@ struct Audio {
     offset: usize,
 }
 
-// An exact packet length is preferable to a rounded millisecond timestamp,
-// especially across gaps in an otherwise contiguous audio recording.
+// Codec access-unit sample counts from their container/codec specifications:
+// ISO/IEC 14496-3 (AAC-LC 1024), ATSC A/52 (AC-3 1536), ISO/IEC 11172-3 / 13818-3
+// (MPEG Layer I 384, Layer II 1152, Layer III 1152/576), and RFC 9639 (FLAC block sizes).
 fn packet_frames(track: &MkvDemuxTrack, p: &[u8]) -> Option<usize> {
     match track.codec_id.as_str() {
         "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => Some(1024),
@@ -417,6 +418,8 @@ pub fn write(
     offsets[2] = file.stream_position().map_err(io)? - base;
     file.write_all(&elem_bytes(CUES, &cues)).map_err(io)?;
     let size = file.stream_position().map_err(io)? - base;
+    // RFC 8794 (EBML): an 8-octet VINT encodes payload lengths up to 2^56 - 2
+    // (0x00ff_ffff_ffff_fffe); 0x00ff_ffff_ffff_ffff is reserved for unknown size.
     if size >= 0x00ff_ffff_ffff_ffff {
         return Err("Matroska segment length overflow".into());
     }

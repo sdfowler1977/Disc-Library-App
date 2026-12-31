@@ -806,10 +806,25 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
-    props["bit_depth"] = json!({"type":"integer","minimum":1,"maximum":255});
+    // Binary quantization requires at least 1 bit (2 levels); no artificial upper cap.
+    props["bit_depth"] = json!({"type":"number","minimum":1});
+    // Decimation holds at least 1 source frame per capture.
     props["rate_divisor"] = json!({"type":"number","minimum":1});
-    props["mix"] = json!({"type":"number","minimum":0,"maximum":1});
+    // 0 disables/defers to rate_divisor; positive values set Hz (below Nyquist for filters).
+    for hz in ["downsample_hz", "hp_cutoff_hz", "lp_cutoff_hz"] {
+        props[hz] = json!({"type":"number","minimum":0});
+    }
+    // Normalized unit-interval controls [0, 1].
+    for unit in ["mix", "smooth", "scale", "jitter"] {
+        props[unit] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    // Unbounded finite decibel gain staging.
+    for db in ["in_gain_db", "out_gain_db"] {
+        props[db] = json!({"type":"number"});
+    }
+    // Rust u32 capacity for 32-bit unsigned encoder bitrate and bit index parameters.
     props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+    props["bit_copy_source"]["maximum"] = json!(u32::MAX);
     for path in ["source", "output"] {
         props[path]["minLength"] = json!(1);
     }
@@ -1103,22 +1118,48 @@ mod tests {
     }
 
     #[test]
-    fn audio_bitcrusher_bit_depth_covers_the_full_u8_range() {
+    fn audio_bitcrusher_bit_depth_is_continuous_with_no_artificial_ceiling() {
         let entry = direct("audio_bitcrusher", "", "");
-        let bit_depth = &entry["inputSchema"]["properties"]["bit_depth"];
+        let props = &entry["inputSchema"]["properties"];
+        let bit_depth = &props["bit_depth"];
+        assert_eq!(bit_depth["type"], json!("number"));
         assert_eq!(bit_depth["minimum"], json!(1));
-        assert_eq!(bit_depth["maximum"], json!(255));
-        for depth in [1, 32, 33, 64, 255] {
+        assert!(
+            bit_depth.get("maximum").is_none(),
+            "bit_depth must not impose an uncited upper cap: {bit_depth}"
+        );
+        for depth in [json!(1), json!(1.5), json!(32), json!(64), json!(255), json!(256), json!(2048)] {
             check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
                 .unwrap_or_else(|e| panic!("bit_depth {depth} rejected: {e}"));
         }
-        for depth in [0, 256] {
+        for depth in [json!(0), json!(0.5), json!(-1)] {
             assert!(
                 check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
                     .is_err(),
                 "bit_depth {depth} must be refused"
             );
         }
+        check(
+            "audio_bitcrusher",
+            &json!({
+                "source": "a",
+                "bit_depth": 4.5,
+                "downsample_hz": 8000,
+                "low_bit_mode": "preserve",
+                "bit_op": "invert",
+                "bit_mask": 128,
+                "bit_copy_source": 7,
+                "in_gain_db": 6.0,
+                "out_gain_db": -3.0,
+                "smooth": 0.5,
+                "scale": 0.75,
+                "jitter": 0.25,
+                "hp_cutoff_hz": 120,
+                "lp_cutoff_hz": 6500
+            }),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]

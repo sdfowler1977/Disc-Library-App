@@ -104,8 +104,14 @@ fn copied_table(
         from.seek(SeekFrom::Start(span.start))
             .map_err(|e| e.to_string())?;
         let mut left = span.end - span.start;
-        let block = super::super::compute::ConversionSchedule::current()
-            .map_or(1 << 20, |s| s.io_bytes) as u64;
+        let block = super::super::compute::ConversionSchedule::current().map_or_else(
+            || {
+                disc_library::memory_budget::shared_system_policy()
+                    .runtime_limits()
+                    .io_chunk_bytes
+            },
+            |s| s.io_bytes,
+        ) as u64;
         while left > 0 {
             if cancelled() {
                 return Err("Movie copy cancelled".into());

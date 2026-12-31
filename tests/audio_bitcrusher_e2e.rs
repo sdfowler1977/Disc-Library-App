@@ -434,40 +434,41 @@ fn high_bit_depths_render_near_lossless_over_cli_and_served_rpc() {
     let f = Fixture::new("deep");
     let source = wave(1, 24000);
     fs::write(f.path("tone.wav"), &source).unwrap();
-    // The old 32-bit cap refused these depths outright, and above the cap the
-    // quantizer scale once wrapped back into the low range and crushed the
-    // signal. Both delivery paths now carry the samples through unchanged.
-    let body = r#"{"source":"tone.wav","output":"deep.wav","bit_depth":255,"rate_divisor":1,"dither":"off","mix":1}"#;
-    let report = f.render(&body.replace("deep.wav", "cli255.wav"));
-    assert_eq!(field(&report, "bit_depth"), &Json::Int(255));
-    let out = fs::read(f.path("cli255.wav")).unwrap();
+    // Fractional and arbitrarily high bit depths (including > 255) work cleanly
+    // over both CLI and served RPC with no uncited 255-bit ceiling.
+    let body = r#"{"source":"tone.wav","output":"deep.wav","bit_depth":256,"rate_divisor":1,"dither":"off","mix":1}"#;
+    let report = f.render(&body.replace("deep.wav", "cli256.wav"));
+    assert_eq!(field(&report, "bit_depth"), &Json::Int(256));
+    let out = fs::read(f.path("cli256.wav")).unwrap();
     assert_eq!(out[..HEADER], source[..HEADER]);
     assert_eq!(out.len(), source.len());
     assert_eq!(out[HEADER..], source[HEADER..]);
+
     let report = f.render(
-        r#"{"source":"tone.wav","output":"cli65.wav","bit_depth":65,"rate_divisor":1,"dither":"off","mix":1}"#,
+        r#"{"source":"tone.wav","output":"cli2048.wav","bit_depth":2048,"rate_divisor":1,"dither":"off","mix":1}"#,
     );
-    assert_eq!(field(&report, "bit_depth"), &Json::Int(65));
-    let out = fs::read(f.path("cli65.wav")).unwrap();
-    assert_eq!(out[..HEADER], source[..HEADER]);
-    assert_eq!(out.len(), source.len());
-    for (a, b) in source[HEADER..].chunks_exact(2).zip(out[HEADER..].chunks_exact(2)) {
-        let x = i16::from_le_bytes(a.try_into().unwrap());
-        let y = i16::from_le_bytes(b.try_into().unwrap());
-        assert!((i32::from(x) - i32::from(y)).abs() <= 1, "{x} became {y}");
-    }
-    // Beyond the u8 range the engine refuses the request before staging.
+    assert_eq!(field(&report, "bit_depth"), &Json::Int(2048));
+    assert_eq!(fs::read(f.path("cli2048.wav")).unwrap(), source);
+
+    // Fractional bit depth (e.g. 1.5 bits) renders valid crushed output.
+    let frac = f.render(
+        r#"{"source":"tone.wav","output":"cli15.wav","bit_depth":1.5,"rate_divisor":1,"dither":"off","mix":1}"#,
+    );
+    assert_eq!(field(&frac, "bit_depth"), &Json::Float(1.5));
+    assert_ne!(fs::read(f.path("cli15.wav")).unwrap(), source);
+
+    // Below the 1-bit binary quantization minimum is refused before staging.
     f.cli(
         &[
             "--audio-bitcrusher",
-            r#"{"source":"tone.wav","output":"deep256.wav","bit_depth":256}"#,
+            r#"{"source":"tone.wav","output":"deep05.wav","bit_depth":0.5}"#,
         ],
         false,
     );
-    assert!(!f.path("deep256.wav").exists());
+    assert!(!f.path("deep05.wav").exists());
 
     let server = Server::start(&f);
-    let reply = server.call("audio_bitcrusher", &body.replace("deep.wav", "rpc255.wav"));
+    let reply = server.call("audio_bitcrusher", &body.replace("deep.wav", "rpc256.wav"));
     assert_eq!(
         field(&reply, "isError"),
         &Json::Bool(false),
@@ -475,8 +476,61 @@ fn high_bit_depths_render_near_lossless_over_cli_and_served_rpc() {
         canonical_json(&reply)
     );
     let report = field(&reply, "structuredContent");
-    assert_eq!(field(report, "bit_depth"), &Json::Int(255));
-    assert_eq!(fs::read(f.path("rpc255.wav")).unwrap(), source);
+    assert_eq!(field(report, "bit_depth"), &Json::Int(256));
+    assert_eq!(fs::read(f.path("rpc256.wav")).unwrap(), source);
+}
+
+#[test]
+fn full_dsp_surface_renders_deterministically_over_cli_and_served_rpc() {
+    let f = Fixture::new("full-surface");
+    let source = wave(2, 24000);
+    fs::write(f.path("stereo.wav"), &source).unwrap();
+    let req = r#"{"source":"stereo.wav","output":"shaped.wav","bit_depth":5.5,"downsample_hz":8000,"low_bit_mode":"preserve","bit_op":"invert","bit_mask":2,"bit_copy_source":0,"in_gain_db":3.5,"out_gain_db":-2.0,"smooth":0.7,"scale":0.5,"jitter":0.4,"hp_cutoff_hz":120,"lp_cutoff_hz":6000,"dither":"triangular","seed":42,"mix":0.8,"workers":4,"buffer_frames":257}"#;
+    let report = f.render(req);
+    assert_eq!(
+        field(&report, "low_bit_mode"),
+        &Json::Str("preserve".into())
+    );
+    assert_eq!(field(&report, "bit_op"), &Json::Str("invert".into()));
+    assert_eq!(field(&report, "smooth"), &Json::Float(0.7));
+    assert_eq!(field(&report, "scale"), &Json::Float(0.5));
+    assert_eq!(field(&report, "jitter"), &Json::Float(0.4));
+    let tracks = match field(&report, "tracks") {
+        Json::Array(arr) => arr,
+        other => panic!("Expected tracks array, got {other:?}"),
+    };
+    assert_eq!(field(&tracks[0], "effective_rate_hz"), &Json::Float(8000.0));
+    let cli_bytes = fs::read(f.path("shaped.wav")).unwrap();
+    assert_ne!(cli_bytes, source);
+
+    // Identical samples with single worker and different buffer size.
+    f.render(
+        &req.replace("shaped.wav", "serial.wav")
+            .replace("\"workers\":4", "\"workers\":1")
+            .replace("\"buffer_frames\":257", "\"buffer_frames\":97"),
+    );
+    assert_eq!(fs::read(f.path("serial.wav")).unwrap(), cli_bytes);
+
+    // Nyquist violation on filter cutoff is refused cleanly without touching output.
+    f.cli(
+        &[
+            "--audio-bitcrusher",
+            r#"{"source":"stereo.wav","output":"bad-lp.wav","lp_cutoff_hz":24000}"#,
+        ],
+        false,
+    );
+    assert!(!f.path("bad-lp.wav").exists());
+
+    // Served RPC matches CLI bit-for-bit.
+    let server = Server::start(&f);
+    let reply = server.call("audio_bitcrusher", &req.replace("shaped.wav", "rpc.wav"));
+    assert_eq!(
+        field(&reply, "isError"),
+        &Json::Bool(false),
+        "{}",
+        canonical_json(&reply)
+    );
+    assert_eq!(fs::read(f.path("rpc.wav")).unwrap(), cli_bytes);
 }
 
 fn movie(path: &Path) {

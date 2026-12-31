@@ -36,6 +36,7 @@ pub struct Track {
     pub index: usize,
     pub channels: usize,
     pub rate: u32,
+    pub effective_rate_hz: f64,
     pub frames: u64,
     pub buffer_frames: usize,
     pub peak: f64,
@@ -399,12 +400,15 @@ impl Stream {
             .output
             .is_none()
             .then(|| AudioOutputSink::open(rate, request.hardware));
+        let processor = Bitcrusher::new(request.settings, channels, rate)?;
+        let effective_rate_hz = processor.effective_rate_hz();
         Ok(Self {
-            processor: Bitcrusher::new(request.settings, channels)?,
+            processor,
             stats: Track {
                 index,
                 channels,
                 rate,
+                effective_rate_hz,
                 frames: 0,
                 buffer_frames,
                 peak: 0.0,
@@ -429,11 +433,14 @@ impl Stream {
         if let Some(sink) = &mut self.monitor {
             let channels = u16::try_from(self.stats.channels)
                 .map_err(|_| "Unsupported monitor channel count")?;
-            // Pace only the physical device, so cancellation never leaves an
-            // entire song queued at the operating system.
+            // Pace hardware playback in 20 ms (1/50 s) real-time audio frames
+            // (RFC 6716 standard 20 ms interactive audio frame duration) so
+            // cancellation responds promptly without draining a whole track.
             let rate = self.stats.rate;
             let mut played = self.stats.frames - (output.len() / self.stats.channels) as u64;
             for part in output.chunks((rate as usize / 50).max(1) * self.stats.channels) {
+                // Convert normalized [-1, 1] audio to 16-bit signed two's-complement
+                // PCM (i16::MIN..=i16::MAX, full scale 2^15 = 32768).
                 let pcm: Vec<i16> = part.iter().map(|&x| (x * 32768.0).round() as i16).collect();
                 sink.write_pcm_i16(&pcm, rate, channels);
                 played += (part.len() / self.stats.channels) as u64;
@@ -572,11 +579,12 @@ mod tests {
                 buffer_frames: 67,
                 mode: None,
                 settings: Settings {
-                    bit_depth: 4,
+                    bit_depth: 4.0,
                     rate_divisor: 3.0,
                     dither: Dither::Off,
                     seed: 0,
                     mix: 1.0,
+                    ..Settings::default()
                 },
             };
             let cancel = AtomicBool::new(false);

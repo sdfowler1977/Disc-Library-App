@@ -39,11 +39,13 @@ impl Wave {
                 return Err("Truncated WAVE chunk".into());
             }
             match &chunk[..4] {
+                // EBU Tech 3306 (RF64): minimum ds64 chunk body is 28 bytes.
                 b"ds64" if size >= 28 => {
                     let mut sizes = [0; 16];
                     file.read_exact(&mut sizes).map_err(|e| e.to_string())?;
                     extended = Some(u64::from_le_bytes(sizes[8..].try_into().unwrap()));
                 }
+                // RFC 2361 WAVEFORMATEXTENSIBLE fmt chunk is 40 bytes.
                 b"fmt " => {
                     let mut raw = [0; 40];
                     let fmt = &mut raw[..size.min(40) as usize];
@@ -100,6 +102,8 @@ impl Wave {
                 f64::from(f32::from_le_bytes(bytes.try_into().unwrap()))
             };
         }
+        // RIFF WAVE 8-bit PCM is unsigned with midpoint 128 (0x80); wider integer
+        // PCM is signed two's-complement left-aligned in 32-bit (2^31 = 2147483648).
         if self.width == 1 {
             return (f64::from(bytes[0]) - 128.0) / 128.0;
         }
@@ -116,6 +120,7 @@ impl Wave {
                 bytes.copy_from_slice(&(x as f32).to_le_bytes());
             }
         } else {
+            // Signed two's-complement valid_bits range [-2^(b-1), 2^(b-1) - 1].
             let full = 1i64 << (self.valid_bits - 1);
             let integer = ((x * full as f64).round() as i64).clamp(-full, full - 1);
             let aligned = (integer << (32 - self.valid_bits)) as i32;

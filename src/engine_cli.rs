@@ -7612,7 +7612,7 @@ pub fn help() -> String {
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
-         --audio-bitcrusher [render|preview] JSON    source, output, bit_depth, rate_divisor, dither, seed, mix, track, workers, buffer_frames, resource_mode, bitrate_kbps, hardware, overwrite\n\
+         --audio-bitcrusher [render|preview] JSON    source, output, bit_depth, rate_divisor, downsample_hz, low_bit_mode, bit_op, bit_mask, bit_copy_source, in_gain_db, out_gain_db, smooth, scale, jitter, hp_cutoff_hz, lp_cutoff_hz, dither, seed, mix, track, workers, buffer_frames, resource_mode, bitrate_kbps, hardware, overwrite\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
@@ -9236,10 +9236,13 @@ pub(crate) fn bitcrusher_operation(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> R<Value> {
     sync_memory_budget_settings()?;
-    use disc_library::audio_bitcrusher::{Dither, Settings};
+    use disc_library::audio_bitcrusher::{BitOp, Dither, LowBitMode, Settings};
     let count = |key: &str| -> R<usize> {
         x[key].as_u64().and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| format!("Invalid {key}"))
+    };
+    let float = |key: &str| -> R<f64> {
+        x[key].as_f64().ok_or_else(|| format!("Invalid {key}"))
     };
     let preview = x["action"] == "preview";
     let output = x["output"].as_str().map(Path::new);
@@ -9250,11 +9253,24 @@ pub(crate) fn bitcrusher_operation(
         source: Path::new(x["source"].as_str().ok_or("Missing source")?),
         output: if preview { None } else { Some(output.ok_or("Missing output")?) },
         settings: Settings {
-            bit_depth: u8::try_from(count("bit_depth")?).map_err(|_| "Invalid bit_depth")?,
-            rate_divisor: x["rate_divisor"].as_f64().ok_or("Invalid rate_divisor")?,
+            bit_depth: float("bit_depth")?,
+            rate_divisor: float("rate_divisor")?,
+            downsample_hz: float("downsample_hz")?,
             dither: Dither::parse(x["dither"].as_str().ok_or("Invalid dither")?)?,
+            low_bit_mode: LowBitMode::parse(x["low_bit_mode"].as_str().ok_or("Invalid low_bit_mode")?)?,
+            bit_op: BitOp::parse(x["bit_op"].as_str().ok_or("Invalid bit_op")?)?,
+            bit_mask: x["bit_mask"].as_u64().ok_or("Invalid bit_mask")?,
+            bit_copy_source: u32::try_from(x["bit_copy_source"].as_u64().ok_or("Invalid bit_copy_source")?)
+                .map_err(|_| "Invalid bit_copy_source")?,
+            in_gain_db: float("in_gain_db")?,
+            out_gain_db: float("out_gain_db")?,
+            smooth: float("smooth")?,
+            scale: float("scale")?,
+            jitter: float("jitter")?,
+            hp_cutoff_hz: float("hp_cutoff_hz")?,
+            lp_cutoff_hz: float("lp_cutoff_hz")?,
             seed: x["seed"].as_u64().ok_or("Invalid seed")?,
-            mix: x["mix"].as_f64().ok_or("Invalid mix")?,
+            mix: float("mix")?,
         },
         track: x.get("track").map(|_| count("track")).transpose()?,
         overwrite: x["overwrite"] == true,
@@ -9267,7 +9283,7 @@ pub(crate) fn bitcrusher_operation(
     let report = request.run(cancel)?;
     let tracks: Vec<_> = report.tracks.iter().map(|t| json!({
         "track":t.index, "channels":t.channels, "frames":t.frames, "sample_rate":t.rate,
-        "effective_rate_hz":f64::from(t.rate) / request.settings.rate_divisor,
+        "effective_rate_hz":t.effective_rate_hz,
         "buffer_frames":t.buffer_frames, "peak":t.peak, "changed_samples":t.changed,
     })).collect();
     Ok(json!({
@@ -9275,6 +9291,11 @@ pub(crate) fn bitcrusher_operation(
         "source":request.source, "output":request.output, "output_bytes":report.bytes,
         "audio_tracks":report.audio_tracks, "video_preserved":report.video_preserved,
         "tracks":tracks, "bit_depth":x["bit_depth"], "rate_divisor":x["rate_divisor"],
+        "downsample_hz":x["downsample_hz"], "low_bit_mode":x["low_bit_mode"],
+        "bit_op":x["bit_op"], "bit_mask":x["bit_mask"], "bit_copy_source":x["bit_copy_source"],
+        "in_gain_db":x["in_gain_db"], "out_gain_db":x["out_gain_db"],
+        "smooth":x["smooth"], "scale":x["scale"], "jitter":x["jitter"],
+        "hp_cutoff_hz":x["hp_cutoff_hz"], "lp_cutoff_hz":x["lp_cutoff_hz"],
         "dither":x["dither"], "seed":x["seed"], "mix":x["mix"],
         "workers":report.workers, "workers_used":report.participants,
         "resource_mode":report.mode.key(),

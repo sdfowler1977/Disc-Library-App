@@ -1924,7 +1924,8 @@ impl Mp4Writer {
         entry_body.extend_from_slice(&sample_bits.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
-        // Rates above the 16.16 field's range use the full media clock.
+        // ISO/IEC 14496-12 AudioSampleEntry samplerate is 16.16 fixed-point
+        // (max integer part u16::MAX = 65535 Hz); higher rates use the mdhd media clock.
         entry_body.extend_from_slice(&(u32::from(u16::try_from(sr).unwrap_or(0)) << 16).to_be_bytes());
         entry_body.extend_from_slice(&codec_cfg);
         let sample_entry = box_wrap(fourcc, &entry_body);
