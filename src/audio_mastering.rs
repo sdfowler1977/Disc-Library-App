@@ -2082,7 +2082,7 @@ pub(crate) fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     }
 }
 
-fn decode_samples_into(
+pub(crate) fn decode_samples_into(
     body: &[u8],
     channels: usize,
     bits: u16,
