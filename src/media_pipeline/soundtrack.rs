@@ -81,7 +81,9 @@ fn audio_table(out: &mut File, sound: &Soundtrack, stop: &AtomicBool) -> R<Vec<u
     let count = u32::try_from(sizes.len()).map_err(|_| "Too many sound packets")?;
     let mut table = AccountedVec::new(
         "audio_bandwidth:sample_table",
-        disc_library::memory_budget::effective_config().mode.is_yolo(),
+        disc_library::memory_budget::effective_config()
+            .mode
+            .is_yolo(),
     );
     table.extend_from_slice(&full_box(b"stsd", 0, 0, &description))?;
     mp4::write_stts_into(&mut table, &durations, count, 1)?;
@@ -104,7 +106,9 @@ fn copy_table(
     let mut sizes = Vec::new();
     let mut result = AccountedVec::new(
         "audio_bandwidth:picture_table",
-        disc_library::memory_budget::effective_config().mode.is_yolo(),
+        disc_library::memory_budget::effective_config()
+            .mode
+            .is_yolo(),
     );
     for (id, (start, end)) in boxes(table) {
         let body = &table[start..end];

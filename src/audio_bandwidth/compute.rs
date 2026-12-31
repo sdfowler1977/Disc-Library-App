@@ -529,10 +529,7 @@ pub(super) fn plan_compute_from_inventory(
     // the device budget the DFT basis matrices leave, with no fixed ceiling.
     let max_batch = usize::try_from(decision.batch).unwrap_or(usize::MAX);
     let max_batch = if decision.budget_bytes > 0 {
-        let affordable = decision
-            .budget_bytes
-            .saturating_sub(matrix_bytes)
-            / per_frame_bytes;
+        let affordable = decision.budget_bytes.saturating_sub(matrix_bytes) / per_frame_bytes;
         max_batch.min(usize::try_from(affordable).unwrap_or(usize::MAX))
     } else {
         max_batch

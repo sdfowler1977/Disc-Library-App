@@ -976,11 +976,15 @@ fn gpu_dispatch_parameters_are_runtime_configurable_and_truthfully_reported() {
     assert_eq!(&fs::read(&output).unwrap()[..4], b"RIFF");
 
     // Scope-limited failure: a zero threshold is rejected before any work.
-    let rejected = session.cli(&[FLAG, &json!({
-        "source": source,
-        "output": session.0.join("rejected.wav"),
-        "gpu_fft_threshold": 0
-    }).to_string()]);
+    let rejected = session.cli(&[
+        FLAG,
+        &json!({
+            "source": source,
+            "output": session.0.join("rejected.wav"),
+            "gpu_fft_threshold": 0
+        })
+        .to_string(),
+    ]);
     let error = rejected.unwrap_err();
     assert!(error.contains("gpu_fft_threshold"), "{error}");
 

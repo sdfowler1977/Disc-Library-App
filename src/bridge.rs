@@ -12182,12 +12182,26 @@ fn operation_tool_crate_chroma_key_operation(entry: &mut V) {
                     json!({"type": "integer", "minimum": 1}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+}
 
+#[inline(never)]
+fn operation_tool_media_version_grouping(entry: &mut V) {
+    let percent = json!({"type":"number","minimum":0,"maximum":100});
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::media_version_grouping::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "members":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+        "samples":{"type":"integer","minimum":1},
+        "similarity_percent":percent, "tagged_percent":percent,
+        "tolerance_ms":{"type":"integer","minimum":0},
+        "workers":{"type":"integer","minimum":0}, "recursive":{"type":"boolean"}
+    });
 }
 
 #[inline(never)]
 fn operation_tool_library_export(entry: &mut V) {
-
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -12560,6 +12574,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("whep_studio", operation_tool_whep_studio),
     ("sdi_input", operation_tool_sdi_input),
     (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
+    (crate::media_version_grouping::NAME, operation_tool_media_version_grouping),
     ("library_export", operation_tool_library_export),
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
@@ -12686,6 +12701,11 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_bandwidth::operation(&merged, cancel);
+        }
+        if k == crate::media_version_grouping::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::media_version_grouping::operation(&merged, Some(cancel));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
