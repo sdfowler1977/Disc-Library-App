@@ -13,7 +13,6 @@ mod autopilot;
 mod batch_queue;
 mod beat_analysis;
 mod bonus_extras;
-mod generation_loss_operation;
 mod bridge;
 mod caption_burn_in;
 mod capture;
@@ -24,6 +23,7 @@ mod capture_studio_widgets;
 mod capture_widgets;
 mod comparison;
 mod frame_bench;
+mod generation_loss_operation;
 mod guided;
 mod output_audit;
 mod restore_presets;
@@ -52,15 +52,15 @@ use disc_library::bloom_effect;
 mod audio_fingerprint;
 mod audio_phaser;
 mod audio_reverb;
-mod stereo_media;
-mod tremolo_media;
-mod vibrato;
-mod surround_upmix;
 mod clip_color_match;
 mod command;
 mod conversion_resources;
 mod loudness_normalizer;
 mod motion_tracking_masks;
+mod stereo_media;
+mod surround_upmix;
+mod tremolo_media;
+mod vibrato;
 pub use disc_library::content_match;
 mod container_recording;
 mod conversion_profiles;
@@ -252,9 +252,9 @@ mod container_input;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
 mod remote_disc;
-mod ui;
 #[path = "../tests/support/teletext.rs"]
 mod teletext_recording;
+mod ui;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os = "linux")]
