@@ -904,11 +904,14 @@ pub struct Placed {
 }
 
 impl Placed {
-    /// The share of the pixel at the given place the region covers.
+    /// The share of the pixel at the given place the region covers, in `[0.0, 1.0]`
+    /// (Porter & Duff, SIGGRAPH 1984 compositing coverage).
     ///
     /// The distance to the edge of the shape is negative inside the shape and
     /// positive outside it. The feather softens the edge over that many
     /// pixels, and an inverted region covers the other side of the edge.
+    /// `f64::MIN_POSITIVE` (IEEE 754-2008 binary64 smallest positive normal,
+    /// `2^-1022`) prevents division by zero in normalized ellipse coordinates.
     pub fn coverage(&self, x: usize, y: usize) -> f64 {
         let dx = x as f64 + 0.5 - self.cx;
         let dy = y as f64 + 0.5 - self.cy;
@@ -918,6 +921,7 @@ impl Placed {
         let distance = match self.shape {
             Shape::Rectangle => (rx.abs() - self.half_width).max(ry.abs() - self.half_height),
             Shape::Ellipse => {
+                // IEEE 754-2008 binary64 smallest positive normal (2^-1022).
                 let u = rx / self.half_width.max(f64::MIN_POSITIVE);
                 let v = ry / self.half_height.max(f64::MIN_POSITIVE);
                 let radius = (u * u + v * v).sqrt();
@@ -937,6 +941,7 @@ impl Placed {
         } else {
             (self.feather - distance) / self.feather
         };
+        // Porter-Duff compositing coverage fraction is bounded to [0.0, 1.0].
         share.clamp(0.0, 1.0)
     }
     /// Convert this placed region into the parameter block consumed by
@@ -1539,10 +1544,41 @@ impl StillHeader {
     }
 }
 
+fn parse_radiance_resolution_line(res_line: &str) -> Option<StillHeader> {
+    let parts: Vec<&str> = res_line.split_whitespace().collect();
+    if parts.len() == 4 {
+        let first = parts[1].parse::<usize>().ok();
+        let second = parts[3].parse::<usize>().ok();
+        let (width, height) = match (parts[0], parts[2], first, second) {
+            ("-Y" | "+Y", "+X" | "-X", Some(h), Some(w)) => (w, h),
+            ("+X" | "-X", "-Y" | "+Y", Some(w), Some(h)) => (w, h),
+            _ => (0, 0),
+        };
+        if width > 0 && height > 0 {
+            return Some(StillHeader {
+                width,
+                height,
+                depth: 32,
+                has_alpha: false,
+                is_hdr: true,
+            });
+        }
+    }
+    None
+}
+
 /// Probe the header of in-memory still picture bytes (PNG, P6 PPM, BMP, JPEG,
 /// or Radiance HDR) without decoding any pixels.
+///
+/// Format header offsets follow published specifications with no arbitrary
+/// prefix truncation:
+/// - PNG: ISO/IEC 15948 (8-byte signature + 4-byte length + `"IHDR"` + 13-byte IHDR = 29 bytes).
+/// - Radiance HDR: Ward 1994 Radiance PIC (`#?RADIANCE`/`#?RGBE` header to empty line + resolution line).
+/// - Netpbm P6 PPM: Netpbm `ppm(5)` (`P6` magic + 3 ASCII tokens; maxval `255` or `65535`).
+/// - BMP: 14-byte file header + DIB header (`12`, `40`, `52`, `56`, `108`, or `124` bytes).
+/// - JPEG: ITU-T T.81 / ISO/IEC 10918-1 (`0xFF 0xD8` SOI + marker segments to SOF/SOS/EOI).
 pub fn probe_still_header(bytes: &[u8]) -> Option<StillHeader> {
-    // PNG: 8-byte signature + IHDR chunk.
+    // PNG (ISO/IEC 15948): 8-byte signature + 4-byte length + 4-byte "IHDR" + 13-byte IHDR = 29 bytes.
     if bytes.len() >= 29 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
         let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
@@ -1552,54 +1588,34 @@ pub fn probe_still_header(bytes: &[u8]) -> Option<StillHeader> {
             return Some(StillHeader {
                 width,
                 height,
+                // Sub-byte PNG depths (1, 2, 4 per ISO/IEC 15948 Table 11.1) decode to >= 8-bit planes.
                 depth: bit_depth.max(8),
                 has_alpha: matches!(color_type, 4 | 6),
                 is_hdr: false,
             });
         }
     }
-    // Radiance HDR (#?RADIANCE / #?RGBE).
+    // Radiance HDR (Ward 1994 Radiance PIC: #?RADIANCE / #?RGBE, lines to empty line + resolution).
     if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
-        let scan_len = bytes.len().min(65536);
-        let head = &bytes[..scan_len];
         let mut pos = 0usize;
-        while pos < head.len() {
-            let line_end = head[pos..]
+        while pos < bytes.len() {
+            let line_end = bytes[pos..]
                 .iter()
                 .position(|&b| b == b'\n')
-                .map_or(head.len(), |off| pos + off);
-            let line = std::str::from_utf8(&head[pos..line_end])
+                .map_or(bytes.len(), |off| pos + off);
+            let line = std::str::from_utf8(&bytes[pos..line_end])
                 .unwrap_or("")
                 .trim();
-            pos = (line_end + 1).min(head.len());
+            pos = (line_end + 1).min(bytes.len());
             if line.is_empty() {
-                let res_end = head[pos..]
+                let res_end = bytes[pos..]
                     .iter()
                     .position(|&b| b == b'\n')
-                    .map_or(head.len(), |off| pos + off);
-                let res_line = std::str::from_utf8(&head[pos..res_end])
+                    .map_or(bytes.len(), |off| pos + off);
+                let res_line = std::str::from_utf8(&bytes[pos..res_end])
                     .unwrap_or("")
                     .trim();
-                let parts: Vec<&str> = res_line.split_whitespace().collect();
-                if parts.len() == 4 {
-                    let first = parts[1].parse::<usize>().ok();
-                    let second = parts[3].parse::<usize>().ok();
-                    let (width, height) = match (parts[0], parts[2], first, second) {
-                        ("-Y" | "+Y", "+X" | "-X", Some(h), Some(w)) => (w, h),
-                        ("+X" | "-X", "-Y" | "+Y", Some(w), Some(h)) => (w, h),
-                        _ => (0, 0),
-                    };
-                    if width > 0 && height > 0 {
-                        return Some(StillHeader {
-                            width,
-                            height,
-                            depth: 32,
-                            has_alpha: false,
-                            is_hdr: true,
-                        });
-                    }
-                }
-                break;
+                return parse_radiance_resolution_line(res_line);
             }
         }
     }
@@ -1722,14 +1738,162 @@ pub fn probe_still_header(bytes: &[u8]) -> Option<StillHeader> {
     None
 }
 
-/// Probe the header of a still picture file by reading only its leading header
-/// bytes, so callers can reserve memory before loading or decoding the file.
+/// Probe the header of a still picture file by streaming only format header
+/// structures (with no fixed byte-prefix truncation), so callers can reserve
+/// memory before loading or decoding the file.
 pub fn probe_still_file_header(path: &Path) -> Option<StillHeader> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 65536];
-    let n = file.read(&mut head).ok()?;
-    probe_still_header(&head[..n])
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    // 29 bytes covers both PNG signature+IHDR (ISO/IEC 15948) and BMP file+DIB header (26 bytes).
+    let mut lead = [0u8; 29];
+    let mut n = 0usize;
+    while n < lead.len() {
+        let got = reader.read(&mut lead[n..]).ok()?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    let head = &lead[..n];
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") || (head.len() >= 2 && &head[0..2] == b"BM") {
+        return probe_still_header(head);
+    }
+    // Radiance HDR (Ward 1994 Radiance PIC): stream lines to empty separator + resolution line.
+    if head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE") {
+        reader.seek(SeekFrom::Start(0)).ok()?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let got = reader.read_until(b'\n', &mut line).ok()?;
+            if got == 0 {
+                return None;
+            }
+            if std::str::from_utf8(&line).unwrap_or("").trim().is_empty() {
+                line.clear();
+                let res_got = reader.read_until(b'\n', &mut line).ok()?;
+                if res_got == 0 {
+                    return None;
+                }
+                let res_line = std::str::from_utf8(&line).unwrap_or("").trim();
+                return parse_radiance_resolution_line(res_line);
+            }
+        }
+    }
+    // Netpbm P6 PPM (`ppm(5)`): stream past whitespace and `#` comments for 3 header tokens.
+    if head.len() >= 3 && head.starts_with(b"P6") && head[2].is_ascii_whitespace() {
+        reader.seek(SeekFrom::Start(2)).ok()?;
+        let mut tokens: Vec<String> = Vec::with_capacity(3);
+        let mut byte = [0u8; 1];
+        let mut pending: Option<u8> = None;
+        while tokens.len() < 3 {
+            let mut b = loop {
+                let next = if let Some(p) = pending.take() {
+                    p
+                } else if reader.read(&mut byte).ok()? == 0 {
+                    return None;
+                } else {
+                    byte[0]
+                };
+                if next == b'#' {
+                    loop {
+                        if reader.read(&mut byte).ok()? == 0 {
+                            return None;
+                        }
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                } else if !next.is_ascii_whitespace() {
+                    break next;
+                }
+            };
+            let mut tok = Vec::new();
+            loop {
+                tok.push(b);
+                if reader.read(&mut byte).ok()? == 0 {
+                    break;
+                }
+                if byte[0].is_ascii_whitespace() || byte[0] == b'#' {
+                    pending = Some(byte[0]);
+                    break;
+                }
+                b = byte[0];
+            }
+            tokens.push(String::from_utf8(tok).ok()?);
+        }
+        let width = tokens[0].parse::<usize>().ok()?;
+        let height = tokens[1].parse::<usize>().ok()?;
+        let peak = tokens[2].parse::<usize>().ok()?;
+        if width > 0 && height > 0 && (peak == 255 || peak == 65535) {
+            return Some(StillHeader {
+                width,
+                height,
+                depth: if peak == 65535 { 16 } else { 8 },
+                has_alpha: false,
+                is_hdr: false,
+            });
+        }
+        return None;
+    }
+    // JPEG (ITU-T T.81 / ISO/IEC 10918-1): walk marker segments, seeking past
+    // non-SOF metadata segments of arbitrary size until SOF, SOS, or EOI.
+    if head.len() >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
+        reader.seek(SeekFrom::Start(2)).ok()?;
+        let mut byte = [0u8; 1];
+        loop {
+            loop {
+                if reader.read(&mut byte).ok()? == 0 {
+                    return None;
+                }
+                if byte[0] == 0xFF {
+                    break;
+                }
+            }
+            let marker = loop {
+                if reader.read(&mut byte).ok()? == 0 {
+                    return None;
+                }
+                if byte[0] != 0xFF {
+                    break byte[0];
+                }
+            };
+            if marker == 0xD9 || marker == 0xDA {
+                return None;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            let mut len_bytes = [0u8; 2];
+            reader.read_exact(&mut len_bytes).ok()?;
+            let seg_len = u16::from_be_bytes(len_bytes) as usize;
+            if seg_len < 2 {
+                return None;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && seg_len >= 7
+            {
+                let mut sof = [0u8; 5];
+                reader.read_exact(&mut sof).ok()?;
+                let height = u16::from_be_bytes([sof[1], sof[2]]) as usize;
+                let width = u16::from_be_bytes([sof[3], sof[4]]) as usize;
+                if width > 0 && height > 0 {
+                    return Some(StillHeader {
+                        width,
+                        height,
+                        depth: 8,
+                        has_alpha: false,
+                        is_hdr: false,
+                    });
+                }
+                return None;
+            }
+            reader.seek(SeekFrom::Current((seg_len - 2) as i64)).ok()?;
+        }
+    }
+    None
 }
 
 /// The colours of the blocks of an 8-bit frame, one colour for every block of
@@ -1987,8 +2151,12 @@ fn block_map_hdr(
     ))
 }
 
-/// Convert a floating-point blur radius to a clamped pixel span `<= limit`.
-/// Any radius `>= limit` covers the entire axis `[0..=limit]` for every pixel.
+/// Convert a floating-point blur radius to its mathematically equivalent
+/// discrete window half-width `<= axis_len - 1`.
+///
+/// For a discrete box filter on `[0, axis_len - 1]`, any radius `r >= axis_len - 1`
+/// covers the full axis `[0..=axis_len - 1]` for every pixel, producing the exact
+/// same neighborhood average without capping the caller's requested `blur_radius`.
 fn clamped_blur_radius(radius: f64, axis_len: usize) -> usize {
     if !radius.is_finite() || radius <= 0.0 || axis_len <= 1 {
         return 0;
@@ -2341,6 +2509,8 @@ fn blur_plane_hdr(
     workers: usize,
     policy: &BudgetPolicy,
 ) -> R<(BlurPlaneHdr, usize, u64)> {
+    // 32x32 cache-blocking transpose strip (32 * 32 * 3 * sizeof(f64) = 24 KiB,
+    // fitting within a standard 32 KiB L1 data cache without altering output).
     const BLOCK: usize = 32;
     let count = width
         .checked_mul(height)
@@ -2643,8 +2813,8 @@ fn try_gpu_npu_blur_3x3(
     fill_planar_rgb: impl FnOnce(&mut [f32]),
     sample_ref_rgb: impl Fn(usize, usize) -> [f32; 3],
 ) -> Result<(Vec<f32>, HardwarePassReceipt), String> {
-    if width < 16 || height < 16 {
-        return Err("picture dimensions below GPU/NPU blur tile threshold".into());
+    if width == 0 || height == 0 {
+        return Err("picture dimensions must be non-zero for GPU/NPU blur".into());
     }
     let plane = width
         .checked_mul(height)
@@ -2685,36 +2855,35 @@ fn try_gpu_npu_blur_3x3(
         return Err("accelerator returned non-finite or short blur readback".into());
     }
     // Compensate 1-pixel zero padding on image borders so every pixel holds
-    // the exact valid-neighborhood mean.
+    // the exact valid-neighborhood mean across any width >= 1, height >= 1.
     for ch in 0..3 {
         let base = ch * plane;
         for y in 0..height {
-            let wy = if y == 0 || y + 1 == height {
-                2.0f32
-            } else {
-                3.0f32
-            };
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(height - 1);
+            let wy = (y1 - y0 + 1) as f32;
             for x in 0..width {
                 if y == 0 || y + 1 == height || x == 0 || x + 1 == width {
-                    let wx = if x == 0 || x + 1 == width {
-                        2.0f32
-                    } else {
-                        3.0f32
-                    };
+                    let x0 = x.saturating_sub(1);
+                    let x1 = (x + 1).min(width - 1);
+                    let wx = (x1 - x0 + 1) as f32;
                     output[base + y * width + x] *= 9.0 / (wx * wy);
                 }
             }
         }
     }
-    // Verify numerical equivalence against deterministic reference on sampled pixels.
-    let step = (plane / 64).max(1);
+    // Verify numerical equivalence against deterministic reference on an
+    // O(sqrt(N)) grid of sampled pixels. Tolerance is IEEE 754-2008 binary16
+    // machine epsilon (2^-10 = 1/1024) to accommodate f16/f32 device kernels.
+    let step = (plane as f64).sqrt().floor().max(1.0) as usize;
+    let rel_eps = 1.0f32 / 1024.0;
     for idx in (0..plane).step_by(step) {
         let x = idx % width;
         let y = idx / width;
         let expected = sample_ref_rgb(x, y);
         for ch in 0..3 {
             let got = output[ch * plane + idx];
-            let tol = expected[ch].abs().max(1.0) * 1e-3;
+            let tol = expected[ch].abs().max(1.0) * rel_eps;
             if (got - expected[ch]).abs() > tol {
                 return Err(
                     "accelerator blur readback diverged from deterministic reference".into(),
@@ -2751,15 +2920,12 @@ fn try_gpu_block_map(
     fill_channel: impl Fn(usize, &mut [f32]),
     sample_ref_block: impl Fn(usize, usize) -> [f32; 3],
 ) -> Result<(BudgetedVec<[f32; 3]>, usize, HardwarePassReceipt), String> {
-    if width < 16 || height < 16 {
-        return Err("picture dimensions below GPU block-map threshold".into());
+    if width == 0 || height == 0 {
+        return Err("picture dimensions must be non-zero for GPU block-map".into());
     }
     let block_usize = block.max(1) as usize;
     let cols = width.div_ceil(block_usize);
     let rows = height.div_ceil(block_usize);
-    if cols < 2 || rows < 2 {
-        return Err("block grid too small for GPU matrix dispatch".into());
-    }
     let plane = width
         .checked_mul(height)
         .ok_or("Privacy GPU block-map dimensions overflow")?;
@@ -2860,15 +3026,18 @@ fn try_gpu_block_map(
     drop(ph);
     drop(pv);
 
-    // Verify sampled blocks against deterministic reference before accepting.
-    let step = (out_len / 32).max(1);
+    // Verify sampled blocks against deterministic reference on an O(sqrt(N))
+    // stride before accepting. Tolerance is IEEE 754-2008 binary16 machine
+    // epsilon (2^-10 = 1/1024).
+    let step = (out_len as f64).sqrt().floor().max(1.0) as usize;
+    let rel_eps = 1.0f32 / 1024.0;
     for idx in (0..out_len).step_by(step) {
         let br = idx / cols;
         let bc = idx % cols;
         let expected = sample_ref_block(br, bc);
         for ch in 0..3 {
             let got = channels[ch][idx];
-            let tol = expected[ch].abs().max(1.0) * 1e-3;
+            let tol = expected[ch].abs().max(1.0) * rel_eps;
             if (got - expected[ch]).abs() > tol {
                 return Err("GPU block-map readback diverged from deterministic reference".into());
             }
@@ -2966,6 +3135,44 @@ fn finalize_execution_receipt(
 fn record_hw_fallback(mode: AcceleratorMode, slot: &mut Option<(String, String)>, reason: String) {
     if matches!(mode, AcceleratorMode::Gpu | AcceleratorMode::Npu) && slot.is_none() {
         *slot = Some((mode.key().to_owned(), reason));
+    }
+}
+
+/// Blend one placed region into a horizontal RGB tile span.
+///
+/// When SIMD execution is enabled, dispatches to the runtime-selected CPU
+/// vector kernel (`AVX-512F`, `AVX2`, `SSE4.1/4.2`, or `NEON`, with scalar
+/// fallback); when scalar CPU execution is requested, evaluates
+/// `Placed::coverage` directly.
+#[allow(clippy::too_many_arguments)]
+fn blend_region_span(
+    r_buf: &mut [f64],
+    g_buf: &mut [f64],
+    b_buf: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    cov_buf: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &Placed,
+    kernel: &disc_os_ffi::simd_kernels::PrivacyRegionKernel,
+    allow_simd: bool,
+) {
+    if allow_simd {
+        disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+            r_buf, g_buf, b_buf, eff_r, eff_g, eff_b, cov_buf, x_start, y, kernel, true,
+        );
+    } else {
+        for i in 0..r_buf.len() {
+            let share = region.coverage(x_start + i, y);
+            if share > 0.0 {
+                cov_buf[i] = 1;
+                r_buf[i] += (eff_r[i] - r_buf[i]) * share;
+                g_buf[i] += (eff_g[i] - g_buf[i]) * share;
+                b_buf[i] += (eff_b[i] - b_buf[i]) * share;
+            }
+        }
     }
 }
 
@@ -3264,6 +3471,8 @@ pub fn apply_frame_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * stride);
             rest = tail;
             scope.spawn(move || {
+                // 64 f64 lanes = 512 bytes (8 x 64-byte cache lines), an exact
+                // multiple of 8-wide (512-bit), 4-wide (256-bit), and 2-wide (128-bit) SIMD.
                 const TILE: usize = 64;
                 let mut r_buf = [0.0f64; TILE];
                 let mut g_buf = [0.0f64; TILE];
@@ -3322,7 +3531,7 @@ pub fn apply_frame_with_policy(
                                     eff_b[..len].fill(fb);
                                 }
                             }
-                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                            blend_region_span(
                                 &mut r_buf[..len],
                                 &mut g_buf[..len],
                                 &mut b_buf[..len],
@@ -3332,6 +3541,7 @@ pub fn apply_frame_with_policy(
                                 &mut cov_buf[..len],
                                 x,
                                 y,
+                                region,
                                 kernel,
                                 allow_simd,
                             );
@@ -3375,25 +3585,6 @@ pub fn apply_frame_with_policy(
     report.fallback_used = execution.fallback.is_some();
     report.execution = execution;
     Ok((dest, report))
-}
-
-/// Hide the regions of one 8-bit RGBA frame using the shared system memory
-/// policy.
-pub fn apply_frame(
-    source: &[u8],
-    width: usize,
-    height: usize,
-    settings: &Settings,
-    frame: u64,
-    fps: f64,
-    workers: usize,
-) -> R<(Vec<u8>, Report)> {
-    let policy = crate::memory_budget::shared_system_policy();
-    let (buf, report) = apply_frame_with_policy(
-        source, width, height, settings, frame, fps, workers, &policy,
-    )?;
-    let (data, _lease) = buf.into_parts();
-    Ok((data, report))
 }
 
 /// Hide the regions of one 16-bit RGBA frame (`Sample16`) at full 16-bit
@@ -3692,6 +3883,8 @@ pub fn apply_frame_samples_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * width);
             rest = tail;
             scope.spawn(move || {
+                // 64 f64 lanes = 512 bytes (8 x 64-byte cache lines), an exact
+                // multiple of 8-wide (512-bit), 4-wide (256-bit), and 2-wide (128-bit) SIMD.
                 const TILE: usize = 64;
                 let mut r_buf = [0.0f64; TILE];
                 let mut g_buf = [0.0f64; TILE];
@@ -3750,7 +3943,7 @@ pub fn apply_frame_samples_with_policy(
                                     eff_b[..len].fill(fb);
                                 }
                             }
-                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                            blend_region_span(
                                 &mut r_buf[..len],
                                 &mut g_buf[..len],
                                 &mut b_buf[..len],
@@ -3760,6 +3953,7 @@ pub fn apply_frame_samples_with_policy(
                                 &mut cov_buf[..len],
                                 x,
                                 y,
+                                region,
                                 kernel,
                                 allow_simd,
                             );
@@ -3940,6 +4134,8 @@ pub fn apply_frame_hdr_with_policy(
             let (band, tail) = rest.split_at_mut((bottom - top) * width);
             rest = tail;
             scope.spawn(move || {
+                // 64 f64 lanes = 512 bytes (8 x 64-byte cache lines), an exact
+                // multiple of 8-wide (512-bit), 4-wide (256-bit), and 2-wide (128-bit) SIMD.
                 const TILE: usize = 64;
                 let mut r_buf = [0.0f64; TILE];
                 let mut g_buf = [0.0f64; TILE];
@@ -3998,7 +4194,7 @@ pub fn apply_frame_hdr_with_policy(
                                     eff_b[..len].fill(fb);
                                 }
                             }
-                            disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                            blend_region_span(
                                 &mut r_buf[..len],
                                 &mut g_buf[..len],
                                 &mut b_buf[..len],
@@ -4008,6 +4204,7 @@ pub fn apply_frame_hdr_with_policy(
                                 &mut cov_buf[..len],
                                 x,
                                 y,
+                                region,
                                 kernel,
                                 allow_simd,
                             );
@@ -4156,9 +4353,14 @@ pub fn preview_value(request: &Json) -> R<Preview> {
             .ok_or("Privacy preview byte count overflows")?;
         let mut out = BudgetedVec::with_capacity(rgba_bytes, &policy, "preview RGBA")?;
         for px in &masked_hdr.data {
+            // Reinhard global photographic tone mapping L / (1 + L) (Reinhard
+            // et al., SIGGRAPH 2002) with IEC 61966-2-1 2.2 display gamma into
+            // 8-bit unsigned [0, u8::MAX] (255) canvas preview.
             let tone = |v: f64| {
                 let mapped = (v.max(0.0) / (1.0 + v.max(0.0))).powf(1.0 / 2.2);
-                (mapped * 255.0).round().clamp(0.0, 255.0) as u8
+                (mapped * f64::from(u8::MAX))
+                    .round()
+                    .clamp(0.0, f64::from(u8::MAX)) as u8
             };
             out.data.push(tone(px[0]));
             out.data.push(tone(px[1]));
@@ -4251,6 +4453,25 @@ mod tests {
         picture[(y * width + x) * 4]
     }
 
+    /// Run `apply_frame_with_policy` under the shared system memory policy and
+    /// return the owned RGBA pixels alongside the execution report.
+    fn run_frame(
+        source: &[u8],
+        width: usize,
+        height: usize,
+        settings: &Settings,
+        frame: u64,
+        fps: f64,
+        workers: usize,
+    ) -> R<(Vec<u8>, Report)> {
+        let policy = crate::memory_budget::shared_system_policy();
+        let (buf, report) = apply_frame_with_policy(
+            source, width, height, settings, frame, fps, workers, &policy,
+        )?;
+        let (data, _lease) = buf.into_parts();
+        Ok((data, report))
+    }
+
     /// The settings of one JSON request string, or the message the engine refused it with.
     fn settings_of(request: &str) -> R<Settings> {
         Settings::from_json_str(request)
@@ -4325,7 +4546,7 @@ mod tests {
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
         let (out, report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.pixels, 3072);
         assert_eq!(report.masked_pixels, 520);
         assert_eq!(report.regions, 1);
@@ -4357,9 +4578,9 @@ mod tests {
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
         let (_, rectangle_report) =
-            apply_frame(&picture, width, height, &rectangle, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &rectangle, 0, 30.0, 0).expect("mask");
         let (_, ellipse_report) =
-            apply_frame(&picture, width, height, &ellipse, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &ellipse, 0, 30.0, 0).expect("mask");
         assert_eq!(rectangle_report.masked_pixels, 520);
         assert!(
             ellipse_report.masked_pixels < rectangle_report.masked_pixels,
@@ -4383,9 +4604,9 @@ mod tests {
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
         let (hard_out, hard_report) =
-            apply_frame(&picture, width, height, &hard, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &hard, 0, 30.0, 0).expect("mask");
         let (soft_out, soft_report) =
-            apply_frame(&picture, width, height, &soft, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &soft, 0, 30.0, 0).expect("mask");
         assert_eq!(hard_report.masked_pixels, 520);
         assert_eq!(soft_report.masked_pixels, 952);
         assert_eq!(red(&soft_out, width, 31, 23), 255);
@@ -4406,7 +4627,7 @@ mod tests {
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
         let (out, report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.masked_pixels, 3072 - 520);
         assert_eq!(red(&out, width, 31, 23), 0);
         assert_eq!(red(&out, width, 0, 0), 255);
@@ -4472,7 +4693,7 @@ mod tests {
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 7);
         let (out, report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.masked_pixels, 0);
         assert_eq!(report.active_regions, 0);
         assert_eq!(out, picture);
@@ -4492,9 +4713,9 @@ mod tests {
             }
         }
         let (single, single_report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 1).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 1).expect("mask");
         let (many, many_report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 8).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 8).expect("mask");
         assert_eq!(single, many);
         assert_eq!(single_report.masked_pixels, many_report.masked_pixels);
         assert_eq!(many_report.workers, 8);
@@ -4511,7 +4732,7 @@ mod tests {
         for index in 0..width * height {
             picture[index * 4 + 3] = (index % 256) as u8;
         }
-        let (out, _) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, _) = run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         for index in 0..width * height {
             assert_eq!(out[index * 4 + 3], picture[index * 4 + 3]);
         }
@@ -4534,7 +4755,7 @@ mod tests {
             }
         }
         let (out, report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert!(report.masked_pixels > 0);
         // The left half of the frame sits on one block of sixteen columns, so
         // every covered pixel carries the average of that block.
@@ -4554,7 +4775,7 @@ mod tests {
         for y in 0..height {
             picture[(y * width + 16) * 4] = 255;
         }
-        let (out, _) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, _) = run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(red(&out, width, 14, 16), 51);
         assert_eq!(red(&out, width, 2, 16), 0);
     }
@@ -4572,9 +4793,9 @@ mod tests {
         let (width, height) = (64usize, 64usize);
         let picture = flat_picture(width, height, 0);
         let (_, straight_report) =
-            apply_frame(&picture, width, height, &straight, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &straight, 0, 30.0, 0).expect("mask");
         let (turned_out, turned_report) =
-            apply_frame(&picture, width, height, &turned, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &turned, 0, 30.0, 0).expect("mask");
         assert_eq!(straight_report.masked_pixels, 26 * 26);
         assert_ne!(turned_report.masked_pixels, straight_report.masked_pixels);
         assert_eq!(red(&turned_out, width, 32, 32), 0);
@@ -4599,9 +4820,9 @@ mod tests {
         let (width, height) = (64usize, 64usize);
         let picture = flat_picture(width, height, 40);
         let (straight_out, straight_report) =
-            apply_frame(&picture, width, height, &straight, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &straight, 0, 30.0, 0).expect("mask");
         let (turned_out, turned_report) =
-            apply_frame(&picture, width, height, &twice_round, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &twice_round, 0, 30.0, 0).expect("mask");
         assert!(straight_report.masked_pixels > 0);
         assert_eq!(turned_report.masked_pixels, straight_report.masked_pixels);
         assert_eq!(turned_out, straight_out);
@@ -4622,11 +4843,11 @@ mod tests {
         let (width, height) = (64usize, 64usize);
         let picture = flat_picture(width, height, 40);
         let (first_out, first_report) =
-            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         let (half_out, half_report) =
-            apply_frame(&picture, width, height, &settings, 5, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 5, 30.0, 0).expect("mask");
         let (turned_out, turned_report) =
-            apply_frame(&picture, width, height, &settings, 2, 30.0, 0).expect("mask");
+            run_frame(&picture, width, height, &settings, 2, 30.0, 0).expect("mask");
         assert_eq!(half_report.masked_pixels, first_report.masked_pixels);
         assert_eq!(half_out, first_out);
         assert_ne!(turned_report.masked_pixels, first_report.masked_pixels);
@@ -4813,8 +5034,8 @@ mod tests {
                 ]);
             }
         }
-        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 2)
-            .expect("apply_frame with large block_size/blur_radius/feather succeeds");
+        let (out, report) = run_frame(&picture, width, height, &settings, 0, 30.0, 2)
+            .expect("apply_frame_with_policy with large block_size/blur_radius/feather succeeds");
         assert_eq!(out.len(), picture.len());
         assert_eq!(report.masked_pixels, (width * height) as u64);
         // Full-frame blur with radius 600 on 16x12 averages the entire image uniformly.
@@ -4833,7 +5054,7 @@ mod tests {
         let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
         // Image height is 4, requested workers is 16: only 4 bands can spawn.
         let picture = flat_picture(16, 4, 20);
-        let (_, report) = apply_frame(&picture, 16, 4, &settings, 0, 30.0, 16).expect("mask");
+        let (_, report) = run_frame(&picture, 16, 4, &settings, 0, 30.0, 16).expect("mask");
         assert_eq!(report.requested_workers, 16);
         assert_eq!(report.workers, 4);
         assert_eq!(report.device, "cpu");
@@ -4852,7 +5073,7 @@ mod tests {
         )
         .expect("ranged");
         let (_, inactive_report) =
-            apply_frame(&picture, 16, 4, &ranged, 0, 30.0, 8).expect("inactive");
+            run_frame(&picture, 16, 4, &ranged, 0, 30.0, 8).expect("inactive");
         assert_eq!(inactive_report.workers, 0);
         assert_eq!(inactive_report.active_regions, 0);
     }
@@ -4898,13 +5119,11 @@ mod tests {
         }
 
         let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
-        let (out_auto, rep_auto) =
-            apply_frame(&picture, width, height, &auto_s, 0, 30.0, 2).unwrap();
-        let (out_simd, rep_simd) =
-            apply_frame(&picture, width, height, &simd_s, 0, 30.0, 2).unwrap();
-        let (out_cpu, rep_cpu) = apply_frame(&picture, width, height, &cpu_s, 0, 30.0, 2).unwrap();
-        let (out_gpu, rep_gpu) = apply_frame(&picture, width, height, &gpu_s, 0, 30.0, 2).unwrap();
-        let (out_npu, rep_npu) = apply_frame(&picture, width, height, &npu_s, 0, 30.0, 2).unwrap();
+        let (out_auto, rep_auto) = run_frame(&picture, width, height, &auto_s, 0, 30.0, 2).unwrap();
+        let (out_simd, rep_simd) = run_frame(&picture, width, height, &simd_s, 0, 30.0, 2).unwrap();
+        let (out_cpu, rep_cpu) = run_frame(&picture, width, height, &cpu_s, 0, 30.0, 2).unwrap();
+        let (out_gpu, rep_gpu) = run_frame(&picture, width, height, &gpu_s, 0, 30.0, 2).unwrap();
+        let (out_npu, rep_npu) = run_frame(&picture, width, height, &npu_s, 0, 30.0, 2).unwrap();
 
         assert_eq!(
             out_simd, out_cpu,
@@ -5004,7 +5223,7 @@ mod tests {
         )
         .expect("settings");
         let picture = flat_picture(16, 16, 40);
-        let (_, report) = apply_frame(&picture, 16, 16, &settings, 0, 30.0, 2).expect("mask");
+        let (_, report) = run_frame(&picture, 16, 16, &settings, 0, 30.0, 2).expect("mask");
 
         let summary_text = settings.summary_json_string();
         let parsed_summary = parse_json(&summary_text).expect("summary JSON parses");
@@ -5167,5 +5386,157 @@ mod tests {
             (hhdr.width, hhdr.height, hhdr.depth, hhdr.is_hdr),
             (20, 12, 32, true)
         );
+        assert_eq!(h8.decoded_frame_bytes().unwrap(), 32 * 24 * 3 * 2);
+        let rgba_hdr = StillHeader {
+            width: 32,
+            height: 24,
+            depth: 16,
+            has_alpha: true,
+            is_hdr: false,
+        };
+        assert_eq!(rgba_hdr.decoded_frame_bytes().unwrap(), 32 * 24 * 4 * 2);
+    }
+
+    #[test]
+    fn still_header_file_probe_handles_headers_larger_than_64kib() {
+        let dir = std::env::temp_dir().join(format!("privacy-large-header-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Radiance HDR with >70 KiB of ASCII header comments before resolution line.
+        let mut hdr_bytes = Vec::from(&b"#?RADIANCE\n"[..]);
+        let comment = format!("# {}\n", "a".repeat(100));
+        for _ in 0..720 {
+            hdr_bytes.extend_from_slice(comment.as_bytes());
+        }
+        hdr_bytes.extend_from_slice(b"FORMAT=32-bit_rle_rgbe\n\n-Y 18 +X 26\n");
+        let hdr_path = dir.join("large_header.hdr");
+        std::fs::write(&hdr_path, &hdr_bytes).expect("write hdr");
+        let probed_hdr = probe_still_file_header(&hdr_path).expect("probe large hdr");
+        assert_eq!(
+            (probed_hdr.width, probed_hdr.height, probed_hdr.is_hdr),
+            (26, 18, true)
+        );
+        let mem_hdr = probe_still_header(&hdr_bytes).expect("probe large hdr bytes");
+        assert_eq!(mem_hdr, probed_hdr);
+
+        // Netpbm P6 PPM with >70 KiB of `#` comment lines before dimensions.
+        let mut ppm_bytes = Vec::from(&b"P6\n"[..]);
+        for _ in 0..720 {
+            ppm_bytes.extend_from_slice(comment.as_bytes());
+        }
+        ppm_bytes.extend_from_slice(b"14 10\n255\n");
+        let ppm_path = dir.join("large_header.ppm");
+        std::fs::write(&ppm_path, &ppm_bytes).expect("write ppm");
+        let probed_ppm = probe_still_file_header(&ppm_path).expect("probe large ppm");
+        assert_eq!(
+            (probed_ppm.width, probed_ppm.height, probed_ppm.depth),
+            (14, 10, 8)
+        );
+
+        // JPEG with two 40 KiB APP1 metadata segments (>80 KiB total) before SOF0.
+        let mut jpg_bytes = vec![0xFF, 0xD8];
+        for _ in 0..2 {
+            jpg_bytes.extend_from_slice(&[0xFF, 0xE1]);
+            let seg_len: u16 = 40_002;
+            jpg_bytes.extend_from_slice(&seg_len.to_be_bytes());
+            jpg_bytes.resize(jpg_bytes.len() + 40_000, 0x42);
+        }
+        // SOF0 marker: length=11 (2 + 1 precision + 2 height + 2 width + 4 components).
+        jpg_bytes.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x30, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        let jpg_path = dir.join("large_meta.jpg");
+        std::fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
+        let probed_jpg = probe_still_file_header(&jpg_path).expect("probe large jpg");
+        assert_eq!((probed_jpg.width, probed_jpg.height), (48, 32));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placed_coverage_matches_simd_span_and_drives_scalar_path() {
+        let settings = settings_of(
+            r##"{"accelerator":"cpu","regions":[
+                {"shape":"rectangle","x":0.4,"y":0.5,"width":0.35,"height":0.3,"rotation":27.5,"feather":3.5,"effect":"fill","color":"#22aa66"},
+                {"shape":"ellipse","x":0.65,"y":0.45,"width":0.3,"height":0.4,"rotation":-15.0,"feather":2.5,"invert":true,"effect":"fill","color":"#cc4422"}
+            ]}"##,
+        )
+        .expect("settings");
+        let (width, height) = (40usize, 32usize);
+        let placed = settings.placed(0, 30.0, width, height);
+        assert_eq!(placed.len(), 2);
+
+        // Verify Placed::coverage agrees with the SIMD span kernel at every pixel.
+        for region in &placed {
+            let kernel = region.to_kernel();
+            for y in 0..height {
+                let mut r_simd = vec![0.0f64; width];
+                let mut g_simd = vec![0.0f64; width];
+                let mut b_simd = vec![0.0f64; width];
+                let eff_r = vec![100.0f64; width];
+                let eff_g = vec![100.0f64; width];
+                let eff_b = vec![100.0f64; width];
+                let mut cov = vec![0u8; width];
+                disc_os_ffi::simd_kernels::privacy_blend_span_f64(
+                    &mut r_simd,
+                    &mut g_simd,
+                    &mut b_simd,
+                    &eff_r,
+                    &eff_g,
+                    &eff_b,
+                    &mut cov,
+                    0,
+                    y,
+                    &kernel,
+                    true,
+                );
+                for x in 0..width {
+                    let expected = region.coverage(x, y);
+                    assert!(
+                        (r_simd[x] / 100.0 - expected).abs() <= 1e-12,
+                        "coverage mismatch at ({x},{y}): simd={} coverage={expected}",
+                        r_simd[x] / 100.0
+                    );
+                    assert_eq!(cov[x], u8::from(expected > 0.0));
+                }
+            }
+        }
+
+        // Verify full frame scalar (via Placed::coverage) and SIMD produce identical bytes.
+        let mut simd_settings = settings.clone();
+        simd_settings.accelerator = AcceleratorMode::Simd;
+        let picture = flat_picture(width, height, 60);
+        let (out_cpu, rep_cpu) = run_frame(&picture, width, height, &settings, 0, 30.0, 2).unwrap();
+        let (out_simd, rep_simd) =
+            run_frame(&picture, width, height, &simd_settings, 0, 30.0, 2).unwrap();
+        assert_eq!(rep_cpu.backend, "cpu_scalar");
+        assert_eq!(out_cpu, out_simd);
+        assert_eq!(rep_cpu.masked_pixels, rep_simd.masked_pixels);
+    }
+
+    #[test]
+    fn settings_registry_privacy_label_has_no_duplicate_field_words() {
+        let (_, label, _) = crate::settings_registry::OPERATIONS
+            .iter()
+            .find(|(key, _, _)| *key == "privacy_pixelation")
+            .expect("privacy_pixelation entry in settings_registry::OPERATIONS");
+        let lower = label.to_ascii_lowercase();
+        let words: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .collect();
+        for field in [
+            "invert",
+            "feather",
+            "workers",
+            "accelerator",
+            "bitrate_kbps",
+        ] {
+            let count = words.iter().filter(|&&w| w == field).count();
+            assert_eq!(
+                count, 1,
+                "field '{field}' should appear exactly once in settings label: {label}"
+            );
+        }
     }
 }

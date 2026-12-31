@@ -1706,13 +1706,11 @@ fn privacy_samples_from_decoded_frame(
 }
 
 fn privacy_pixelation_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
-    let fields = x
-        .as_object()
-        .ok_or("The privacy request must be a JSON object")?;
-    crate::privacy_pixelation::validate_request_keys(fields.keys().map(String::as_str))?;
+    let request_text = x.to_string();
+    crate::privacy_pixelation::validate_request_json_str(&request_text)?;
     let policy = crate::memory_budget::shared_system_policy();
     let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
-    let settings = crate::privacy_pixelation::Settings::from_json_str(&x.to_string())?;
+    let settings = crate::privacy_pixelation::Settings::from_json_str(&request_text)?;
     refuse_key_destination(output)?;
     if is_privacy_still_source(source) {
         privacy_pixelation_still(source, output, &settings, &policy)
@@ -1736,6 +1734,8 @@ fn write_privacy_samples_still(
     samples: &[crate::video_filters::Sample16],
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> R<(u8, bool)> {
+    // ITU-T H.273 / ISO/IEC 23091-2 CICP codes: transfer 16 = SMPTE ST 2084 PQ,
+    // 18 = ARIB STD-B67 HLG; colour primaries 9 = ITU-R BT.2020/BT.2100.
     let is_hdr = matches!(transfer, Some(16 | 18)) || matches!(primaries, Some(9));
     let keep_high_depth = source_depth > 8 || is_hdr;
     let count = (w as usize)
@@ -1973,12 +1973,14 @@ fn privacy_pixelation_still(
             "HDR to 16-bit conversion buffer",
         )?;
         for px in &masked_hdr.data {
-            let to16 = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            // Map linear scene values into unit SDR range [0.0, 1.0] for 16-bit
+            // unsigned integer output [0, u16::MAX] (65535, ISO/IEC 15948 / Netpbm P6).
+            let to16 = |v: f64| (v.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16;
             samples.data.push(crate::video_filters::Sample16 {
                 r: to16(px[0]),
                 g: to16(px[1]),
                 b: to16(px[2]),
-                a: 65535,
+                a: u16::MAX,
             });
         }
         drop(masked_hdr);
@@ -2211,22 +2213,13 @@ fn privacy_pixelation_still(
     let bytes = fs::read(source)
         .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
     let probed = crate::privacy_pixelation::probe_still_header(&bytes);
-    let pre_samples_lease = if let Some(header) = probed {
-        let count = header
-            .width
-            .checked_mul(header.height)
-            .ok_or("Privacy picture dimensions overflow")?;
-        let samples_bytes = u64::try_from(
-            count
-                .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
-                .ok_or("Privacy 16-bit picture byte count overflows")?,
-        )
-        .map_err(|_| "Privacy 16-bit picture byte count overflows")?;
+    let decoded_frame_lease = if let Some(header) = probed {
+        let decoded_bytes = header.decoded_frame_bytes()?;
         Some(reserve_picture_memory(
             "Privacy",
             policy,
-            samples_bytes,
-            "16-bit working still picture",
+            decoded_bytes,
+            "decoded still picture planes",
         )?)
     } else {
         None
@@ -2242,8 +2235,10 @@ fn privacy_pixelation_still(
     let has_alpha = frame.alpha.is_some();
     let primaries = frame.primaries;
     let transfer = frame.transfer;
+    // ITU-T H.273 / ISO/IEC 23091-2 CICP codes: transfer 16 = SMPTE ST 2084 PQ,
+    // 18 = ARIB STD-B67 HLG; colour primaries 9 = ITU-R BT.2020/BT.2100.
     let is_hdr = matches!(transfer, Some(16 | 18)) || matches!(primaries, Some(9));
-    let samples = privacy_samples_from_decoded_frame(frame, pre_samples_lease, policy)?;
+    let samples = privacy_samples_from_decoded_frame(frame, decoded_frame_lease, policy)?;
 
     let (masked, report) = crate::privacy_pixelation::apply_frame_samples_with_policy(
         &samples.data,

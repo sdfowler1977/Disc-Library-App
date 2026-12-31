@@ -331,6 +331,16 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
     }
 }
 
+/// Schema bounds for `privacy_pixelation`:
+/// - `x`, `y` in `[0, 1]` and `width`, `height` in `(0, 1]`: normalized frame
+///   coordinates relative to picture width and height.
+/// - `feather`, `blur_radius`, `workers`, `frame`, `start_frame`, `end_frame`,
+///   `start_seconds`, `end_seconds` >= `0`: non-negative domains with no upper cap.
+/// - `block_size` >= `1`: at least 1 pixel per mosaic block, with no upper cap.
+/// - `rotation`: finite degrees with no artificial lower or upper cap.
+/// - `bitrate_kbps` in `[0, u32::MAX]`: natural `u32` range of `parse_bitrate_kbps`.
+/// - `color` length `0..=7`: W3C CSS Color Level 4 6-digit `#RRGGBB` hex string
+///   (7 ASCII characters, or empty string when unset in form state).
 #[inline(never)]
 fn properties_privacy_pixelation(_name: &str, props: &mut Value) {
     props["invert"] = json!({"type":"boolean"});

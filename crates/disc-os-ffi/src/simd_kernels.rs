@@ -5422,6 +5422,8 @@ fn privacy_blend_span_f64_scalar(
 ) {
     let n = r.len();
     let dy = y as f64 + 0.5 - region.cy;
+    // IEEE 754-2008 binary64 smallest positive normal (2^-1022) prevents
+    // division by zero when evaluating normalized ellipse radius.
     let hw_safe = region.half_width.max(f64::MIN_POSITIVE);
     let hh_safe = region.half_height.max(f64::MIN_POSITIVE);
     let min_half = region.half_width.min(region.half_height);
@@ -5454,6 +5456,8 @@ fn privacy_blend_span_f64_scalar(
             } else {
                 (region.feather - distance) / region.feather
             };
+            // Porter-Duff compositing coverage fraction is bounded to [0.0, 1.0]
+            // (Porter & Duff, SIGGRAPH 1984).
             raw.clamp(0.0, 1.0)
         };
         if share > 0.0 {

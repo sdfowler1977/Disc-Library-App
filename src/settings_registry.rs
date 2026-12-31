@@ -7174,7 +7174,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "privacy_pixelation",
-        "Privacy pixelation masks (source, output, regions with shape, place, size, rotation, feather, effect, block_size, blur_radius, color, invert, time ranges and keyframes, invert, feather, workers, accelerator, bitrate_kbps)",
+        "Privacy pixelation masks (source, output, regions with shape, place, size, rotation, feather, effect, block_size, blur_radius, color, invert, time ranges and keyframes, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
     (

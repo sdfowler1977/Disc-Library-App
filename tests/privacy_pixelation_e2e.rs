@@ -2181,7 +2181,7 @@ fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
         "block_size": 8
     }]);
 
-    let rec_auto = cli_ok(
+    cli_ok(
         &home,
         &json!({
             "source": source,
@@ -2335,4 +2335,78 @@ fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
         assert_eq!(r2["privacy"]["fallback_used"], json!(true));
         assert_eq!(r2["privacy"]["execution"]["fallback"]["from"], json!("npu"));
     }
+}
+
+#[test]
+fn settings_label_has_no_duplicate_fields_and_large_header_stills_succeed() {
+    let home = ScratchDir::new("settings-label-and-large-header");
+
+    // D1 regression: verify live `--settings-get privacy_pixelation` label lists
+    // `invert` and `feather` each once without duplication.
+    let settings_json = settings_get(&home, "privacy_pixelation");
+    let label = settings_json["label"]
+        .as_str()
+        .or_else(|| settings_json["description"].as_str())
+        .or_else(|| settings_json["entry"]["label"].as_str())
+        .or_else(|| settings_json["entry"]["description"].as_str())
+        .unwrap_or_else(|| panic!("missing label in --settings-get output: {settings_json}"));
+    let lower = label.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    for field in [
+        "invert",
+        "feather",
+        "workers",
+        "accelerator",
+        "bitrate_kbps",
+    ] {
+        let count = words.iter().filter(|&&w| w == field).count();
+        assert_eq!(
+            count, 1,
+            "field '{field}' should appear exactly once in --settings-get label: {label}"
+        );
+    }
+
+    // Regression for removing the 65536-byte header scan truncation: build a real
+    // Radiance HDR still with >70 KiB of ASCII header comments before the
+    // resolution line and run the full CLI privacy_pixelation pipeline on it.
+    let hdr_path = home.join("large_comment_header.hdr");
+    let hdr_out = home.join("large_comment_masked.hdr");
+    let mut hdr_bytes = Vec::from(&b"#?RADIANCE\n"[..]);
+    let comment = format!("# {}\n", "m".repeat(100));
+    for _ in 0..720 {
+        hdr_bytes.extend_from_slice(comment.as_bytes());
+    }
+    hdr_bytes.extend_from_slice(b"FORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n");
+    // 4x4 uncompressed RGBE pixels representing bright scene-referred white (R=G=B=2.0 -> E=130, mant=128).
+    for _ in 0..16 {
+        hdr_bytes.extend_from_slice(&[128, 128, 128, 130]);
+    }
+    fs::write(&hdr_path, &hdr_bytes).expect("write large-header HDR");
+
+    let rec = cli_ok(
+        &home,
+        &json!({
+            "source": hdr_path,
+            "output": hdr_out,
+            "accelerator": "cpu",
+            "regions": [{
+                "shape": "rectangle",
+                "x": 0.5,
+                "y": 0.5,
+                "width": 0.5,
+                "height": 0.5,
+                "effect": "fill",
+                "color": "#000000"
+            }]
+        }),
+    );
+    assert!(hdr_out.is_file());
+    assert_eq!(rec["width"], json!(4));
+    assert_eq!(rec["height"], json!(4));
+    assert_eq!(rec["hdr"], json!(true));
+    assert_eq!(rec["privacy"]["masked_pixels"], json!(4));
+    assert_eq!(rec["privacy"]["backend"], json!("cpu_scalar"));
 }
