@@ -9769,6 +9769,51 @@ fn configure_studio_extra_tracks(
     Some(Arc::new(Mutex::new(std::collections::VecDeque::new())))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_studio_container_options(
+    parsed_container: crate::container_recording::RecordingContainer,
+    width: usize,
+    height: usize,
+    settings: &EngineSettings,
+    audio_sample_rate: u32,
+    effective_channels: usize,
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<crate::container_recording::ContainerEncodeOptions> {
+    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        parsed_container,
+        width,
+        height,
+        (settings.studio.fps.max(1), 1),
+        settings.studio.video_bitrate_kbps,
+        Some((audio_sample_rate, effective_channels)),
+    );
+    if let Some(reg) = registry {
+        opts.apply_registry(reg)?;
+    }
+    opts.target_audio_channels = Some(effective_channels);
+    opts.target_sample_rate_hz = Some(audio_sample_rate);
+    opts.container = parsed_container;
+    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    };
+    opts.rate_control = settings.studio.rate_control.clone();
+    opts.video_codec =
+        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    if settings.studio.keyframe_interval_frames > 0 {
+        opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+    }
+    Ok(opts)
+}
+
 #[cfg(windows)]
 fn open_recording(
     session: &mut StudioSession,
@@ -9798,38 +9843,15 @@ fn open_recording(
     let audio_channels = audio_dsp.channel_count;
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
     let effective_channels = if labels.is_some() { 2 } else { audio_channels };
-    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+    let mut opts = build_studio_container_options(
         parsed_container,
         config.width as usize,
         config.height as usize,
-        (settings.studio.fps.max(1), 1),
-        settings.studio.video_bitrate_kbps,
-        Some((audio_dsp.sample_rate, effective_channels)),
-    );
-    if let Some(reg) = registry.as_ref() {
-        opts.apply_registry(reg)?;
-    }
-    opts.target_audio_channels = Some(effective_channels);
-    opts.target_sample_rate_hz = Some(audio_dsp.sample_rate);
-    opts.container = parsed_container;
-    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
-    opts.encoder_preference = match settings.studio.encoder {
-        super::super::config::EncoderPreference::Auto => {
-            crate::container_recording::ContainerEncoderPreference::Auto
-        }
-        super::super::config::EncoderPreference::Software => {
-            crate::container_recording::ContainerEncoderPreference::Software
-        }
-        super::super::config::EncoderPreference::Hardware => {
-            crate::container_recording::ContainerEncoderPreference::Hardware
-        }
-    };
-    opts.rate_control = settings.studio.rate_control.clone();
-    opts.video_codec =
-        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-    if settings.studio.keyframe_interval_frames > 0 {
-        opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
-    }
+        settings,
+        audio_dsp.sample_rate,
+        effective_channels,
+        registry.as_ref(),
+    )?;
     let (extra_track_ids, extra_track_bus) = if let Some(labels) = labels {
         configure_application_recording(&mut opts, labels)?;
         (Vec::new(), None)
@@ -15747,5 +15769,55 @@ mod tests {
             .align_chunk(chunk)
             .expect("aligner must remain healthy after refused update");
         assert!(emitted.is_some());
+    }
+
+    #[test]
+    fn studio_capture_honors_applied_profile_bframes_above_eight() {
+        use crate::container_recording::{ContainerMediaSink, RecordingContainer};
+        use crate::screen_capture::config::EncoderPreference;
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "studio-capture-bframes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for expected_bframes in [12u8, 16, 255] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_user("output.bframes", SettingValue::Int(i128::from(expected_bframes)))
+                .unwrap();
+            let mut engine = EngineSettings::default();
+            engine.studio.encoder = EncoderPreference::Software;
+            engine.studio.bframes = u32::from(expected_bframes);
+
+            let opts = build_studio_container_options(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                &engine,
+                48_000,
+                2,
+                Some(&reg),
+            )
+            .unwrap();
+            assert_eq!(
+                opts.bframes, expected_bframes,
+                "Studio capture options must preserve applied bframes={expected_bframes}"
+            );
+
+            let out_path = dir.join(format!("studio-bf-{expected_bframes}.mp4"));
+            let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            assert_eq!(sink.configured_bframes(), expected_bframes);
+            assert_eq!(sink.h264_bframes(), Some(expected_bframes));
+            let frame = vec![120u8; 64 * 48 * 4];
+            sink.push_bgra(&frame).unwrap();
+            sink.finish_with_report().unwrap();
+            assert!(out_path.is_file());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

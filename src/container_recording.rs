@@ -825,7 +825,15 @@ impl ContainerEncodeOptions {
             }
         }
         if let Ok(bf) = reg.get_int("output.bframes") {
-            self.bframes = bf.clamp(0, 8) as u8;
+            // No codec standard in this set defines a B-frame count limit, so
+            // `output.bframes` is bounded only by its `u8` encoder field range
+            // (0..=255), matching `SettingsRegistry`'s `Rule::NonNegative`.
+            self.bframes = u8::try_from(bf).map_err(|_| {
+                format!(
+                    "output.bframes value {bf} is outside the 0..={} u8 encoder field range",
+                    u8::MAX
+                )
+            })?;
         }
         if let Ok(prof) = reg.get_text("output.profile") {
             self.profile = prof;
@@ -6681,6 +6689,19 @@ impl ContainerMediaSink {
         }
     }
 
+    /// Configured consecutive B-frame count carried by this sink's encode options.
+    pub fn configured_bframes(&self) -> u8 {
+        self.options.bframes
+    }
+
+    /// Resolved B-frame count configured on the active software H.264 encoder.
+    pub fn h264_bframes(&self) -> Option<u8> {
+        match &self.video_coder {
+            VideoCoder::H264(enc) => Some(enc.config.b_frames),
+            _ => None,
+        }
+    }
+
     /// True when a platform hardware video encoder is actively encoding frames.
     pub fn video_encoder_is_hardware(&self) -> bool {
         match &self.video_coder {
@@ -7865,14 +7886,11 @@ impl ContainerMediaSink {
             if self.options.split_mode != "none" {
                 self.last_bgra = Some(bgra.to_vec());
             }
-            let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
-                / u128::from(self.options.fps.0)) as u64;
-            let pts_ms = pts_us / 1_000;
             let split_due = self.segment_frames > 0
                 && (self.split_requested()
                     || match self.options.split_mode.as_str() {
                         "time" if self.options.split_minutes > 0 => {
-                            pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                            self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
                         }
                         "size" if self.options.split_megabytes > 0 => {
                             self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
@@ -7882,8 +7900,19 @@ impl ContainerMediaSink {
             if split_due {
                 self.rotate_segment()?;
             }
-            let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
-                / u128::from(self.options.fps.0)) as u64;
+            let clamped_dur_us = duration_us.max(1);
+            let seg_pts_us = if self.segment_index == 1 {
+                pts_us
+            } else {
+                self.vfr_total_us
+            };
+            let start_90k = (u128::from(seg_pts_us) * 90_000 + 500_000) / 1_000_000;
+            let end_90k =
+                (u128::from(seg_pts_us.saturating_add(clamped_dur_us)) * 90_000 + 500_000)
+                    / 1_000_000;
+            let duration_90k = end_90k
+                .saturating_sub(start_90k)
+                .clamp(1, u128::from(u32::MAX)) as u32;
             self.force_keyframe_next = false;
             let mut rgba16 = Vec::with_capacity(pixels * 4);
             for px in bgra.chunks_exact(4) {
@@ -7909,11 +7938,13 @@ impl ContainerMediaSink {
                 }
                 _ => unreachable!(),
             };
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
             return self.write_video_sample_to_backend(
                 &sample_bytes,
                 true,
                 seg_pts_us,
-                self.options.fps.1,
+                duration_90k,
             );
         }
         let (y, u, v) = if !self.options.full_range

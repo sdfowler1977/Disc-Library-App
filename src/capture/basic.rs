@@ -2007,7 +2007,7 @@ fn open_basic_recorder(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_basic_container_options(
+pub(crate) fn build_basic_container_options(
     container: crate::container_recording::RecordingContainer,
     width: usize,
     height: usize,
@@ -3736,5 +3736,79 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("Nyquist"), "{err}");
+    }
+
+    #[test]
+    fn basic_capture_honors_applied_profile_bframes_above_eight() {
+        use crate::container_recording::{ContainerMediaSink, RecordingContainer};
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+
+        let dir = std::env::temp_dir().join(format!(
+            "basic-capture-bframes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for expected_bframes in [9u8, 16, 255] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_user("output.bframes", SettingValue::Int(i128::from(expected_bframes)))
+                .unwrap();
+
+            let opts = build_basic_container_options(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                30,
+                1_500,
+                Some((48_000, 2)),
+                true,
+                EncoderPreference::Software,
+                "h264",
+                "vbr",
+                30,
+                Some(&reg),
+            )
+            .unwrap();
+            assert_eq!(
+                opts.bframes, expected_bframes,
+                "Basic capture options must preserve applied bframes={expected_bframes}"
+            );
+
+            let out_path = dir.join(format!("basic-bf-{expected_bframes}.mp4"));
+            let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            assert_eq!(sink.configured_bframes(), expected_bframes);
+            assert_eq!(sink.h264_bframes(), Some(expected_bframes));
+            let frame = vec![96u8; 64 * 48 * 4];
+            sink.push_bgra(&frame).unwrap();
+            sink.finish_with_report().unwrap();
+            assert!(out_path.is_file());
+        }
+
+        // Values outside the u8 encoder field range fail cleanly instead of clamping.
+        let mut bad_reg = SettingsRegistry::new();
+        bad_reg
+            .set_user("output.bframes", SettingValue::Int(256))
+            .unwrap();
+        let err = match build_basic_container_options(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            30,
+            1_500,
+            Some((48_000, 2)),
+            true,
+            EncoderPreference::Software,
+            "h264",
+            "vbr",
+            30,
+            Some(&bad_reg),
+        ) {
+            Ok(_) => panic!("output.bframes=256 exceeds u8 storage and must fail cleanly"),
+            Err(err) => err,
+        };
+        assert!(err.contains("output.bframes"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

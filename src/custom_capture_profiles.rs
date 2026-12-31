@@ -18,17 +18,39 @@
 //! combinations with scoped errors without mutating existing profiles or
 //! runtime settings.
 //!
-//! Quality, B-frame, and profile-name limits follow the codec standards
-//! rather than artificial ceilings: `video.quality` is validated against each
-//! codec's own quantizer range (ITU-T H.264 clause 7.4.1 and ITU-T H.265
-//! clause 8.6 define Qp as 0..51 for 8-bit and extend it by QpBdOffset =
-//! 6 * (BitDepth - 8) above 8-bit; AV1 uses the spec's 8-bit `base_q_idx`
-//! quantization index 0..255; the VP8 path consumes H.264-style QP 0..51
-//! mapped to the 7-bit VP8 q-index 0..127; MJPEG derives ITU-T T.81 tables
-//! from QP 0..51; ProRes, DNxHR, and FFV1 are variant-based mezzanine codecs
-//! with no QP quantizer, so no ceiling applies to them). No codec standard in
-//! this set defines a B-frame count limit, so `bframes` is bounded only by
-//! its u8 storage type, and profile names carry no length cap.
+//! Quality, B-frame, dimension, sample-rate, channel, and profile-name limits
+//! follow the published codec and container standards rather than artificial
+//! ceilings:
+//! - `video.quality`: validated against each codec's own quantizer range
+//!   (ITU-T H.264 clause 7.4.1 and ITU-T H.265 clause 8.6 define Qp as 0..51
+//!   for 8-bit and extend it by QpBdOffset = 6 * (BitDepth - 8) above 8-bit;
+//!   AV1 uses the spec's 8-bit `base_q_idx` quantization index 0..255; the VP8
+//!   path consumes H.264-style QP 0..51 mapped to the 7-bit VP8 q-index
+//!   0..127; MJPEG derives ITU-T T.81 tables from QP 0..51; ProRes, DNxHR, and
+//!   FFV1 are variant-based mezzanine codecs with no QP quantizer, so no
+//!   ceiling applies to them).
+//! - `video.bframes`: no codec standard in this set defines a B-frame count
+//!   limit, so `bframes` is bounded only by its `u8` storage type (0..=255)
+//!   across profile validation, registry persistence, and Basic/Studio capture.
+//! - `video.width` / `video.height`: when non-zero, must be even (YUV 4:2:0
+//!   2x2 chroma subsampling) and >= 16 pixels (one 16x16 luma macroblock per
+//!   ITU-T H.264 clause 6.2 / 7.4.2.1.1).
+//! - `audio.sample_rate_hz`: must be positive; AAC-LC enforces >= 8000 Hz per
+//!   ISO/IEC 14496-3 Table 1.18 (Sampling Frequency Index 0x0..=0xB: 96000..=
+//!   8000 Hz); AC-3 enforces 32000, 44100, or 48000 Hz per ATSC A/52 (ETSI
+//!   TS 102 366) Table 4.1 (`fscod`); PCM, FLAC, and Vorbis accept any
+//!   positive rate.
+//! - `audio.channels`: FLV/RTMP/RTMPS audio tags carry at most 2 channels per
+//!   Adobe FLV Specification v10.1 Annex E.4.2.1 (1-bit `SoundType`: mono/stereo);
+//!   AC-3 carries at most 6 channels (5.1) per ATSC A/52 (ETSI TS 102 366)
+//!   clause 4.3.2 (`acmod` + `lfeon`); WHIP carries up to 2 channels over the
+//!   product's stereo WebRTC audio path.
+//! - `audio.bit_depth`: 16-bit or 24-bit integer PCM (`sowt`/`in24` in
+//!   ISO BMFF / QuickTime and `A_PCM/INT/*` in Matroska).
+//! - Profile names carry no length cap.
+//! - Variable frame rate (`frame_timing: "vfr"`) preserves actual source
+//!   presentation timestamps and frame durations end-to-end across MP4, MKV,
+//!   and FLV sources into both local container recordings and live streaming.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -701,15 +723,17 @@ impl CaptureProfile {
             );
         }
         if self.video.width > 0 {
+            // ITU-T H.264 clause 6.2 / 7.4.2.1.1: 16x16 luma macroblock minimum
+            // and even alignment for 4:2:0 2x2 chroma subsampling.
             if self.video.width < 16 || self.video.width % 2 != 0 {
                 return Err(format!(
-                    "Video width must be an even integer >= 16 (or 0 to keep source), got {}",
+                    "Video width must be an even integer >= 16 (ITU-T H.264 clause 6.2 macroblock minimum, or 0 to keep source), got {}",
                     self.video.width
                 ));
             }
             if self.video.height < 16 || self.video.height % 2 != 0 {
                 return Err(format!(
-                    "Video height must be an even integer >= 16 (or 0 to keep source), got {}",
+                    "Video height must be an even integer >= 16 (ITU-T H.264 clause 6.2 macroblock minimum, or 0 to keep source), got {}",
                     self.video.height
                 ));
             }
@@ -758,15 +782,22 @@ impl CaptureProfile {
             ));
         }
         validate_audio_codec_container(&self.audio, container)?;
+        // Product integer PCM container writers support 16-bit (`sowt`) and
+        // 24-bit (`in24`) sample depths (QuickTime / ISO BMFF / Matroska).
         if !matches!(self.audio.bit_depth, 16 | 24) {
             return Err(format!(
                 "Audio bit_depth must be 16 or 24, got {}",
                 self.audio.bit_depth
             ));
         }
-        if self.audio.sample_rate_hz < 8_000 {
+        if self.audio.sample_rate_hz == 0 {
+            return Err("Audio sample_rate_hz must be positive".into());
+        }
+        if self.audio.codec == "aac" && self.audio.sample_rate_hz < 8_000 {
+            // ISO/IEC 14496-3 Table 1.18: standard MPEG-4 AAC-LC Sampling
+            // Frequency Index 0x0..=0xB spans 96000..=8000 Hz (`AacEncoder::freq_index`).
             return Err(format!(
-                "Audio sample_rate_hz must be at least 8000 Hz, got {}",
+                "AAC audio sample_rate_hz must be at least 8000 Hz (ISO/IEC 14496-3 Table 1.18 index 0xB), got {} Hz",
                 self.audio.sample_rate_hz
             ));
         }
@@ -947,7 +978,10 @@ impl CaptureProfile {
                     ));
                 }
 
-                // Streaming audio codec & channel compatibility per transport.
+                // Streaming audio codec & channel compatibility per transport:
+                // - RTMP/RTMPS (Adobe FLV Spec v10.1 Annex E.4.2.1): 1-bit SoundType -> <= 2 ch.
+                // - SRT/RIST AC-3 (ATSC A/52 clause 4.3.2): acmod + lfeon -> <= 6 ch (5.1).
+                // - WHIP: product WebRTC stereo audio packetizer -> <= 2 ch.
                 let audio_ok = match protocol {
                     StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
                         self.audio.codec == "aac" && self.audio.channels <= 2
@@ -1245,7 +1279,11 @@ pub fn seed_from_builtin(builtin_id: &str, new_name: &str) -> R<CaptureProfile> 
         profile.audio.channel_layout = layout_for_channel_count(profile.audio.channels)
             .unwrap_or("stereo")
             .to_owned();
-        profile.audio.sample_rate_hz = preset.audio.sample_rate_hz.max(8_000);
+        profile.audio.sample_rate_hz = if preset.audio.sample_rate_hz > 0 {
+            preset.audio.sample_rate_hz
+        } else {
+            48_000
+        };
         profile.audio.bitrate_kbps = ((preset.audio.bitrate_bps / 1_000).max(1)) as u32;
         if profile.video.codec.starts_with("prores_") || profile.video.codec == "ffv1" {
             profile.targets = vec![CaptureTarget::Studio];
@@ -1454,9 +1492,11 @@ fn validate_audio_codec_container(audio: &ProfileAudio, container: RecordingCont
                     audio.codec
                 ));
             }
+            // Adobe FLV Specification v10.1 Annex E.4.2.1: 1-bit SoundType
+            // field encodes only mono (1) or stereo (2) channels.
             if audio.codec == "pcm" && audio.channels > 2 {
                 return Err(format!(
-                    "Incompatible combination: FLV PCM audio supports at most 2 channels, got {}",
+                    "Incompatible combination: FLV PCM audio supports at most 2 channels (Adobe FLV v10.1 Annex E.4.2.1), got {}",
                     audio.channels
                 ));
             }
@@ -1483,15 +1523,17 @@ fn validate_audio_codec_container(audio: &ProfileAudio, container: RecordingCont
         }
     }
     if audio.codec == "ac3" {
+        // ATSC A/52 (ETSI TS 102 366) clause 4.3.2: acmod (up to 5) + lfeon (1) = 6 channels.
         if audio.channels > 6 {
             return Err(format!(
-                "Incompatible combination: AC-3 audio supports at most 6 channels (5.1), got {}",
+                "Incompatible combination: AC-3 audio supports at most 6 channels / 5.1 (ATSC A/52 clause 4.3.2), got {}",
                 audio.channels
             ));
         }
+        // ATSC A/52 (ETSI TS 102 366) Table 4.1: `fscod` defines only 48000, 44100, and 32000 Hz.
         if !matches!(audio.sample_rate_hz, 32_000 | 44_100 | 48_000) {
             return Err(format!(
-                "Incompatible combination: AC-3 audio requires 32000, 44100, or 48000 Hz sample rate, got {} Hz",
+                "Incompatible combination: AC-3 audio requires 32000, 44100, or 48000 Hz sample rate (ATSC A/52 Table 4.1), got {} Hz",
                 audio.sample_rate_hz
             ));
         }
@@ -2139,6 +2181,7 @@ pub fn apply_profile_to_registry(
                 }
                 updates.push(("cap.basic.fps", SettingValue::Int(i128::from(rounded_fps))));
                 if profile.video.scaling_mode == "upscale" {
+                    // `cap.basic.upscale` is a registry choice enum (`none`, `1080`, `1440`, `2160`).
                     if matches!(profile.video.height, 1080 | 1440 | 2160) {
                         updates.push((
                             "cap.basic.upscale",
@@ -2613,8 +2656,14 @@ fn index_flv_media(source: &Path) -> R<FlvIndex> {
                         .map_err(|e| format!("Read FLV AVC sequence header: {e}"))?;
                     avcc_record = cfg;
                 } else if avc_pkt_type == 1 {
+                    // Adobe FLV Specification v10.1 Annex E.4.3.1: signed 24-bit
+                    // big-endian CompositionTime offset in milliseconds.
+                    let cts_raw =
+                        ((vhdr[2] as u32) << 16) | ((vhdr[3] as u32) << 8) | (vhdr[4] as u32);
+                    let cts_ms = ((cts_raw << 8) as i32) >> 8;
+                    let frame_pts_ms = (pts_ms as i64 + i64::from(cts_ms)).max(0) as u64;
                     video_tags.push(FlvTagSpan {
-                        pts_ms,
+                        pts_ms: frame_pts_ms,
                         data_offset: payload_offset + 5,
                         data_len: data_size - 5,
                     });
@@ -2709,16 +2758,30 @@ enum MkvVideoDecoderState {
     Vp8,
 }
 
+/// A decoded video frame paired with its source presentation timestamp and
+/// on-screen duration in microseconds so VFR timing is preserved end-to-end.
+#[derive(Clone, Debug)]
+struct TimedVideoFrame {
+    frame: Frame,
+    pts_us: u64,
+    duration_us: u64,
+}
+
 enum StreamingVideoReader {
     Mp4 {
         file: fs::File,
         track: mp4::Mp4Track,
+        /// Per-decode-sample `(pts_us, duration_us)` derived from the MP4
+        /// track's `timescale`, `stts`, and `ctts` tables.
+        sample_timings: Vec<(u64, u64)>,
         next_idx: usize,
         avcc_decoder: Option<BaselineH264Decoder>,
     },
     Mkv {
         file: fs::File,
         spans: Vec<mkv::MkvBlockSpan>,
+        base_pts_us: u64,
+        default_duration_us: u64,
         next_idx: usize,
         decoder: MkvVideoDecoderState,
         scratch: Vec<u8>,
@@ -2726,6 +2789,7 @@ enum StreamingVideoReader {
     Flv {
         file: fs::File,
         tags: Vec<FlvTagSpan>,
+        base_pts_us: u64,
         next_idx: usize,
         decoder: BaselineH264Decoder,
         scratch: Vec<u8>,
@@ -2753,7 +2817,7 @@ impl StreamingVideoReader {
         }
     }
 
-    fn next_batch(&mut self, max_frames: usize) -> R<Vec<Frame>> {
+    fn next_batch(&mut self, max_frames: usize) -> R<Vec<TimedVideoFrame>> {
         let limit = max_frames.max(1).min(self.remaining_frames());
         let mut out = Vec::new();
         out.try_reserve(limit).map_err(|_| {
@@ -2770,11 +2834,12 @@ impl StreamingVideoReader {
         Ok(out)
     }
 
-    fn next_frame(&mut self) -> R<Option<Frame>> {
+    fn next_frame(&mut self) -> R<Option<TimedVideoFrame>> {
         match self {
             Self::Mp4 {
                 file,
                 track,
+                sample_timings,
                 next_idx,
                 avcc_decoder,
             } => {
@@ -2801,16 +2866,23 @@ impl StreamingVideoReader {
                     decoded.width,
                     decoded.height,
                 )?;
-                Ok(Some(Frame {
-                    width: decoded.width as u32,
-                    height: decoded.height as u32,
-                    bgra: rgb24_to_bgra(&rgb),
-                    pts_ms: (idx as u64) * 33,
+                let (pts_us, duration_us) = sample_timings.get(idx).copied().unwrap_or((0, 0));
+                Ok(Some(TimedVideoFrame {
+                    frame: Frame {
+                        width: decoded.width as u32,
+                        height: decoded.height as u32,
+                        bgra: rgb24_to_bgra(&rgb),
+                        pts_ms: pts_us / 1_000,
+                    },
+                    pts_us,
+                    duration_us,
                 }))
             }
             Self::Mkv {
                 file,
                 spans,
+                base_pts_us,
+                default_duration_us,
                 next_idx,
                 decoder,
                 scratch,
@@ -2848,16 +2920,34 @@ impl StreamingVideoReader {
                     MkvVideoDecoderState::Vp8 => vp8::decode_vp8_keyframe(scratch)?,
                 };
                 let rgb = color::yuv420p_to_rgb24(&y, &u, &v, w, h)?;
-                Ok(Some(Frame {
-                    width: w as u32,
-                    height: h as u32,
-                    bgra: rgb24_to_bgra(&rgb),
-                    pts_ms: span.pts_ms.max((idx as u64) * 33),
+                let pts_us = span
+                    .pts_ms
+                    .saturating_mul(1_000)
+                    .saturating_sub(*base_pts_us);
+                let duration_us = if let Some(dur_ms) = span.duration_ms.filter(|&d| d > 0) {
+                    dur_ms.saturating_mul(1_000)
+                } else if let Some(next) = spans.get(idx + 1).filter(|n| n.pts_ms > span.pts_ms) {
+                    (next.pts_ms - span.pts_ms).saturating_mul(1_000)
+                } else if idx > 0 && span.pts_ms > spans[idx - 1].pts_ms {
+                    (span.pts_ms - spans[idx - 1].pts_ms).saturating_mul(1_000)
+                } else {
+                    *default_duration_us
+                };
+                Ok(Some(TimedVideoFrame {
+                    frame: Frame {
+                        width: w as u32,
+                        height: h as u32,
+                        bgra: rgb24_to_bgra(&rgb),
+                        pts_ms: pts_us / 1_000,
+                    },
+                    pts_us,
+                    duration_us,
                 }))
             }
             Self::Flv {
                 file,
                 tags,
+                base_pts_us,
                 next_idx,
                 decoder,
                 scratch,
@@ -2881,11 +2971,27 @@ impl StreamingVideoReader {
                     decoded.width,
                     decoded.height,
                 )?;
-                Ok(Some(Frame {
-                    width: decoded.width as u32,
-                    height: decoded.height as u32,
-                    bgra: rgb24_to_bgra(&rgb),
-                    pts_ms: tag.pts_ms.max((idx as u64) * 33),
+                let pts_us = tag
+                    .pts_ms
+                    .saturating_mul(1_000)
+                    .saturating_sub(*base_pts_us);
+                let duration_us =
+                    if let Some(next) = tags.get(idx + 1).filter(|n| n.pts_ms > tag.pts_ms) {
+                        (next.pts_ms - tag.pts_ms).saturating_mul(1_000)
+                    } else if idx > 0 && tag.pts_ms > tags[idx - 1].pts_ms {
+                        (tag.pts_ms - tags[idx - 1].pts_ms).saturating_mul(1_000)
+                    } else {
+                        0
+                    };
+                Ok(Some(TimedVideoFrame {
+                    frame: Frame {
+                        width: decoded.width as u32,
+                        height: decoded.height as u32,
+                        bgra: rgb24_to_bgra(&rgb),
+                        pts_ms: pts_us / 1_000,
+                    },
+                    pts_us,
+                    duration_us,
                 }))
             }
         }
@@ -3030,6 +3136,7 @@ fn decode_pcm_bytes_to_f32(
                 _ => return Err(format!("Unsupported integer PCM bit depth {bits}")),
             }
         };
+        // Normalized IEEE-754 full-scale PCM amplitude domain [-1.0, +1.0].
         out.push(sample.clamp(-1.0, 1.0));
     }
     Ok(())
@@ -3315,12 +3422,17 @@ fn open_mp4_streaming_source(source: &Path) -> R<StreamingMediaSource> {
     };
     let video_file = fs::File::open(source)
         .map_err(|e| format!("Cannot open source '{}': {e}", source.display()))?;
+    let sample_timings = build_mp4_sample_timings(&video_track);
 
     let audio = if let Some(audio_track) = tracks.iter().find(|t| !t.is_video()).cloned() {
         if audio_track.sizes.is_empty() {
             StreamingAudioReader::None
         } else {
-            let sample_rate = audio_track.sample_rate.max(8_000);
+            let sample_rate = if audio_track.sample_rate > 0 {
+                audio_track.sample_rate
+            } else {
+                48_000
+            };
             let channels = (audio_track.channels as usize).max(1);
             let decoder = if audio_track.codec == "mp4a" {
                 Mp4AudioDecoderState::Aac(aac_lc::AacLcStreamDecoder::new(channels, sample_rate)?)
@@ -3380,11 +3492,53 @@ fn open_mp4_streaming_source(source: &Path) -> R<StreamingMediaSource> {
         video: StreamingVideoReader::Mp4 {
             file: video_file,
             track: video_track,
+            sample_timings,
             next_idx: 0,
             avcc_decoder,
         },
         audio,
     })
+}
+
+/// Extract per-decode-sample `(pts_us, duration_us)` from an MP4 video track's
+/// `timescale`, `stts`, and `ctts` tables with exact rounded microsecond math.
+fn build_mp4_sample_timings(track: &mp4::Mp4Track) -> Vec<(u64, u64)> {
+    let count = track.sizes.len();
+    if count == 0 || track.timescale == 0 {
+        return vec![(0, 0); count];
+    }
+    let ts = u128::from(track.timescale);
+    let ticks_to_us =
+        |ticks: u64| -> u64 { ((u128::from(ticks) * 1_000_000 + ts / 2) / ts) as u64 };
+    if let Ok(timeline) = track.presentation_timeline() {
+        let mut timings = vec![(0u64, 0u64); count];
+        for sample in &timeline.samples {
+            if sample.decode_index < count {
+                let start_us = ticks_to_us(sample.pts);
+                let end_us = ticks_to_us(sample.pts.saturating_add(sample.duration));
+                let dur_us = end_us.saturating_sub(start_us);
+                timings[sample.decode_index] = (start_us, dur_us);
+            }
+        }
+        return timings;
+    }
+    // Fallback if ctts/duration metadata overflows: accumulate stts sample deltas directly.
+    let mut timings = Vec::with_capacity(count);
+    let mut dts = 0u64;
+    for idx in 0..count {
+        let delta = u64::from(
+            track
+                .sample_durations
+                .get(idx)
+                .copied()
+                .unwrap_or(track.sample_delta),
+        );
+        let start_us = ticks_to_us(dts);
+        let end_us = ticks_to_us(dts.saturating_add(delta));
+        timings.push((start_us, end_us.saturating_sub(start_us)));
+        dts = dts.saturating_add(delta);
+    }
+    timings
 }
 
 fn open_mkv_streaming_source(source: &Path) -> R<StreamingMediaSource> {
@@ -3446,7 +3600,11 @@ fn open_mkv_streaming_source(source: &Path) -> R<StreamingMediaSource> {
         if audio_spans.is_empty() {
             StreamingAudioReader::None
         } else {
-            let mut sample_rate = audio_track.sample_rate.max(8_000);
+            let mut sample_rate = if audio_track.sample_rate > 0 {
+                audio_track.sample_rate
+            } else {
+                48_000
+            };
             let mut channels = usize::from(audio_track.channels.max(1));
             let decoder = match audio_track.codec_id.as_str() {
                 "A_AAC" => {
@@ -3523,12 +3681,18 @@ fn open_mkv_streaming_source(source: &Path) -> R<StreamingMediaSource> {
         StreamingAudioReader::None
     };
 
+    let base_pts_us = video_spans
+        .first()
+        .map_or(0, |s| s.pts_ms.saturating_mul(1_000));
+    let default_duration_us = video_track.default_duration_ns / 1_000;
     Ok(StreamingMediaSource {
         width: video_track.width,
         height: video_track.height,
         video: StreamingVideoReader::Mkv {
             file: video_file,
             spans: video_spans,
+            base_pts_us,
+            default_duration_us,
             next_idx: 0,
             decoder: video_decoder,
             scratch: Vec::new(),
@@ -3578,12 +3742,17 @@ fn open_flv_streaming_source(source: &Path) -> R<StreamingMediaSource> {
         _ => StreamingAudioReader::None,
     };
 
+    let base_pts_us = idx
+        .video_tags
+        .first()
+        .map_or(0, |t| t.pts_ms.saturating_mul(1_000));
     Ok(StreamingMediaSource {
         width: idx.width,
         height: idx.height,
         video: StreamingVideoReader::Flv {
             file: video_file,
             tags: idx.video_tags,
+            base_pts_us,
             next_idx: 0,
             decoder: video_decoder,
             scratch: Vec::new(),
@@ -3631,6 +3800,7 @@ fn remap_audio_channels(input: &[f32], in_channels: usize, out_channels: usize) 
         let dst = &mut out[f * out_channels..(f + 1) * out_channels];
         if out_channels == 1 {
             let sum: f32 = src.iter().copied().sum();
+            // Normalized full-scale PCM amplitude domain [-1.0, +1.0].
             dst[0] = (sum / in_channels as f32).clamp(-1.0, 1.0);
         } else if in_channels == 1 {
             for ch in dst.iter_mut() {
@@ -3643,6 +3813,7 @@ fn remap_audio_channels(input: &[f32], in_channels: usize, out_channels: usize) 
             dst[0] = left;
             dst[1] = right;
             if out_channels >= 3 {
+                // Normalized full-scale PCM amplitude domain [-1.0, +1.0].
                 dst[2] = ((left + right) * 0.5).clamp(-1.0, 1.0);
             }
             for c in 3..out_channels {
@@ -3701,6 +3872,9 @@ fn resolve_worker_count(
         _ => match mode {
             ResourceMode::Yolo | ResourceMode::Performance => cores,
             ResourceMode::Standard => {
+                // R16: Standard mode targets 50% of system capacity; R4:
+                // multicore CPU baseline never defaults to 1 worker when
+                // more than one usable core is available.
                 if cores <= 1 {
                     1
                 } else {
@@ -3928,6 +4102,7 @@ fn try_accelerate_scale_frame(
     }
     let mut bgra = vec![255u8; out_plane * 4];
     for idx in 0..out_plane {
+        // 8-bit unsigned channel range [u8::MIN, u8::MAX] = [0, 255].
         bgra[idx * 4] = out_chw[2 * out_plane + idx].round().clamp(0.0, 255.0) as u8;
         bgra[idx * 4 + 1] = out_chw[out_plane + idx].round().clamp(0.0, 255.0) as u8;
         bgra[idx * 4 + 2] = out_chw[idx].round().clamp(0.0, 255.0) as u8;
@@ -3948,7 +4123,7 @@ fn try_accelerate_scale_frame(
 }
 
 fn scale_batch_admitted(
-    batch: &[Frame],
+    batch: &[TimedVideoFrame],
     plan: PlannedScaleGeometry,
     filter: &str,
     topology: &ComputeTopology,
@@ -3956,18 +4131,18 @@ fn scale_batch_admitted(
     per_worker_bytes: u64,
     retained_bytes: u64,
     telemetry: &mut BatchScaleTelemetry,
-) -> R<Vec<Frame>> {
+) -> R<Vec<TimedVideoFrame>> {
     if batch.is_empty() {
         return Ok(Vec::new());
     }
-    let identity = batch[0].width == plan.output_width
-        && batch[0].height == plan.output_height
+    let identity = batch[0].frame.width == plan.output_width
+        && batch[0].frame.height == plan.output_height
         && plan.scaled_width == plan.output_width
         && plan.scaled_height == plan.output_height
         && plan.crop_x == 0
         && plan.crop_y == 0;
     if identity {
-        let bytes: u64 = batch.iter().map(|f| f.bgra.len() as u64).sum();
+        let bytes: u64 = batch.iter().map(|f| f.frame.bgra.len() as u64).sum();
         telemetry.bytes_processed = telemetry.bytes_processed.saturating_add(bytes);
         return Ok(batch.to_vec());
     }
@@ -3976,19 +4151,27 @@ fn scale_batch_admitted(
     let mut accel_fallback_note: Option<String> = None;
     if topology.accelerators_enabled && !env_disables_accelerators() {
         if let Some((first_out, dev_id, eng, first_bytes, first_us)) =
-            try_accelerate_scale_frame(&batch[0], plan, filter, topology)
+            try_accelerate_scale_frame(&batch[0].frame, plan, filter, topology)
         {
             let mut out = Vec::with_capacity(batch.len());
-            out.push(first_out);
+            out.push(TimedVideoFrame {
+                frame: first_out,
+                pts_us: batch[0].pts_us,
+                duration_us: batch[0].duration_us,
+            });
             let mut total_bytes = first_bytes;
             let mut total_us = first_us;
             let mut transfers = 2u64;
             let mut all_hw = true;
-            for frame in &batch[1..] {
+            for item in &batch[1..] {
                 if let Some((scaled, _, _, b, us)) =
-                    try_accelerate_scale_frame(frame, plan, filter, topology)
+                    try_accelerate_scale_frame(&item.frame, plan, filter, topology)
                 {
-                    out.push(scaled);
+                    out.push(TimedVideoFrame {
+                        frame: scaled,
+                        pts_us: item.pts_us,
+                        duration_us: item.duration_us,
+                    });
                     total_bytes = total_bytes.saturating_add(b);
                     total_us = total_us.saturating_add(us);
                     transfers = transfers.saturating_add(2);
@@ -4030,13 +4213,21 @@ fn scale_batch_admitted(
         per_worker_bytes,
         retained_bytes,
         batch,
-        |frame| scale_bgra_frame_with_plan(frame, plan, &filter_owned),
+        |item| {
+            scale_bgra_frame_with_plan(&item.frame, plan, &filter_owned).map(|frame| {
+                TimedVideoFrame {
+                    frame,
+                    pts_us: item.pts_us,
+                    duration_us: item.duration_us,
+                }
+            })
+        },
     )?;
-    let scaled: Vec<Frame> = results.into_iter().collect::<R<Vec<_>>>()?;
+    let scaled: Vec<TimedVideoFrame> = results.into_iter().collect::<R<Vec<_>>>()?;
     let batch_bytes: u64 = batch
         .iter()
         .zip(scaled.iter())
-        .map(|(s, d)| (s.bgra.len() + d.bgra.len()) as u64)
+        .map(|(s, d)| (s.frame.bgra.len() + d.frame.bgra.len()) as u64)
         .sum();
     telemetry.merge_cpu_receipt(
         &receipt,
@@ -4132,13 +4323,14 @@ impl LiveStreamVideoEncoder {
             RecordingVideoCodec::H264
             | RecordingVideoCodec::H264Intra
             | RecordingVideoCodec::AvcIntra => {
+                // Quality already validated against ITU-T H.264 clause 7.4.1 (0..=51 at 8-bit).
                 let rate_control = match profile.video.rate_control.as_str() {
                     "cbr" => RateControlMode::Cbr,
                     "crf" => RateControlMode::Crf {
-                        crf: profile.video.quality.min(51),
+                        crf: profile.video.quality,
                     },
                     "cqp" => RateControlMode::Cqp {
-                        qp: profile.video.quality.min(51),
+                        qp: profile.video.quality,
                     },
                     _ => RateControlMode::Vbr,
                 };
@@ -4150,7 +4342,7 @@ impl LiveStreamVideoEncoder {
                         width as usize,
                         height as usize,
                         fps,
-                        profile.video.bitrate_kbps.max(100),
+                        profile.video.bitrate_kbps.max(1),
                     )
                 };
                 Ok(Self::H264(RealH264Encoder::with_config(cfg)))
@@ -4181,8 +4373,8 @@ impl LiveStreamVideoEncoder {
             RecordingVideoCodec::Vp8 => Ok(Self::Vp8(vp8::Vp8Encoder::new(
                 width as usize,
                 height as usize,
-                profile.video.quality.min(51),
-                profile.video.bitrate_kbps.max(100),
+                profile.video.quality,
+                profile.video.bitrate_kbps.max(1),
             ))),
             other => Err(format!(
                 "Live streaming encoder does not support video codec {:?}",
@@ -4301,8 +4493,8 @@ impl LiveStreamSession {
                     width,
                     height,
                     fps,
-                    video_bitrate_kbps: profile.video.bitrate_kbps.max(100),
-                    audio_bitrate_kbps: profile.audio.bitrate_kbps.max(32),
+                    video_bitrate_kbps: profile.video.bitrate_kbps.max(1),
+                    audio_bitrate_kbps: profile.audio.bitrate_kbps.max(1),
                     video_codec: match live_codec {
                         LiveVideoCodec::Hevc => RtmpVideoCodec::Hevc,
                         LiveVideoCodec::Av1 => RtmpVideoCodec::Av1,
@@ -4333,7 +4525,7 @@ impl LiveStreamSession {
                     AacPcmStream::new(AacEncoder::new(
                         48_000,
                         2,
-                        profile.audio.bitrate_kbps.max(64),
+                        profile.audio.bitrate_kbps.max(1),
                     ))
                 });
                 LiveTransportSink::Srt { sink: srt, aac }
@@ -4353,7 +4545,7 @@ impl LiveStreamSession {
                     AacPcmStream::new(AacEncoder::new(
                         48_000,
                         2,
-                        profile.audio.bitrate_kbps.max(64),
+                        profile.audio.bitrate_kbps.max(1),
                     ))
                 });
                 LiveTransportSink::Rist { sink: rist, aac }
@@ -4364,7 +4556,7 @@ impl LiveStreamSession {
                     &parsed,
                     tracks,
                     live_codec,
-                    profile.video.bitrate_kbps.max(100),
+                    profile.video.bitrate_kbps.max(1),
                     None,
                     feedback,
                     connect_timeout,
@@ -4461,6 +4653,7 @@ impl LiveStreamSession {
         let mut pcm_i16 = Vec::with_capacity(stereo_48k.len());
         let mut pcm_le = Vec::with_capacity(stereo_48k.len() * 2);
         for &s in &stereo_48k {
+            // Scale normalized full-scale PCM [-1.0, +1.0] to signed 16-bit integer (i16::MAX = 32767).
             let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
             pcm_i16.push(v);
             pcm_le.extend_from_slice(&v.to_le_bytes());
@@ -4812,12 +5005,11 @@ fn execute_profile_on_media_inner(
     let per_worker_bytes = src_bgra_bytes
         .saturating_add(cover_bgra_bytes)
         .saturating_add(dst_bgra_bytes)
-        .max(4_096);
+        .max(1);
     // Retained working set: active source/encoder reference planes + staging audio buffer.
     let retained_bytes = src_bgra_bytes
         .saturating_mul(2)
-        .saturating_add(dst_bgra_bytes.saturating_mul(2))
-        .max(8_192);
+        .saturating_add(dst_bgra_bytes.saturating_mul(2));
 
     let resident_ceiling = if mem_policy == MemoryPolicy::Yolo {
         u64::MAX
@@ -4950,7 +5142,9 @@ fn execute_profile_on_media_inner(
             opts.multipass = "two_pass".to_owned();
         }
         opts.audio_codec = audio_codec;
-        opts.audio_bitrate_kbps = profile.audio.bitrate_kbps.max(16);
+        if profile.audio.bitrate_kbps > 0 {
+            opts.audio_bitrate_kbps = profile.audio.bitrate_kbps;
+        }
         opts.audio_bit_depth = profile.audio.bit_depth;
         if has_audio {
             opts.target_sample_rate_hz = Some(target_rate);
@@ -4964,7 +5158,12 @@ fn execute_profile_on_media_inner(
     // Stream video in R16-bounded batches: decode batch -> admitted/accelerated scale -> encode & transmit.
     let mut telemetry = BatchScaleTelemetry::initial(&topology, workers, retained_bytes);
     let is_cfr = profile.video.frame_timing == "cfr";
+    let fps_num = u128::from(profile.video.fps_num.max(1));
+    let fps_den = u128::from(profile.video.fps_den.max(1));
     let mut frame_index = 0u64;
+    let mut last_vfr_pts_us: Option<u64> = None;
+    let mut last_vfr_dur_us = frame_period_us.max(1);
+    let mut last_key_pts_us = 0u64;
     let req_workers = requested_workers.unwrap_or(0);
     loop {
         let raw_batch = media.video.next_batch(batch_frames)?;
@@ -4981,18 +5180,44 @@ fn execute_profile_on_media_inner(
             retained_bytes,
             &mut telemetry,
         )?;
-        for frame in &scaled_batch {
-            let pts_us = frame_index.saturating_mul(frame_period_us);
-            let force_key = frame_index == 0 || frame_index % kf_interval_frames == 0;
+        for timed in &scaled_batch {
+            let (pts_us, duration_us, force_key) = if is_cfr {
+                let pts = ((u128::from(frame_index) * 1_000_000 * fps_den + fps_num / 2) / fps_num)
+                    as u64;
+                let key = frame_index == 0 || frame_index % kf_interval_frames == 0;
+                (pts, frame_period_us, key)
+            } else {
+                let pts = match last_vfr_pts_us {
+                    None => timed.pts_us,
+                    Some(prev) if timed.pts_us > prev => timed.pts_us,
+                    Some(prev) => prev.saturating_add(last_vfr_dur_us.max(1)),
+                };
+                let dur = if timed.duration_us > 0 {
+                    timed.duration_us
+                } else {
+                    last_vfr_dur_us.max(1)
+                };
+                last_vfr_pts_us = Some(pts);
+                last_vfr_dur_us = dur;
+                let key = frame_index == 0
+                    || (profile.video.keyframe_interval_sec > 0
+                        && pts.saturating_sub(last_key_pts_us)
+                            >= u64::from(profile.video.keyframe_interval_sec)
+                                .saturating_mul(1_000_000));
+                if key {
+                    last_key_pts_us = pts;
+                }
+                (pts, dur, key)
+            };
             if let Some(ref mut sink) = local_sink {
                 if is_cfr {
-                    sink.push_bgra(&frame.bgra)?;
+                    sink.push_bgra(&timed.frame.bgra)?;
                 } else {
-                    sink.push_bgra_vfr(&frame.bgra, pts_us, frame_period_us)?;
+                    sink.push_bgra_vfr(&timed.frame.bgra, pts_us, duration_us)?;
                 }
             }
             if let Some(ref mut stream) = live_stream {
-                stream.push_video_frame(&topology, frame, pts_us, force_key)?;
+                stream.push_video_frame(&topology, &timed.frame, pts_us, force_key)?;
             }
             frame_index = frame_index.saturating_add(1);
         }
@@ -7514,5 +7739,307 @@ mod tests {
         let err = apply_field_overrides(&mut profile, &map)
             .expect_err("quality 256 exceeds the AV1 8-bit range");
         assert!(err.contains("255"), "{err}");
+    }
+
+    /// Author a real variable-frame-rate H.264 MP4 fixture at 90 kHz timescale
+    /// with the exact per-sample durations in `durations_90k`.
+    fn author_vfr_test_mp4(path: &Path, width: usize, height: usize, durations_90k: &[u32]) {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::Cqp { qp: 20 },
+            keyframe_interval: 1,
+            use_cabac: false,
+            ..H264EncoderConfig::new(width, height, 30, 1_500)
+        };
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer = mp4::Mp4Writer::create(
+            path,
+            width as u32,
+            height as u32,
+            30,
+            &crate::media_pipeline::types::MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_picture_rate(90_000, 1).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let mut pts_ticks = 0u64;
+        for (i, &dur) in durations_90k.iter().enumerate() {
+            let mut y = vec![0u8; width * height];
+            for r in 0..height {
+                for c in 0..width {
+                    y[r * width + c] = ((40 + c * 2 + r + i * 25) % 235) as u8;
+                }
+            }
+            let uv = vec![128u8; (width / 2) * (height / 2)];
+            let pts_us = (pts_ticks * 1_000_000) / 90_000;
+            let (coded, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_us, i == 0);
+            writer
+                .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                .unwrap();
+            pts_ticks += u64::from(dur);
+        }
+        writer.set_video_durations(durations_90k).unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn vfr_timing_preserved_across_mp4_mkv_and_flv_roundtrip() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
+        let root = temp_store("vfr-timing-preservation");
+        let src_vfr_mp4 = root.join("source-vfr.mp4");
+        // Non-uniform 90 kHz frame durations: ~16.7ms, 60ms, 20ms, 100ms, 45ms.
+        // Includes intervals both below and above 33 ms so any 33 ms floor or
+        // constant-interval synthesis fails immediately.
+        let src_durations_90k = [1_500u32, 5_400, 1_800, 9_000, 4_050];
+        author_vfr_test_mp4(&src_vfr_mp4, 64, 48, &src_durations_90k);
+
+        let mut vfr_mp4_profile = CaptureProfile::new("VFR-MP4");
+        vfr_mp4_profile.container = "mp4".to_owned();
+        vfr_mp4_profile.video.width = 64;
+        vfr_mp4_profile.video.height = 48;
+        vfr_mp4_profile.video.scaling_mode = "source".to_owned();
+        vfr_mp4_profile.video.frame_timing = "vfr".to_owned();
+
+        // 1. MP4 -> VFR MP4 preserves exact variable sample durations.
+        let out_vfr_mp4 = root.join("out-vfr.mp4");
+        let rec_mp4 = execute_profile_on_media(
+            &vfr_mp4_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src_vfr_mp4,
+            &out_vfr_mp4,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        assert_eq!(rec_mp4["cfr"], false);
+        assert_eq!(rec_mp4["frames_encoded"], src_durations_90k.len() as u64);
+        let tracks = mp4::read_tracks(&out_vfr_mp4).unwrap();
+        let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(vtrack.timescale, 90_000);
+        assert_eq!(
+            vtrack.sample_durations, src_durations_90k,
+            "VFR MP4 output must preserve variable source frame durations"
+        );
+
+        // 2. MP4 -> VFR MKV preserves non-uniform block timestamps (including <33 ms gaps).
+        let mut vfr_mkv_profile = vfr_mp4_profile.clone();
+        vfr_mkv_profile.container = "mkv".to_owned();
+        let out_vfr_mkv = root.join("out-vfr.mkv");
+        execute_profile_on_media(
+            &vfr_mkv_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src_vfr_mp4,
+            &out_vfr_mkv,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        let mkv_idx = mkv::index_mkv_media(&out_vfr_mkv).unwrap();
+        let mkv_vnum = mkv_idx
+            .tracks
+            .iter()
+            .find(|t| t.track_type == 1)
+            .unwrap()
+            .track_number;
+        let mkv_pts: Vec<u64> = mkv_idx
+            .blocks
+            .iter()
+            .filter(|b| b.track_number == mkv_vnum)
+            .map(|b| b.pts_ms)
+            .collect();
+        assert_eq!(mkv_pts, vec![0, 16, 76, 96, 196]);
+
+        // 3. MKV -> VFR MP4 round-trip preserves variable timing without 33 ms floor.
+        let out_from_mkv = root.join("from-vfr-mkv.mp4");
+        execute_profile_on_media(
+            &vfr_mp4_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &out_vfr_mkv,
+            &out_from_mkv,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        let from_mkv_tracks = mp4::read_tracks(&out_from_mkv).unwrap();
+        let from_mkv_v = from_mkv_tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(from_mkv_v.timescale, 90_000);
+        // Deltas from MKV pts [0, 16, 76, 96, 196 ms] -> [16, 60, 20, 100, 100 ms] = [1440, 5400, 1800, 9000, 9000] ticks.
+        assert_eq!(
+            from_mkv_v.sample_durations,
+            vec![1_440, 5_400, 1_800, 9_000, 9_000],
+            "MKV reader must preserve <33 ms and variable VFR timestamps"
+        );
+
+        // 4. MP4 -> VFR FLV and FLV -> VFR MP4 round-trip preserve variable timing without 33 ms floor.
+        let mut vfr_flv_profile = vfr_mp4_profile.clone();
+        vfr_flv_profile.container = "flv".to_owned();
+        let out_vfr_flv = root.join("out-vfr.flv");
+        execute_profile_on_media(
+            &vfr_flv_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src_vfr_mp4,
+            &out_vfr_flv,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        let flv_idx = index_flv_media(&out_vfr_flv).unwrap();
+        let flv_pts: Vec<u64> = flv_idx.video_tags.iter().map(|t| t.pts_ms).collect();
+        assert_eq!(flv_pts, vec![0, 16, 76, 96, 196]);
+
+        let out_from_flv = root.join("from-vfr-flv.mp4");
+        execute_profile_on_media(
+            &vfr_mp4_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &out_vfr_flv,
+            &out_from_flv,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        let from_flv_tracks = mp4::read_tracks(&out_from_flv).unwrap();
+        let from_flv_v = from_flv_tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(from_flv_v.timescale, 90_000);
+        assert_eq!(
+            from_flv_v.sample_durations,
+            vec![1_440, 5_400, 1_800, 9_000, 9_000],
+            "FLV reader must preserve <33 ms and variable VFR timestamps"
+        );
+
+        // 5. Contrast with CFR: CFR produces uniform constant durations.
+        let mut cfr_profile = vfr_mp4_profile.clone();
+        cfr_profile.video.frame_timing = "cfr".to_owned();
+        cfr_profile.video.fps_num = 30;
+        cfr_profile.video.fps_den = 1;
+        let out_cfr_mp4 = root.join("out-cfr.mp4");
+        let rec_cfr = execute_profile_on_media(
+            &cfr_profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src_vfr_mp4,
+            &out_cfr_mp4,
+            false,
+            None,
+            "standard",
+        )
+        .unwrap();
+        assert_eq!(rec_cfr["cfr"], true);
+        let cfr_tracks = mp4::read_tracks(&out_cfr_mp4).unwrap();
+        let cfr_v = cfr_tracks.iter().find(|t| t.is_video()).unwrap();
+        assert!(
+            cfr_v
+                .sample_durations
+                .iter()
+                .all(|&d| d == cfr_v.sample_durations[0]),
+            "CFR output must carry uniform sample durations: {:?}",
+            cfr_v.sample_durations
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_codec_sample_rates_and_registry_bframes_above_eight() {
+        // PCM and FLAC accept positive sample rates below 8000 Hz.
+        let mut pcm = CaptureProfile::new("LowRate-PCM");
+        pcm.container = "mkv".to_owned();
+        pcm.audio.codec = "pcm".to_owned();
+        pcm.audio.sample_rate_hz = 4_000;
+        pcm.validate().expect("PCM 4000 Hz must validate");
+
+        let mut flac = CaptureProfile::new("LowRate-FLAC");
+        flac.container = "mkv".to_owned();
+        flac.audio.codec = "flac".to_owned();
+        flac.audio.sample_rate_hz = 4_000;
+        flac.validate().expect("FLAC 4000 Hz must validate");
+
+        // AAC enforces ISO/IEC 14496-3 Table 1.18 index 0xB (8000 Hz minimum).
+        let mut aac = CaptureProfile::new("LowRate-AAC");
+        aac.audio.codec = "aac".to_owned();
+        aac.audio.sample_rate_hz = 4_000;
+        let aac_err = aac.validate().expect_err("AAC 4000 Hz must be rejected");
+        assert!(aac_err.contains("ISO/IEC 14496-3 Table 1.18"), "{aac_err}");
+
+        // Applying bframes > 8 to SettingsRegistry and EngineSettings propagates
+        // un-clamped into ContainerEncodeOptions, Basic capture, and Studio capture.
+        for bf in [9u8, 16, 255] {
+            let mut profile = CaptureProfile::new(&format!("BF-Reg-{bf}"));
+            profile.video.bframes = bf;
+            let mut reg = SettingsRegistry::new();
+            let mut engine = EngineSettings::default();
+            apply_profile_to_registry(&profile, ApplyTarget::All, None, None, &mut reg).unwrap();
+            apply_profile_to_engine_settings(&profile, ApplyTarget::All, None, None, &mut engine)
+                .unwrap();
+            assert_eq!(reg.get_int("output.bframes").unwrap(), i64::from(bf));
+            assert_eq!(engine.basic.bframes, u32::from(bf));
+            assert_eq!(engine.studio.bframes, u32::from(bf));
+
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                1_500,
+                Some((48_000, 2)),
+            );
+            opts.apply_registry(&reg).unwrap();
+            assert_eq!(
+                opts.bframes, bf,
+                "ContainerEncodeOptions::apply_registry must preserve bframes={bf} without clamping at 8"
+            );
+
+            let basic_opts = crate::screen_capture::basic::build_basic_container_options(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                30,
+                1_500,
+                Some((48_000, 2)),
+                true,
+                crate::screen_capture::config::EncoderPreference::Software,
+                "h264",
+                "vbr",
+                30,
+                Some(&reg),
+            )
+            .unwrap();
+            assert_eq!(
+                basic_opts.bframes, bf,
+                "Basic capture consumer must preserve applied profile bframes={bf}"
+            );
+
+            let studio_opts =
+                crate::screen_capture::studio::recorder::build_studio_container_options(
+                    RecordingContainer::Mp4,
+                    64,
+                    48,
+                    &engine,
+                    48_000,
+                    2,
+                    Some(&reg),
+                )
+                .unwrap();
+            assert_eq!(
+                studio_opts.bframes, bf,
+                "Studio capture consumer must preserve applied profile bframes={bf}"
+            );
+        }
     }
 }

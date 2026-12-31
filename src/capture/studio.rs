@@ -183,11 +183,15 @@ impl Default for StudioVideoProcessing {
 /// Complete planned output scaling geometry distinguishing aspect-preserving
 /// `fit`, aspect-preserving cover + center-crop `fill`, `upscale`, `source`,
 /// and non-uniform `stretch`.
+///
+/// Encoded frame extents are aligned to multiples of 2 (YUV 4:2:0 2x2 chroma
+/// subsampling) and bounded below by 16 pixels (one 16x16 luma macroblock per
+/// ITU-T H.264 clause 6.2 / 7.4.2.1.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlannedScaleGeometry {
-    /// Final encoded frame width (even, >= 16).
+    /// Final encoded frame width (even, >= 16 per ITU-T H.264 clause 6.2 macroblock size).
     pub output_width: u32,
-    /// Final encoded frame height (even, >= 16).
+    /// Final encoded frame height (even, >= 16 per ITU-T H.264 clause 6.2 macroblock size).
     pub output_height: u32,
     /// Intermediate aspect-preserving resize width before center-cropping (`fill`),
     /// equal to `output_width` for non-cropping modes.
@@ -205,6 +209,10 @@ pub struct PlannedScaleGeometry {
 
 /// Plan complete output scaling and optional center-crop geometry for
 /// `(src_w, src_h)` targeting `(target_w, target_h)` under `scaling_mode`.
+///
+/// Output extents enforce even alignment (YUV 4:2:0 2x2 chroma blocks) and a
+/// 16-pixel minimum (one 16x16 luma macroblock per ITU-T H.264 clause 6.2 /
+/// 7.4.2.1.1).
 pub fn plan_scale_geometry(
     src_w: u32,
     src_h: u32,
@@ -212,6 +220,8 @@ pub fn plan_scale_geometry(
     target_h: u32,
     scaling_mode: &str,
 ) -> PlannedScaleGeometry {
+    // ITU-T H.264 clause 6.2 / 7.4.2.1.1: 16x16 luma macroblock minimum and
+    // even alignment for 4:2:0 chroma subsampling.
     let even = |v: u32| (v.max(16) / 2) * 2;
     let mode = scaling_mode.trim().to_ascii_lowercase();
     if mode == "source" || target_w == 0 || target_h == 0 {
@@ -231,6 +241,7 @@ pub fn plan_scale_geometry(
             let sx = f64::from(target_w) / f64::from(src_w.max(1));
             let sy = f64::from(target_h) / f64::from(src_h.max(1));
             let scale = sx.min(sy);
+            // ITU-T H.264 clause 6.2 / 7.4.2.1.1: >= 16 px macroblock, even alignment.
             let w = (((f64::from(src_w) * scale) * 0.5).round() as u32 * 2).max(16);
             let h = (((f64::from(src_h) * scale) * 0.5).round() as u32 * 2).max(16);
             PlannedScaleGeometry {

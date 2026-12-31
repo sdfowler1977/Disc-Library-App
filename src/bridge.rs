@@ -10041,7 +10041,10 @@ fn operation_tool_custom_capture_profiles(entry: &mut V) {
     props.insert("bframes".into(), json!({"type": "integer", "minimum": 0}));
     props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1}));
     props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1}));
-    props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 8000}));
+    // Per-codec sample-rate rules (ISO/IEC 14496-3 Table 1.18 for AAC-LC,
+    // ATSC A/52 Table 4.1 for AC-3) are enforced at runtime; PCM/FLAC/Vorbis
+    // accept any positive rate.
+    props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 1}));
     props.insert("audio_channels".into(), json!({"type": ["string", "integer"]}));
     props.insert("audio_bit_depth".into(), json!({"type": "integer", "enum": [16, 24]}));
     props.insert("overwrite".into(), json!({"type": "boolean"}));

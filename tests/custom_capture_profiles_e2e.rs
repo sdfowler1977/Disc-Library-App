@@ -1903,4 +1903,412 @@ fn uncapped_profile_names_and_per_codec_quality_scoped_failures() {
         json!({ "action": "update", "profile": long_name, "bframes": 16 }),
     );
     assert_eq!(bf["profile"]["video"]["bframes"], 16);
+
+    // 7. Applying bframes > 8 persists through runtime settings (studio.json)
+    //    and capture settings (capture-settings) without clamping to 8.
+    let applied = profile_op(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": long_name,
+            "target": "all"
+        }),
+    );
+    assert_eq!(applied["applied_settings"]["output.bframes"], 16);
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "output.bframes"])["value"],
+        16
+    );
+    let capture_settings =
+        fs::read_to_string(s.dir.join("capture-settings")).expect("read capture-settings");
+    assert!(
+        capture_settings.contains("cap.basic.bframes=16"),
+        "{capture_settings}"
+    );
+    assert!(
+        capture_settings.contains("cap.adv.bframes=16"),
+        "{capture_settings}"
+    );
+}
+
+/// Author a real VFR H.264 MP4 fixture at 90 kHz timescale with explicit per-sample durations.
+fn author_vfr_media_mp4(path: &Path, width: usize, height: usize, durations_90k: &[u32]) {
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let cfg = H264EncoderConfig {
+        rate_control: RateControlMode::Cqp { qp: 20 },
+        keyframe_interval: 1,
+        use_cabac: false,
+        ..H264EncoderConfig::new(width, height, 30, 1_500)
+    };
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create VFR Mp4Writer");
+    writer.set_picture_rate(90_000, 1).unwrap();
+    writer.set_video_config(enc.avcc_record());
+    let mut pts_ticks = 0u64;
+    for (i, &dur) in durations_90k.iter().enumerate() {
+        let mut y = vec![0u8; width * height];
+        for r in 0..height {
+            for c in 0..width {
+                y[r * width + c] =
+                    ((40 + (c * 140 / width) + (r * 40 / height) + i * 25) % 235) as u8;
+            }
+        }
+        let uv = vec![128u8; (width / 2) * (height / 2)];
+        let pts_us = (pts_ticks * 1_000_000) / 90_000;
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_us, i == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("write VFR video sample");
+        pts_ticks += u64::from(dur);
+    }
+    writer.set_video_durations(durations_90k).unwrap();
+    writer.finish().expect("finish VFR Mp4Writer");
+}
+
+#[test]
+fn vfr_timing_preserved_end_to_end_local_and_rtmp_streaming() {
+    let s = Scratch::new("vfr-e2e");
+    let source = s.dir.join("vfr-source.mp4");
+    // Variable 90 kHz durations: ~16.7ms, 60ms, 20ms, 100ms, 45ms.
+    let durations_90k = [1_500u32, 5_400, 1_800, 9_000, 4_050];
+    author_vfr_media_mp4(&source, 64, 48, &durations_90k);
+
+    // 1. Local VFR MP4 recording via CLI preserves exact variable stts durations.
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "E2E-VFR-Local",
+            "container": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "rate_control": "vbr",
+            "bitrate_kbps": 1500,
+            "width": 64,
+            "height": 48,
+            "scaling_mode": "source",
+            "frame_timing": "vfr",
+            "targets": ["studio", "streaming"]
+        }),
+    );
+    let out_vfr_mp4 = s.dir.join("e2e-vfr.mp4");
+    let rec = profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "E2E-VFR-Local",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": out_vfr_mp4.to_string_lossy()
+        }),
+    );
+    assert_eq!(rec["cfr"], false);
+    assert_eq!(rec["frames_encoded"], durations_90k.len() as u64);
+    let out_tracks = mp4::read_tracks(&out_vfr_mp4).expect("read VFR output MP4");
+    let vtrack = out_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("video track");
+    assert_eq!(vtrack.timescale, 90_000);
+    assert_eq!(
+        vtrack.sample_durations, durations_90k,
+        "E2E VFR MP4 must preserve variable source durations"
+    );
+
+    // 2. Local VFR MKV recording via CLI preserves non-uniform timestamps (including <33 ms).
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "E2E-VFR-MKV",
+            "container": "mkv",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "width": 64,
+            "height": 48,
+            "scaling_mode": "source",
+            "frame_timing": "vfr",
+            "targets": ["studio"]
+        }),
+    );
+    let out_vfr_mkv = s.dir.join("e2e-vfr.mkv");
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "E2E-VFR-MKV",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": out_vfr_mkv.to_string_lossy()
+        }),
+    );
+    let mkv_idx = mkv::index_mkv_media(&out_vfr_mkv).expect("index VFR MKV");
+    let vnum = mkv_idx
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("MKV video track")
+        .track_number;
+    let mkv_pts: Vec<u64> = mkv_idx
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == vnum)
+        .map(|b| b.pts_ms)
+        .collect();
+    assert_eq!(mkv_pts, vec![0, 16, 76, 96, 196]);
+
+    // 3. Live RTMP VFR streaming transmits variable video packet timestamps to a real peer.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind RTMP VFR listener");
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        fn amf0_str(s: &str) -> Vec<u8> {
+            let mut v = vec![0x02];
+            v.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            v.extend_from_slice(s.as_bytes());
+            v
+        }
+        fn amf0_num(n: f64) -> Vec<u8> {
+            let mut v = vec![0x00];
+            v.extend_from_slice(&n.to_be_bytes());
+            v
+        }
+        fn amf0_obj(props: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            let mut v = vec![0x03];
+            for (k, val) in props {
+                v.extend_from_slice(&(k.len() as u16).to_be_bytes());
+                v.extend_from_slice(k.as_bytes());
+                v.extend_from_slice(val);
+            }
+            v.extend_from_slice(&[0x00, 0x00, 0x09]);
+            v
+        }
+        fn chunk_msg(
+            csid: u8,
+            msg_type: u8,
+            stream_id: u32,
+            chunk_size: usize,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while offset < payload.len() || (offset == 0 && payload.is_empty()) {
+                if offset == 0 {
+                    out.push(csid & 0x3F);
+                    out.extend_from_slice(&[0, 0, 0]);
+                    let len = payload.len() as u32;
+                    out.push(((len >> 16) & 0xFF) as u8);
+                    out.push(((len >> 8) & 0xFF) as u8);
+                    out.push((len & 0xFF) as u8);
+                    out.push(msg_type);
+                    out.extend_from_slice(&stream_id.to_le_bytes());
+                } else {
+                    out.push(0xC0 | (csid & 0x3F));
+                }
+                let take = (payload.len() - offset).min(chunk_size);
+                out.extend_from_slice(&payload[offset..offset + take]);
+                offset += take;
+                if payload.is_empty() {
+                    break;
+                }
+            }
+            out
+        }
+        // Track (msg_len, msg_type, last_abs_ts, last_delta) per chunk stream ID.
+        fn read_rtmp_msg_timed(
+            stream: &mut TcpStream,
+            chunk_size: usize,
+            prev: &mut HashMap<u32, (u32, u8, u32, u32)>,
+        ) -> std::io::Result<(u8, u32, Vec<u8>)> {
+            let mut assembled: Option<(u32, u8, u32, Vec<u8>)> = None;
+            loop {
+                let mut b0 = [0u8; 1];
+                stream.read_exact(&mut b0)?;
+                let fmt = (b0[0] >> 6) & 0x03;
+                let mut csid = u32::from(b0[0] & 0x3F);
+                if csid == 0 {
+                    let mut b1 = [0u8; 1];
+                    stream.read_exact(&mut b1)?;
+                    csid = 64 + u32::from(b1[0]);
+                } else if csid == 1 {
+                    let mut b2 = [0u8; 2];
+                    stream.read_exact(&mut b2)?;
+                    csid = 64 + u32::from(b2[0]) + 256 * u32::from(b2[1]);
+                }
+                let prev_entry = *prev.get(&csid).unwrap_or(&(0, 0, 0, 0));
+                let (msg_len, msg_type, msg_ts, delta) = match fmt {
+                    0 => {
+                        let mut h = [0u8; 11];
+                        stream.read_exact(&mut h)?;
+                        let mut ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                        let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
+                        let ty = h[6];
+                        if ts == 0xFF_FFFF {
+                            let mut ext = [0u8; 4];
+                            stream.read_exact(&mut ext)?;
+                            ts = u32::from_be_bytes(ext);
+                        }
+                        (len, ty, ts, 0)
+                    }
+                    1 => {
+                        let mut h = [0u8; 7];
+                        stream.read_exact(&mut h)?;
+                        let mut d = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                        let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
+                        let ty = h[6];
+                        if d == 0xFF_FFFF {
+                            let mut ext = [0u8; 4];
+                            stream.read_exact(&mut ext)?;
+                            d = u32::from_be_bytes(ext);
+                        }
+                        (len, ty, prev_entry.2.wrapping_add(d), d)
+                    }
+                    2 => {
+                        let mut h = [0u8; 3];
+                        stream.read_exact(&mut h)?;
+                        let mut d = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                        if d == 0xFF_FFFF {
+                            let mut ext = [0u8; 4];
+                            stream.read_exact(&mut ext)?;
+                            d = u32::from_be_bytes(ext);
+                        }
+                        (prev_entry.0, prev_entry.1, prev_entry.2.wrapping_add(d), d)
+                    }
+                    _ => (
+                        prev_entry.0,
+                        prev_entry.1,
+                        if assembled.is_none() {
+                            prev_entry.2.wrapping_add(prev_entry.3)
+                        } else {
+                            prev_entry.2
+                        },
+                        prev_entry.3,
+                    ),
+                };
+                if assembled.is_none() {
+                    prev.insert(csid, (msg_len, msg_type, msg_ts, delta));
+                }
+                let state = assembled.get_or_insert_with(|| {
+                    (
+                        msg_len,
+                        msg_type,
+                        msg_ts,
+                        Vec::with_capacity(msg_len as usize),
+                    )
+                });
+                let rem = (state.0 as usize).saturating_sub(state.3.len());
+                let take = rem.min(chunk_size);
+                let mut part = vec![0u8; take];
+                stream.read_exact(&mut part)?;
+                state.3.extend_from_slice(&part);
+                if state.3.len() >= state.0 as usize {
+                    let (_, ty, ts, buf) = assembled.take().unwrap();
+                    return Ok((ty, ts, buf));
+                }
+            }
+        }
+
+        let (mut stream, _) = listener.accept().expect("accept VFR RTMP client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c0c1 = vec![0u8; 1 + 1536];
+        stream.read_exact(&mut c0c1).unwrap();
+        let s1 = vec![0x5Au8; 1536];
+        let mut s0s1s2 = Vec::with_capacity(1 + 1536 + 1536);
+        s0s1s2.push(3);
+        s0s1s2.extend_from_slice(&s1);
+        s0s1s2.extend_from_slice(&c0c1[1..]);
+        stream.write_all(&s0s1s2).unwrap();
+        let mut c2 = vec![0u8; 1536];
+        stream.read_exact(&mut c2).unwrap();
+
+        let mut in_chunk = 128usize;
+        let out_chunk = 128usize;
+        let mut prev = HashMap::new();
+        let mut video_frame_ts = Vec::new();
+        while let Ok((msg_type, ts, payload)) =
+            read_rtmp_msg_timed(&mut stream, in_chunk, &mut prev)
+        {
+            match msg_type {
+                1 if payload.len() >= 4 => {
+                    in_chunk = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        as usize;
+                }
+                20 => {
+                    let name = if payload.len() >= 3 && payload[0] == 0x02 {
+                        let n = u16::from_be_bytes([payload[1], payload[2]]) as usize;
+                        String::from_utf8_lossy(&payload[3..(3 + n).min(payload.len())])
+                            .into_owned()
+                    } else {
+                        String::new()
+                    };
+                    if name == "connect" {
+                        let mut reply = amf0_str("_result");
+                        reply.extend_from_slice(&amf0_num(1.0));
+                        reply.extend_from_slice(&amf0_obj(&[("fmsVer", amf0_str("FMS/3,5"))]));
+                        reply.extend_from_slice(&amf0_obj(&[(
+                            "code",
+                            amf0_str("NetConnection.Connect.Success"),
+                        )]));
+                        stream
+                            .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
+                            .unwrap();
+                    } else if name == "createStream" {
+                        let mut reply = amf0_str("_result");
+                        reply.extend_from_slice(&amf0_num(2.0));
+                        reply.push(0x05);
+                        reply.extend_from_slice(&amf0_num(7.0));
+                        stream
+                            .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
+                            .unwrap();
+                    } else if name == "publish" {
+                        let mut reply = amf0_str("onStatus");
+                        reply.extend_from_slice(&amf0_num(0.0));
+                        reply.push(0x05);
+                        reply.extend_from_slice(&amf0_obj(&[
+                            ("level", amf0_str("status")),
+                            ("code", amf0_str("NetStream.Publish.Start")),
+                        ]));
+                        stream
+                            .write_all(&chunk_msg(5, 20, 7, out_chunk, &reply))
+                            .unwrap();
+                    }
+                }
+                9 if payload.len() >= 2 && payload[1] == 1 => {
+                    // AVC NALU video frame (exclude avc_pkt_type == 0 sequence header).
+                    video_frame_ts.push(ts);
+                }
+                _ => {}
+            }
+        }
+        video_frame_ts
+    });
+
+    let stream_rec = profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "E2E-VFR-Local",
+            "target": "streaming",
+            "stream_protocol": "rtmp",
+            "endpoint": format!("rtmp://127.0.0.1:{port}/live/vfr"),
+            "source": source.to_string_lossy()
+        }),
+    );
+    assert_eq!(stream_rec["cfr"], false);
+    assert_eq!(stream_rec["frames_encoded"], durations_90k.len() as u64);
+    let rtmp_ts = srv.join().expect("join RTMP VFR server");
+    assert_eq!(
+        rtmp_ts,
+        vec![0, 16, 76, 96, 196],
+        "RTMP live streaming under VFR must transmit variable source timestamps"
+    );
 }
