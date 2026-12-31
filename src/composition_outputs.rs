@@ -118,7 +118,9 @@ pub struct Destination {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceBudget {
-    /// The encoding workers the composition may hold.
+    /// The encoding workers the composition may hold. Zero asks for the whole
+    /// host, so the composition is spread over every core the process may use
+    /// and an explicit count is honoured as it stands.
     pub workers: usize,
     /// The width of the canvas the composition renders, in pixels.
     pub width: u32,
@@ -140,7 +142,7 @@ pub struct ResourceBudget {
 impl Default for ResourceBudget {
     fn default() -> ResourceBudget {
         ResourceBudget {
-            workers: 1,
+            workers: 0,
             width: 1_920,
             height: 1_080,
             frame_rate: 30,
@@ -159,6 +161,16 @@ impl ResourceBudget {
             width,
             height,
             ..ResourceBudget::default()
+        }
+    }
+
+    /// The encoding workers the composition actually holds. A budget that asks
+    /// for the whole host resolves to every core this process may use, and a
+    /// budget that names a count is honoured as it stands.
+    pub fn worker_count(&self) -> usize {
+        match self.workers {
+            0 => std::thread::available_parallelism().map_or(1, |cores| cores.get()),
+            held => held,
         }
     }
 
@@ -181,7 +193,7 @@ impl ResourceBudget {
     /// True when every figure of the budget sits inside the ranges the
     /// operation accepts.
     pub fn valid(&self) -> bool {
-        (1..=64).contains(&self.workers)
+        (0..=64).contains(&self.workers)
             && (16..=7_680).contains(&self.width)
             && (16..=7_680).contains(&self.height)
             && self.width % 2 == 0
@@ -261,6 +273,10 @@ pub struct OutputStatus {
     pub preview: Option<Destination>,
     /// What the composition spends on its own picture.
     pub budget: ResourceBudget,
+    /// The encoding workers the composition holds once its own budget is
+    /// resolved, so a budget that asks for the whole host is reported as the
+    /// core count it resolves to rather than as a bare zero.
+    pub workers: usize,
     /// What is wrong with this composition.
     pub warnings: Vec<String>,
 }
@@ -655,6 +671,7 @@ impl CompositionOutputs {
                     recording: output.recording.clone(),
                     preview: output.preview.clone(),
                     budget: output.budget,
+                    workers: output.budget.worker_count(),
                     warnings,
                 }
             })
@@ -1306,8 +1323,10 @@ mod tests {
     fn a_budget_is_refused_when_a_figure_leaves_its_range() {
         assert!(ResourceBudget::default().valid());
         let mut budget = ResourceBudget::default();
-        budget.workers = 0;
+        budget.workers = 65;
         assert!(!budget.valid());
+        budget.workers = 64;
+        assert!(budget.valid());
         budget = ResourceBudget::default();
         budget.width = 1_919;
         assert!(!budget.valid());
@@ -1325,6 +1344,47 @@ mod tests {
         let mut out_of_range = ResourceBudget::default();
         out_of_range.buffer_frames = 0;
         assert!(outputs.set_budget("main", out_of_range).unwrap_err().contains("out of range"));
+    }
+
+    #[test]
+    fn the_default_budget_holds_the_whole_host_and_an_explicit_count_is_honoured() {
+        let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+        assert_eq!(
+            ResourceBudget::default().workers,
+            0,
+            "an untouched composition asks for the whole host rather than one core"
+        );
+        assert_eq!(ResourceBudget::default().worker_count(), cores);
+        assert!(ResourceBudget::default().valid());
+
+        let held = ResourceBudget {
+            workers: 3,
+            ..ResourceBudget::default()
+        };
+        assert_eq!(held.worker_count(), 3, "an explicit worker count is honoured");
+        assert!(held.valid());
+
+        let mut outputs = outputs();
+        outputs
+            .set_budget("main", ResourceBudget {
+                workers: 2,
+                ..ResourceBudget::default()
+            })
+            .unwrap();
+        let statuses = outputs.statuses(None, None);
+        let main = statuses
+            .iter()
+            .find(|status| status.id == "main")
+            .expect("the main composition is reported");
+        let backup = statuses
+            .iter()
+            .find(|status| status.id == "backup")
+            .expect("the backup composition is reported");
+        assert_eq!(main.workers, 2);
+        assert_eq!(
+            backup.workers, cores,
+            "the untouched composition reports the cores it resolves to"
+        );
     }
 
     #[test]

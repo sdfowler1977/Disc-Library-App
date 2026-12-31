@@ -252,7 +252,17 @@ fn the_cli_creates_two_compositions_and_starts_one_at_a_time() {
     assert_eq!(added["count"], 1);
     let second = call(data, json!({"action":"add","id":"backup","name":"Backup delivery"}));
     assert_eq!(composition(&second, "backup")["state"], "stopped");
-    assert_eq!(composition(&second, "backup")["budget"]["workers"], 1);
+    assert_eq!(
+        composition(&second, "backup")["budget"]["workers"],
+        0,
+        "an untouched composition asks for the whole host"
+    );
+    let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+    assert_eq!(
+        composition(&second, "backup")["workers"],
+        json!(cores),
+        "the report publishes the workers the untouched composition resolves to"
+    );
     let both = call(data, json!({"action":"list"}));
     assert_eq!(both["count"], 2, "the second composition is not in the show");
 
@@ -285,8 +295,13 @@ fn the_cli_creates_two_compositions_and_starts_one_at_a_time() {
     let whole_show = call(data, json!({"action":"status"}));
     assert_eq!(
         composition(&whole_show, "backup")["budget"]["workers"],
-        1,
+        0,
         "the budget of one composition reached the other"
+    );
+    assert_eq!(
+        composition(&whole_show, "backup")["workers"],
+        json!(cores),
+        "the untouched composition keeps reporting the whole host"
     );
     assert_eq!(
         composition(&whole_show, "main")["budget"]["workers"],
@@ -377,7 +392,7 @@ fn the_saved_show_survives_a_refused_request() {
         json!({"action":"bind","id":"main","kind":"recording","target":"main.avi"}),
         json!({"action":"bind","id":"missing","kind":"streaming","target":"rtmp://live.example/x"}),
         json!({"action":"bind","id":"main","kind":"streaming"}),
-        json!({"action":"budget","id":"main","workers":0}),
+        json!({"action":"budget","id":"main","workers":65}),
         json!({"action":"budget","id":"main","width":127}),
         json!({"action":"budget","id":"main","sample_rate":44000}),
         json!({"action":"budget","id":"main","workers":"four"}),

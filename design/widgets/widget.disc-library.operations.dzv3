@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:eed9434b121f21c7c1cdf118316144dec2ae4e97864853f7ed1d440043c55e78",
+  "content_digest": "sha256:2583107c33d4b4843448f3841cac23c9cb0581cb6e309b6f48470cae48e2ba3b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",

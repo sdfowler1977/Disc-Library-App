@@ -45,8 +45,9 @@ The response carries `action`, `format`, `count`, the shared `preview` and
 `program`, one entry per composition and the `warnings` of the whole show. Each
 entry names its `id`, `name`, `scene`, whether it is `enabled`, whether it is
 `state` running or stopped, how many times it has been `runs` started, its
-`streaming`, `recording` and `preview` destinations, its `budget` and its own
-`warnings`. A `start`, `stop` or `restart` response also carries a `receipt`
+`streaming`, `recording` and `preview` destinations, its `budget`, the
+`workers` its own budget resolves to and its own `warnings`. A `start`, `stop`
+or `restart` response also carries a `receipt`
 with the `id` it acted on, the new `state`, the `runs` count, every other
 composition under `untouched` and what it kept doing, and the `shared` outputs
 that stayed available.
@@ -63,7 +64,7 @@ read-only action, and they belong to the show rather than to any composition.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `workers` | 1 | Encoding workers the composition may hold, 1 to 64 |
+| `workers` | 0 | Encoding workers the composition may hold: 0 asks for the whole host, 1 to 64 names a count |
 | `width` | 1920 | Canvas width in pixels, 16 to 7680 and even |
 | `height` | 1080 | Canvas height in pixels, 16 to 7680 and even |
 | `frame_rate` | 30 | Frames per second, 1 to 240 |
@@ -88,3 +89,12 @@ shared program. `CompositionOutputs::sync_compositor` then puts a scene in the
 show for every composition that renders one the show does not hold yet, and
 leaves the shared preview and the shared program where they are. Nothing else
 in the Studio is changed by an composition action.
+
+A composition spends CPU through `ResourceBudget::worker_count`, which is the
+only place a worker figure is read. A budget of 0 is the default and resolves
+to `std::thread::available_parallelism`, so an untouched composition is spread
+over every core the process may use; a budget that names a count is returned
+unchanged. The resolved figure is what the report publishes as `workers`, so
+the report never presents a bare 0 as a worker count. The figure is bounded by
+`ResourceBudget::valid`, which accepts 0 through 64, and every composition is
+budgeted on its own: configuring one leaves the others on theirs.
