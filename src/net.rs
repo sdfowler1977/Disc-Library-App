@@ -166,13 +166,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
     json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":req,"additionalProperties":false}})
 }
 pub trait App: Send + Sync + 'static {
-    fn studio_socket(
-        &self,
-        _socket: TcpStream,
-        _nonce: &str,
-        _pending: &[u8],
-        _live: &AtomicBool,
-    ) -> R<()> {
+    fn studio_socket(&self, _socket: TcpStream, _nonce: &str, _pending: &[u8], _live: &AtomicBool) -> R<()> {
         Err("Studio control is unavailable".into())
     }
     fn remote_max_command_bytes(&self) -> u64 {
@@ -313,13 +307,7 @@ pub(crate) fn scene_cut_constraints() -> V {
             .map(|key| json!({"type":"object","required":[key]}))
             .collect()
     };
-    let non_analyze = &[
-        "output",
-        "overwrite",
-        "cut_mode",
-        "bitrate_kbps",
-        "stream_copy",
-    ];
+    let non_analyze = &["output", "overwrite", "cut_mode", "bitrate_kbps", "stream_copy"];
     let cut_only = &["cut_mode", "bitrate_kbps", "stream_copy"];
     json!([
         {
@@ -396,67 +384,55 @@ pub(crate) fn enrich_time_remap_properties(props: &mut V) {
         "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
     props["interpolation"] = json!({"type":"string","enum":["motion","blend"]});
     props["direction"] = json!({"type":"string","enum":["forward","reverse"]});
-    props["ramp_shape"] =
-        json!({"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]});
+    props["ramp_shape"] = json!({"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]});
     props["speed_points"] = json!({"type":"array","minItems":1,
-    "description":"Source times start at zero and increase strictly.",
-    "items":{"type":"object","additionalProperties":false,
-        "required":["at_seconds","speed"],"properties":{
-            "at_seconds":{"type":"number","minimum":0},
-            "speed":{"type":"number","exclusiveMinimum":0},
-            "direction":{"type":"string","enum":["forward","reverse"]},
-            "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
-            "hold_seconds":{"type":"number","minimum":0},
-            "bezier_first":{"type":"number","exclusiveMinimum":0},
-            "bezier_second":{"type":"number","exclusiveMinimum":0}
-        }}});
-    props["segments"] = json!({"type":"array","minItems":1,
-    "description":"Explicit timeline segments (play with forward/reverse/ramps, or hold freeze-frames).",
-    "items":{"oneOf":[
-        {"type":"object","additionalProperties":false,
-            "required":["kind","start","end"],"properties":{
-                "kind":{"const":"play"},
-                "start":{"type":"number","minimum":0},
-                "end":{"type":"number","exclusiveMinimum":0},
+        "description":"Source times start at zero and increase strictly.",
+        "items":{"type":"object","additionalProperties":false,
+            "required":["at_seconds","speed"],"properties":{
+                "at_seconds":{"type":"number","minimum":0},
                 "speed":{"type":"number","exclusiveMinimum":0},
-                "from_speed":{"type":"number","exclusiveMinimum":0},
-                "to_speed":{"type":"number","exclusiveMinimum":0},
                 "direction":{"type":"string","enum":["forward","reverse"]},
                 "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                "hold_seconds":{"type":"number","minimum":0},
                 "bezier_first":{"type":"number","exclusiveMinimum":0},
                 "bezier_second":{"type":"number","exclusiveMinimum":0}
-            }},
-        {"type":"object","additionalProperties":false,
-            "required":["kind","at","duration"],"properties":{
-                "kind":{"const":"hold"},
-                "at":{"type":"number","minimum":0},
-                "duration":{"type":"number","exclusiveMinimum":0}
-            }}
-    ]}});
-    for field in [
-        "refinements",
-        "search_radius",
-        "window_radius",
-        "max_bitrate_kbps",
-        "keyframe_interval",
-        "audio_bitrate_kbps",
-        "target_fps_num",
-        "target_fps_den",
-    ] {
+            }}});
+    props["segments"] = json!({"type":"array","minItems":1,
+        "description":"Explicit timeline segments (play with forward/reverse/ramps, or hold freeze-frames).",
+        "items":{"oneOf":[
+            {"type":"object","additionalProperties":false,
+                "required":["kind","start","end"],"properties":{
+                    "kind":{"const":"play"},
+                    "start":{"type":"number","minimum":0},
+                    "end":{"type":"number","exclusiveMinimum":0},
+                    "speed":{"type":"number","exclusiveMinimum":0},
+                    "from_speed":{"type":"number","exclusiveMinimum":0},
+                    "to_speed":{"type":"number","exclusiveMinimum":0},
+                    "direction":{"type":"string","enum":["forward","reverse"]},
+                    "shape":{"type":"string","enum":["linear","bezier","ease_in","ease_out","ease_in_out"]},
+                    "bezier_first":{"type":"number","exclusiveMinimum":0},
+                    "bezier_second":{"type":"number","exclusiveMinimum":0}
+                }},
+            {"type":"object","additionalProperties":false,
+                "required":["kind","at","duration"],"properties":{
+                    "kind":{"const":"hold"},
+                    "at":{"type":"number","minimum":0},
+                    "duration":{"type":"number","exclusiveMinimum":0}
+                }}
+        ]}});
+    for field in ["refinements", "search_radius", "window_radius", "max_bitrate_kbps", "keyframe_interval", "audio_bitrate_kbps", "target_fps_num", "target_fps_den"] {
         props[field] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
     }
     props["container"] = json!({"type":"string","enum":["auto","mp4","hybrid_mp4","fmp4","mov","mkv","webm","avi","ts","flv"]});
     props["video_codec"] = json!({"type":"string","enum":["auto","h264","h264_intra","hevc_intra","v210","yuv16","rgba16","vp8"]});
-    props["audio_codec"] =
-        json!({"type":"string","enum":["auto","aac","pcm","flac","alac","ac3","vorbis"]});
+    props["audio_codec"] = json!({"type":"string","enum":["auto","aac","pcm","flac","alac","ac3","vorbis"]});
     props["rate_control"] = json!({"type":"string","enum":["vbr_1pass","vbr","vbr_2pass","cbr","cqp","crf","lossless"]});
     props["qp"] = json!({"type":"integer","minimum":0,"maximum":51});
     props["crf"] = json!({"type":"number","minimum":0,"maximum":51});
     props["passes"] = json!({"type":"integer","enum":[1,2]});
     props["target_fps"] = json!({"type":["number","string","null"],"minLength":0});
     props["cfr"] = json!({"type":"boolean"});
-    props["bit_depth"] =
-        json!({"type":["integer","string"],"enum":[0,8,10,12,16,"auto","8","10","12","16"]});
+    props["bit_depth"] = json!({"type":["integer","string"],"enum":[0,8,10,12,16,"auto","8","10","12","16"]});
     props["chroma"] = json!({"type":"string","enum":["auto","420","422","444"]});
     props["preserve_alpha"] = json!({"type":"boolean"});
     props["audio_mode"] = json!({"type":"string","enum":["phase","wsola","resample"]});
@@ -480,73 +456,83 @@ fn enrich_tool_source_scroll(_name: &str, props: &mut V) {
 
 #[inline(never)]
 fn enrich_tool_bonus_extras(_name: &str, props: &mut V) {
-    props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
+
+                props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
+
 }
 
 #[inline(never)]
 fn enrich_tool_preview_viewport(_name: &str, props: &mut V) {
-    for key in ["width", "height"] {
-        props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
-    }
-    props["default_fit_mode"] = props["fit"].clone();
-    props["show_safe_guides"] = json!({"type":"boolean"});
-    props["checkerboard_alpha"] = json!({"type":"boolean"});
-    props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
-    props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
-    props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
-    for key in ["split_ratio", "split_compare_ratio"] {
-        props[key] = json!({"type":"number","minimum":0,"maximum":1});
-    }
-    for key in ["cache_max_frames", "cache_max_bytes"] {
-        props[key] = json!({"type":"integer","minimum":0});
-    }
-    props["decode_chunk_bytes"] = json!({
-        "anyOf": [
-            {"type":"integer","const":0},
-            {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
-        ]
-    });
+
+                for key in ["width", "height"] {
+                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+                }
+                props["default_fit_mode"] = props["fit"].clone();
+                props["show_safe_guides"] = json!({"type":"boolean"});
+                props["checkerboard_alpha"] = json!({"type":"boolean"});
+                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
+                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+                props["display_peak_nits"] = json!({"type":"number","minimum":10,"maximum":10000});
+                for key in ["split_ratio", "split_compare_ratio"] {
+                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
+                }
+                for key in ["cache_max_frames", "cache_max_bytes"] {
+                    props[key] = json!({"type":"integer","minimum":0});
+                }
+                props["decode_chunk_bytes"] = json!({
+                    "anyOf": [
+                        {"type":"integer","const":0},
+                        {"type":"integer","minimum":disc_library::preview_media_io::MIN_PREVIEW_DECODE_CHUNK_BYTES}
+                    ]
+                });
+
 }
 
 #[inline(never)]
 fn enrich_tool_dvd_remote(_name: &str, props: &mut V) {
-    props["button"]["description"] = json!(format!(
-        "A saved alias, one of {}, or extended buttons {}",
-        disc_library::dvd_remote::BUTTONS.join(", "),
-        disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
-    ));
-    for key in ["default_audio_language", "default_subtitle_language"] {
-        props[key]["minLength"] = json!(0);
-    }
-    props["subtitle"]["description"] = json!("Stream number, or zero for off");
-    props["contract_version"]["description"] = json!(format!(
-        "Negotiated remote contract revision ({:?})",
-        disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
-    ));
+
+                props["button"]["description"] = json!(format!(
+                    "A saved alias, one of {}, or extended buttons {}",
+                    disc_library::dvd_remote::BUTTONS.join(", "),
+                    disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
+                ));
+                for key in ["default_audio_language", "default_subtitle_language"] {
+                    props[key]["minLength"] = json!(0);
+                }
+                props["subtitle"]["description"] = json!("Stream number, or zero for off");
+                props["contract_version"]["description"] = json!(format!(
+                    "Negotiated remote contract revision ({:?})",
+                    disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
+                ));
+
 }
 
 #[inline(never)]
 fn enrich_tool_dvd_nav(_name: &str, props: &mut V) {
-    props["action"] = json!({"type":"string","enum":[
-        "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
-        "next_angle","previous_angle","next_audio","previous_audio",
-        "next_subtitle","previous_subtitle","subtitles_off","advance","open_menu"
-    ]});
-    props["packet"] = json!({"type":"string"});
-    props["palette"] = json!({"type":"string"});
-    props["menu_title"] = json!({"type":"integer","minimum":0});
-    props["menu_number"] = json!({"type":"integer","minimum":0});
-    props["millis"] = json!({"type":"integer","minimum":0});
-    props["button"] = json!({"type":"integer","minimum":0});
-    props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
-    props["subtitle"] = json!({"type":["integer","null"]});
+
+                props["action"] = json!({"type":"string","enum":[
+                    "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
+                    "next_angle","previous_angle","next_audio","previous_audio",
+                    "next_subtitle","previous_subtitle","subtitles_off","advance","open_menu"
+                ]});
+                props["packet"] = json!({"type":"string"});
+                props["palette"] = json!({"type":"string"});
+                props["menu_title"] = json!({"type":"integer","minimum":0});
+                props["menu_number"] = json!({"type":"integer","minimum":0});
+                props["millis"] = json!({"type":"integer","minimum":0});
+                props["button"] = json!({"type":"integer","minimum":0});
+                props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
+                props["subtitle"] = json!({"type":["integer","null"]});
+
 }
 
 #[inline(never)]
 fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["sources"] = json!({"type":["object","array"]});
-    props["text"] = json!({"type":"string","format":"multiline"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
@@ -556,324 +542,380 @@ fn enrich_tool_teleprompter_overlay(_name: &str, props: &mut V) {
 
 #[inline(never)]
 fn enrich_tool_nested_sequences(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["sources"] = json!({"type":["object","array"]});
-    props["sequences"] = json!({"type":"object"});
-    props["changes"] = json!({"type":"object"});
-    props["placements"] = json!({"type":"array","items":{"type":"object"}});
-    props["root"] = json!({"type":"string"});
-    props["preview"] = json!({"type":"string"});
-    props["carry_markers"] = json!({"type":"boolean"});
-    props["carry_effects"] = json!({"type":"boolean"});
-    props["mix_audio"] = json!({"type":"boolean"});
-    props["follow_source_length"] = json!({"type":"boolean"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["sequences"] = json!({"type":"object"});
+                props["changes"] = json!({"type":"object"});
+                props["placements"] = json!({"type":"array","items":{"type":"object"}});
+                props["root"] = json!({"type":"string"});
+                props["preview"] = json!({"type":"string"});
+                props["carry_markers"] = json!({"type":"boolean"});
+                props["carry_effects"] = json!({"type":"boolean"});
+                props["mix_audio"] = json!({"type":"boolean"});
+                props["follow_source_length"] = json!({"type":"boolean"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_qoi_sequence(_name: &str, props: &mut V) {
-    props["sources"] = json!({"type":["object","array"]});
-    // An edit decision list spans lines, so the timeline text is
-    // a multiline string rather than a single one.
-    props["text"] = json!({"type":"string","format":"multiline"});
+
+                props["sources"] = json!({"type":["object","array"]});
+                // An edit decision list spans lines, so the timeline text is
+                // a multiline string rather than a single one.
+                props["text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_bmp_sequence(_name: &str, props: &mut V) {
-    props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
-    props["sources"] = json!({"type":"object","additionalProperties":{"type":"string"}});
-    props["output"] = json!({"type":"string"});
-    props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+                props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_farbfeld_sequence(_name: &str, props: &mut V) {
-    props["sources"] = json!({"type":"object","additionalProperties":{"type":"string"}});
-    props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_dds_sequence(_name: &str, props: &mut V) {
-    props["compression"] = json!({
-        "type":"string",
-        "enum":[
-            "uncompressed_rgba",
-            "uncompressed_rgba16",
-            "uncompressed_rgba16f",
-            "bc1",
-            "bc2",
-            "bc3",
-            "bc4",
-            "bc5",
-            "bc6",
-            "bc7"
-        ]
-    });
-    props["header"] = json!({"type":"string","enum":["classic","dx10"]});
-    props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
-    props["import_codec"] = json!({
-        "type":"string",
-        "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
-    });
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-    props["read_cache_frames"] = json!({"type":"integer","minimum":0});
-    props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
-    props["folder"] = json!({"type":"string"});
-    props["output"] = json!({"type":"string"});
+
+                props["compression"] = json!({
+                    "type":"string",
+                    "enum":[
+                        "uncompressed_rgba",
+                        "uncompressed_rgba16",
+                        "uncompressed_rgba16f",
+                        "bc1",
+                        "bc2",
+                        "bc3",
+                        "bc4",
+                        "bc5",
+                        "bc6",
+                        "bc7"
+                    ]
+                });
+                props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+                props["alpha"] =
+                    json!({"type":"string","enum":["source","opaque","premultiplied"]});
+                props["import_codec"] = json!({
+                    "type":"string",
+                    "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+                });
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+                props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
+                props["folder"] = json!({"type":"string"});
+                props["output"] = json!({"type":"string"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_sgi_rgb_sequence(_name: &str, props: &mut V) {
-    props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
-    props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
-    props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
-    props["resource_mode"] =
-        json!({"type":"string","enum":["auto","standard","performance","yolo"]});
-    props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
-    props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-    props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-    props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-    props["frame_step"] = json!({"type":"integer","minimum":1});
-    props["sources"] = json!({"type":"object","additionalProperties":{"type":"string"}});
-    props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["frame_step"] = json!({"type":"integer","minimum":1});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_cineon_sequence_export(_name: &str, props: &mut V) {
-    props["sources"] = json!({"type":["object","array"]});
-    props["text"] = json!({"type":"string","format":"multiline"});
-    props["text_file"] = json!({"type":"string"});
+
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+                props["text_file"] = json!({"type":"string"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_video_filters(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["effects"] = json!({"type":"array","items":{"type":"object"}});
+
+                props["source_path"] = json!({"type":"string"});
+                props["effects"] = json!({"type":"array","items":{"type":"object"}});
+
 }
 
 #[inline(never)]
 fn enrich_tool_chroma_key(_name: &str, props: &mut V) {
-    // The panel carries the further key colours as one column of
-    // text rows, and the wire form is the same list of strings.
-    props["key_colors"] = json!({"type":"array","items":{"type":"string","minLength":1}});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+
+                // The panel carries the further key colours as one column of
+                // text rows, and the wire form is the same list of strings.
+                props["key_colors"] =
+                    json!({"type":"array","items":{"type":"string","minLength":1}});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+
 }
 
 #[inline(never)]
 fn enrich_tool_capture_playbooks(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["limits"] = json!({"type":"object"});
-    props["text"] = json!({"type":"string","format":"multiline"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["limits"] = json!({"type":"object"});
+                props["text"] = json!({"type":"string","format":"multiline"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_transport_srt(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
+
+                props["source_path"] = json!({"type":"string"});
+                props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_multicam_sync(name: &str, props: &mut V) {
-    if name == "time_remap" {
-        enrich_time_remap_properties(props);
-    }
-    props["source_path"] = json!({"type":"string"});
-    props["media"] = json!({"type":"boolean"});
-    props["format"] = json!({"type":"string"});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+                if name == "time_remap" {
+                    enrich_time_remap_properties(props);
+                }
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_spherical_video(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
-    props["projection"] =
-        json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
-    props["view_keyframes"] = json!({"type":"array","items":{
-        "type":"object",
-        "additionalProperties":false,
-        "properties":{
-            "millis":{"type":"number","minimum":0},
-            "yaw":{"type":"number"},
-            "pitch":{"type":"number"},
-            "roll":{"type":"number"},
-            "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
-            "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
-            "bezier_x1":{"type":"number"},
-            "bezier_y1":{"type":"number"},
-            "bezier_x2":{"type":"number"},
-            "bezier_y2":{"type":"number"}
-        }
-    }});
+
+                props["source_path"] = json!({"type":"string"});
+                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["view_keyframes"] = json!({"type":"array","items":{
+                    "type":"object",
+                    "additionalProperties":false,
+                    "properties":{
+                        "millis":{"type":"number","minimum":0},
+                        "yaw":{"type":"number"},
+                        "pitch":{"type":"number"},
+                        "roll":{"type":"number"},
+                        "fov":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180},
+                        "easing":{"type":"string","enum":["smooth","hold","linear","bezier"]},
+                        "bezier_x1":{"type":"number"},
+                        "bezier_y1":{"type":"number"},
+                        "bezier_x2":{"type":"number"},
+                        "bezier_y2":{"type":"number"}
+                    }
+                }});
+
 }
 
 #[inline(never)]
 fn enrich_tool_studio_audio_mixer(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["media"] = json!({"type":"boolean"});
-    props["format"] = json!({"type":"string"});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-    props["minimum_gain_db"] = json!({"type":"number"});
-    props["maximum_gain_db"] = json!({"type":"number"});
-    props["tracks"] = json!({"type":"array","items":{"type":"object"}});
+
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["tracks"] = json!({"type":"array","items":{"type":"object"}});
+
 }
 
 #[inline(never)]
 fn enrich_tool_audio_restoration(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["media"] = json!({"type":"boolean"});
-    props["format"] = json!({"type":"string"});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
-    props["minimum_gain_db"] = json!({"type":"number"});
-    props["maximum_gain_db"] = json!({"type":"number"});
-    props["track"] = json!({"type":"integer","minimum":0});
-    props["downmix"] = json!({"type":"boolean"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["downmix"] = json!({"type":"boolean"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_hotkey_macros(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["profile"] = json!({"type":["string","object"]});
-    props["bindings"] = json!({"type":["object","array","string"]});
-    props["focused"] = json!({"type":"boolean"});
-    props["pressed"] = json!({"type":"boolean"});
-    props["track"] = json!({"type":"integer","minimum":0});
-    props["mute"] = json!({"type":"boolean"});
-    props["source_name"] = json!({"type":"string"});
-    props["save_path"] = json!({"type":"string"});
-    props["persist"] = json!({"type":"boolean"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["profile"] = json!({"type":["string","object"]});
+                props["bindings"] = json!({"type":["object","array","string"]});
+                props["focused"] = json!({"type":"boolean"});
+                props["pressed"] = json!({"type":"boolean"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["mute"] = json!({"type":"boolean"});
+                props["source_name"] = json!({"type":"string"});
+                props["save_path"] = json!({"type":"string"});
+                props["persist"] = json!({"type":"boolean"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_proxy_smartrender(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
+
+                props["source_path"] = json!({"type":"string"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_timecode_slate(_name: &str, props: &mut V) {
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-    props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
-    props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+
+                props["bitrate_kbps"] =
+                    json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+                props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+
 }
 
 #[inline(never)]
 fn enrich_tool_interchange_atoms(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["pixel_aspect_ratio"] = json!({"type":"object"});
-    props["timecode"] = json!({"type":"object"});
-    props["drop_frame"] = json!({"type":"boolean"});
-    props["rate"] = json!({"type":["string","number"]});
-    props["timecode_rate"] = json!({"type":["string","number"]});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+                props["source_path"] = json!({"type":"string"});
+                props["pixel_aspect_ratio"] = json!({"type":"object"});
+                props["timecode"] = json!({"type":"object"});
+                props["drop_frame"] = json!({"type":"boolean"});
+                props["rate"] = json!({"type":["string","number"]});
+                props["timecode_rate"] = json!({"type":["string","number"]});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_media_organizer(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["extensions"] = json!({"type":["string","array"]});
-    props["probe_content"] = json!({"type":"boolean"});
-    props["artist"] = json!({"type":"string","minLength":0});
-    props["album"] = json!({"type":"string","minLength":0});
-    props["track"] = json!({"type":["integer","string"]});
-    props["year"] = json!({"type":["integer","string"]});
-    props["genre"] = json!({"type":"string","minLength":0});
-    props["apply"] = json!({"type":"boolean"});
-    props["undo"] = json!({"type":"boolean"});
-    props["directory"] = json!({"type":"string"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["extensions"] = json!({"type":["string","array"]});
+                props["probe_content"] = json!({"type":"boolean"});
+                props["artist"] = json!({"type":"string","minLength":0});
+                props["album"] = json!({"type":"string","minLength":0});
+                props["track"] = json!({"type":["integer","string"]});
+                props["year"] = json!({"type":["integer","string"]});
+                props["genre"] = json!({"type":"string","minLength":0});
+                props["apply"] = json!({"type":"boolean"});
+                props["undo"] = json!({"type":"boolean"});
+                props["directory"] = json!({"type":"string"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_audio_visualization(_name: &str, props: &mut V) {
-    // The title is optional: an empty title falls back to the
-    // source file name, so the saved default may carry none.
-    props["title"]["minLength"] = json!(0);
-    props["fft_size"]["minimum"] = json!(64);
-    props["h264_crf"]["maximum"] = json!(51);
-    props["audio_track"]["minimum"] = json!(1);
+
+                // The title is optional: an empty title falls back to the
+                // source file name, so the saved default may carry none.
+                props["title"]["minLength"] = json!(0);
+                props["fft_size"]["minimum"] = json!(64);
+                props["h264_crf"]["maximum"] = json!(51);
+                props["audio_track"]["minimum"] = json!(1);
+
 }
 
 #[inline(never)]
 fn enrich_tool_capture_studio_widgets(_name: &str, props: &mut V) {
-    props["state"] = json!({"type":"object"});
-    props["live"] = json!({"type":"object"});
+
+                props["state"] = json!({"type":"object"});
+                props["live"] = json!({"type":"object"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_motion_graphics(_name: &str, props: &mut V) {
-    props["source_path"] = json!({"type":"string"});
-    props["title"] = json!({"type":"string","format":"multiline","minLength":0});
-    props["keyframes"] = json!({"type":"array","items":{"type":"object"}});
-    props["position"] = json!({"type":["object","array"]});
-    props["scale"] = json!({"type":["object","array","number"]});
-    props["opacity"] = json!({"type":"number"});
-    props["degrees"] = json!({"type":"number"});
-    props["end_degrees"] = json!({"type":"number"});
-    props["easing"] = json!({"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]});
-    props["start_x"] = json!({"type":"number"});
-    props["start_y"] = json!({"type":"number"});
-    props["end_x"] = json!({"type":"number"});
-    props["end_y"] = json!({"type":"number"});
-    props["start_opacity"] = json!({"type":"number"});
-    props["end_opacity"] = json!({"type":"number"});
+
+                props["source_path"] = json!({"type":"string"});
+                props["title"] = json!({"type":"string","format":"multiline","minLength":0});
+                props["keyframes"] = json!({"type":"array","items":{"type":"object"}});
+                props["position"] = json!({"type":["object","array"]});
+                props["scale"] = json!({"type":["object","array","number"]});
+                props["opacity"] = json!({"type":"number"});
+                props["degrees"] = json!({"type":"number"});
+                props["end_degrees"] = json!({"type":"number"});
+                props["easing"] = json!({"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]});
+                props["start_x"] = json!({"type":"number"});
+                props["start_y"] = json!({"type":"number"});
+                props["end_x"] = json!({"type":"number"});
+                props["end_y"] = json!({"type":"number"});
+                props["start_opacity"] = json!({"type":"number"});
+                props["end_opacity"] = json!({"type":"number"});
+
 }
 
 #[inline(never)]
 fn enrich_tool_render_queue(_name: &str, props: &mut V) {
-    props["queue"] = json!({"type":"string"});
-    props["name"] = json!({"type":"string"});
-    props["ids"] = json!({"type":"array","items":{"type":"integer","minimum":0}});
-    props["settings"] = json!({"type":"object"});
-    props["persistent"] = json!({"type":"boolean"});
-    props["preset"] = json!({"type":["string","object"]});
-    props["ignore_suffixes"] = json!({"type":["string","array"]});
+
+                props["queue"] = json!({"type":"string"});
+                props["name"] = json!({"type":"string"});
+                props["ids"] = json!({"type":"array","items":{"type":"integer","minimum":0}});
+                props["settings"] = json!({"type":"object"});
+                props["persistent"] = json!({"type":"boolean"});
+                props["preset"] = json!({"type":["string","object"]});
+                props["ignore_suffixes"] = json!({"type":["string","array"]});
+
 }
 
 #[inline(never)]
 fn enrich_tool_drive_watch(_name: &str, props: &mut V) {
-    props["cancel_job"] = json!({"type":"integer","minimum":0});
+
+                props["cancel_job"] = json!({"type":"integer","minimum":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_disc_identify(_name: &str, props: &mut V) {
-    props["volume_label"] = json!({"type":"string","minLength":0});
+
+                props["volume_label"] = json!({"type":"string","minLength":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_codec_widgets(_name: &str, props: &mut V) {
-    props["stream"] = json!({"type":"string","minLength":0});
-    props["codec"] = json!({"type":"string","enum":["auto","h264","hevc","av1"]});
-    props["hardware"] = json!({"type":"boolean"});
-    props["quality"] = json!({"type":"string","enum":["normal","high","maximum"]});
-    props["width"] = json!({"type":"integer","minimum":0});
-    props["height"] = json!({"type":"integer","minimum":0});
-    props["frame_rate"] = json!({"type":"integer","minimum":0});
-    props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
+                props["stream"] = json!({"type":"string","minLength":0});
+                props["codec"] = json!({"type":"string","enum":["auto","h264","hevc","av1"]});
+                props["hardware"] = json!({"type":"boolean"});
+                props["quality"] = json!({"type":"string","enum":["normal","high","maximum"]});
+                props["width"] = json!({"type":"integer","minimum":0});
+                props["height"] = json!({"type":"integer","minimum":0});
+                props["frame_rate"] = json!({"type":"integer","minimum":0});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_vhs_calibration(_name: &str, props: &mut V) {
-    props["delay_limit"] = json!({"type":"integer","minimum":1});
-    props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+
+                props["delay_limit"] = json!({"type":"integer","minimum":1});
+                props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+
 }
 
 #[inline(never)]
 fn enrich_tool_vhs_restore(_name: &str, props: &mut V) {
-    props["head_switch"] = json!({"type":["number","string"]});
-    props["hum"] = json!({"type":["number","string"]});
-    props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
-    for unit_key in [
-        "luma",
-        "chroma",
-        "temporal",
-        "tracking",
-        "hiss",
-        "wow_flutter",
-    ] {
-        props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
-    }
-    props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
-    props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
-    props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
-    props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
+
+                props["head_switch"] = json!({"type":["number","string"]});
+                props["hum"] = json!({"type":["number","string"]});
+                props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss", "wow_flutter"] {
+                    props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+                }
+                props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+                props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+                props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+                props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
+
 }
 
 static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
@@ -924,24 +966,18 @@ pub(crate) fn enrich_tool(entry: &mut V) {
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
-    let form = FORM.get_or_init(|| {
-        serde_json::from_str(include_str!(
-            "../design/widgets/widget.disc-library.operations.dzv3"
-        ))
-        .expect("Operations form")
-    });
+    let form = FORM.get_or_init(|| serde_json::from_str(
+        include_str!("../design/widgets/widget.disc-library.operations.dzv3")
+    ).expect("Operations form"));
     {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
         let fields = &form["controls"][&name];
         let props = &mut entry["inputSchema"]["properties"];
         if name == "capture_stop" || name == "render_queue" {
-            props["steps"] =
-                json!({"type":"array","items":{"type":"object","required":["operation"]}});
+            props["steps"] = json!({"type":"array","items":{"type":"object","required":["operation"]}});
             props["output"] = json!({"type":"string"});
         }
-        if name == "audio_gain" {
-            props["gain_db"] = json!({"type":["number","string"]});
-        }
+        if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if name == "audio_balance" {
             props["balance"] = json!({"type":["number","string"]});
             props["pan"] = json!({"type":["number","string"]});
@@ -955,13 +991,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             props["smoothing_ms"] = json!({"type":["number","string"]});
         }
         if name == "audio_source_mix" {
-            for k in [
-                "gain_db",
-                "balance",
-                "pan",
-                "sync_offset_ms",
-                "smoothing_ms",
-            ] {
+            for k in ["gain_db", "balance", "pan", "sync_offset_ms", "smoothing_ms"] {
                 props[k] = json!({"type":["number","string"]});
             }
         }
@@ -1018,6 +1048,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_stereo_widening"
                 | "surround_upmix"
                 | "library_export"
+                | "media_version_grouping"
                 | "library_search"
                 | "media_metadata"
                 | "live_voice_chain"
@@ -1028,20 +1059,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
         ) {
             return;
         }
-        if props.get("input").is_none() {
-            return;
-        }
-        for (key, options) in [("action", "actions"), ("role", "roles")] {
+        if props.get("input").is_none() { return; }
+        for (key, options) in [("action","actions"), ("role","roles")] {
             if let Some(choices) = fields[options].as_array() {
                 props[key] = json!({"type":"string","enum":choices});
             }
         }
-        for field in fields["fields"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(V::as_str)
-        {
+        for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
             let mut parts = field.splitn(3, ':');
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
@@ -1061,27 +1085,20 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 "sources" if name == "legacy_intake" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
-                _ => {
-                    props[key] = match kind {
-                        "uint" => json!({"type":"integer","minimum":0}),
-                        "int" => json!({"type":"integer"}),
-                        "float" => json!({"type":"number"}),
-                        "bool" => json!({"type":"boolean"}),
-                        "secret" => json!({"type":"string","writeOnly":true,"minLength":0}),
-                        "object" => json!({"type":"object"}),
-                        "list" => json!({"type":"array","items":{"type":"object"}}),
-                        "choice" => {
-                            json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()})
-                        }
-                        _ => json!({"type":"string"}),
-                    }
-                }
+                _ => props[key] = match kind {
+                    "uint" => json!({"type":"integer","minimum":0}),
+                    "int" => json!({"type":"integer"}),
+                    "float" => json!({"type":"number"}),
+                    "bool" => json!({"type":"boolean"}),
+                    "secret" => json!({"type":"string","writeOnly":true,"minLength":0}),
+                    "object" => json!({"type":"object"}),
+                    "list" => json!({"type":"array","items":{"type":"object"}}),
+                    "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
+                    _ => json!({"type":"string"}),
+                },
             }
         }
-        if let Some(&(_, patch)) = ENRICH_TOOL_PATCHERS
-            .iter()
-            .find(|&&(k, _)| k == name.as_str())
-        {
+        if let Some(&(_, patch)) = ENRICH_TOOL_PATCHERS.iter().find(|&&(k, _)| k == name.as_str()) {
             patch(&name, props);
         }
         if name == "interchange_atoms" {
@@ -1221,15 +1238,11 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
         }
         Some("number") => v.as_f64().is_some_and(|n| {
             n.is_finite()
-                && d.get("minimum")
-                    .and_then(V::as_f64)
-                    .is_none_or(|min| n >= min)
+                && d.get("minimum").and_then(V::as_f64).is_none_or(|min| n >= min)
                 && d.get("exclusiveMinimum")
                     .and_then(V::as_f64)
                     .is_none_or(|min| n > min)
-                && d.get("maximum")
-                    .and_then(V::as_f64)
-                    .is_none_or(|max| n <= max)
+                && d.get("maximum").and_then(V::as_f64).is_none_or(|max| n <= max)
                 && d.get("exclusiveMaximum")
                     .and_then(V::as_f64)
                     .is_none_or(|max| n < max)
@@ -1245,20 +1258,23 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 .and_then(V::as_u64)
                 .is_none_or(|max| arr.len() <= max as usize);
             let items_ok = match d.get("items") {
-                Some(item_schema) if item_schema.is_object() => arr
-                    .iter()
-                    .all(|elem| matches_schema_prop(item_schema, elem)),
+                Some(item_schema) if item_schema.is_object() => {
+                    arr.iter().all(|elem| matches_schema_prop(item_schema, elem))
+                }
                 _ => true,
             };
             min_items_ok && max_items_ok && items_ok
         }),
         Some("object") => v.as_object().is_some_and(|obj| {
-            let req_ok = d.get("required").and_then(V::as_array).is_none_or(|reqs| {
-                reqs.iter().all(|r| {
-                    r.as_str()
-                        .is_some_and(|rk| obj.get(rk).is_some_and(|rv| !rv.is_null()))
-                })
-            });
+            let req_ok = d
+                .get("required")
+                .and_then(V::as_array)
+                .is_none_or(|reqs| {
+                    reqs.iter().all(|r| {
+                        r.as_str()
+                            .is_some_and(|rk| obj.get(rk).is_some_and(|rv| !rv.is_null()))
+                    })
+                });
             let props_ok = match d.get("properties").and_then(V::as_object) {
                 Some(props) => obj.iter().all(|(k, fv)| {
                     if let Some(prop_schema) = props.get(k) {
@@ -1288,11 +1304,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
 }
 fn matches_schema_prop(d: &V, v: &V) -> bool {
     if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
-        return alts
-            .iter()
-            .filter(|alt| matches_schema_prop(alt, v))
-            .count()
-            == 1;
+        return alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() == 1;
     }
     if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
         return alts.iter().any(|alt| matches_schema_prop(alt, v));
@@ -1385,21 +1397,8 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" | "library_search" => &["action"],
-        "sdi_input" => &[
-            "action",
-            "key_fill_mode",
-            "timecode_source",
-            "timecode_drop_frame",
-            "pixel_format",
-        ],
-        "per_app_audio" => &[
-            "action",
-            "format",
-            "mode",
-            "audio_source",
-            "match_priority",
-            "channel_layout",
-        ],
+        "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
+        "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
     };
     for &key in folded {
@@ -1444,15 +1443,10 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
             return Ok(inner);
         }
     }
-    let Some(input) = object.get("input") else {
-        return Ok(args.clone());
-    };
+    let Some(input) = object.get("input") else { return Ok(args.clone()) };
     if matches!(
         name,
-        "audio_track_splitter"
-            | "audiobook_hub"
-            | "beat_analysis"
-            | "music_video_rip"
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
             | "premiere_ingest"
     ) && input
         .as_str()
@@ -1467,9 +1461,8 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
         V::Object(_) => Ok(input.clone()),
         V::String(text) => {
             check_no_duplicate_keys(text.as_bytes())?;
-            serde_json::from_str::<serde_json::Map<String, V>>(text)
-                .map(V::Object)
-                .map_err(|e| format!("Invalid {name} input: {e}"))
+            serde_json::from_str::<serde_json::Map<String,V>>(text)
+                .map(V::Object).map_err(|e| format!("Invalid {name} input: {e}"))
         }
         _ => Err("Operation input must be a JSON object or JSON text".into()),
     }
@@ -1569,10 +1562,8 @@ fn command_checked_with_cancel(
         "download_video" => {
             let start = number(x, "offset").map_err(|e| (-32602, e))?;
             let (b, n) = chunk(
-                &a.output(
-                    uid(field(x, "job_id").map_err(|e| (-32602, e))?).map_err(|e| (-32602, e))?,
-                )
-                .map_err(|e| (-32603, e))?,
+                &a.output(uid(field(x, "job_id").map_err(|e| (-32602, e))?).map_err(|e| (-32602, e))?)
+                    .map_err(|e| (-32603, e))?,
                 start,
                 number(x, "length").map_err(|e| (-32602, e))?,
             )
@@ -1642,10 +1633,7 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
         return None;
     }
     let empty = json!({});
-    let p = b
-        .get("params")
-        .filter(|value| !value.is_null())
-        .unwrap_or(&empty);
+    let p = b.get("params").filter(|value| !value.is_null()).unwrap_or(&empty);
     let value = match b["method"].as_str()? {
         "initialize" => {
             let ver = match p["protocolVersion"].as_str() {
@@ -1663,10 +1651,12 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
         | "settings.get"
         | "settings.set"
         | "settings_get"
-        | "settings_set" => match command(a, b["method"].as_str().unwrap(), p) {
-            Ok(value) => value,
-            Err(message) => return Some(err(-32602, &message)),
-        },
+        | "settings_set" => {
+            match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
         "settings.describe" | "settings_describe" => {
             let Some(map) = p.as_object() else {
                 return Some(err(-32602, "Expected JSON object"));
@@ -1698,9 +1688,7 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
         }
         "resources/subscribe" | "resources/unsubscribe"
             if p["uri"] == QUEUE || p["uri"] == EVENTS =>
-        {
-            json!({})
-        }
+            json!({}),
         "tools/call" => {
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
             let inflight = state.map(|st| st.mcp_begin_request(id));
@@ -1713,9 +1701,7 @@ fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> 
                 Ok(result) => {
                     // Preserve per-item results when a library batch has scoped I/O failures.
                     let failed = p["name"] == "library_export"
-                        && result["errors"]
-                            .as_array()
-                            .is_some_and(|errors| !errors.is_empty());
+                        && result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
                     json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":failed})
                 }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
@@ -2039,7 +2025,13 @@ impl ServerState {
     /// wire view. Enforces terminal-state immutability inside `self.tasks.lock()`
     /// so a concurrent `tasks/cancel` can never be overwritten to `completed` or
     /// `failed` (nor receive post-cancel artifacts).
-    fn a2a_finish_task(&self, id: &str, state: &str, text: &str, artifact: Option<V>) -> Option<V> {
+    fn a2a_finish_task(
+        &self,
+        id: &str,
+        state: &str,
+        text: &str,
+        artifact: Option<V>,
+    ) -> Option<V> {
         let mut tasks = self.tasks.lock().unwrap();
         let task = tasks.iter_mut().find(|t| t.id == id)?;
         if task.state == "canceled" || task.cancel.load(Relaxed) {
@@ -2208,10 +2200,7 @@ fn agent_envelope(a: &dyn App, state: &ServerState, call: &V, acp: bool) -> Opti
         return id.map(|id| {
             wrap(
                 id,
-                Err((
-                    -32600,
-                    "Invalid Request: the method field is required".into(),
-                )),
+                Err((-32600, "Invalid Request: the method field is required".into())),
             )
         });
     };
@@ -2239,7 +2228,12 @@ fn agent_envelope(a: &dyn App, state: &ServerState, call: &V, acp: bool) -> Opti
 }
 
 /// The ACP method table: session control for a connected agent host.
-fn acp_method(a: &dyn App, state: &ServerState, method: &str, p: &V) -> Result<V, (i64, String)> {
+fn acp_method(
+    a: &dyn App,
+    state: &ServerState,
+    method: &str,
+    p: &V,
+) -> Result<V, (i64, String)> {
     match method {
         "initialize" => {
             let negotiated = acp_initialize_params(p).map_err(|e| (-32602, e))?;
@@ -2390,7 +2384,9 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
             other => return Err((-32602, format!("Unknown session.prompt field {other:?}"))),
         }
     }
-    let session = field(p, "sessionId").map_err(|e| (-32602, e))?.to_owned();
+    let session = field(p, "sessionId")
+        .map_err(|e| (-32602, e))?
+        .to_owned();
     let blocks = p["prompt"]
         .as_array()
         .filter(|blocks| !blocks.is_empty())
@@ -2419,9 +2415,7 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
                                 ));
                             }
                         }
-                        other => {
-                            return Err((-32602, format!("Unknown text block field {other:?}")))
-                        }
+                        other => return Err((-32602, format!("Unknown text block field {other:?}"))),
                     }
                 }
                 let value = obj
@@ -2443,21 +2437,14 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
                             }) else {
                                 return Err((
                                     -32602,
-                                    "image.mimeType must be a valid image/* MIME type string"
-                                        .into(),
+                                    "image.mimeType must be a valid image/* MIME type string".into(),
                                 ));
                             };
                             let _ = mime;
                         }
                         "uri" => {
-                            if value
-                                .as_str()
-                                .is_none_or(|s| s.is_empty() || s.chars().any(char::is_control))
-                            {
-                                return Err((
-                                    -32602,
-                                    "image.uri must be a non-empty string".into(),
-                                ));
+                            if value.as_str().is_none_or(|s| s.is_empty() || s.chars().any(char::is_control)) {
+                                return Err((-32602, "image.uri must be a non-empty string".into()));
                             }
                         }
                         "_meta" => {
@@ -2490,10 +2477,7 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
                         "type" | "resource" => {}
                         "_meta" => {
                             if !value.is_object() {
-                                return Err((
-                                    -32602,
-                                    "resource._meta must be a JSON object".into(),
-                                ));
+                                return Err((-32602, "resource._meta must be a JSON object".into()));
                             }
                         }
                         other => {
@@ -2501,26 +2485,28 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
                         }
                     }
                 }
-                let resource = obj.get("resource").and_then(V::as_object).ok_or((
-                    -32602,
-                    "A resource block needs a resource object".to_string(),
-                ))?;
+                let resource = obj
+                    .get("resource")
+                    .and_then(V::as_object)
+                    .ok_or((-32602, "A resource block needs a resource object".to_string()))?;
                 for (rkey, rval) in resource {
                     match rkey.as_str() {
                         "uri" | "text" | "blob" | "mimeType" => {
                             if !rval.is_string() {
-                                return Err((-32602, format!("resource.{rkey} must be a string")));
+                                return Err((
+                                    -32602,
+                                    format!("resource.{rkey} must be a string"),
+                                ));
                             }
                         }
                         "_meta" => {
                             if !rval.is_object() {
-                                return Err((
-                                    -32602,
-                                    "resource._meta must be a JSON object".into(),
-                                ));
+                                return Err((-32602, "resource._meta must be a JSON object".into()));
                             }
                         }
-                        other => return Err((-32602, format!("Unknown resource field {other:?}"))),
+                        other => {
+                            return Err((-32602, format!("Unknown resource field {other:?}")))
+                        }
                     }
                 }
                 let uri = resource.get("uri").and_then(V::as_str).unwrap_or("").trim();
@@ -2566,13 +2552,7 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
         session_id: session.clone(),
         token: turn_cancel.clone(),
     };
-    let run = interop_run(
-        a,
-        &goal,
-        &context.join("\n"),
-        image.as_deref(),
-        &turn_cancel,
-    );
+    let run = interop_run(a, &goal, &context.join("\n"), image.as_deref(), &turn_cancel);
     drop(_turn_guard);
     if turn_cancel.load(Relaxed) {
         return Ok(json!({
@@ -2588,7 +2568,12 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
 }
 
 /// The A2A method table: task exchange with another instance.
-fn a2a_method(a: &dyn App, state: &ServerState, method: &str, p: &V) -> Result<V, (i64, String)> {
+fn a2a_method(
+    a: &dyn App,
+    state: &ServerState,
+    method: &str,
+    p: &V,
+) -> Result<V, (i64, String)> {
     match method {
         "agent/card" => Ok(a2a_agent_card(a, None, A2A_VERSION)),
         "ping" => Ok(json!({})),
@@ -2685,10 +2670,7 @@ fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i
         .get("parts")
         .and_then(V::as_array)
         .filter(|parts| !parts.is_empty())
-        .ok_or((
-            -32602,
-            "The message needs a non-empty parts array".to_string(),
-        ))?;
+        .ok_or((-32602, "The message needs a non-empty parts array".to_string()))?;
     let mut text = Vec::new();
     let mut context = Vec::new();
     let mut image = None;
@@ -2702,10 +2684,7 @@ fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i
             .ok_or((-32602, format!("Message part {i} needs a kind")))?;
         if let Some(meta) = obj.get("metadata") {
             if !meta.is_object() {
-                return Err((
-                    -32602,
-                    format!("Message part {i} metadata must be a JSON object"),
-                ));
+                return Err((-32602, format!("Message part {i} metadata must be a JSON object")));
             }
         }
         match kind {
@@ -2743,16 +2722,9 @@ fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i
                 let name = file.get("name").and_then(V::as_str).unwrap_or("").trim();
                 let uri = file.get("uri").and_then(V::as_str).unwrap_or("").trim();
                 let bytes = file.get("bytes").and_then(V::as_str).unwrap_or("").trim();
-                let mime = file
-                    .get("mimeType")
-                    .and_then(V::as_str)
-                    .unwrap_or("")
-                    .trim();
+                let mime = file.get("mimeType").and_then(V::as_str).unwrap_or("").trim();
                 if name.is_empty() && uri.is_empty() && bytes.is_empty() {
-                    return Err((
-                        -32602,
-                        "A file part needs a name, uri, or inline bytes".into(),
-                    ));
+                    return Err((-32602, "A file part needs a name, uri, or inline bytes".into()));
                 }
                 if !bytes.is_empty() {
                     let decoded = B64
@@ -2783,7 +2755,10 @@ fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i
                         context.push(format!("file {label} ({} bytes)", decoded.len()));
                     }
                 } else {
-                    context.push(format!("file {}", if name.is_empty() { uri } else { name }));
+                    context.push(format!(
+                        "file {}",
+                        if name.is_empty() { uri } else { name }
+                    ));
                 }
             }
             "data" => {
@@ -2841,13 +2816,7 @@ fn a2a_message_send(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, 
         parsed.context_id.clone(),
         parsed.user_message,
     );
-    match interop_run(
-        a,
-        &parsed.goal,
-        &parsed.context,
-        parsed.image.as_deref(),
-        &cancel,
-    ) {
+    match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
         Ok(answer) => {
             let artifact = json!({
                 "artifactId": random(),
@@ -2872,9 +2841,7 @@ fn a2a_message_send(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, 
                     return Ok(task);
                 }
             } else if cancel.load(Relaxed) {
-                return Ok(
-                    json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}),
-                );
+                return Ok(json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
             }
             Err((code, message))
         }
@@ -2891,10 +2858,7 @@ fn a2a_tasks_get(state: &ServerState, p: &V) -> Result<V, (i64, String)> {
             "id" => {}
             "historyLength" => {
                 let Some(n) = value.as_u64() else {
-                    return Err((
-                        -32602,
-                        "historyLength must be a non-negative integer".into(),
-                    ));
+                    return Err((-32602, "historyLength must be a non-negative integer".into()));
                 };
                 history_limit = Some(n as usize);
             }
@@ -2940,11 +2904,7 @@ pub(crate) fn operation_token() -> Option<Arc<AtomicBool>> {
 }
 
 pub(crate) fn operation_cancelled() -> bool {
-    OPERATION_STOP.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|stop| stop.load(Relaxed))
-    })
+    OPERATION_STOP.with(|slot| slot.borrow().as_ref().is_some_and(|stop| stop.load(Relaxed)))
 }
 
 // The token follows only this synchronous dispatch. Never leak cancellation
@@ -2991,7 +2951,10 @@ fn interop_run(
                 };
                 for key in map.keys() {
                     if !matches!(key.as_str(), "operation" | "arguments") {
-                        return Err((-32602, format!("Unknown operation command field {key:?}")));
+                        return Err((
+                            -32602,
+                            format!("Unknown operation command field {key:?}"),
+                        ));
                     }
                 }
                 if image.is_some() || !context.is_empty() {
@@ -3130,49 +3093,23 @@ fn serve(
         return reply(&mut s, "403 Forbidden", "", b"Access denied");
     }
     if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
-        if !addr.ip().is_loopback()
-            || !s.peer_addr().s()?.ip().is_loopback()
+        if !addr.ip().is_loopback() || !s.peer_addr().s()?.ip().is_loopback()
             || req.path != Some("/studio")
         {
             return reply(&mut s, "403 Forbidden", "", b"Local Studio control only");
         }
         let nonce = get("Sec-WebSocket-Key");
-        if req.method != Some("GET")
-            || req.version != Some(1)
+        if req.method != Some("GET") || req.version != Some(1)
             || !get("Upgrade").eq_ignore_ascii_case("websocket")
-            || !get("Connection")
-                .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            || !get("Connection").split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
             || get("Sec-WebSocket-Version") != "13"
             || !B64.decode(nonce).is_ok_and(|bytes| bytes.len() == 16)
-            || !matches!(get("Content-Length"), "" | "0")
-            || !get("Transfer-Encoding").is_empty()
-            || [
-                "Host",
-                "Authorization",
-                "Sec-WebSocket-Key",
-                "Sec-WebSocket-Version",
-                "Upgrade",
-            ]
-            .iter()
-            .any(|k| {
-                req.headers
-                    .iter()
-                    .filter(|h| h.name.eq_ignore_ascii_case(k))
-                    .count()
-                    != 1
-            })
-            || req
-                .headers
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case("Origin"))
+            || !matches!(get("Content-Length"), "" | "0") || !get("Transfer-Encoding").is_empty()
+            || ["Host", "Authorization", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Upgrade"]
+                .iter().any(|k| req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(k)).count() != 1)
+            || req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Origin"))
         {
-            return reply(
-                &mut s,
-                "400 Bad Request",
-                "Sec-WebSocket-Version: 13\r\n",
-                b"Invalid WebSocket upgrade",
-            );
+            return reply(&mut s, "400 Bad Request", "Sec-WebSocket-Version: 13\r\n", b"Invalid WebSocket upgrade");
         }
         return a.studio_socket(s, nonce, &data[start..], live);
     }
@@ -3191,21 +3128,10 @@ fn serve(
     }
     let have = len.min(data.len() - start);
     let b = if rpc_body {
-        if disc_library::parse_budget::ParseBudget::system()
-            .check(len)
-            .is_err()
-        {
-            return reply(
-                &mut s,
-                "413 Payload Too Large",
-                "",
-                b"Request exceeds available memory",
-            );
+        if disc_library::parse_budget::ParseBudget::system().check(len).is_err() {
+            return reply(&mut s, "413 Payload Too Large", "", b"Request exceeds available memory");
         }
-        let body = read_rpc_bytes(
-            (&mut s).take((len - have) as u64),
-            &data[start..start + have],
-        )?;
+        let body = read_rpc_bytes((&mut s).take((len - have) as u64), &data[start..start + have])?;
         if body.len() != len {
             return Err("Incomplete request body".into());
         }
@@ -3236,11 +3162,7 @@ fn serve(
         }
         let requested_ver = {
             let v = get("A2A-Version");
-            if v.is_empty() {
-                get("X-A2A-Version")
-            } else {
-                v
-            }
+            if v.is_empty() { get("X-A2A-Version") } else { v }
         };
         let negotiated = match negotiate_a2a_version(requested_ver) {
             Ok(v) => v,
@@ -3276,10 +3198,7 @@ fn serve(
         };
         if method == "DELETE" {
             let prefix = format!("{sid}\u{1}");
-            subscriptions
-                .lock()
-                .unwrap()
-                .retain(|k| !k.starts_with(&prefix));
+            subscriptions.lock().unwrap().retain(|k| !k.starts_with(&prefix));
             return reply(&mut s, "204 No Content", "", b"");
         }
         if method == "GET" && get("accept").contains("text/event-stream") {
@@ -3366,10 +3285,7 @@ fn serve(
                     subs.insert(format!("{sid}\u{1}{uri}"));
                 }
                 Some("resources/unsubscribe") => {
-                    subscriptions
-                        .lock()
-                        .unwrap()
-                        .remove(&format!("{sid}\u{1}{uri}"));
+                    subscriptions.lock().unwrap().remove(&format!("{sid}\u{1}{uri}"));
                 }
                 _ => {}
             }
@@ -3409,18 +3325,13 @@ fn serve(
         if !acp {
             let requested_ver = {
                 let v = get("A2A-Version");
-                if v.is_empty() {
-                    get("X-A2A-Version")
-                } else {
-                    v
-                }
+                if v.is_empty() { get("X-A2A-Version") } else { v }
             };
             let negotiated = match negotiate_a2a_version(requested_ver) {
                 Ok(v) => v,
                 Err(msg) => {
                     let id = call.get("id").cloned().unwrap_or(V::Null);
-                    let body =
-                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":msg}});
+                    let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":msg}});
                     return reply(&mut s, "400 Bad Request", json, body.to_string().as_bytes());
                 }
             };
@@ -3467,13 +3378,7 @@ fn serve(
                 });
                 write!(s, "data: {working_evt}\n\n").s()?;
                 let _ = s.flush();
-                match interop_run(
-                    a,
-                    &parsed.goal,
-                    &parsed.context,
-                    parsed.image.as_deref(),
-                    &cancel,
-                ) {
+                match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
                     Ok(answer) => {
                         let artifact = json!({
                             "artifactId": random(),
@@ -4030,24 +3935,12 @@ pub(crate) fn peer_device<'a>(capabilities: &'a V, requested: &str) -> R<&'a str
     if requested == "auto" {
         if let Some(entries) = capabilities["devices"].as_array() {
             for class in ["npu", "gpu", "dsp"] {
-                if let Some(id) = entries
-                    .iter()
-                    .find(|d| d["available"] == true && d["backend"] == class)
-                    .and_then(|d| d["id"].as_str())
-                {
-                    return Ok(id);
-                }
+                if let Some(id) = entries.iter().find(|d| d["available"] == true && d["backend"] == class)
+                    .and_then(|d| d["id"].as_str()) { return Ok(id); }
             }
         }
-        if let Some(id) = capabilities["optional_devices"]
-            .as_array()
-            .and_then(|slots| {
-                slots
-                    .iter()
-                    .filter_map(V::as_str)
-                    .find(|id| id.starts_with("cuda:"))
-            })
-        {
+        if let Some(id) = capabilities["optional_devices"].as_array()
+            .and_then(|slots| slots.iter().filter_map(V::as_str).find(|id| id.starts_with("cuda:"))) {
             return Ok(id);
         }
         return Ok("cpu");
@@ -4069,7 +3962,8 @@ pub(crate) fn peer_device<'a>(capabilities: &'a V, requested: &str) -> R<&'a str
         let eligible = entries
             .iter()
             .filter(|d| {
-                d["available"] == true && (d["backend"] == class || d["backend"] == raw_class)
+                d["available"] == true
+                    && (d["backend"] == class || d["backend"] == raw_class)
             })
             .filter_map(|d| d["id"].as_str());
         if let Some(id) = eligible.clone().find(|id| *id == requested) {
@@ -4110,7 +4004,7 @@ impl Client {
         geometry: (u32, u32),
         engine: &str,
         device: &str,
-        quality: Option<(&str, &str)>,
+        quality: Option<(&str,&str)>,
         mut tick: impl FnMut(&str, f32, &str) -> R<()>,
         pause: &AtomicBool,
         stop: &AtomicBool,
@@ -4119,11 +4013,7 @@ impl Client {
         let requested = device;
         let device = peer_device(&engines, requested)?;
         if requested != device {
-            tick(
-                "Negotiating",
-                0.,
-                &format!("Worker mapped {requested} to {device}"),
-            )?;
+            tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
         }
         if !engines["engines"]
             .as_array()
@@ -4131,13 +4021,10 @@ impl Client {
         {
             return Err(format!("Paired worker lacks {engine}"));
         }
-        if let Some((rate, cleanup)) = quality {
-            for (name, value) in [("bitrate", rate), ("cleanup", cleanup)] {
-                if !engines[name]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == value))
-                {
-                    return Err(format!("Paired worker does not support {name} {value}. Update it before sending this movie."));
+        if let Some((rate,cleanup))=quality {
+            for (name,value) in [("bitrate",rate),("cleanup",cleanup)]{
+                if !engines[name].as_array().is_some_and(|a|a.iter().any(|v|v==value)){
+                    return Err(format!("Paired worker does not support {name} {value}. Update it before sending this movie."))
                 }
             }
         }
@@ -4218,12 +4105,9 @@ impl Client {
         self.call("finish_upload", json!({"upload_id":id}))?;
         let mut job = rec["job_id"].as_str().unwrap_or("").to_string();
         if job.is_empty() {
-            let mut req = json!({"upload_id":id,"width":geometry.0,"height":geometry.1,"engine":engine,"device":device});
-            if let Some((rate, cleanup)) = quality {
-                req["bitrate"] = json!(rate);
-                req["cleanup"] = json!(cleanup)
-            }
-            let result = self.call("request_upscale", req)?;
+            let mut req=json!({"upload_id":id,"width":geometry.0,"height":geometry.1,"engine":engine,"device":device});
+            if let Some((rate,cleanup))=quality{req["bitrate"]=json!(rate);req["cleanup"]=json!(cleanup)}
+            let result=self.call("request_upscale",req)?;
             job = field(&result, "job_id")?.into();
             rec["job_id"] = json!(job);
             fs::write(&stamp, rec.to_string()).s()?;
@@ -4366,27 +4250,10 @@ mod checks {
         assert_eq!(peer_device(&peer, "npu:ready").unwrap(), "npu:ready");
         assert_eq!(peer_device(&peer, "cpu").unwrap(), "cpu");
         assert_eq!(peer_device(&peer, "auto").unwrap(), "npu:ready");
-        assert_eq!(
-            peer_device(
-                &json!({"devices":[{"id":"gpu:ready","backend":"gpu","available":true}]}),
-                "auto"
-            )
-            .unwrap(),
-            "gpu:ready"
-        );
-        assert_eq!(
-            peer_device(
-                &json!({"devices":[{"id":"dsp","backend":"dsp","available":true}]}),
-                "auto"
-            )
-            .unwrap(),
-            "dsp"
-        );
+        assert_eq!(peer_device(&json!({"devices":[{"id":"gpu:ready","backend":"gpu","available":true}]}), "auto").unwrap(), "gpu:ready");
+        assert_eq!(peer_device(&json!({"devices":[{"id":"dsp","backend":"dsp","available":true}]}), "auto").unwrap(), "dsp");
         assert_eq!(peer_device(&json!({"devices":[]}), "auto").unwrap(), "cpu");
-        assert_eq!(
-            peer_device(&json!({"optional_devices":["cuda:0"]}), "auto").unwrap(),
-            "cuda:0"
-        );
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "auto").unwrap(), "cuda:0");
         assert!(peer_device(&peer, "bogus").is_err());
         assert!(peer_device(&peer, "").is_err());
         assert_eq!(peer_device(&peer, "gpu").unwrap(), "gpu:local");
@@ -4667,21 +4534,9 @@ mod checks {
             true,
         );
         assert!(notification.is_none());
-        let version = agent_envelope(
-            &app,
-            &state,
-            &json!({"jsonrpc":"1.0","id":1,"method":"initialize"}),
-            true,
-        )
-        .unwrap();
+        let version = agent_envelope(&app, &state, &json!({"jsonrpc":"1.0","id":1,"method":"initialize"}), true).unwrap();
         assert_eq!(version["error"]["code"], -32600);
-        let params = agent_envelope(
-            &app,
-            &state,
-            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":5}),
-            true,
-        )
-        .unwrap();
+        let params = agent_envelope(&app, &state, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":5}), true).unwrap();
         assert_eq!(params["error"]["code"], -32602);
         let unknown_method = envelope("session/bogus", json!({})).unwrap();
         assert_eq!(unknown_method["error"]["code"], -32601);
@@ -4756,9 +4611,7 @@ mod checks {
         )
         .unwrap();
         assert_eq!(missing_task["error"]["code"], -32001);
-        let follow = send(
-            json!({"role":"user","messageId":"m-2","taskId":"ctx-9","parts":[{"kind":"text","text":structured.to_string()}]}),
-        );
+        let follow = send(json!({"role":"user","messageId":"m-2","taskId":"ctx-9","parts":[{"kind":"text","text":structured.to_string()}]}));
         assert_eq!(follow["result"]["contextId"], "ctx-9");
         let attached = send(json!({"role":"user","messageId":"m-3","parts":[
             {"kind":"text","text":structured.to_string()},
@@ -4773,23 +4626,17 @@ mod checks {
             {"kind":"text","text":"inspect"},
             {"kind":"file","file":{"bytes": "!!!not-base64!!!", "mimeType": "image/png"}}]}));
         assert_eq!(bad_b64["error"]["code"], -32602);
-        let role =
-            send(json!({"role":"system","messageId":"m","parts":[{"kind":"text","text":"x"}]}));
+        let role = send(json!({"role":"system","messageId":"m","parts":[{"kind":"text","text":"x"}]}));
         assert_eq!(role["error"]["code"], -32602);
         let norole = send(json!({"messageId":"m","parts":[{"kind":"text","text":"x"}]}));
         assert_eq!(norole["error"]["code"], -32602);
         let empty = send(json!({"role":"user","messageId":"m","parts":[]}));
         assert_eq!(empty["error"]["code"], -32602);
-        let kind =
-            send(json!({"role":"user","messageId":"m","parts":[{"kind":"audio","text":"x"}]}));
+        let kind = send(json!({"role":"user","messageId":"m","parts":[{"kind":"audio","text":"x"}]}));
         assert_eq!(kind["error"]["code"], -32602);
-        let file = send(
-            json!({"role":"user","messageId":"m","parts":[{"kind":"file","file":{"mimeType":"video/mp4"}}]}),
-        );
+        let file = send(json!({"role":"user","messageId":"m","parts":[{"kind":"file","file":{"mimeType":"video/mp4"}}]}));
         assert_eq!(file["error"]["code"], -32602);
-        let extra = send(
-            json!({"role":"user","messageId":"m","parts":[{"kind":"text","text":"x"}],"extra":1}),
-        );
+        let extra = send(json!({"role":"user","messageId":"m","parts":[{"kind":"text","text":"x"}],"extra":1}));
         assert_eq!(extra["error"]["code"], -32602);
         let method = agent_envelope(
             &app,
@@ -4931,9 +4778,7 @@ mod checks {
         .unwrap();
         let peer = peer_file(&root, mcp_only.port());
         // Agent card returns 404 when A2A is off.
-        assert!(peer
-            .http("GET", "/.well-known/agent-card.json", "", &[])
-            .is_err());
+        assert!(peer.http("GET", "/.well-known/agent-card.json", "", &[]).is_err());
         let call = |path: &str, method: &str, params: V| -> V {
             let body = peer
                 .http(
@@ -5066,9 +4911,7 @@ mod checks {
             .unwrap()
             .contains("The A2A endpoint is switched off"));
         // The A2A agent card belongs to the A2A route, so it stays hidden.
-        assert!(peer
-            .http("GET", "/.well-known/agent-card.json", "", &[])
-            .is_err());
+        assert!(peer.http("GET", "/.well-known/agent-card.json", "", &[]).is_err());
         // The served route answers normally.
         let acp: V = serde_json::from_slice(
             &peer
@@ -5214,12 +5057,7 @@ mod checks {
                 "params": {"sessionId": prompt_sid, "prompt": [{"type": "text", "text": "slow question"}]}
             });
             let resp = prompt_peer
-                .http(
-                    "POST",
-                    "/acp",
-                    "Content-Type: application/json\r\n",
-                    body.to_string().as_bytes(),
-                )
+                .http("POST", "/acp", "Content-Type: application/json\r\n", body.to_string().as_bytes())
                 .unwrap();
             serde_json::from_slice::<V>(&resp).unwrap()
         });
@@ -5234,22 +5072,11 @@ mod checks {
             "params": {"sessionId": sid}
         });
         let cancel_reply = peer
-            .http(
-                "POST",
-                "/acp",
-                "Content-Type: application/json\r\n",
-                cancel_notif.to_string().as_bytes(),
-            )
+            .http("POST", "/acp", "Content-Type: application/json\r\n", cancel_notif.to_string().as_bytes())
             .unwrap();
-        assert!(
-            cancel_reply.is_empty(),
-            "notification returns 202 empty body"
-        );
+        assert!(cancel_reply.is_empty(), "notification returns 202 empty body");
         let prompt_reply = handle.join().unwrap();
-        assert_eq!(
-            prompt_reply["result"]["stopReason"], "cancelled",
-            "{prompt_reply}"
-        );
+        assert_eq!(prompt_reply["result"]["stopReason"], "cancelled", "{prompt_reply}");
 
         // 2. Open MCP SSE stream, then switch MCP off while ACP/A2A stay on; stream must terminate promptly.
         let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -5286,9 +5113,7 @@ mod checks {
         assert!(!cancel_flag.load(Relaxed));
 
         // Simulate tasks/cancel racing right before a2a_finish_task acquires the lock.
-        let canceled = state
-            .a2a_cancel_task(&task_id)
-            .expect("cancel working task");
+        let canceled = state.a2a_cancel_task(&task_id).expect("cancel working task");
         assert_eq!(canceled["status"]["state"], "canceled");
         assert!(cancel_flag.load(Relaxed));
 
@@ -5326,14 +5151,8 @@ mod checks {
         assert!(!turn2.load(Relaxed));
 
         assert!(state.acp_cancel_session(&sid));
-        assert!(
-            turn1.load(Relaxed),
-            "first overlapping turn must not be clobbered"
-        );
-        assert!(
-            turn2.load(Relaxed),
-            "second overlapping turn must also cancel"
-        );
+        assert!(turn1.load(Relaxed), "first overlapping turn must not be clobbered");
+        assert!(turn2.load(Relaxed), "second overlapping turn must also cancel");
 
         state.acp_finish_turn(&sid, &turn1);
         state.acp_finish_turn(&sid, &turn2);
@@ -5518,10 +5337,7 @@ mod checks {
         while !started.load(Relaxed) && wait.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            started.load(Relaxed),
-            "in-flight MCP tool call should start"
-        );
+        assert!(started.load(Relaxed), "in-flight MCP tool call should start");
 
         let cancel_notif = json!({
             "jsonrpc": "2.0",
@@ -5536,10 +5352,7 @@ mod checks {
                 cancel_notif.to_string().as_bytes(),
             )
             .unwrap();
-        assert!(
-            reply.is_empty(),
-            "notifications/cancelled returns 202 empty body"
-        );
+        assert!(reply.is_empty(), "notifications/cancelled returns 202 empty body");
 
         let response = handle.join().unwrap();
         assert_eq!(
