@@ -226,7 +226,9 @@ unsafe fn max_abs_avx512f(src: &[f64], lo: usize, hi: usize) -> f64 {
         let v = _mm512_loadu_pd(chunk.as_ptr());
         acc = _mm512_max_pd(acc, _mm512_and_pd(v, sign));
     }
-    let mut best = horizontal_max_pd(_mm512_castpd512_pd128(acc));
+    // Reduce every accumulator lane: casting to 128 bits first would drop
+    // lanes 2-7 and underreport the peak.
+    let mut best = _mm512_reduce_max_pd(acc);
     for sample in chunks.remainder() {
         best = best.max(sample.abs());
     }
@@ -685,7 +687,11 @@ unsafe fn excess_map_avx512f(
         idx = _mm512_add_pd(idx, step);
         start += 8;
     }
-    for (j, (slot, value)) in out[start..].iter_mut().zip(curve[start..].iter()).enumerate() {
+    for (j, (slot, value)) in out[start..]
+        .iter_mut()
+        .zip(curve[start..].iter())
+        .enumerate()
+    {
         let t = (offset + start + j + 1) as f64 / span;
         let u = 1.0 - t;
         let floor = t * u * ((peak - a0) * u + (peak - b0) * t) / span;
@@ -730,8 +736,10 @@ unsafe fn excess_map_avx2_fma(
             ),
             span_v,
         );
-        let excess =
-            _mm256_max_pd(_mm256_sub_pd(_mm256_loadu_pd(curve.as_ptr().add(start)), peak_v), floor);
+        let excess = _mm256_max_pd(
+            _mm256_sub_pd(_mm256_loadu_pd(curve.as_ptr().add(start)), peak_v),
+            floor,
+        );
         let q = _mm256_div_pd(excess, bound_v);
         let value = _mm256_add_pd(
             peak_v,
@@ -744,7 +752,11 @@ unsafe fn excess_map_avx2_fma(
         idx = _mm256_add_pd(idx, step);
         start += 4;
     }
-    for (j, (slot, value)) in out[start..].iter_mut().zip(curve[start..].iter()).enumerate() {
+    for (j, (slot, value)) in out[start..]
+        .iter_mut()
+        .zip(curve[start..].iter())
+        .enumerate()
+    {
         let t = (offset + start + j + 1) as f64 / span;
         let u = 1.0 - t;
         let floor = t * u * ((peak - a0) * u + (peak - b0) * t) / span;
@@ -789,7 +801,10 @@ unsafe fn excess_map_sse2(
             ),
             span_v,
         );
-        let excess = _mm_max_pd(_mm_sub_pd(_mm_loadu_pd(curve.as_ptr().add(start)), peak_v), floor);
+        let excess = _mm_max_pd(
+            _mm_sub_pd(_mm_loadu_pd(curve.as_ptr().add(start)), peak_v),
+            floor,
+        );
         let q = _mm_div_pd(excess, bound_v);
         let value = _mm_add_pd(
             peak_v,
@@ -799,7 +814,11 @@ unsafe fn excess_map_sse2(
         idx = _mm_add_pd(idx, step);
         start += 2;
     }
-    for (j, (slot, value)) in out[start..].iter_mut().zip(curve[start..].iter()).enumerate() {
+    for (j, (slot, value)) in out[start..]
+        .iter_mut()
+        .zip(curve[start..].iter())
+        .enumerate()
+    {
         let t = (offset + start + j + 1) as f64 / span;
         let u = 1.0 - t;
         let floor = t * u * ((peak - a0) * u + (peak - b0) * t) / span;
@@ -844,7 +863,10 @@ unsafe fn excess_map_neon(
             ),
             span_v,
         );
-        let excess = vmaxq_f64(vsubq_f64(vld1q_f64(curve.as_ptr().add(start)), peak_v), floor);
+        let excess = vmaxq_f64(
+            vsubq_f64(vld1q_f64(curve.as_ptr().add(start)), peak_v),
+            floor,
+        );
         let q = vdivq_f64(excess, bound_v);
         let value = vaddq_f64(
             peak_v,
@@ -854,12 +876,75 @@ unsafe fn excess_map_neon(
         idx = vaddq_f64(idx, step);
         start += 2;
     }
-    for (j, (slot, value)) in out[start..].iter_mut().zip(curve[start..].iter()).enumerate() {
+    for (j, (slot, value)) in out[start..]
+        .iter_mut()
+        .zip(curve[start..].iter())
+        .enumerate()
+    {
         let t = (offset + start + j + 1) as f64 / span;
         let u = 1.0 - t;
         let floor = t * u * ((peak - a0) * u + (peak - b0) * t) / span;
         let excess = (value - peak).max(floor);
         let q = excess / bound;
         *slot = peak + excess / (q * q + 1.0).sqrt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The AVX-512 peak reduction must see every one of the eight accumulator
+    /// lanes. The original code cast the 512-bit accumulator to 128 bits
+    /// before reducing, which silently dropped lanes 2-7 and could underreport
+    /// a track peak parked in an upper lane. Each case below parks the single
+    /// largest magnitude in one lane and requires the kernel to return it.
+    ///
+    /// The body only executes where the processor enables AVX-512F; elsewhere
+    /// the dispatcher falls back to scalar, so the test passes without
+    /// exercising the vector body rather than failing on missing hardware.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn max_abs_avx512f_reduces_every_vector_lane() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        // One vector: a distinct peak in each of the eight lanes.
+        for peak_lane in 0..8 {
+            let mut src = vec![0.25f64; 8];
+            src[peak_lane] = 1.5 + 0.125 * peak_lane as f64;
+            let got = unsafe { max_abs_avx512f(&src, 0, src.len()) };
+            assert!(
+                (got - src[peak_lane]).abs() < 1e-12,
+                "single-vector peak in lane {peak_lane}: got {got}, want {}",
+                src[peak_lane]
+            );
+        }
+        // Negative peaks exercise the sign mask in every lane too.
+        for peak_lane in 0..8 {
+            let mut src = vec![0.25f64; 8];
+            src[peak_lane] = -(1.5 + 0.125 * peak_lane as f64);
+            let got = unsafe { max_abs_avx512f(&src, 0, src.len()) };
+            assert!(
+                (got - src[peak_lane].abs()).abs() < 1e-12,
+                "negative peak in lane {peak_lane}: got {got}, want {}",
+                src[peak_lane].abs()
+            );
+        }
+        // Peaks spread across two vectors must accumulate to the global max,
+        // including one in an upper lane of the second vector.
+        let mut two = vec![0.25f64; 16];
+        two[2] = 0.75;
+        two[11] = 2.5;
+        let got = unsafe { max_abs_avx512f(&two, 0, two.len()) };
+        assert!((got - 2.5).abs() < 1e-12, "cross-vector peak: got {got}");
+        // The remainder tail is still scanned, and a clean range starts at 0.
+        let mut tail = vec![0.5f64; 11];
+        tail[10] = 1.875;
+        let got = unsafe { max_abs_avx512f(&tail, 0, tail.len()) };
+        assert!((got - 1.875).abs() < 1e-12, "remainder peak: got {got}");
+        let clean = vec![0.5f64; 8];
+        let got = unsafe { max_abs_avx512f(&clean, 0, 0) };
+        assert_eq!(got, 0.0, "empty range must reduce from zero");
     }
 }

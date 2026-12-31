@@ -164,12 +164,7 @@ fn minimum_curvature(
     let mut h1 = vec![0.0; count.saturating_sub(1)];
     let mut h2 = vec![0.0; count.saturating_sub(2)];
     let mut rhs = vec![0.0; count];
-    let p_min = anchors
-        .iter()
-        .map(|(p, _)| *p)
-        .min()
-        .unwrap_or(0)
-        .min(0);
+    let p_min = anchors.iter().map(|(p, _)| *p).min().unwrap_or(0).min(0);
     let p_max = anchors
         .iter()
         .map(|(p, _)| *p)
@@ -197,12 +192,16 @@ fn minimum_curvature(
         for &(k1, c1) in terms {
             rhs[k1] -= c1 * cst;
             for &(k2, c2) in terms {
-                let (lo, hi) = if k1 <= k2 { (k1, k2) } else { (k2, k1) };
+                // Each unordered pair contributes its outer product once;
+                // the reversed order would double every off-diagonal band.
+                if k2 < k1 {
+                    continue;
+                }
                 let entry = c1 * c2;
-                match hi - lo {
-                    0 => h0[lo] += entry,
-                    1 => h1[lo] += entry,
-                    2 => h2[lo] += entry,
+                match k2 - k1 {
+                    0 => h0[k1] += entry,
+                    1 => h1[k1] += entry,
+                    2 => h2[k1] += entry,
                     _ => unreachable!("second differences couple columns at most two apart"),
                 }
             }
@@ -281,14 +280,16 @@ fn minimum_curvature(
     for i in 0..count {
         rhs[i] /= d[i];
     }
-    // Back substitution L^T x = z, in place.
+    // Back substitution L^T x = z, in place. The reverse walk consumes the
+    // already-solved neighbours in `out`, so the pinned identity rows are
+    // reproduced exactly and the active-set argument below holds.
     for i in (0..count).rev() {
         let mut x = rhs[i];
         if i + 1 < count {
-            x -= l1[i] * rhs[i + 1];
+            x -= l1[i] * out[i + 1];
         }
         if i + 2 < count {
-            x -= l2[i] * rhs[i + 2];
+            x -= l2[i] * out[i + 2];
         }
         out[i] = x;
     }
@@ -297,17 +298,33 @@ fn minimum_curvature(
 /// Refine the minimum-curvature spline of one run against the clipping
 /// measurement model: a truly clipped sample lies at or above the observed
 /// plateau and at or below the documented lift bound. Violators are pinned and
-/// the curvature system re-solved until the run is consistent. The active set
-/// grows monotonically, so the loop is bounded; the final projection keeps the
-/// curve inside the measurement box even if it has not converged.
-fn spline_refine(anchors: &[(isize, f64)], count: usize, peak: f64, bound: f64, curve: &mut [f64]) {
+/// the curvature system re-solved until the run is consistent. Every pass pins
+/// each violating sample, and a pinned sample's identity row reproduces it
+/// exactly in every later solve, so the active set grows monotonically: the
+/// loop performs at most one solve per sample and returns as soon as a solve
+/// leaves every sample inside the measurement box. It returns the number of
+/// active-set solves it performed. Cancellation is checked before every solve.
+fn spline_refine(
+    anchors: &[(isize, f64)],
+    count: usize,
+    peak: f64,
+    bound: f64,
+    curve: &mut [f64],
+    stop: &AtomicBool,
+) -> Result<usize> {
     let mut fixed: Vec<Option<f64>> = vec![None; count];
     let ceiling = peak + bound;
-    for _ in 0..64 {
+    let mut passes = 0;
+    loop {
+        check(stop)?;
+        passes += 1;
         minimum_curvature(count, anchors, &fixed, curve);
         let mut delta = 0.0f64;
         let mut changed = false;
         for (j, value) in curve.iter_mut().enumerate() {
+            if j % 4096 == 0 {
+                check(stop)?;
+            }
             let clamped = value.clamp(peak, ceiling);
             if clamped != *value {
                 delta = delta.max((clamped - *value).abs());
@@ -317,7 +334,7 @@ fn spline_refine(anchors: &[(isize, f64)], count: usize, peak: f64, bound: f64, 
             }
         }
         if !changed || delta < 1e-12 {
-            return;
+            return Ok(passes);
         }
     }
 }
@@ -382,7 +399,7 @@ impl Signal<'_> {
         let dominance = curve.iter().filter(|value| **value < peak).count();
         if dominance * 2 > count {
             let anchors = anchors(self.pcm, stride, start, end, count, sign);
-            spline_refine(&anchors, count, peak, bound, curve);
+            spline_refine(&anchors, count, peak, bound, curve, self.stop)?;
         }
         if part.values.len() < count {
             part.values.resize(count, 0.0);
@@ -412,10 +429,10 @@ impl Signal<'_> {
     fn scan(&self, range: std::ops::Range<usize>) -> Result<Part> {
         let mut part = Part::default();
         let step = self.channels;
-        part.stats.input_peak = part
-            .stats
-            .input_peak
-            .max(kernels::max_abs(self.pcm, range.start, range.end, self.isa));
+        part.stats.input_peak =
+            part.stats
+                .input_peak
+                .max(kernels::max_abs(self.pcm, range.start, range.end, self.isa));
         for (n, i) in range.enumerate() {
             if n % 4096 == 0 {
                 check(self.stop)?;
@@ -547,12 +564,7 @@ pub fn repair(
         workers_used: active,
         ..Statistics::default()
     };
-    for Part {
-        stats,
-        changes,
-        ..
-    } in parts
-    {
+    for Part { stats, changes, .. } in parts {
         total.positive_runs += stats.positive_runs;
         total.negative_runs += stats.negative_runs;
         total.clipped_samples += stats.clipped_samples;
@@ -717,8 +729,7 @@ mod tests {
         let mut direct = pcm.clone();
         let expected = repair(&mut direct, 2, Settings::default(), 4, &RUN).unwrap();
         let schedule = ConversionSchedule::new(4, 64 << 10);
-        let scheduled =
-            schedule.run(|| repair(&mut pcm, 2, Settings::default(), 4, &RUN).unwrap());
+        let scheduled = schedule.run(|| repair(&mut pcm, 2, Settings::default(), 4, &RUN).unwrap());
         assert_eq!(scheduled, expected);
         assert_eq!(pcm, direct);
         assert!(
@@ -742,14 +753,33 @@ mod tests {
             let mut vector_curve = vec![0.0; curve.len()];
             kernels::curve_hermite(&mut vector_curve, 3, 251.0, 0.42, 0.11, 0.39, -0.07, isa);
             let mut scalar_curve = vec![0.0; curve.len()];
-            kernels::curve_hermite(&mut scalar_curve, 3, 251.0, 0.42, 0.11, 0.39, -0.07, kernels::Isa::Scalar);
+            kernels::curve_hermite(
+                &mut scalar_curve,
+                3,
+                251.0,
+                0.42,
+                0.11,
+                0.39,
+                -0.07,
+                kernels::Isa::Scalar,
+            );
             for (v, s) in vector_curve.iter().zip(&scalar_curve) {
                 assert!((v - s).abs() < 1e-9, "curve_hermite {isa:?}: {v} vs {s}");
             }
             let mut vector_map = vec![0.0; curve.len()];
             let mut scalar_map = vec![0.0; curve.len()];
             kernels::excess_map(&mut vector_map, &curve, 3, 251.0, 0.5, 0.42, 0.39, 1.4, isa);
-            kernels::excess_map(&mut scalar_map, &curve, 3, 251.0, 0.5, 0.42, 0.39, 1.4, kernels::Isa::Scalar);
+            kernels::excess_map(
+                &mut scalar_map,
+                &curve,
+                3,
+                251.0,
+                0.5,
+                0.42,
+                0.39,
+                1.4,
+                kernels::Isa::Scalar,
+            );
             for (v, s) in vector_map.iter().zip(&scalar_map) {
                 assert!((v - s).abs() < 1e-9, "excess_map {isa:?}: {v} vs {s}");
             }
@@ -788,7 +818,10 @@ mod tests {
                 }
             })
             .collect();
-        let clipped: Vec<f64> = clean.iter().map(|x| x.clamp(-threshold, threshold)).collect();
+        let clipped: Vec<f64> = clean
+            .iter()
+            .map(|x| x.clamp(-threshold, threshold))
+            .collect();
         let settings = Settings {
             threshold,
             negative_threshold: threshold,
@@ -800,9 +833,8 @@ mod tests {
         let mut repaired = clipped.clone();
         let stats = repair(&mut repaired, 1, settings, 4, &RUN).unwrap();
         let baseline = hermite_baseline(&clipped, threshold, 0.5, 8.0, 2);
-        let error = |out: &[f64]| -> f64 {
-            out.iter().zip(&clean).map(|(x, y)| (x - y).powi(2)).sum()
-        };
+        let error =
+            |out: &[f64]| -> f64 { out.iter().zip(&clean).map(|(x, y)| (x - y).powi(2)).sum() };
         let produced: f64 = repaired
             .iter()
             .zip(&clean)
@@ -829,7 +861,10 @@ mod tests {
         let clean: Vec<f64> = (0..20000)
             .map(|i| 1.05 * (i as f64 * std::f64::consts::TAU / 4000.0).sin())
             .collect();
-        let clipped: Vec<f64> = clean.iter().map(|x| x.clamp(-threshold, threshold)).collect();
+        let clipped: Vec<f64> = clean
+            .iter()
+            .map(|x| x.clamp(-threshold, threshold))
+            .collect();
         let mut repaired = clipped.clone();
         let settings = Settings {
             threshold,
@@ -931,5 +966,181 @@ mod tests {
                 out[i] = sign * value;
             }
         }
+    }
+
+    /// The refinement loop carries no fixed ceiling: it returns only when a
+    /// solve leaves every sample inside the measurement box. A long run whose
+    /// reliable shoulders sit below the observed plateau forces the first
+    /// solve to violate, so refinement must iterate past it and still land
+    /// consistent inside the box.
+    #[test]
+    fn audio_declipping_refinement_continues_until_consistent() {
+        let count = 4000usize;
+        let anchors = vec![
+            (-2, 0.2),
+            (-1, 0.3),
+            (count as isize, 0.3),
+            (count as isize + 1, 0.2),
+        ];
+        let peak = 1.0;
+        let bound = peak * (10f64.powf(12.0 / 20.0) - 1.0);
+        let ceiling = peak + bound;
+        let stop = AtomicBool::new(false);
+        let mut curve = vec![0.0; count];
+        let passes = spline_refine(&anchors, count, peak, bound, &mut curve, &stop).unwrap();
+        assert!(passes >= 2, "refinement stopped after {passes} solve(s)");
+        for (j, value) in curve.iter().enumerate() {
+            assert!(
+                *value >= peak - 1e-9 && *value <= ceiling + 1e-9,
+                "sample {j} = {value} outside [{peak}, {ceiling}]"
+            );
+        }
+    }
+
+    /// Cancellation is checked before every active-set solve, so a stopped
+    /// request fails fast instead of running the reconstruction to completion.
+    #[test]
+    fn audio_declipping_refinement_is_cancellable() {
+        let count = 4000usize;
+        let anchors = vec![
+            (-2, 0.2),
+            (-1, 0.3),
+            (count as isize, 0.3),
+            (count as isize + 1, 0.2),
+        ];
+        let peak = 1.0;
+        let bound = peak * (10f64.powf(12.0 / 20.0) - 1.0);
+        let stop = AtomicBool::new(true);
+        let mut curve = vec![0.0; count];
+        let err = spline_refine(&anchors, count, peak, bound, &mut curve, &stop).unwrap_err();
+        assert_eq!(err, "Audio declipping cancelled");
+    }
+
+    /// The active-set termination argument requires a pinned sample's identity
+    /// row to be reproduced exactly by every later solve. Pinning zeroes the
+    /// couplings around the row, which forces the LDL^T multipliers that touch
+    /// it to zero, so the exact back substitution L^T x = z returns the pinned
+    /// value unchanged and the active set grows monotonically.
+    #[test]
+    fn audio_declipping_pinned_samples_are_reproduced_exactly() {
+        let count = 8usize;
+        let anchors = vec![(-2, 0.9), (-1, 0.95), (8, 0.95), (9, 0.9)];
+        let mut fixed: Vec<Option<f64>> = vec![None; count];
+        fixed[2] = Some(1.0);
+        fixed[5] = Some(1.0);
+        let mut out = vec![0.0; count];
+        minimum_curvature(count, &anchors, &fixed, &mut out);
+        assert_eq!(out[2], 1.0);
+        assert_eq!(out[5], 1.0);
+    }
+
+    /// Assembly regression for the curvature Hessian: every second-difference
+    /// window must contribute its outer product to the symmetric bands once.
+    /// Counting each off-diagonal pair twice makes the quadratic form
+    /// indefinite, and the banded solve collapses onto clamped pivots whose
+    /// multipliers overflow into NaN. With anchors (-2, 1), (-1, 0), (2, 0)
+    /// and (3, 0) the single free pair obeys [[6, -4], [-4, 6]] x = [-1, 0],
+    /// whose exact solution is [-0.3, -0.2].
+    #[test]
+    fn audio_declipping_curvature_system_is_the_true_normal_equations() {
+        let count = 2usize;
+        let anchors = vec![(-2, 1.0), (-1, 0.0), (2, 0.0), (3, 0.0)];
+        let fixed: Vec<Option<f64>> = vec![None; count];
+        let mut out = vec![0.0; count];
+        minimum_curvature(count, &anchors, &fixed, &mut out);
+        assert!((out[0] + 0.3).abs() < 1e-6, "out[0] = {}", out[0]);
+        assert!((out[1] + 0.2).abs() < 1e-6, "out[1] = {}", out[1]);
+    }
+
+    /// The in-house measurement behind the documented numeric defaults:
+    /// threshold 0.99, min_run 2, max_lift_db 12 and headroom_db 1. Every
+    /// assertion is a measurement on synthetic material with the shipped
+    /// defaults, and docs/audio-declipping.md cites this test as the source
+    /// of its default values.
+    #[test]
+    fn audio_declipping_documented_defaults_measure_as_intended() {
+        let defaults = Settings::default();
+        assert_eq!(
+            (
+                defaults.threshold,
+                defaults.min_run,
+                defaults.max_lift_db,
+                defaults.headroom_db
+            ),
+            (0.99, 2, 12.0, 1.0)
+        );
+        let period = 4000usize;
+        let clean: Vec<f64> = (0..period * 5)
+            .map(|i| 1.05 * (i as f64 * std::f64::consts::TAU / period as f64).sin())
+            .collect();
+        let clipped: Vec<f64> = clean.iter().map(|x| x.clamp(-0.99, 0.99)).collect();
+
+        // threshold 0.99: a hard-clipped tone is detected as exactly its
+        // above-threshold samples, in exactly one run per polarity per period.
+        let truth = clipped.iter().filter(|x| x.abs() >= 0.99).count();
+        let mut material = clipped.clone();
+        let stats = repair(&mut material, 1, defaults, 2, &RUN).unwrap();
+        assert_eq!((stats.positive_runs, stats.negative_runs), (5, 5));
+        assert_eq!(stats.clipped_samples, truth);
+
+        // max_lift_db 12 and headroom_db 1: the reconstruction stays inside
+        // the documented lift box, and delivery holds the peak one decibel
+        // below full scale whenever reconstruction exceeds it.
+        let lift = 10f64.powf(12.0 / 20.0);
+        assert!(stats.reconstructed_peak <= 0.99 * lift + 1e-9);
+        assert!(stats.gain < 1.0);
+        assert!((stats.gain - 10f64.powf(-1.0 / 20.0) / stats.reconstructed_peak).abs() < 1e-12);
+        let delivered_peak = material.iter().map(|x| x.abs()).fold(0., f64::max);
+        assert!((20. * delivered_peak.log10() + 1.0).abs() < 1e-9);
+
+        // The default reconstruction meets the shipped cubic-Hermite baseline
+        // on the same material.
+        let baseline = hermite_baseline(&clipped, 0.99, 0.0, 12.0, 2);
+        let error =
+            |out: &[f64]| -> f64 { out.iter().zip(&clean).map(|(x, y)| (x - y).powi(2)).sum() };
+        let produced: f64 = material
+            .iter()
+            .zip(&clean)
+            .map(|(x, y)| (x / stats.gain - y).powi(2))
+            .sum();
+        assert!(
+            produced <= error(&baseline) + 1e-9,
+            "defaults produced {produced} vs Hermite baseline {:?}",
+            error(&baseline)
+        );
+
+        // Unclipped material peaking below the default threshold produces no
+        // runs at all.
+        let quiet: Vec<f64> = (0..period)
+            .map(|i| 0.98 * (i as f64 * std::f64::consts::TAU / period as f64).sin())
+            .collect();
+        let mut untouched = quiet.clone();
+        let quiet_stats = repair(&mut untouched, 1, defaults, 2, &RUN).unwrap();
+        assert_eq!(
+            (quiet_stats.positive_runs, quiet_stats.negative_runs),
+            (0, 0)
+        );
+        assert_eq!(quiet_stats.repaired_samples, 0);
+        assert!(untouched == quiet);
+
+        // min_run 2: isolated single-sample exceedances (unclipped transients)
+        // are excluded, while the same spikes are included at min_run 1 and
+        // true plateau runs above are unaffected by the difference.
+        let mut spiky = vec![0.0; period];
+        for at in [500usize, 1500, 2500, 3500] {
+            spiky[at] = 1.0;
+        }
+        let mut excluded = spiky.clone();
+        let excluded_stats = repair(&mut excluded, 1, defaults, 2, &RUN).unwrap();
+        assert_eq!(excluded_stats.clipped_samples, 0);
+        assert_eq!(excluded_stats.repaired_samples, 0);
+        let mut included = spiky.clone();
+        let lone = Settings {
+            min_run: 1,
+            ..defaults
+        };
+        let included_stats = repair(&mut included, 1, lone, 2, &RUN).unwrap();
+        assert_eq!(included_stats.clipped_samples, 4);
+        assert_eq!(included_stats.repaired_samples, 4);
     }
 }

@@ -97,6 +97,27 @@ need repacking, and segmented AVI files are outside the supported layouts.
 Render stages a new file beside the destination. A cancelled render or a
 format or timing error discards that file before publication.
 
+## Default values
+
+The four numeric defaults come from in-house measurements, not from the cited
+literature. The unit test `audio_declipping_documented_defaults_measure_as_intended`
+in `src/audio_declipping.rs` reproduces each measurement on synthetic material
+with the shipped defaults:
+
+| Field | Default | In-house measurement |
+| --- | --- | --- |
+| threshold | 0.99 | A tone hard-clipped at 0.99 is detected as exactly its above-threshold samples, one run per polarity per period; unclipped material peaking at 0.98 produces no runs. |
+| min_run | 2 | Isolated single-sample exceedances are excluded, while the same spikes are included at `min_run` 1 and true plateau runs are unaffected. |
+| max_lift_db | 12 | The reconstruction stays inside the observed plateau times 10^(12/20), and its error meets the shipped cubic-Hermite baseline on the same material. |
+| headroom_db | 1 | The delivered peak is held at 10^(-1/20), one decibel below full scale, whenever reconstruction exceeds it. |
+
+Two further unit tests measure the reconstruction itself:
+`audio_declipping_curvature_reconstruction_meets_the_hermite_baseline`
+compares the refined spline against the shipped Hermite baseline on an
+asymmetric clipped waveform, and
+`audio_declipping_curvature_reconstruction_refines_long_damaged_runs`
+measures box containment on a long damaged run.
+
 ## Research references
 
 - [Clip Fix manual](https://manual.audacityteam.org/man/clip_fix.html)
@@ -113,14 +134,18 @@ format or timing error discards that file before publication.
   to local time-domain interpolation.
 - [A Phase-Aware Audio Declipping Method Using BandSplit Recurrent Neural
   Networks](https://pure.seoultech.ac.kr/en/publications/a-phase-aware-audio-declipping-method-using-bandsplit-recurrent-n/)
-  (2026) reports objective quality gains from band-split recurrent
-  processing. This operation meets that capability requirement without a
-  trained network: reconstruction moves beyond local interpolation to a
+  (2026) reports objective quality gains in DNSMOS P.835 OVRL from band-split
+  recurrent processing. This operation addresses the same capability without
+  a trained network: reconstruction moves beyond local interpolation to a
   global curvature-regularized spline refined against the clipping
-  measurement model.
+  measurement model. The reference's network scores are not reproduced here
+  and the two methods are not directly compared; the in-house measurements
+  above quantify the spline against this operation's own Hermite baseline.
 - [Learning to Reconstruct from Saturated Data: Audio Declipping and
   High-Dynamic-Range Imaging](https://arxiv.org/abs/2602.22279) fits a
   reconstruction to the clipped measurements themselves. The minimum-
-  curvature spline and its active-set projection are the deterministic
-  analogue: a smoothness prior fitted to the measurement model, with no
-  trained parameters.
+  curvature spline and its active-set projection apply the same principle
+  deterministically: a smoothness prior fitted to the measurement model,
+  with no trained parameters. Equivalence with the reference is not
+  established or claimed; the measurements above cover this operation's own
+  baseline only.
