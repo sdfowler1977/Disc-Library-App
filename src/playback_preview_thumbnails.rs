@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,10 @@ use disc_library::memory_budget::{reserve_host_chunk, reserve_host_memory, HostM
 use disc_library::time_remap::{Colour, Picture};
 
 type R<T> = Result<T, String>;
+
+/// Exact IEEE 754 binary64 representation of 2^64 (`u64::MAX + 1`), used to
+/// check whether a floating-point value lies strictly within `0..=u64::MAX`.
+const U64_EXCLUSIVE_UPPER_F64: f64 = 18_446_744_073_709_551_616.0;
 
 /// The operation name the registry, CLI, RPC, and GUI all carry.
 pub const OPERATION: &str = "playback_preview_thumbnails";
@@ -165,10 +169,16 @@ impl PreviewEntry {
             .as_str()
             .ok_or_else(|| format!("{OPERATION}: a preview entry carries no file name"))?;
         let file = validate_plain_file_name("preview entry file", file)?;
+        let chapter = match value["chapter"].as_u64() {
+            Some(number) => Some(usize::try_from(number).map_err(|_| {
+                format!("{OPERATION}: a preview entry chapter index is out of range")
+            })?),
+            None => None,
+        };
         Ok(Self {
             timestamp_ms,
             kind,
-            chapter: value["chapter"].as_u64().map(|number| number as usize),
+            chapter,
             title: value["title"].as_str().map(str::to_owned),
             file,
         })
@@ -224,7 +234,7 @@ fn field_u64(input: &Value, key: &str, default: u64) -> R<u64> {
                     Err(format!("The {key} must not be negative"))
                 } else if number.fract() != 0.0 {
                     Err(format!("The {key} must be a whole number"))
-                } else if number >= 18_446_744_073_709_551_616.0 {
+                } else if number >= U64_EXCLUSIVE_UPPER_F64 {
                     Err(format!("The {key} is out of range"))
                 } else {
                     Ok(number as u64)
@@ -298,12 +308,19 @@ fn parse_options(request: &Value) -> R<Options> {
             "{OPERATION}: the interval_seconds must be greater than zero"
         ));
     }
-    let interval_ms = if interval_seconds > 1.0e15 {
-        u64::MAX
-    } else {
-        (interval_seconds * 1000.0).round() as u64
+    let scaled_ms = interval_seconds * 1000.0;
+    if !scaled_ms.is_finite() || scaled_ms >= U64_EXCLUSIVE_UPPER_F64 {
+        return Err(format!(
+            "{OPERATION}: the interval_seconds exceeds the u64 millisecond range (max {} ms)",
+            u64::MAX
+        ));
     }
-    .max(1);
+    let interval_ms = scaled_ms.round() as u64;
+    if interval_ms == 0 {
+        return Err(format!(
+            "{OPERATION}: the interval_seconds must round to at least 1 ms"
+        ));
+    }
     let output_dir = validate_output_dir(&field_text(request, "output_dir", ""))?;
     let format = Format::parse(&field_choice(
         request,
@@ -346,13 +363,37 @@ fn parse_options(request: &Value) -> R<Options> {
             validate_plain_file_name("sheet_name_pattern", &pattern)?
         }
     };
+    let thumbnail_width = field_uint(request, "thumbnail_width", 160)?;
+    if thumbnail_width == 0 {
+        return Err(format!(
+            "{OPERATION}: the thumbnail_width must be greater than zero"
+        ));
+    }
+    let label_px = field_uint(request, "label_px", 14)?;
+    if label_px == 0 {
+        return Err(format!(
+            "{OPERATION}: the label_px must be greater than zero"
+        ));
+    }
+    let sheet_rows = field_uint(request, "sheet_rows", 4)?;
+    if sheet_rows == 0 {
+        return Err(format!(
+            "{OPERATION}: the sheet_rows must be greater than zero"
+        ));
+    }
+    let sheet_columns = field_uint(request, "sheet_columns", 5)?;
+    if sheet_columns == 0 {
+        return Err(format!(
+            "{OPERATION}: the sheet_columns must be greater than zero"
+        ));
+    }
     Ok(Options {
         source,
         output_dir,
         action,
         interval_ms,
         chapter_thumbnails: field_bool(request, "chapter_thumbnails", true)?,
-        thumbnail_width: field_uint(request, "thumbnail_width", 160)?.max(1),
+        thumbnail_width,
         thumbnail_height: field_uint(request, "thumbnail_height", 0)?,
         scale_filter: ScaleFilter::parse(&field_choice(
             request,
@@ -370,10 +411,10 @@ fn parse_options(request: &Value) -> R<Options> {
         background: field_color(request, "background", 0x00_00_00)?,
         label_timestamp: field_bool(request, "label_timestamp", false)?,
         label_chapter: field_bool(request, "label_chapter", false)?,
-        label_px: field_uint(request, "label_px", 14)?.max(1),
+        label_px,
         label_color: field_color(request, "label_color", 0xff_ff_ff)?,
-        sheet_rows: field_uint(request, "sheet_rows", 4)?.max(1),
-        sheet_columns: field_uint(request, "sheet_columns", 5)?.max(1),
+        sheet_rows,
+        sheet_columns,
         sheet_spacing: field_uint(request, "sheet_spacing", 8)?,
         sheet_margin: field_uint(request, "sheet_margin", 8)?,
         sheet_cell_width: field_uint(request, "sheet_cell_width", 0)?,
@@ -415,8 +456,7 @@ pub fn checked_index_path(directory: &Path, index_name: &str) -> R<PathBuf> {
 
 /// The file the set's index is written to.
 pub fn index_path(directory: &Path, index_name: &str) -> PathBuf {
-    checked_index_path(directory, index_name)
-        .unwrap_or_else(|_| directory.join(DEFAULT_INDEX_NAME))
+    checked_index_path(directory, index_name).unwrap_or_else(|_| directory.join(DEFAULT_INDEX_NAME))
 }
 
 /// The name a generation announces itself with while it runs.
@@ -433,7 +473,7 @@ fn cancel_path(directory: &Path) -> PathBuf {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
+        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -491,10 +531,16 @@ impl Index {
             .map(PreviewEntry::from_json)
             .collect::<R<Vec<_>>>()?;
         let cancelled = value["cancelled"].as_bool().unwrap_or(false);
-        let planned_previews = value["planned_previews"]
-            .as_u64()
-            .map(|count| count as usize)
-            .unwrap_or(entries.len());
+        let planned_previews = match value["planned_previews"].as_u64() {
+            Some(count) => usize::try_from(count).map_err(|_| {
+                format!("{OPERATION}: the preview index planned_previews is out of range")
+            })?,
+            None => entries.len(),
+        };
+        let width = u32::try_from(value["width"].as_u64().unwrap_or(0))
+            .map_err(|_| format!("{OPERATION}: the preview index width exceeds u32::MAX"))?;
+        let height = u32::try_from(value["height"].as_u64().unwrap_or(0))
+            .map_err(|_| format!("{OPERATION}: the preview index height exceeds u32::MAX"))?;
         let complete = value
             .get("complete")
             .and_then(Value::as_bool)
@@ -513,8 +559,8 @@ impl Index {
             duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
             interval_ms: value["interval_ms"].as_u64().unwrap_or(0),
             format: value["format"].as_str().unwrap_or("png").to_owned(),
-            width: value["width"].as_u64().unwrap_or(0) as u32,
-            height: value["height"].as_u64().unwrap_or(0) as u32,
+            width,
+            height,
             complete,
             cancelled,
             planned_previews,
@@ -576,15 +622,102 @@ fn index_matches_source(
         && index.source_size == source_size
 }
 
-/// Whether an index is complete and matches the requested source file's path,
-/// size, and full content digest.
+/// Validates that the format recorded by `index` is decodable and that every
+/// referenced preview image file exists inside `directory`, is a non-empty
+/// regular file, can be opened and read, and begins with the expected image
+/// format signature:
+/// - PNG: 8-byte signature `\x89PNG\r\n\x1a\n` (ISO/IEC 15948 Section 5.2)
+/// - JPEG: 3-byte SOI (`0xFF 0xD8`) + marker prefix (`0xFF`) (ITU-T T.81)
+/// - WebP: 12-byte `RIFF....WEBP` container header (RFC 9649 Section 3)
+fn validate_preview_files(index: &Index, directory: &Path) -> R<()> {
+    let format = Format::parse(&index.format).map_err(|_| {
+        format!(
+            "{OPERATION}: the preview set in {} carries unsupported format '{}'",
+            directory.display(),
+            index.format
+        )
+    })?;
+    if !matches!(format, Format::Png | Format::Jpeg | Format::Webp) {
+        return Err(format!(
+            "{OPERATION}: the preview set in {} carries unsupported format '{}'",
+            directory.display(),
+            format.extension()
+        ));
+    }
+    for entry in &index.entries {
+        let clean = validate_plain_file_name("preview entry file", &entry.file)?;
+        let path = directory.join(&clean);
+        let mut file = fs::File::open(&path).map_err(|e| {
+            format!(
+                "{OPERATION}: preview image {} is missing or unreadable ({e}); run regenerate",
+                path.display()
+            )
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            format!(
+                "{OPERATION}: cannot inspect preview image {} ({e}); run regenerate",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!(
+                "{OPERATION}: preview image {} is missing or empty; run regenerate",
+                path.display()
+            ));
+        }
+        let mut header = [0u8; 12];
+        let required = match format {
+            Format::Png => 8,
+            Format::Jpeg => 3,
+            Format::Webp => 12,
+            _ => unreachable!(),
+        };
+        let mut filled = 0usize;
+        while filled < required {
+            match file.read(&mut header[filled..required]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "{OPERATION}: preview image {} is unreadable ({e}); run regenerate",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        let valid_signature = match format {
+            Format::Png => filled >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n",
+            Format::Jpeg => filled >= 3 && header[..3] == [0xff, 0xd8, 0xff],
+            Format::Webp => filled >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP",
+            _ => false,
+        };
+        if !valid_signature {
+            return Err(format!(
+                "{OPERATION}: preview image {} is truncated or corrupt; run regenerate",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an index is complete both in its metadata and on disk (every
+/// referenced preview file exists and is readable).
+fn index_is_complete_on_disk(index: &Index, directory: &Path) -> bool {
+    index.is_complete() && validate_preview_files(index, directory).is_ok()
+}
+
+/// Whether an index is complete on disk and matches the requested source
+/// file's path, size, and full content digest.
 fn index_is_current(
     index: &Index,
+    directory: &Path,
     source: &Path,
     source_size: u64,
     current_fingerprint: &str,
 ) -> bool {
-    index.is_complete()
+    index_is_complete_on_disk(index, directory)
         && index_matches_source(index, source, source_size, current_fingerprint)
 }
 
@@ -620,8 +753,22 @@ fn validate_index_for_source(index: &Index, source: &Path, directory: &Path) -> 
     Ok(())
 }
 
-/// Finds the preview set a source has, when it has one matching both the
-/// source path and current fingerprint.
+/// Validates that a preview index matches `source`, is complete, and every
+/// referenced preview image exists and is readable on disk.
+fn validate_usable_index(index: &Index, source: &Path, directory: &Path) -> R<()> {
+    validate_index_for_source(index, source, directory)?;
+    if !index.is_complete() {
+        return Err(format!(
+            "{OPERATION}: the preview set in {} is incomplete; run regenerate",
+            directory.display(),
+        ));
+    }
+    validate_preview_files(index, directory)
+}
+
+/// Finds the preview set a source has, when it has one matching the source
+/// path and current fingerprint with every referenced preview image present
+/// and readable on disk.
 pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option<PreviewSet> {
     if !output_dir.as_os_str().is_empty()
         && validate_output_dir(&output_dir.to_string_lossy()).is_err()
@@ -630,8 +777,8 @@ pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option
     }
     let directory = preview_directory(source, output_dir);
     let index = read_index(&directory, index_name)?;
-    validate_index_for_source(&index, source, &directory).ok()?;
-    let format = Format::parse(&index.format).unwrap_or(Format::Png);
+    validate_usable_index(&index, source, &directory).ok()?;
+    let format = Format::parse(&index.format).ok()?;
     Some(PreviewSet {
         directory,
         format,
@@ -660,7 +807,7 @@ impl LeasedPreviewImage {
 
     /// Host bytes currently reserved in the shared R16 ledger for this image.
     pub fn leased_bytes(&self) -> usize {
-        self.lease.bytes() as usize
+        usize::try_from(self.lease.bytes()).unwrap_or(usize::MAX)
     }
 }
 
@@ -691,9 +838,9 @@ pub fn read_preview_image_leased(
     let lease = reserve_host_memory(canvas_bytes, frame.unreserved_resident_bytes() as u64)
         .map_err(|e| format!("{OPERATION}: {e}"))?;
     let mut canvas = Vec::new();
-    canvas
-        .try_reserve_exact(pixel_count)
-        .map_err(|e| format!("{OPERATION}: cannot allocate preview image ({width}x{height}): {e}"))?;
+    canvas.try_reserve_exact(pixel_count).map_err(|e| {
+        format!("{OPERATION}: cannot allocate preview image ({width}x{height}): {e}")
+    })?;
     for sample in frame.rgb[..expected_rgb].chunks_exact(3) {
         canvas.push(pack(
             u32::from(sample[0]),
@@ -737,7 +884,10 @@ fn read_preview_frame(
     let clean = validate_plain_file_name("preview entry file", &entry.file)?;
     let path = directory.join(clean);
     if !path.is_file() {
-        return Err(format!("{OPERATION}: cannot read {}: not a file", path.display()));
+        return Err(format!(
+            "{OPERATION}: cannot read {}: not a file",
+            path.display()
+        ));
     }
     disc_library::preview_media_io::read_source_frame(
         &path,
@@ -748,11 +898,7 @@ fn read_preview_frame(
 }
 
 /// Reads one preview image back as a picture the sheet composer uses.
-fn read_preview_picture(
-    directory: &Path,
-    entry: &PreviewEntry,
-    format: Format,
-) -> R<Picture> {
+fn read_preview_picture(directory: &Path, entry: &PreviewEntry, format: Format) -> R<Picture> {
     let frame = read_preview_frame(directory, entry, format)?;
     picture_from_rgb24(
         frame.width as usize,
@@ -796,9 +942,9 @@ fn picture_from_rgb24(
     let _lease = reserve_host_memory(colour_bytes, unreserved_resident)
         .map_err(|e| format!("{OPERATION}: {e}"))?;
     let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(pixel_count)
-        .map_err(|e| format!("{OPERATION}: cannot allocate preview picture ({width}x{height}): {e}"))?;
+    pixels.try_reserve_exact(pixel_count).map_err(|e| {
+        format!("{OPERATION}: cannot allocate preview picture ({width}x{height}): {e}")
+    })?;
     for sample in rgb[..expected_rgb].chunks_exact(3) {
         pixels.push(Colour::new(
             widen(sample[0]),
@@ -806,7 +952,11 @@ fn picture_from_rgb24(
             widen(sample[2]),
         ));
     }
-    Picture::with_alpha(width as u32, height as u32, pixels, None)
+    let width_u32 = u32::try_from(width)
+        .map_err(|_| format!("{OPERATION}: preview image width exceeds u32::MAX"))?;
+    let height_u32 = u32::try_from(height)
+        .map_err(|_| format!("{OPERATION}: preview image height exceeds u32::MAX"))?;
+    Picture::with_alpha(width_u32, height_u32, pixels, None)
         .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))
 }
 
@@ -861,7 +1011,8 @@ fn resolve_range(options: &Options, header: &PrecisionHeader) -> R<(usize, usize
 }
 
 /// The frames the interval sampler picks: the first frame at or after each
-/// sample time across the range.
+/// sample time across the range. `step_ms` is guaranteed >= 1 ms by
+/// `parse_options` so sample times advance strictly monotonically.
 fn interval_frames(
     header: &PrecisionHeader,
     first: usize,
@@ -870,6 +1021,7 @@ fn interval_frames(
     end_ms: u64,
     step_ms: u64,
 ) -> Vec<u64> {
+    debug_assert!(step_ms >= 1);
     let step = step_ms.max(1);
     let mut next_sample = start_ms;
     let mut picked = Vec::new();
@@ -940,11 +1092,18 @@ struct ChunkOut {
     error: Option<String>,
 }
 
-/// The peak host memory one preview worker holds: the decoded source frame,
-/// the thumbnail cell, and the encoded image.
+/// The peak host memory one preview worker holds for R16 budget reservation:
+/// - `source_pixels * 24`: two cached 16-bit RGB/YUV source frames in
+///   `PrecisionVideoReader::open(source, 2)` (6 bytes/px each) plus the
+///   decoded `Picture` (`Colour`: 6 bytes/px) and conversion scratch (6 bytes/px).
+/// - `cell_bytes * 4`: packed `u32` thumbnail canvas (4 bytes/px) plus
+///   resampler/encoder scanline and output buffers (3x canvas).
+/// - `1 << 20` (1 MiB): container parser and per-worker reader overhead.
 fn worker_slot_bytes(header: &PrecisionHeader, thumb_w: u32, thumb_h: u32) -> u64 {
     let source_pixels = (header.width.max(1) as u64).saturating_mul(header.height.max(1) as u64);
-    let cell_bytes = (thumb_w as u64).saturating_mul(thumb_h as u64).saturating_mul(4);
+    let cell_bytes = u64::from(thumb_w)
+        .saturating_mul(u64::from(thumb_h))
+        .saturating_mul(4);
     source_pixels
         .saturating_mul(24)
         .saturating_add(cell_bytes.saturating_mul(4))
@@ -974,7 +1133,7 @@ fn plan_workers(
     let preferred = slot.saturating_mul(desired as u64);
     let (lease, granted) =
         reserve_host_chunk(preferred, slot, slot, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
-    let workers = ((granted / slot) as usize).clamp(1, desired).min(jobs).max(1);
+    let workers = ((granted / slot) as usize).clamp(1, desired).min(jobs);
     let scheduled_workers = if requested_workers == 0 && workers == desired {
         0
     } else {
@@ -1057,12 +1216,7 @@ fn create_staging_dir(directory: &Path) -> R<PathBuf> {
 
 /// Restores any backed-up prior images after a failed swap, removing any newly
 /// installed files first so the directory never holds a mixed set.
-fn rollback_swap(
-    directory: &Path,
-    backup: &Path,
-    installed: &[String],
-    backed_up: &[String],
-) {
+fn rollback_swap(directory: &Path, backup: &Path, installed: &[String], backed_up: &[String]) {
     for name in installed {
         let _ = fs::remove_file(directory.join(name));
     }
@@ -1204,19 +1358,25 @@ fn build_chunk(
         );
         let mut cell = fit_picture(&picture, cell_w, cell_h, fit, filter, background)
             .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+        // 4 px inset on each horizontal/vertical edge (8 px total span),
+        // matching `src/contact_sheet.rs`.
+        let label_px_i32 = i32::try_from(label_px).unwrap_or(i32::MAX);
+        let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
+        let label_h = label_px_i32.saturating_add(8);
         if label_timestamp {
             let text = format_timestamp(job.timestamp_ms);
-            let y = (cell_h as i32 - label_px as i32 - 8).max(0);
+            let cell_h_i32 = i32::try_from(cell_h).unwrap_or(i32::MAX);
+            let y = cell_h_i32.saturating_sub(label_h).max(0);
             crate::contact_sheet::draw_label(
                 &mut cell,
                 cell_w,
                 cell_h,
                 4,
                 y,
-                (cell_w - 8) as i32,
-                label_px as i32 + 8,
+                label_w,
+                label_h,
                 &text,
-                label_px as i32,
+                label_px_i32,
                 label_color,
             );
         }
@@ -1229,10 +1389,10 @@ fn build_chunk(
                         cell_h,
                         4,
                         4,
-                        (cell_w - 8) as i32,
-                        label_px as i32 + 8,
+                        label_w,
+                        label_h,
                         title,
-                        label_px as i32,
+                        label_px_i32,
                         label_color,
                     );
                 }
@@ -1302,24 +1462,22 @@ fn build_set(
         OPERATION,
         plan.scheduled_workers,
         &chunks,
-        |chunk: &Vec<PreviewJob>| {
-            match build_chunk(
-                chunk,
-                &source,
-                &write_dir,
-                &cancel_dir,
-                cancel,
-                settings,
-                extension,
-            ) {
-                Ok(out) => out,
-                Err(error) => ChunkOut {
-                    entries: Vec::new(),
-                    bytes: 0,
-                    cancelled: false,
-                    error: Some(error),
-                },
-            }
+        |chunk: &Vec<PreviewJob>| match build_chunk(
+            chunk,
+            &source,
+            &write_dir,
+            &cancel_dir,
+            cancel,
+            settings,
+            extension,
+        ) {
+            Ok(out) => out,
+            Err(error) => ChunkOut {
+                entries: Vec::new(),
+                bytes: 0,
+                cancelled: false,
+                error: Some(error),
+            },
         },
     );
 
@@ -1369,8 +1527,8 @@ fn source_fingerprint(source: &Path) -> R<String> {
 /// Reads the header and the chapters of the source, refusing a source that
 /// cannot carry a preview set.
 fn read_source(options: &Options) -> R<(PrecisionHeader, Vec<Chapter>)> {
-    let header = probe_precision_header(&options.source)
-        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    let header =
+        probe_precision_header(&options.source).map_err(|e| format!("{OPERATION}: {e}"))?;
     if header.frame_count == 0 {
         return Err(format!(
             "{OPERATION}: {} carries no frames",
@@ -1397,14 +1555,19 @@ fn reserve_source(options: &Options) -> R<HostMemoryLease> {
 }
 
 /// The thumbnail height a request asks for, or the source aspect when the
-/// request leaves it open.
-fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> u32 {
+/// request leaves it open. Minimum 1 px per ISO/IEC 15948 Section 11.2.2
+/// (PNG/JPEG/WebP image dimensions must be positive); refuses values exceeding
+/// `u32::MAX` rather than truncating.
+fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> R<u32> {
     if options.thumbnail_height > 0 {
-        return options.thumbnail_height;
+        return Ok(options.thumbnail_height);
     }
     let width = header.width.max(1) as u64;
     let height = header.height.max(1) as u64;
-    ((u64::from(options.thumbnail_width) * height) / width).max(1) as u32
+    let computed = ((u64::from(options.thumbnail_width) * height) / width).max(1);
+    u32::try_from(computed).map_err(|_| {
+        format!("{OPERATION}: resolved thumbnail height ({computed}) exceeds u32::MAX")
+    })
 }
 
 /// Generates the preview set in a staging folder beside any existing files and
@@ -1442,7 +1605,7 @@ fn generate(
         .map_err(|e| format!("{OPERATION}: cannot read {}: {e}", options.source.display()))?
         .len();
     let source_fp = source_fingerprint(&options.source)?;
-    let cell_h = resolve_thumbnail_height(options, header);
+    let cell_h = resolve_thumbnail_height(options, header)?;
     let cell_w = options.thumbnail_width as usize;
     let duration_ms =
         frame_time_ms(header, (header.frame_count - 1) as u64) + frame_duration_ms(header);
@@ -1569,9 +1732,9 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
         .len();
     let current = source_fingerprint(&options.source)?;
     let existing = read_index(directory, &options.index_name);
-    let up_to_date = existing
-        .as_ref()
-        .is_some_and(|index| index_is_current(index, &options.source, source_size, &current));
+    let up_to_date = existing.as_ref().is_some_and(|index| {
+        index_is_current(index, directory, &options.source, source_size, &current)
+    });
     if up_to_date && !options.force {
         let index = existing.expect("the index was read");
         return Ok(json!({
@@ -1596,7 +1759,7 @@ fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) 
         .is_some_and(|index| !same_source_path(&options.source, &index.source));
     let incomplete_existing = existing
         .as_ref()
-        .is_some_and(|index| !index.is_complete());
+        .is_some_and(|index| !index_is_complete_on_disk(index, directory));
     let (header, chapters) = read_source(options)?;
     let _lease = reserve_source(options)?;
     fs::create_dir_all(directory)
@@ -1648,8 +1811,15 @@ fn cancel_generation(options: &Options, directory: &Path) -> R<Value> {
     }))
 }
 
-/// Peak host memory required to compose and encode one preview sheet page:
-/// packed sheet canvas, encoder working/output buffers, and one active cell.
+/// Peak host memory required to compose and encode one preview sheet page for
+/// R16 budget reservation:
+/// - `sheet_pixels * 4`: packed `u32` sheet canvas (4 bytes/px).
+/// - `sheet_pixels * encode_multiplier`: format encoder working + output buffers
+///   (PNG: 3 B/px RGB scanlines + 3 B/px stored deflate + 1 B/px framing = 7;
+///   JPEG: 4 B/px BGRA + 1 B/px output = 5; WebP: 3 B/px RGB + 4 B/px ARGB +
+///   1 B/px VP8L output = 8; BMP/QOI: 3 B/px RGB + 3 B/px output = 6).
+/// - `cell_pixels * 8`: active fitted cell (`u32` canvas + resample buffer).
+/// - `source_thumb_pixels * 16`: decoded thumbnail RGB24 + 16-bit `Picture`.
 fn export_sheet_peak_bytes(
     format: Format,
     sheet_pixels: u64,
@@ -1682,7 +1852,10 @@ fn export_sheet_peak_bytes(
 /// Composes the preview set into a timestamped sheet and writes the index
 /// that names every cell.
 fn export(options: &Options, directory: &Path) -> R<Value> {
-    if options.sheet_index_name.eq_ignore_ascii_case(&options.index_name) {
+    if options
+        .sheet_index_name
+        .eq_ignore_ascii_case(&options.index_name)
+    {
         return Err(format!(
             "{OPERATION}: sheet_index_name ('{}') must differ from index_name ('{}') so exporting does not overwrite the preview index",
             options.sheet_index_name, options.index_name
@@ -1695,7 +1868,7 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         )
     })?;
-    validate_index_for_source(&index, &options.source, directory)?;
+    validate_usable_index(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -1749,6 +1922,10 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 .and_then(|gaps| v.checked_add(gaps))
         })
         .ok_or_else(|| format!("{OPERATION}: the preview sheet height overflows"))?;
+    // 32-bit unsigned image dimension upper bound (`u32::MAX`); stricter
+    // format-specific limits (ISO/IEC 15948 Section 11.2.2 2^31 - 1 for PNG,
+    // ITU-T T.81 Table B.2 65,535 for JPEG, RFC 9649 Section 3 16,384 for
+    // WebP VP8L) are enforced by the encoders in `encode_canvas`.
     if sheet_w_u64 > u64::from(u32::MAX) || sheet_h_u64 > u64::from(u32::MAX) {
         return Err(format!(
             "{OPERATION}: the preview sheet is too large to encode"
@@ -1766,8 +1943,8 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
     let cell_pixels_u64 = cell_w_u64
         .checked_mul(cell_h_u64)
         .ok_or_else(|| format!("{OPERATION}: the preview sheet cell pixel count overflows"))?;
-    let source_thumb_pixels = u64::from(index.width.max(1))
-        .saturating_mul(u64::from(index.height.max(1)));
+    let source_thumb_pixels =
+        u64::from(index.width.max(1)).saturating_mul(u64::from(index.height.max(1)));
 
     // Pre-plan and validate every sheet output name before reserving memory or
     // touching the filesystem so collisions with the primary preview index,
@@ -1791,7 +1968,13 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
         reserved_lower.insert(entry.file.to_ascii_lowercase());
     }
     for page in 0..pages {
-        let name = sheet_name(&options.sheet_name_pattern, &stem, page + 1, pages, extension)?;
+        let name = sheet_name(
+            &options.sheet_name_pattern,
+            &stem,
+            page + 1,
+            pages,
+            extension,
+        )?;
         let clean = validate_plain_file_name("sheet_name_pattern", &name)?;
         let lower = clean.to_ascii_lowercase();
         if lower.starts_with(".preview-") || !reserved_lower.insert(lower) {
@@ -1805,8 +1988,12 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
     // Reserve R16 host memory for one sheet page before creating directories
     // or allocating the pixel canvas, and allocate fallibly so even in YOLO
     // mode an OS allocation failure returns a clean error instead of aborting.
-    let page_peak_bytes =
-        export_sheet_peak_bytes(format, sheet_pixels_u64, cell_pixels_u64, source_thumb_pixels)?;
+    let page_peak_bytes = export_sheet_peak_bytes(
+        format,
+        sheet_pixels_u64,
+        cell_pixels_u64,
+        source_thumb_pixels,
+    )?;
     let _page_lease =
         reserve_host_memory(page_peak_bytes, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
     let mut canvas = Vec::new();
@@ -1846,17 +2033,21 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
                 options.background,
             )?;
             let text = format_timestamp(entry.timestamp_ms);
-            let label_y = (cell_h as i32 - options.label_px as i32 - 8).max(0);
+            let label_px_i32 = i32::try_from(options.label_px).unwrap_or(i32::MAX);
+            let label_h = label_px_i32.saturating_add(8);
+            let label_w = i32::try_from(cell_w.saturating_sub(8)).unwrap_or(i32::MAX);
+            let cell_h_i32 = i32::try_from(cell_h).unwrap_or(i32::MAX);
+            let label_y = cell_h_i32.saturating_sub(label_h).max(0);
             crate::contact_sheet::draw_label(
                 &mut cell,
                 cell_w,
                 cell_h,
                 4,
                 label_y,
-                (cell_w as i32 - 8).max(0),
-                options.label_px as i32 + 8,
+                label_w,
+                label_h,
                 &text,
-                options.label_px as i32,
+                label_px_i32,
                 options.label_color,
             );
             let row = slot / options.sheet_columns as usize;
@@ -1921,7 +2112,8 @@ fn export(options: &Options, directory: &Path) -> R<Value> {
 }
 
 /// The file name one sheet carries, from the pattern with `{name}`, `{page}`,
-/// `{pages}`, and `{format}` filled in.
+/// `{pages}`, and `{format}` filled in. Zero-pads `{page}` to at least 2 digits
+/// (`01`..`99`), expanding automatically for 100+ pages without truncation.
 fn sheet_name(
     pattern: &str,
     source_stem: &str,
@@ -1960,7 +2152,7 @@ fn lookup(options: &Options, directory: &Path) -> R<Value> {
             options.source.display()
         )
     })?;
-    validate_index_for_source(&index, &options.source, directory)?;
+    validate_usable_index(&index, &options.source, directory)?;
     if index.entries.is_empty() {
         return Err(format!(
             "{OPERATION}: the preview set for {} holds no images",
@@ -2014,13 +2206,15 @@ fn status(options: &Options, directory: &Path) -> R<Value> {
         .len();
     let current = source_fingerprint(&options.source)?;
     let index = read_index(directory, &options.index_name);
-    let running = read_state(directory)
-        .is_some_and(|state| state["state"].as_str() == Some("running"));
-    let complete = index.as_ref().is_some_and(Index::is_complete);
-    let cancelled = index.as_ref().is_some_and(|index| index.cancelled);
-    let up_to_date = index
+    let running =
+        read_state(directory).is_some_and(|state| state["state"].as_str() == Some("running"));
+    let complete = index
         .as_ref()
-        .is_some_and(|index| index_is_current(index, &options.source, source_size, &current));
+        .is_some_and(|index| index_is_complete_on_disk(index, directory));
+    let cancelled = index.as_ref().is_some_and(|index| index.cancelled);
+    let up_to_date = index.as_ref().is_some_and(|index| {
+        index_is_current(index, directory, &options.source, source_size, &current)
+    });
     Ok(json!({
         "operation": OPERATION,
         "action": "status",
@@ -2074,7 +2268,10 @@ fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<Value> {
         Action::Status => status(options, &directory)?,
     };
     if let Some(map) = answer.as_object_mut() {
-        map.insert("elapsed_ms".to_owned(), json!(started.elapsed().as_millis() as u64));
+        map.insert(
+            "elapsed_ms".to_owned(),
+            json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        );
     }
     Ok(answer)
 }
@@ -2096,7 +2293,14 @@ mod tests {
 
     #[test]
     fn actions_round_trip_through_their_names() {
-        for name in ["generate", "regenerate", "cancel", "export", "lookup", "status"] {
+        for name in [
+            "generate",
+            "regenerate",
+            "cancel",
+            "export",
+            "lookup",
+            "status",
+        ] {
             assert_eq!(Action::parse(name).unwrap().name(), name);
         }
         assert!(Action::parse("thumbnail").is_err());
@@ -2105,7 +2309,10 @@ mod tests {
     #[test]
     fn preview_kinds_round_trip_through_their_names() {
         assert_eq!(PreviewKind::parse("chapter").unwrap(), PreviewKind::Chapter);
-        assert_eq!(PreviewKind::parse("interval").unwrap(), PreviewKind::Interval);
+        assert_eq!(
+            PreviewKind::parse("interval").unwrap(),
+            PreviewKind::Interval
+        );
         assert!(PreviewKind::parse("scene").is_err());
     }
 
@@ -2193,7 +2400,11 @@ mod tests {
     fn index_validation_rejects_wrong_source_path_and_stale_fingerprint() {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
             .join(format!("ppt-unit-validate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -2207,6 +2418,9 @@ mod tests {
 
         let out_dir = base.join("previews");
         fs::create_dir_all(&out_dir).unwrap();
+        let png =
+            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
+        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
         let size_a = fs::metadata(&source_a).unwrap().len();
         let fp_a = source_fingerprint(&source_a).unwrap();
         let index = Index {
@@ -2279,14 +2493,20 @@ mod tests {
             "position_ms": 0,
         }))
         .unwrap_err();
-        assert!(stale_lookup.contains("fingerprint mismatch"), "{stale_lookup}");
+        assert!(
+            stale_lookup.contains("fingerprint mismatch"),
+            "{stale_lookup}"
+        );
         let stale_export = operation(&json!({
             "action": "export",
             "source": source_a.to_string_lossy(),
             "output_dir": out_dir.to_string_lossy(),
         }))
         .unwrap_err();
-        assert!(stale_export.contains("fingerprint mismatch"), "{stale_export}");
+        assert!(
+            stale_export.contains("fingerprint mismatch"),
+            "{stale_export}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2295,7 +2515,11 @@ mod tests {
     fn incomplete_and_cancelled_indices_are_never_reported_up_to_date() {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
             .join(format!("ppt-unit-complete-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -2367,7 +2591,10 @@ mod tests {
         let mut legacy_doc = cancelled_partial.to_json();
         legacy_doc.as_object_mut().unwrap().remove("complete");
         legacy_doc.as_object_mut().unwrap().remove("cancelled");
-        legacy_doc.as_object_mut().unwrap().remove("planned_previews");
+        legacy_doc
+            .as_object_mut()
+            .unwrap()
+            .remove("planned_previews");
         write_index_json(legacy_doc);
         let st = operation(&status_req).unwrap();
         assert_eq!(st["complete"], json!(false));
@@ -2383,7 +2610,10 @@ mod tests {
         assert_eq!(st["complete"], json!(false));
         assert_eq!(st["up_to_date"], json!(false));
 
-        // Fully complete index with matching source is up_to_date.
+        // Fully complete index with matching source and readable file is up_to_date.
+        let png =
+            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
+        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
         let full = Index {
             source: source.clone(),
             source_size: size,
@@ -2419,7 +2649,11 @@ mod tests {
     fn swap_staged_set_replaces_atomically_and_rolls_back_on_failure() {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
             .join(format!("ppt-unit-swap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let dir = base.join("previews");
@@ -2515,7 +2749,11 @@ mod tests {
     fn millisecond_fields_parse_and_validate_full_u64_range() {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bloat").join("tmp"))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
             .join(format!("ppt-unit-u64-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -2574,12 +2812,14 @@ mod tests {
         let mut payload = vec![0x2au8; 512 * 1024];
         fs::write(&source, &payload).unwrap();
         let size = fs::metadata(&source).unwrap().len();
-        let sampled_before =
-            disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
+        let sampled_before = disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
         let digest_before = source_fingerprint(&source).unwrap();
 
         let out_dir = base.join("previews");
         fs::create_dir_all(&out_dir).unwrap();
+        let png =
+            crate::snapshot_png::try_encode(48, 32, &vec![0x0011_2233u32; 48 * 32], &[]).unwrap();
+        fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
         let index = Index {
             source: source.clone(),
             source_size: size,
@@ -2620,8 +2860,7 @@ mod tests {
 
         // Confirm the sampled structural fingerprint did NOT notice this edit,
         // proving this test specifically guards against the sampled-window blind spot.
-        let sampled_after =
-            disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
+        let sampled_after = disc_library::content_fingerprint::fingerprint(&source, size).unwrap();
         assert_eq!(sampled_before, sampled_after);
 
         let digest_after = source_fingerprint(&source).unwrap();
@@ -2756,7 +2995,12 @@ mod tests {
         }
 
         // PreviewEntry::from_json rejects path traversal in entry file names.
-        for bad_file in ["../escape.png", "sub/chapter_000.png", "C:chapter_000.png", ".."] {
+        for bad_file in [
+            "../escape.png",
+            "sub/chapter_000.png",
+            "C:chapter_000.png",
+            "..",
+        ] {
             let bad_entry = json!({
                 "timestamp_ms": 0,
                 "kind": "chapter",
@@ -2781,7 +3025,9 @@ mod tests {
 
     #[test]
     fn export_sheet_enforces_r16_memory_budget_and_overflow_guards() {
-        use disc_library::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+        use disc_library::memory_budget::{
+            enter_local_config, BudgetConfig, Ceiling, ResourceMode,
+        };
 
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -2802,8 +3048,8 @@ mod tests {
         fs::create_dir_all(&out_dir).unwrap();
 
         // Write one valid tiny PNG thumbnail and matching index.
-        let png = crate::snapshot_png::try_encode(16, 16, &vec![0x0011_2233u32; 16 * 16], &[])
-            .unwrap();
+        let png =
+            crate::snapshot_png::try_encode(16, 16, &vec![0x0011_2233u32; 16 * 16], &[]).unwrap();
         fs::write(out_dir.join("chapter_000.png"), &png).unwrap();
         let index = Index {
             source: source.clone(),
@@ -2852,7 +3098,10 @@ mod tests {
                 "Standard budget must refuse oversized sheet export cleanly: {err}"
             );
             assert!(!out_dir.join(DEFAULT_SHEET_INDEX_NAME).exists());
-            assert_eq!(fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(), index_bytes);
+            assert_eq!(
+                fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(),
+                index_bytes
+            );
 
             // A small sheet that fits the 1 MiB Standard budget succeeds cleanly.
             let ok = operation(&json!({
@@ -2894,7 +3143,226 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.contains("collides"), "{err}");
-        assert_eq!(fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(), index_bytes);
+        assert_eq!(
+            fs::read(out_dir.join(DEFAULT_INDEX_NAME)).unwrap(),
+            index_bytes
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_empty_corrupt_or_unreadable_preview_file_invalidates_index_and_preview_set() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
+            .join(format!("ppt-unit-missing-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let source = base.join("source.mov");
+        fs::write(&source, b"source-payload-for-missing-file-check").unwrap();
+        let size = fs::metadata(&source).unwrap().len();
+        let fp = source_fingerprint(&source).unwrap();
+        let out_dir = base.join("previews");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let valid_png =
+            crate::snapshot_png::try_encode(16, 16, &vec![0x0044_5566u32; 16 * 16], &[]).unwrap();
+        let ch0 = out_dir.join("chapter_000.png");
+        let ch1 = out_dir.join("chapter_001.png");
+        fs::write(&ch0, &valid_png).unwrap();
+        fs::write(&ch1, &valid_png).unwrap();
+
+        let index = Index {
+            source: source.clone(),
+            source_size: size,
+            source_fingerprint: fp,
+            generated_at_ms: 1_000,
+            duration_ms: 500,
+            interval_ms: 150,
+            format: "png".to_string(),
+            width: 16,
+            height: 16,
+            complete: true,
+            cancelled: false,
+            planned_previews: 2,
+            entries: vec![
+                PreviewEntry {
+                    timestamp_ms: 0,
+                    kind: PreviewKind::Chapter,
+                    chapter: Some(0),
+                    title: Some("Opening".to_string()),
+                    file: "chapter_000.png".to_string(),
+                },
+                PreviewEntry {
+                    timestamp_ms: 250,
+                    kind: PreviewKind::Chapter,
+                    chapter: Some(1),
+                    title: Some("Closing".to_string()),
+                    file: "chapter_001.png".to_string(),
+                },
+            ],
+        };
+        fs::write(
+            index_path(&out_dir, DEFAULT_INDEX_NAME),
+            serde_json::to_vec_pretty(&index.to_json()).unwrap(),
+        )
+        .unwrap();
+
+        let status_req = json!({
+            "action": "status",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        });
+        let lookup_req = json!({
+            "action": "lookup",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "position_ms": 0,
+        });
+        let export_req = json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+        });
+
+        // Baseline: both files present and readable -> complete, up_to_date, usable.
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["exists"], json!(true));
+        assert_eq!(st["complete"], json!(true));
+        assert_eq!(st["up_to_date"], json!(true));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
+        assert!(operation(&lookup_req).is_ok());
+
+        // 1. Missing chapter_000.png -> incomplete, stale, refused by preview_set/lookup/export.
+        fs::remove_file(&ch0).unwrap();
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["exists"], json!(true));
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        let err = operation(&lookup_req).unwrap_err();
+        assert!(err.contains("missing or unreadable"), "{err}");
+        let err = operation(&export_req).unwrap_err();
+        assert!(err.contains("missing or unreadable"), "{err}");
+
+        // 2. Empty 0-byte chapter_000.png -> incomplete, stale, refused.
+        fs::write(&ch0, b"").unwrap();
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+
+        // 3. Corrupt non-PNG bytes in chapter_000.png -> incomplete, stale, refused.
+        fs::write(&ch0, b"not a valid png header").unwrap();
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+
+        // 4. Directory at chapter_000.png -> incomplete, stale, refused.
+        fs::remove_file(&ch0).unwrap();
+        fs::create_dir(&ch0).unwrap();
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(false));
+        assert_eq!(st["up_to_date"], json!(false));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        fs::remove_dir(&ch0).unwrap();
+
+        // 5. Unreadable file permissions (Unix, when not running as root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&ch0, &valid_png).unwrap();
+            fs::set_permissions(&ch0, fs::Permissions::from_mode(0o000)).unwrap();
+            // Skip assertion only if process runs with root/CAP_DAC_OVERRIDE.
+            if fs::File::open(&ch0).is_err() {
+                let st = operation(&status_req).unwrap();
+                assert_eq!(st["complete"], json!(false));
+                assert_eq!(st["up_to_date"], json!(false));
+                assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+            }
+            fs::set_permissions(&ch0, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // 6. Restoring valid PNG brings status and preview_set back to complete/current.
+        fs::write(&ch0, &valid_png).unwrap();
+        let st = operation(&status_req).unwrap();
+        assert_eq!(st["complete"], json!(true));
+        assert_eq!(st["up_to_date"], json!(true));
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_some());
+
+        // 7. Metadata-incomplete index is refused by preview_set, lookup, and export
+        //    even when the referenced files exist.
+        let mut partial_doc = index.to_json();
+        partial_doc["complete"] = json!(false);
+        partial_doc["cancelled"] = json!(true);
+        fs::write(
+            index_path(&out_dir, DEFAULT_INDEX_NAME),
+            serde_json::to_vec_pretty(&partial_doc).unwrap(),
+        )
+        .unwrap();
+        assert!(preview_set(&source, &out_dir, DEFAULT_INDEX_NAME).is_none());
+        assert!(operation(&lookup_req).unwrap_err().contains("incomplete"));
+        assert!(operation(&export_req).unwrap_err().contains("incomplete"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_options_rejects_zero_positive_fields_and_out_of_range_intervals() {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("bloat")
+                    .join("tmp")
+            })
+            .join(format!("ppt-unit-bounds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("source.mov");
+        fs::write(&source, b"placeholder").unwrap();
+
+        for field in ["thumbnail_width", "label_px", "sheet_rows", "sheet_columns"] {
+            let mut req = json!({ "source": source.to_string_lossy() });
+            req[field] = json!(0);
+            let err = parse_options(&req).unwrap_err();
+            assert!(
+                err.contains("greater than zero"),
+                "{field}=0 must be rejected rather than clamped, got: {err}"
+            );
+        }
+
+        // Sub-millisecond interval that rounds to 0 ms is rejected cleanly.
+        let err = parse_options(&json!({
+            "source": source.to_string_lossy(),
+            "interval_seconds": 0.0001,
+        }))
+        .unwrap_err();
+        assert!(err.contains("at least 1 ms"), "{err}");
+
+        // Interval exceeding u64::MAX milliseconds is rejected rather than clamped.
+        let err = parse_options(&json!({
+            "source": source.to_string_lossy(),
+            "interval_seconds": 1.0e17,
+        }))
+        .unwrap_err();
+        assert!(err.contains("exceeds the u64 millisecond range"), "{err}");
+
+        // Large valid interval above the old 1.0e15 cutoff (e.g. 5.0e15 s = 5.0e18 ms < u64::MAX)
+        // is preserved accurately rather than clamped to u64::MAX.
+        let opts = parse_options(&json!({
+            "source": source.to_string_lossy(),
+            "interval_seconds": 5.0e15,
+        }))
+        .unwrap();
+        assert_eq!(opts.interval_ms, 5_000_000_000_000_000_000u64);
 
         let _ = fs::remove_dir_all(&base);
     }

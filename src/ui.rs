@@ -2428,7 +2428,11 @@ impl App {
     }
 
     /// Computes how the player chapter thumbnail strip lays out `total_chapters`
-    /// across the 640 DIP preview width without dropping any chapter.
+    /// across the 640 DIP preview viewport width without dropping any chapter.
+    ///
+    /// - `STRIP_W = 640`: matches the 640x360 DIP preview viewport width in `dialogs.rs`.
+    /// - `MIN_TILE_W = 24`: W3C WCAG 2.2 SC 2.5.8 Target Size (Minimum) 24x24 DIP.
+    /// - `NAV_W = 28`: previous/next page button width (>= 24 DIP minimum target).
     ///
     /// Returns `(paged, per_page, tiles_x_offset, tiles_width)`.
     pub(crate) fn preview_chapter_page_layout(total_chapters: usize) -> (bool, usize, i32, i32) {
@@ -2643,7 +2647,9 @@ impl App {
         }
 
         // Decode with live R16 reservation, evicting LRU thumbnails on budget
-        // pressure before giving up cleanly.
+        // pressure before giving up cleanly. If a referenced image file on disk
+        // has become missing, unreadable, or corrupt after load, invalidate the
+        // loaded strip so the player never displays a broken partial set.
         let decoded = loop {
             match crate::playback_preview_thumbnails::read_preview_image_leased(
                 &directory,
@@ -2658,7 +2664,15 @@ impl App {
                             .as_mut()
                             .and_then(PreviewThumbnailStrip::pop_lru)
                             .is_some() => {}
-                Err(_) => return None,
+                Err(error)
+                    if error.contains("memory budget") || error.contains("cannot allocate") =>
+                {
+                    return None;
+                }
+                Err(_) => {
+                    self.preview_thumbnails = None;
+                    return None;
+                }
             }
         };
 
@@ -2712,7 +2726,8 @@ impl App {
             return false;
         }
         let bar = self.preview_view.row(c).bar;
-        let over = bar.w > 0 && bar.grow_vertical(24).contains(x, y);
+        let scrub_grab = crate::preview_viewport::geometry().scrub_grab;
+        let over = bar.w > 0 && bar.grow_vertical(scrub_grab).contains(x, y);
         let entry = if over {
             let ms = self.preview_view.transport.position_at(x).ms;
             self.preview_thumbnail_entry_at(ms)
@@ -11929,6 +11944,134 @@ audio_mute track=3 mute=true
         // Dropping the strip releases every thumbnail HostMemoryLease cleanly.
         app.preview_thumbnails = None;
         assert_eq!(shared_reserved_host_bytes(), baseline_reserved);
+    }
+
+    #[test]
+    fn playback_preview_player_rejects_missing_or_corrupt_preview_files_and_drops_broken_strip() {
+        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ppt-gui-missing-file");
+        let source = data.path.join("episode.mov");
+        let out_dir = data.path.join("previews");
+
+        let chapters = vec![
+            MarkerSpan {
+                start_ms: 0,
+                end_ms: 250,
+                kind: MarkerKind::Chapter,
+                label: "Opening".to_string(),
+            },
+            MarkerSpan {
+                start_ms: 250,
+                end_ms: 500,
+                kind: MarkerKind::Chapter,
+                label: "Closing".to_string(),
+            },
+        ];
+        let mut writer =
+            Mp4Writer::create(&source, 32, 24, 24, &MediaTags::default(), &chapters).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..12usize {
+            let r = 4_000 + (frame as u16) * 1_000;
+            let mut sample = Vec::with_capacity(32 * 24 * 8);
+            for _ in 0..(32 * 24) {
+                sample.extend_from_slice(&65_535u16.to_be_bytes());
+                sample.extend_from_slice(&r.to_be_bytes());
+                sample.extend_from_slice(&6_000u16.to_be_bytes());
+                sample.extend_from_slice(&10_000u16.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let generated = crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": 32,
+            "thumbnail_height": 24,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        assert_eq!(generated["previews"], serde_json::json!(2));
+
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set(
+            "playback_preview_thumbnails.output_dir",
+            disc_library::settings_registry::SettingValue::Text(
+                out_dir.to_string_lossy().to_string(),
+            ),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        crate::engine_cli::save_studio_settings(&reg).unwrap();
+
+        let mut app = App::new(start(true));
+
+        // 1. Removing chapter_000.png causes the player to reject loading the set.
+        fs::remove_file(out_dir.join("chapter_000.png")).unwrap();
+        app.load_preview_thumbnails(&source);
+        assert!(
+            app.preview_thumbnails.is_none(),
+            "player must refuse a preview set with a missing chapter image"
+        );
+
+        // 2. Regenerating without force repairs chapter_000.png so the player loads it.
+        let rebuilt = crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "action": "regenerate",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": 32,
+            "thumbnail_height": 24,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        assert_eq!(rebuilt["regenerated"], serde_json::json!(true));
+        app.load_preview_thumbnails(&source);
+        assert!(
+            app.preview_thumbnails.is_some(),
+            "player loads the repaired preview set"
+        );
+        assert!(app.preview_thumbnail_image(0).is_some());
+
+        // 3. If chapter_001.png vanishes after load, decoding it returns None
+        //    and invalidates the broken strip rather than silently keeping it.
+        fs::remove_file(out_dir.join("chapter_001.png")).unwrap();
+        assert!(app.preview_thumbnail_image(1).is_none());
+        assert!(
+            app.preview_thumbnails.is_none(),
+            "player must invalidate the preview strip when a referenced file vanishes"
+        );
+
+        // 4. Corrupt payload past the PNG signature also invalidates the strip on decode.
+        let _ = crate::playback_preview_thumbnails::operation(&serde_json::json!({
+            "action": "regenerate",
+            "source": source.to_string_lossy(),
+            "output_dir": out_dir.to_string_lossy(),
+            "interval_seconds": 10.0,
+            "thumbnail_width": 32,
+            "thumbnail_height": 24,
+            "fit": "stretch",
+            "scale_filter": "nearest",
+            "format": "png",
+        }))
+        .unwrap();
+        fs::write(out_dir.join("chapter_001.png"), b"\x89PNG\r\n\x1a\nCORRUPT").unwrap();
+        app.load_preview_thumbnails(&source);
+        assert!(app.preview_thumbnails.is_some());
+        assert!(app.preview_thumbnail_image(1).is_none());
+        assert!(
+            app.preview_thumbnails.is_none(),
+            "player must invalidate the preview strip when decoding a corrupt image fails"
+        );
     }
 
     #[test]

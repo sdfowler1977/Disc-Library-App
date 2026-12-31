@@ -406,8 +406,15 @@ impl App {
                         0,
                     );
                 }
+                // Tile width stays between 24 DIP (W3C WCAG 2.2 SC 2.5.8 Target
+                // Size Minimum: 24x24 DIP) and 64 DIP (exact 16:9 aspect width
+                // for the 36 DIP tile height: 36 * 16 / 9 = 64 DIP, ITU-R
+                // BT.709 / SMPTE ST 274).
+                const MIN_CHAPTER_TILE_W: i32 = 24;
+                const MAX_CHAPTER_TILE_W: i32 = 64;
                 let count = visible.len().max(1);
-                let tile_w = ((tiles_w - gap * (count as i32 - 1)) / count as i32).clamp(24, 64);
+                let tile_w = ((tiles_w - gap * (count as i32 - 1)) / count as i32)
+                    .clamp(MIN_CHAPTER_TILE_W, MAX_CHAPTER_TILE_W);
                 for (slot, index) in visible.iter().enumerate() {
                     let tile_x = x + tiles_x_offset + slot as i32 * (tile_w + gap);
                     {
@@ -484,20 +491,35 @@ impl App {
                         )
                     });
                 let hover_x = self.hover.0;
+                let viewport = self.preview_view.viewport.area;
                 if let (Some(image), Some((stamp, title))) =
                     (self.preview_thumbnail_image(index), label)
                 {
                     let iw = image.width;
                     let ih = image.height;
-                    let bubble_w = 160;
+                    // Default thumbnail width (160 DIP, matching
+                    // `playback_preview_thumbnails.thumbnail_width`), clamped
+                    // only to the preview viewport width.
+                    let bubble_w = 160.min(viewport.w.max(3));
+                    // Minimum 3 DIP preserves a 1 DIP interior inside the 1 DIP
+                    // border on each side; upper bound is the exact vertical
+                    // space inside the preview viewport above the transport row.
+                    const MIN_BUBBLE_IMAGE_H: i32 = 3;
+                    let caption_h = 18;
+                    let bubble_margin = 8;
+                    let max_image_h = (row.back.y - bubble_margin - viewport.y - caption_h)
+                        .max(MIN_BUBBLE_IMAGE_H);
                     let image_h = if iw == 0 {
-                        90
+                        // 16:9 aspect fallback (ITU-R BT.709 / SMPTE ST 274).
+                        (bubble_w * 9 / 16).clamp(MIN_BUBBLE_IMAGE_H, max_image_h)
                     } else {
-                        ((bubble_w as f64 * ih as f64 / iw as f64).round() as i32).clamp(60, 120)
+                        ((bubble_w as f64 * ih as f64 / iw as f64).round() as i32)
+                            .clamp(MIN_BUBBLE_IMAGE_H, max_image_h)
                     };
-                    let bubble_h = image_h + 18;
-                    let bubble_x = (hover_x - bubble_w / 2).clamp(x, x + 640 - bubble_w);
-                    let bubble_y = (row.back.y - bubble_h - 8).max(t + 84);
+                    let bubble_h = image_h + caption_h;
+                    let bubble_x = (hover_x - bubble_w / 2)
+                        .clamp(viewport.x, viewport.x + viewport.w - bubble_w);
+                    let bubble_y = (row.back.y - bubble_h - bubble_margin).max(viewport.y);
                     c.panel(bubble_x, bubble_y, bubble_w, bubble_h, 6, PANEL, LINE);
                     let placement = crate::preview_viewport::Placement {
                         rect: crate::preview_viewport::Rect::new(

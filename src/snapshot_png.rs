@@ -86,6 +86,26 @@ pub fn try_encode(
     pixels: &[u32],
     texts: &[(&str, String)],
 ) -> Result<Vec<u8>, String> {
+    // ISO/IEC 15948 Section 11.2.2 (IHDR): width and height are 4-byte unsigned
+    // integers not exceeding 2^31 - 1 (2,147,483,647).
+    const PNG_MAX_U31: usize = i32::MAX as usize;
+    // RFC 1951 Section 3.2.4: maximum length of a DEFLATE stored block (u16::MAX).
+    const DEFLATE_STORED_BLOCK_MAX: usize = u16::MAX as usize;
+    // RFC 1951 Section 3.2.4: stored block framing (1 BFINAL/BTYPE + 2 LEN + 2 NLEN).
+    const DEFLATE_STORED_HEADER_BYTES: usize = 5;
+    // RFC 1950 Section 2.2: zlib wrapper (2-byte CMF/FLG + 4-byte Adler-32 trailer).
+    const ZLIB_WRAPPER_BYTES: usize = 6;
+    // ISO/IEC 15948 Sections 5.2, 5.3, 11.2.2, 11.2.5: 8-byte PNG signature +
+    // 25-byte IHDR chunk + 12-byte IDAT framing + 12-byte IEND chunk = 57 bytes.
+    const PNG_FIXED_FRAMING_BYTES: usize = 8 + 25 + 12 + 12;
+
+    if w > PNG_MAX_U31 || h > PNG_MAX_U31 {
+        return Err(format!(
+            "PNG dimensions ({w}x{h}) exceed ISO/IEC 15948 maximum ({PNG_MAX_U31})"
+        ));
+    }
+    let w_u32 = w as u32;
+    let h_u32 = h as u32;
     let expected = w
         .checked_mul(h)
         .ok_or_else(|| "PNG dimensions overflow pixel count".to_owned())?;
@@ -109,17 +129,17 @@ pub fn try_encode(
             raw.extend([(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
     }
-    let blocks = raw.len().div_ceil(65535).max(1);
+    let blocks = raw.len().div_ceil(DEFLATE_STORED_BLOCK_MAX).max(1);
     let z_len = raw
         .len()
-        .checked_add(blocks.saturating_mul(5))
-        .and_then(|v| v.checked_add(6))
+        .checked_add(blocks.saturating_mul(DEFLATE_STORED_HEADER_BYTES))
+        .and_then(|v| v.checked_add(ZLIB_WRAPPER_BYTES))
         .ok_or_else(|| "PNG zlib stream size overflows".to_owned())?;
     let mut z = Vec::new();
     z.try_reserve_exact(z_len)
         .map_err(|e| format!("cannot allocate PNG zlib buffer ({w}x{h}): {e}"))?;
     z.extend_from_slice(&[0x78, 0x01]);
-    let mut chunks = raw.chunks(65535).peekable();
+    let mut chunks = raw.chunks(DEFLATE_STORED_BLOCK_MAX).peekable();
     if raw.is_empty() {
         z.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
     }
@@ -132,17 +152,35 @@ pub fn try_encode(
     z.extend_from_slice(&adler32(&raw).to_be_bytes());
     drop(raw);
 
+    // ISO/IEC 15948 Section 5.3: PNG chunk length MUST NOT exceed 2^31 - 1 bytes.
+    let idat_len = i32::try_from(z.len())
+        .map(|n| n as u32)
+        .map_err(|_| {
+            format!("PNG IDAT chunk exceeds ISO/IEC 15948 2^31 - 1 byte chunk limit ({PNG_MAX_U31})")
+        })?;
+    let mut texts_bytes = 0usize;
+    for (k, v) in texts {
+        let entry_len = 12usize
+            .checked_add(text(k).len())
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(text(v).len()))
+            .ok_or_else(|| "PNG tEXt chunk size overflows".to_owned())?;
+        texts_bytes = texts_bytes
+            .checked_add(entry_len)
+            .ok_or_else(|| "PNG tEXt metadata size overflows".to_owned())?;
+    }
     let out_cap = z
         .len()
-        .checked_add(128)
+        .checked_add(PNG_FIXED_FRAMING_BYTES)
+        .and_then(|n| n.checked_add(texts_bytes))
         .ok_or_else(|| "PNG output size overflows".to_owned())?;
     let mut out = Vec::new();
     out.try_reserve_exact(out_cap)
         .map_err(|e| format!("cannot allocate PNG output buffer ({w}x{h}): {e}"))?;
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend((w as u32).to_be_bytes());
-    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend(w_u32.to_be_bytes());
+    ihdr.extend(h_u32.to_be_bytes());
     ihdr.extend([8, 2, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
     for (k, v) in texts {
@@ -152,8 +190,6 @@ pub fn try_encode(
         chunk(&mut out, b"tEXt", &t);
     }
     // Stream the IDAT chunk directly into `out` without cloning `z`.
-    let idat_len = u32::try_from(z.len())
-        .map_err(|_| "PNG IDAT chunk exceeds 4 GiB PNG chunk limit".to_owned())?;
     out.extend_from_slice(&idat_len.to_be_bytes());
     let crc_start = out.len();
     out.extend_from_slice(b"IDAT");

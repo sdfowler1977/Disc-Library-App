@@ -1006,6 +1006,20 @@ pub(crate) fn encode_canvas(
     match format {
         Format::Png => crate::snapshot_png::try_encode(width, height, canvas, &[]),
         Format::Jpeg => {
+            // ITU-T T.81 (ISO/IEC 10918-1) Table B.2: SOF0 width (X) and height
+            // (Y) are 16-bit unsigned integers (max u16::MAX = 65,535).
+            let width_u16 = u16::try_from(width).map_err(|_| {
+                format!(
+                    "JPEG width ({width}) exceeds ITU-T T.81 16-bit SOF0 limit ({})",
+                    u16::MAX
+                )
+            })?;
+            let height_u16 = u16::try_from(height).map_err(|_| {
+                format!(
+                    "JPEG height ({height}) exceeds ITU-T T.81 16-bit SOF0 limit ({})",
+                    u16::MAX
+                )
+            })?;
             let cap = width
                 .checked_mul(height)
                 .and_then(|v| v.checked_mul(4))
@@ -1017,16 +1031,24 @@ pub(crate) fn encode_canvas(
                 bgra.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8, 255]);
             }
             Ok(encode_jpeg(&GrabbedFrame {
-                width: width as u32,
-                height: height as u32,
+                width: u32::from(width_u16),
+                height: u32::from(height_u16),
                 bgra,
             }))
         }
         Format::Bmp => {
+            // Microsoft BITMAPINFOHEADER biWidth/biHeight are 32-bit signed
+            // integers (max i32::MAX = 2,147,483,647).
+            let width_u32 = i32::try_from(width)
+                .map(|v| v as u32)
+                .map_err(|_| format!("BMP width ({width}) exceeds BITMAPINFOHEADER i32::MAX"))?;
+            let height_u32 = i32::try_from(height)
+                .map(|v| v as u32)
+                .map_err(|_| format!("BMP height ({height}) exceeds BITMAPINFOHEADER i32::MAX"))?;
             let rgb = try_rgb_bytes(width, canvas)?;
             encode_bmp(
-                width as u32,
-                height as u32,
+                width_u32,
+                height_u32,
                 &rgb,
                 None,
                 BitDepth::Bgr24,

@@ -120,9 +120,8 @@ fn write_source(path: &Path, chapters: &[MarkerSpan], tint: u16) {
 
 /// Write a real uncompressed RGBA movie of a given number of frames.
 fn write_frames(path: &Path, chapters: &[MarkerSpan], tint: u16, frames: usize) {
-    let mut writer =
-        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), chapters)
-            .expect("the writer starts");
+    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), chapters)
+        .expect("the writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     for frame in 0..frames {
@@ -176,7 +175,11 @@ fn expected8(sample: u16) -> u8 {
 /// The eight bit colour one fixture frame reduces to on a preview.
 fn expected_colour(frame: usize, tint: u16) -> [u8; 3] {
     let colour = frame_colour(frame, tint);
-    [expected8(colour.r), expected8(colour.g), expected8(colour.b)]
+    [
+        expected8(colour.r),
+        expected8(colour.g),
+        expected8(colour.b),
+    ]
 }
 
 /// Read back a preview the product's own PNG encoder wrote: eight bit RGB,
@@ -330,7 +333,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -342,7 +347,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -353,7 +360,10 @@ fn cli_fails(data: &Path, args: &[&str]) -> String {
 
 /// Run one action of the operation through the command line.
 fn preview(data: &Path, request: &Value) -> Value {
-    cli_ok(data, &["--playback-preview-thumbnails", &request.to_string()])
+    cli_ok(
+        data,
+        &["--playback-preview-thumbnails", &request.to_string()],
+    )
 }
 
 /// Start one action of the operation in the background, so a test can reach
@@ -471,14 +481,17 @@ fn the_preview_set_carries_a_thumbnail_for_every_chapter_and_interval() {
     }
     let index = out.join("preview_index.json");
     assert!(index.is_file(), "the set carries its index");
-    let index: Value =
-        serde_json::from_slice(&fs::read(&index).expect("the index reads")).expect("the index parses");
+    let index: Value = serde_json::from_slice(&fs::read(&index).expect("the index reads"))
+        .expect("the index parses");
     assert_eq!(index["operation"], json!("playback_preview_thumbnails"));
     assert_eq!(index["interval_ms"], json!(150));
     assert_eq!(index["width"], json!(THUMB_W));
     assert_eq!(index["height"], json!(THUMB_H));
     assert_eq!(
-        index["previews"].as_array().expect("the index lists previews").len(),
+        index["previews"]
+            .as_array()
+            .expect("the index lists previews")
+            .len(),
         4
     );
     let fingerprint = index["source_fingerprint"]
@@ -749,12 +762,7 @@ fn a_cancellation_request_stops_a_running_generation() {
     let images = fs::read_dir(&out)
         .expect("the folder reads")
         .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".png")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".png"))
         .count();
     assert_eq!(images, 0, "the stopped generation wrote no image");
     // The request is cleared once the generation has seen it.
@@ -794,8 +802,11 @@ fn a_running_generation_stops_when_the_request_reaches_it() {
     assert!(state.exists(), "the generation announced itself");
 
     // The request reaches the running generation.
-    fs::write(out.join(CANCEL_FILE), b"{\"operation\":\"playback_preview_thumbnails\"}")
-        .expect("the request is written");
+    fs::write(
+        out.join(CANCEL_FILE),
+        b"{\"operation\":\"playback_preview_thumbnails\"}",
+    )
+    .expect("the request is written");
 
     // The generation stops before it writes every preview.
     let output = child.wait_with_output().expect("the generation ends");
@@ -892,12 +903,14 @@ fn exporting_writes_a_timestamped_sheet_and_its_index() {
     // The sheet index names every cell and the time it stands for.
     let index = out.join("preview_sheet_index.json");
     assert!(index.is_file(), "the sheet carries its index");
-    let index: Value =
-        serde_json::from_slice(&fs::read(&index).expect("the index reads")).expect("the index parses");
+    let index: Value = serde_json::from_slice(&fs::read(&index).expect("the index reads"))
+        .expect("the index parses");
     assert_eq!(index["operation"], json!("playback_preview_thumbnails"));
     assert_eq!(index["sheet_width"], json!(120));
     assert_eq!(index["sheet_height"], json!(88));
-    let cells = index["cells"].as_array().expect("the index lists its cells");
+    let cells = index["cells"]
+        .as_array()
+        .expect("the index lists its cells");
     assert_eq!(cells.len(), 4);
     assert_eq!(cells[0]["timestamp_ms"], json!(0));
     assert_eq!(cells[0]["kind"], json!("chapter"));
@@ -996,7 +1009,10 @@ fn the_status_action_reports_the_set() {
     assert_eq!(answer["previews"], json!(4));
     assert_eq!(answer["chapters"], json!(2));
     assert!(answer["generated_at_ms"].as_u64().expect("a stamp") > 0);
-    assert_eq!(answer["source_fingerprint"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        answer["source_fingerprint"].as_str().map(str::len),
+        Some(64)
+    );
 
     // A source that changed leaves the set out of date.
     write_source(&source, &fixture_chapters(), 4_000);
@@ -1102,8 +1118,17 @@ fn the_settings_registry_drives_the_generation() {
     write_source(&source, &fixture_chapters(), 0);
 
     // The saved interval drives the generation when the request leaves it out.
-    let saved = cli_ok(&data, &["--settings-set", "playback_preview_thumbnails.interval_seconds=0.2"]);
-    assert_eq!(saved["key"], json!("playback_preview_thumbnails.interval_seconds"));
+    let saved = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "playback_preview_thumbnails.interval_seconds=0.2",
+        ],
+    );
+    assert_eq!(
+        saved["key"],
+        json!("playback_preview_thumbnails.interval_seconds")
+    );
 
     let mut request = base_request(&source, &root.join("saved"));
     request.as_object_mut().unwrap().remove("interval_seconds");
@@ -1121,7 +1146,13 @@ fn the_settings_registry_drives_the_generation() {
 
     // A saved switch drives the generation too: the timestamp is drawn
     // without the request naming it.
-    cli_ok(&data, &["--settings-set", "playback_preview_thumbnails.label_timestamp=true"]);
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "playback_preview_thumbnails.label_timestamp=true",
+        ],
+    );
     let mut request = base_request(&source, &root.join("labelled"));
     request.as_object_mut().unwrap().remove("interval_seconds");
     let answer = preview(&data, &request);
@@ -1154,7 +1185,11 @@ fn the_worker_count_is_honoured() {
     request["workers"] = json!(1);
     let answer = preview(&data, &request);
     assert_eq!(answer["previews"], json!(4));
-    assert_eq!(answer["threads"], json!(1), "workers=1 renders on one thread");
+    assert_eq!(
+        answer["threads"],
+        json!(1),
+        "workers=1 renders on one thread"
+    );
 
     // An explicit count of two is honoured on a multicore host.
     let cpus = std::thread::available_parallelism()
@@ -1194,7 +1229,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -1213,9 +1249,12 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -1226,7 +1265,11 @@ impl Server {
         }
         let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
     }
 
     fn post(&self, body: &Value) -> (u16, Value) {
@@ -1242,8 +1285,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -1261,7 +1308,10 @@ impl Server {
             Value::Null
         } else {
             serde_json::from_slice(body).unwrap_or_else(|e| {
-                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
             })
         };
         (status, value)
@@ -1286,7 +1336,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 
     /// The text an MCP call answer carries.
@@ -1362,12 +1415,22 @@ fn the_served_surface_generates_previews_and_stays_available() {
         "force",
         "position_ms",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
     let actions = properties["action"]["enum"]
         .as_array()
         .expect("the action carries its choices");
-    for action in ["generate", "regenerate", "cancel", "export", "lookup", "status"] {
+    for action in [
+        "generate",
+        "regenerate",
+        "cancel",
+        "export",
+        "lookup",
+        "status",
+    ] {
         assert!(
             actions.iter().any(|choice| choice == action),
             "the {action} action is published"
@@ -1375,13 +1438,11 @@ fn the_served_surface_generates_previews_and_stays_available() {
     }
 
     // A served generation writes its previews and reads back.
-    let (text, is_error) = server.call_text(
-        "playback_preview_thumbnails",
-        base_request(&source, &out),
-    );
+    let (text, is_error) =
+        server.call_text("playback_preview_thumbnails", base_request(&source, &out));
     assert!(!is_error, "the served generation succeeds: {text}");
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["operation"], json!("playback_preview_thumbnails"));
     assert_eq!(result["previews"], json!(4));
     let image = readback(&out.join(entry_file(&result, 0)), "png");
@@ -1433,8 +1494,8 @@ fn the_served_surface_generates_previews_and_stays_available() {
         base_request(&source, &root.join("again")),
     );
     assert!(!is_error, "the served generation still succeeds: {text}");
-    let result: Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    let result: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["previews"], json!(4));
     let tools = server.tools_list();
     assert!(
@@ -1607,10 +1668,9 @@ fn a_cancelled_build_is_never_up_to_date_and_regenerate_rebuilds_it() {
     assert_eq!(cancelled["previews"], json!(0));
     assert_eq!(cancelled["planned_previews"], json!(4));
 
-    let index_doc: Value = serde_json::from_slice(
-        &fs::read(out.join("preview_index.json")).expect("index reads"),
-    )
-    .expect("index parses");
+    let index_doc: Value =
+        serde_json::from_slice(&fs::read(out.join("preview_index.json")).expect("index reads"))
+            .expect("index parses");
     assert_eq!(index_doc["complete"], json!(false));
     assert_eq!(index_doc["cancelled"], json!(true));
     assert_eq!(index_doc["planned_previews"], json!(4));
@@ -1734,7 +1794,10 @@ fn regeneration_preserves_previous_working_set_on_failure_and_cancellation() {
         for (name, expected) in &orig_image_bytes {
             let got = fs::read(out.join(name))
                 .unwrap_or_else(|e| panic!("{stage}: previous image {name} missing: {e}"));
-            assert_eq!(&got, expected, "{stage}: previous image {name} bytes changed");
+            assert_eq!(
+                &got, expected,
+                "{stage}: previous image {name} bytes changed"
+            );
         }
         let img = readback(&out.join("chapter_000.png"), "png");
         assert_colour(
@@ -1919,7 +1982,10 @@ fn millisecond_fields_exceeding_u32_max_work_across_cli_settings_and_served_rpc(
     rpc_gen["start_ms"] = json!(0);
     rpc_gen["end_ms"] = json!(over_u32);
     let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_gen);
-    assert!(!is_error, "served end_ms > u32::MAX generate must succeed: {text}");
+    assert!(
+        !is_error,
+        "served end_ms > u32::MAX generate must succeed: {text}"
+    );
     let rpc_gen_res: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(rpc_gen_res["previews"], json!(4));
 
@@ -1947,7 +2013,10 @@ fn millisecond_fields_exceeding_u32_max_work_across_cli_settings_and_served_rpc(
     rpc_ok["action"] = json!("lookup");
     rpc_ok["position_ms"] = json!(over_u32);
     let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_ok);
-    assert!(!is_error, "served lookup after scoped failure must succeed: {text}");
+    assert!(
+        !is_error,
+        "served lookup after scoped failure must succeed: {text}"
+    );
 }
 
 #[test]
@@ -1966,7 +2035,11 @@ fn same_size_edit_outside_sampled_windows_invalidates_previews_and_regenerates()
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
         for frame in 0..FRAMES {
-            let tint = if frame == target_frame { target_tint } else { 0 };
+            let tint = if frame == target_frame {
+                target_tint
+            } else {
+                0
+            };
             let picture = fixture_picture(frame, tint);
             let mut sample = Vec::with_capacity(picture.pixels().len() * 8);
             for (index, colour) in picture.pixels().iter().enumerate() {
@@ -2018,7 +2091,10 @@ fn same_size_edit_outside_sampled_windows_invalidates_previews_and_regenerates()
     // container layout and byte length.
     write_with_single_frame_tint(&source, edited_frame, new_tint);
     let size_after = fs::metadata(&source).expect("metadata reads").len();
-    assert_eq!(size_before, size_after, "same-size edit must keep file size");
+    assert_eq!(
+        size_before, size_after,
+        "same-size edit must keep file size"
+    );
     let sampled_after =
         disc_library::content_fingerprint::fingerprint(&source, size_after).unwrap();
     assert_eq!(
@@ -2058,7 +2134,10 @@ fn same_size_edit_outside_sampled_windows_invalidates_previews_and_regenerates()
     // Served RPC lookup must also refuse the stale cache and stay healthy.
     let server = Server::start(&data);
     let (text, is_error) = server.call_text("playback_preview_thumbnails", lookup_req.clone());
-    assert!(is_error, "served lookup on unsampled-region edit must fail: {text}");
+    assert!(
+        is_error,
+        "served lookup on unsampled-region edit must fail: {text}"
+    );
     assert!(text.contains("fingerprint mismatch"), "{text}");
 
     // Regenerate (without force) must detect the unsampled-region edit and rebuild.
@@ -2140,7 +2219,10 @@ fn index_paths_and_names_reject_escapes_and_collisions_across_cli_settings_and_r
             "playback_preview_thumbnails.index_name=../escaped-index.json",
         ],
     );
-    assert!(err.contains("separator") || err.contains("index_name"), "{err}");
+    assert!(
+        err.contains("separator") || err.contains("index_name"),
+        "{err}"
+    );
 
     let err = cli_fails(
         &data,
@@ -2186,7 +2268,10 @@ fn index_paths_and_names_reject_escapes_and_collisions_across_cli_settings_and_r
     bad_pattern_export["sheet_name_pattern"] = json!("preview_index.json");
     let err = cli_fails(
         &data,
-        &["--playback-preview-thumbnails", &bad_pattern_export.to_string()],
+        &[
+            "--playback-preview-thumbnails",
+            &bad_pattern_export.to_string(),
+        ],
     );
     assert!(err.contains("collides"), "{err}");
     assert_eq!(
@@ -2212,16 +2297,25 @@ fn index_paths_and_names_reject_escapes_and_collisions_across_cli_settings_and_r
     rpc_collide["action"] = json!("export");
     rpc_collide["sheet_index_name"] = json!("preview_index.json");
     let (text, is_error) = server.call_text("playback_preview_thumbnails", rpc_collide);
-    assert!(is_error, "served colliding sheet_index_name must fail: {text}");
+    assert!(
+        is_error,
+        "served colliding sheet_index_name must fail: {text}"
+    );
     assert!(text.contains("must differ from index_name"), "{text}");
 
     // Server still serves ordinary lookup and export after scoped refusals.
     let (text, is_error) = server.call_text("playback_preview_thumbnails", lookup_req);
-    assert!(!is_error, "served lookup after scoped failure must succeed: {text}");
+    assert!(
+        !is_error,
+        "served lookup after scoped failure must succeed: {text}"
+    );
     let mut good_export = base_request(&source, &out);
     good_export["action"] = json!("export");
     let (text, is_error) = server.call_text("playback_preview_thumbnails", good_export);
-    assert!(!is_error, "served export after scoped failure must succeed: {text}");
+    assert!(
+        !is_error,
+        "served export after scoped failure must succeed: {text}"
+    );
     let exported: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(exported["sheets"], json!(1));
 }
@@ -2243,7 +2337,10 @@ fn sheet_export_respects_memory_budget_and_recovers_cleanly_on_cli_and_rpc() {
     // valid sheet (e.g. 20x20 cells of 256x256 => 5120x5120 sheet ~ 104 MiB
     // canvas + encode buffers) is refused cleanly before allocating or writing.
     cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
-    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4194304"]);
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=4194304"],
+    );
     cli_ok(&data, &["--settings-set", "memory_budget.reserve_bytes=0"]);
 
     let mut huge_export = base_request(&source, &out);
@@ -2277,7 +2374,10 @@ fn sheet_export_respects_memory_budget_and_recovers_cleanly_on_cli_and_rpc() {
     // for a normal-sized export right after.
     let server = Server::start(&data);
     let (text, is_error) = server.call_text("playback_preview_thumbnails", huge_export);
-    assert!(is_error, "served oversized export must fail cleanly: {text}");
+    assert!(
+        is_error,
+        "served oversized export must fail cleanly: {text}"
+    );
     assert!(text.contains("memory budget"), "{text}");
 
     let mut small_export = base_request(&source, &out);
@@ -2285,8 +2385,188 @@ fn sheet_export_respects_memory_budget_and_recovers_cleanly_on_cli_and_rpc() {
     small_export["sheet_rows"] = json!(2);
     small_export["sheet_columns"] = json!(2);
     let (text, is_error) = server.call_text("playback_preview_thumbnails", small_export);
-    assert!(!is_error, "served export within budget must succeed: {text}");
+    assert!(
+        !is_error,
+        "served export within budget must succeed: {text}"
+    );
     let exported: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(exported["sheets"], json!(1));
     assert!(out.join("preview_sheet_index.json").is_file());
+}
+
+#[test]
+fn removing_or_corrupting_preview_image_marks_set_incomplete_and_regenerate_restores_it() {
+    let scratch = Scratch::new("missing-preview-integrity");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    // 1. Generate a complete PNG preview set.
+    let generated = preview(&data, &base_request(&source, &out));
+    assert_eq!(generated["complete"], json!(true));
+    assert_eq!(generated["previews"], json!(4));
+    assert!(out.join("chapter_000.png").is_file());
+    assert!(out.join("chapter_001.png").is_file());
+
+    let mut status_req = base_request(&source, &out);
+    status_req["action"] = json!("status");
+    let st = preview(&data, &status_req);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["complete"], json!(true));
+    assert_eq!(st["up_to_date"], json!(true));
+
+    // 2. Remove chapter_000.png (exact audit scenario): status must report
+    //    complete=false and up_to_date=false, lookup/export must fail cleanly,
+    //    and unrelated commands remain healthy.
+    fs::remove_file(out.join("chapter_000.png")).expect("chapter_000.png removed");
+    let st = preview(&data, &status_req);
+    assert_eq!(st["exists"], json!(true));
+    assert_eq!(st["complete"], json!(false));
+    assert_eq!(st["cancelled"], json!(false));
+    assert_eq!(st["up_to_date"], json!(false));
+
+    let mut lookup_req = base_request(&source, &out);
+    lookup_req["action"] = json!("lookup");
+    lookup_req["position_ms"] = json!(0);
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &lookup_req.to_string()],
+    );
+    assert!(err.contains("missing or unreadable"), "{err}");
+
+    let mut export_req = base_request(&source, &out);
+    export_req["action"] = json!("export");
+    let err = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &export_req.to_string()],
+    );
+    assert!(err.contains("missing or unreadable"), "{err}");
+    assert!(!out.join("preview_sheet_index.json").exists());
+
+    // Unrelated settings CLI command stays unaffected after scoped refusal.
+    let setting = cli_ok(
+        &data,
+        &[
+            "--settings-get",
+            "playback_preview_thumbnails.interval_seconds",
+        ],
+    );
+    assert_eq!(
+        setting["key"],
+        json!("playback_preview_thumbnails.interval_seconds")
+    );
+
+    // 3. Regenerate (without force) must detect the missing image and restore it.
+    let mut regen_req = base_request(&source, &out);
+    regen_req["action"] = json!("regenerate");
+    let rebuilt = preview(&data, &regen_req);
+    assert_eq!(rebuilt["regenerated"], json!(true));
+    assert_eq!(rebuilt["complete"], json!(true));
+    assert_eq!(rebuilt["cancelled"], json!(false));
+    assert_eq!(rebuilt["up_to_date"], json!(false));
+    assert_eq!(
+        rebuilt["reason"],
+        json!("the previous preview set was incomplete")
+    );
+    assert!(
+        out.join("chapter_000.png").is_file(),
+        "regenerate must restore chapter_000.png"
+    );
+    let restored = readback(&out.join("chapter_000.png"), "png");
+    assert_eq!((restored.0, restored.1), (THUMB_W, THUMB_H));
+    assert_colour(
+        &restored.2,
+        restored.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 0),
+        0,
+        "restored chapter_000.png",
+    );
+
+    // Status and subsequent regenerate now report complete and up_to_date.
+    let st = preview(&data, &status_req);
+    assert_eq!(st["complete"], json!(true));
+    assert_eq!(st["up_to_date"], json!(true));
+    let noop = preview(&data, &regen_req);
+    assert_eq!(noop["regenerated"], json!(false));
+    assert_eq!(noop["up_to_date"], json!(true));
+
+    // 4. Corrupting chapter_001.png is detected across served RPC status,
+    //    lookup, and repaired by served RPC regenerate.
+    fs::write(out.join("chapter_001.png"), b"corrupt-non-png-payload")
+        .expect("corrupt chapter_001.png");
+    let server = Server::start(&data);
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", status_req.clone());
+    assert!(!is_error, "served status must succeed: {text}");
+    let rpc_st: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rpc_st["complete"], json!(false));
+    assert_eq!(rpc_st["up_to_date"], json!(false));
+
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", lookup_req.clone());
+    assert!(
+        is_error,
+        "served lookup with corrupt preview must fail: {text}"
+    );
+    assert!(text.contains("truncated or corrupt"), "{text}");
+
+    let (text, is_error) = server.call_text("playback_preview_thumbnails", regen_req.clone());
+    assert!(
+        !is_error,
+        "served regenerate must repair corrupt preview: {text}"
+    );
+    let rpc_rebuilt: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rpc_rebuilt["regenerated"], json!(true));
+    assert_eq!(rpc_rebuilt["complete"], json!(true));
+    let ch1 = readback(&out.join("chapter_001.png"), "png");
+    assert_colour(
+        &ch1.2,
+        ch1.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(6, 0),
+        0,
+        "repaired chapter_001.png",
+    );
+
+    // 5. Missing preview detection and regeneration also works for JPEG and WebP sets.
+    for (fmt, ext) in [("jpeg", "jpg"), ("webp", "webp")] {
+        let fmt_dir = root.join(format!("previews-{fmt}"));
+        let mut req = base_request(&source, &fmt_dir);
+        req["format"] = json!(fmt);
+        let built = preview(&data, &req);
+        assert_eq!(built["complete"], json!(true));
+        let first_file = format!("chapter_000.{ext}");
+        assert!(fmt_dir.join(&first_file).is_file());
+
+        fs::remove_file(fmt_dir.join(&first_file)).expect("removed format preview");
+        let mut st_req = req.clone();
+        st_req["action"] = json!("status");
+        let st = preview(&data, &st_req);
+        assert_eq!(
+            st["complete"],
+            json!(false),
+            "{fmt}: missing preview must mark incomplete"
+        );
+        assert_eq!(
+            st["up_to_date"],
+            json!(false),
+            "{fmt}: missing preview must mark stale"
+        );
+
+        let mut rg_req = req.clone();
+        rg_req["action"] = json!("regenerate");
+        let rg = preview(&data, &rg_req);
+        assert_eq!(
+            rg["regenerated"],
+            json!(true),
+            "{fmt}: regenerate must rebuild"
+        );
+        assert!(
+            fmt_dir.join(&first_file).is_file(),
+            "{fmt}: missing preview restored"
+        );
+    }
 }
