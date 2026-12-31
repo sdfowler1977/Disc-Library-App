@@ -447,213 +447,37 @@ pub fn target(i: &Info, h: u32) -> R<(u32, u32)> {
     Ok(geometry(i, h)?.0)
 }
 
-/// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).
-#[derive(Default)]
-pub struct PreviewAudio {
-    pub samples: std::sync::atomic::AtomicU64,
-    pub peak: std::sync::atomic::AtomicU32,
-    pub recent_peak: std::sync::atomic::AtomicU32,
-    pub done: std::sync::atomic::AtomicBool,
-}
-impl PreviewAudio {
-    pub fn db(level: u32) -> f32 {
-        if level == 0 { -96.0 } else { 20.0 * (level as f32 / 32768.0).log10() }
-    }
-}
+pub use crate::preview_audio::{PreviewAudio, PreviewAudioOptions, PreviewAudioReceipt};
 
-fn record_preview_stats(
-    count: u64,
-    channels: usize,
-    peak: u32,
-    hz: u64,
-    start: std::time::Instant,
-    decoded: &mut u64,
-    stats: &std::sync::Arc<PreviewAudio>,
-) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if count == 0 {
-        return false;
-    }
-    let channels = channels.max(1);
-    *decoded += count;
-    stats.samples.fetch_add(count * channels as u64, Relaxed);
-    stats.peak.fetch_max(peak, Relaxed);
-    stats.recent_peak.store(peak, Relaxed);
-    let media_ms = *decoded * 1000 / hz.max(1);
-    if media_ms > 30000 {
-        return true;
-    }
-    let elapsed = start.elapsed().as_millis() as u64;
-    if media_ms > elapsed {
-        std::thread::sleep(std::time::Duration::from_millis(media_ms - elapsed));
-    }
-    false
-}
-
-fn record_preview_f32(
-    samples: &[f32],
-    channels: usize,
-    hz: u64,
-    start: std::time::Instant,
-    decoded: &mut u64,
-    stats: &std::sync::Arc<PreviewAudio>,
-) -> bool {
-    let channels = channels.max(1);
-    let count = (samples.len() / channels) as u64;
-    if count == 0 {
-        return false;
-    }
-    let mut peak = 0u32;
-    for &s in samples {
-        let q = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-        peak = peak.max(q.unsigned_abs() as u32);
-    }
-    record_preview_stats(count, channels, peak, hz, start, decoded, stats)
-}
-
-fn preview_mpeg_ps_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
-    use crate::media_pipeline::{
-        ac3::Ac3StreamDecoder,
-        mp2::{self, Mp2Decoder},
-        ps::{EsKind, PsDemuxer},
-        source::{self, SourceKind},
-    };
-    use std::sync::atomic::Ordering::Relaxed;
-
-    match source::detect(src)? {
-        SourceKind::ProgramStream => {}
-        SourceKind::Mpeg2Elementary => return Err("The source has no audio track".into()),
-        _ => return Err("Unsupported program stream source".into()),
-    }
-
-    let mut demuxer = PsDemuxer::open(src)?;
-    let mut ac3_dec = Ac3StreamDecoder::new();
-    let mut mp2_dec = Mp2Decoder::new();
-    let mut mp2_pending: Vec<u8> = Vec::new();
-    let mut lpcm_pending: Vec<u8> = Vec::new();
-    let mut lpcm_format: Option<(usize, u64)> = None;
-    let mut pcm_f32: Vec<f32> = Vec::new();
-    let start = std::time::Instant::now();
-    let mut decoded = 0u64;
-    let mut saw_audio = false;
-    let mut saw_ac3 = false;
-    let mut reached_limit = false;
-
-    while let Some(chunk) = demuxer.next_chunk()? {
-        if chunk.kind != EsKind::Audio {
-            continue;
-        }
-        saw_audio = true;
-        if matches!(chunk.substream_id, Some(0x80..=0x87)) {
-            saw_ac3 = true;
-            pcm_f32.clear();
-            ac3_dec.decode_chunk(&chunk.data, &mut pcm_f32)?;
-            if !pcm_f32.is_empty() {
-                let channels = ac3_dec.channels().unwrap_or(1).max(1);
-                let hz = u64::from(ac3_dec.sample_rate().unwrap_or(48_000).max(1));
-                let frame_samples = 1536 * channels;
-                for frame_pcm in pcm_f32.chunks(frame_samples) {
-                    if record_preview_f32(frame_pcm, channels, hz, start, &mut decoded, stats) {
-                        reached_limit = true;
-                        break;
-                    }
-                }
-                if reached_limit {
-                    break;
-                }
-            }
-        } else if (0xC0..=0xDF).contains(&chunk.stream_id) {
-            mp2_pending.extend_from_slice(&chunk.data);
-            let split = mp2::split_syncframes(&mp2_pending);
-            for frame in &split.frames {
-                pcm_f32.clear();
-                let info = mp2_dec.decode_frame(frame, &mut pcm_f32)?;
-                let channels = usize::from(info.channels).max(1);
-                let hz = u64::from(info.sample_rate.max(1));
-                if record_preview_f32(&pcm_f32, channels, hz, start, &mut decoded, stats) {
-                    reached_limit = true;
-                    break;
-                }
-            }
-            if split.consumed > 0 {
-                mp2_pending.drain(..split.consumed);
-            }
-            if reached_limit {
-                break;
-            }
-        } else if matches!(chunk.substream_id, Some(0xA0..=0xA7)) {
-            let flags = chunk
-                .lpcm_flags
-                .ok_or("Missing DVD LPCM subheader metadata")?;
-            let quant = (flags >> 6) & 0x03;
-            if quant != 0 {
-                let bits = match quant {
-                    1 => "20-bit",
-                    2 => "24-bit",
-                    _ => "reserved",
-                };
-                return Err(format!("Preview audio format unavailable ({bits} DVD LPCM)"));
-            }
-            let hz = match (flags >> 4) & 0x03 {
-                0 => 48_000u64,
-                1 => 96_000u64,
-                _ => return Err("Unsupported DVD LPCM sample rate".into()),
-            };
-            let channels = usize::from(flags & 0x07) + 1;
-            if let Some((prev_ch, prev_hz)) = lpcm_format {
-                if prev_ch != channels || prev_hz != hz {
-                    return Err("DVD LPCM audio format changed within the stream".into());
-                }
-            } else {
-                lpcm_format = Some((channels, hz));
-            }
-            lpcm_pending.extend_from_slice(&chunk.data);
-            let frame_bytes = 2 * channels;
-            let usable = (lpcm_pending.len() / frame_bytes) * frame_bytes;
-            if usable > 0 {
-                let mut peak = 0u32;
-                for s in lpcm_pending[..usable].chunks_exact(2) {
-                    let v = i16::from_be_bytes([s[0], s[1]]).unsigned_abs() as u32;
-                    peak = peak.max(v);
-                }
-                let count = (usable / frame_bytes) as u64;
-                lpcm_pending.drain(..usable);
-                if record_preview_stats(count, channels, peak, hz, start, &mut decoded, stats) {
-                    break;
-                }
-            }
-        } else if let Some(sub) = chunk.substream_id {
-            return Err(format!(
-                "Preview audio format unavailable for program stream substream 0x{sub:02X}"
-            ));
-        } else {
-            return Err(format!(
-                "Preview audio format unavailable for program stream 0x{:02X}",
-                chunk.stream_id
-            ));
-        }
-    }
-
-    if decoded == 0 {
-        if saw_ac3 {
-            ac3_dec.finish()?;
-        }
-        return Err(if saw_audio {
-            "The source has no decodable audio frames".into()
-        } else {
-            "The source has no audio track".into()
-        });
-    }
-
-    stats.done.store(true, Relaxed);
+/// Decode the audio track of a preview source to PCM, paced in real time, and record levels.
+///
+/// MPEG-2 Program Streams (AC-3, MP2, and 16/20/24-bit DVD LPCM) are decoded in
+/// pure Rust. The statistics duration is resolved from runtime CLI/UI settings
+/// (`--preview-audio-stats-ms` / `audio.preview_stats_duration_ms`), with zero
+/// meaning unlimited and no fixed 30,000 ms cutoff.
+pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    let max_duration_ms = crate::preview_audio::configured_max_duration_ms()?;
+    preview_audio_with_options(
+        src,
+        stats,
+        PreviewAudioOptions {
+            max_duration_ms,
+            pace_realtime: true,
+        },
+    )?;
     Ok(())
 }
 
-/// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
-pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+/// Decode the audio track of a preview source with explicit runtime options
+/// and return a structured statistics receipt.
+pub fn preview_audio_with_options(
+    src: &Path,
+    stats: &std::sync::Arc<PreviewAudio>,
+    options: PreviewAudioOptions,
+) -> R<PreviewAudioReceipt> {
     use std::sync::atomic::Ordering::Relaxed;
     if uses_in_house_mpeg_ps(src) {
-        return preview_mpeg_ps_audio(src, stats);
+        return crate::preview_audio::preview_mpeg_ps_audio_with_options(src, stats, options);
     }
     let _s = Session::new()?;
     let r = C::reader(src)?;
@@ -670,6 +494,7 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
     }
     let start = std::time::Instant::now();
     let mut decoded = 0u64;
+    let mut reached_limit = false;
     loop {
         let (sample, _ts, f) = r.read(A)?;
         if f & 2 != 0 {
@@ -686,21 +511,39 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
             }
             Ok(((p.len() / 2 / channels) as u64, peak))
         })?;
-        decoded += count;
-        stats.samples.fetch_add(count * channels as u64, Relaxed);
-        stats.peak.fetch_max(peak, Relaxed);
-        stats.recent_peak.store(peak, Relaxed);
-        let media_ms = decoded * 1000 / hz;
-        if media_ms > 30000 {
+        let peak_norm = f64::from(peak) / 32768.0;
+        if crate::preview_audio::record_preview_stats(
+            count,
+            channels,
+            peak,
+            peak_norm,
+            hz,
+            start,
+            &mut decoded,
+            options,
+            stats,
+        ) {
+            reached_limit = true;
             break;
-        }
-        let elapsed = start.elapsed().as_millis() as u64;
-        if media_ms > elapsed {
-            std::thread::sleep(std::time::Duration::from_millis(media_ms - elapsed));
         }
     }
     stats.done.store(true, Relaxed);
-    Ok(())
+    let duration_ms = decoded.saturating_mul(1000) / hz.max(1);
+    Ok(PreviewAudioReceipt {
+        codec: "pcm".into(),
+        sample_rate: hz,
+        channels,
+        bit_depth: bits as u8,
+        sample_frames: decoded,
+        decoded_samples: stats.samples.load(Relaxed),
+        duration_ms,
+        peak: stats.peak.load(Relaxed),
+        peak_dbfs: stats.peak_dbfs(),
+        recent_peak: stats.recent_peak.load(Relaxed),
+        recent_peak_dbfs: stats.recent_peak_dbfs(),
+        max_duration_ms: options.max_duration_ms,
+        reached_limit,
+    })
 }
 
 #[cfg(test)]

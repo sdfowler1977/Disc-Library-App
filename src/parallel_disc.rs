@@ -1144,7 +1144,30 @@ mod tests {
         let fields = intake["fields"].as_array().expect("parallel_disc_intake fields");
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "all_drives:bool"));
-        assert!(fields.iter().any(|f| f.as_str().is_some_and(|s| s.starts_with("drives:list:"))));
+        let drives_spec = fields
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| s.starts_with("drives:list:"))
+            .expect("parallel_disc_intake must declare drives list");
+        for required in [
+            "drive_id.",
+            "source.",
+            "title.",
+            "feature.",
+            "height.",
+            "bitrate.",
+            "cleanup.",
+            "eject.",
+            "hardware.",
+            "engine.",
+            "device.",
+            "output_dir.",
+        ] {
+            assert!(
+                drives_spec.contains(required),
+                "drives list spec missing per-drive setting {required}: {drives_spec}"
+            );
+        }
 
         let intro = &doc["controls"]["intro_credits_markers"];
         assert_eq!(intro["label"], json!("Intro/credits markers"));

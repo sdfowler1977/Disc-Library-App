@@ -600,3 +600,315 @@ fn explicit_workers_above_host_parallelism_are_honoured_end_to_end() {
         .expect("real disc must save");
     assert!(PathBuf::from(saved["output"].as_str().unwrap()).is_file());
 }
+
+fn mpeg2_pack_header() -> [u8; 14] {
+    [
+        0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8,
+    ]
+}
+
+fn pes_packet(stream_id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x01, stream_id];
+    let len = u16::try_from(payload.len() + 3).expect("PES packet length fits u16");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&[0x80, 0x00, 0x00]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn pack_dvd_lpcm_20bit_stereo(pairs: &[[i32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pairs.len() * 10);
+    for &[l0, r0, l1, r1] in pairs {
+        for s in [l0, r0, l1, r1] {
+            let hi = (s >> 4) as i16;
+            out.extend_from_slice(&hi.to_be_bytes());
+        }
+        out.push((((l0 & 0x0F) as u8) << 4) | ((r0 & 0x0F) as u8));
+        out.push((((l1 & 0x0F) as u8) << 4) | ((r1 & 0x0F) as u8));
+    }
+    out
+}
+
+fn pack_dvd_lpcm_24bit_stereo(pairs: &[[i32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pairs.len() * 12);
+    for &[l0, r0, l1, r1] in pairs {
+        for s in [l0, r0, l1, r1] {
+            let hi = (s >> 8) as i16;
+            out.extend_from_slice(&hi.to_be_bytes());
+        }
+        for s in [l0, r0, l1, r1] {
+            out.push((s & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+fn write_lpcm_vob_from_authored_video(dir: &Path, name: &str, flags: u8, lpcm_bytes: &[u8]) -> PathBuf {
+    let video_es = disc_library::media_pipeline::mpeg2::generate_mpeg2_clip(
+        &disc_library::media_pipeline::mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 2,
+            aspect: disc_library::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        },
+    );
+    let path = dir.join(name);
+    let mut ps = Vec::new();
+    ps.extend_from_slice(&mpeg2_pack_header());
+    ps.extend(pes_packet(0xE0, &video_es));
+    for chunk in lpcm_bytes.chunks(4080) {
+        let mut body = vec![0xA0, 0x01, 0x00, 0x04, 0x00, flags, 0x80];
+        body.extend_from_slice(chunk);
+        ps.extend(pes_packet(0xBD, &body));
+    }
+    fs::write(&path, &ps).unwrap();
+    path
+}
+
+/// Every per-drive setting (`bitrate`, `cleanup`, `hardware`, `engine`, `device`,
+/// `output_dir`) works end-to-end through CLI and served RPC.
+#[test]
+fn per_drive_settings_are_honoured_via_cli_and_rpc() {
+    let dir = scratch("per-drive-settings");
+    let cli_out = dir.join("cli-out");
+    let rpc_out = dir.join("rpc-out");
+    fs::create_dir_all(&cli_out).unwrap();
+    fs::create_dir_all(&rpc_out).unwrap();
+    let dvd = dvd_tree(&dir);
+
+    let cli_receipt = intake(
+        &dir,
+        json!({
+            "action": "start",
+            "workers": 1,
+            "drives": [{
+                "source": path_text(&dvd),
+                "title": "Configured CLI Disc",
+                "feature": 1,
+                "height": 1080,
+                "bitrate": "high",
+                "cleanup": "balanced",
+                "eject": false,
+                "hardware": false,
+                "engine": "standard",
+                "device": "cpu",
+                "output_dir": path_text(&cli_out)
+            }]
+        }),
+    );
+    assert_eq!(cli_receipt["completed"], json!(1), "{cli_receipt}");
+    assert_eq!(cli_receipt["failed"], json!(0), "{cli_receipt}");
+    let cli_saved = PathBuf::from(cli_receipt["results"][0]["output"].as_str().unwrap());
+    assert!(cli_saved.is_file());
+    assert!(
+        cli_saved.starts_with(&cli_out),
+        "CLI output must land in per-drive output_dir: {}",
+        cli_saved.display()
+    );
+
+    let (server, rpc) = Rpc::start(&dir);
+    let rpc_started = rpc.call(
+        "parallel_disc_intake",
+        json!({
+            "action": "start",
+            "workers": 1,
+            "drives": [{
+                "source": path_text(&dvd),
+                "title": "Configured RPC Disc",
+                "feature": 1,
+                "height": 1080,
+                "bitrate": "maximum",
+                "cleanup": "grain",
+                "eject": false,
+                "hardware": false,
+                "engine": "adaptive",
+                "device": "cpu",
+                "output_dir": path_text(&rpc_out)
+            }]
+        }),
+    );
+    assert_eq!(rpc_started["isError"], json!(false), "{rpc_started}");
+    let rpc_receipt = &rpc_started["structuredContent"];
+    assert_eq!(rpc_receipt["completed"], json!(1), "{rpc_receipt}");
+    let rpc_saved = PathBuf::from(rpc_receipt["results"][0]["output"].as_str().unwrap());
+    assert!(rpc_saved.is_file());
+    assert!(
+        rpc_saved.starts_with(&rpc_out),
+        "RPC output must land in per-drive output_dir: {}",
+        rpc_saved.display()
+    );
+    drop(server);
+}
+
+/// Real MPEG-PS VOBs with 20-bit and 24-bit DVD LPCM audio (48 kHz and 96 kHz)
+/// decode through `--preview-audio` with exact bit depth, sample counts, and
+/// measured dBFS levels, while reserved quant=3 fails honestly.
+#[test]
+fn preview_audio_decodes_20bit_and_24bit_dvd_lpcm_end_to_end() {
+    let dir = scratch("preview-lpcm-hd");
+
+    // 1. 20-bit 48 kHz stereo DVD LPCM: half-scale = 262_144 (~ -6.02 dBFS).
+    let pairs_20 = vec![[262_144, -131_072, -262_144, 131_072]; 240];
+    let vob_20 = write_lpcm_vob_from_authored_video(
+        &dir,
+        "lpcm20_48k.vob",
+        (1 << 6) | 1,
+        &pack_dvd_lpcm_20bit_stereo(&pairs_20),
+    );
+    let rec_20 = cli(&dir, &["--preview-audio", &path_text(&vob_20)]);
+    assert_eq!(rec_20["codec"], json!("lpcm"), "{rec_20}");
+    assert_eq!(rec_20["bit_depth"], json!(20), "{rec_20}");
+    assert_eq!(rec_20["sample_rate"], json!(48_000), "{rec_20}");
+    assert_eq!(rec_20["channels"], json!(2), "{rec_20}");
+    assert_eq!(rec_20["sample_frames"], json!(480), "{rec_20}");
+    assert_eq!(rec_20["decoded_samples"], json!(960), "{rec_20}");
+    assert_eq!(rec_20["reached_limit"], json!(false), "{rec_20}");
+    let db_20 = rec_20["peak_dbfs"].as_f64().unwrap();
+    assert!((db_20 - (-6.0206)).abs() < 0.05, "20-bit dBFS: {rec_20}");
+
+    // 2. 20-bit 96 kHz stereo low-level signal (low nibble = 15) preserves 20-bit precision.
+    let quiet_20 = vec![[15, 0, -15, 0]; 120];
+    let vob_20_96k = write_lpcm_vob_from_authored_video(
+        &dir,
+        "lpcm20_96k_quiet.vob",
+        (1 << 6) | (1 << 4) | 1,
+        &pack_dvd_lpcm_20bit_stereo(&quiet_20),
+    );
+    let rec_20_96k = cli(&dir, &["--preview-audio", &path_text(&vob_20_96k)]);
+    assert_eq!(rec_20_96k["bit_depth"], json!(20), "{rec_20_96k}");
+    assert_eq!(rec_20_96k["sample_rate"], json!(96_000), "{rec_20_96k}");
+    let expected_quiet_20 = 20.0 * (15.0f64 / 524_288.0).log10();
+    assert!(
+        (rec_20_96k["peak_dbfs"].as_f64().unwrap() - expected_quiet_20).abs() < 0.05,
+        "20-bit quiet dBFS: {rec_20_96k}"
+    );
+
+    // 3. 24-bit 96 kHz stereo DVD LPCM: 0x400012 (~ -6.02 dBFS).
+    let pairs_24 = vec![[0x40_0012, -0x20_0034, -0x40_0012, 0x20_0056]; 240];
+    let vob_24 = write_lpcm_vob_from_authored_video(
+        &dir,
+        "lpcm24_96k.vob",
+        (2 << 6) | (1 << 4) | 1,
+        &pack_dvd_lpcm_24bit_stereo(&pairs_24),
+    );
+    let rec_24 = cli(&dir, &["--preview-audio", &path_text(&vob_24)]);
+    assert_eq!(rec_24["codec"], json!("lpcm"), "{rec_24}");
+    assert_eq!(rec_24["bit_depth"], json!(24), "{rec_24}");
+    assert_eq!(rec_24["sample_rate"], json!(96_000), "{rec_24}");
+    assert_eq!(rec_24["channels"], json!(2), "{rec_24}");
+    assert_eq!(rec_24["sample_frames"], json!(480), "{rec_24}");
+    assert_eq!(rec_24["decoded_samples"], json!(960), "{rec_24}");
+    let expected_24 = 20.0 * (f64::from(0x40_0012u32) / 8_388_608.0).log10();
+    assert!(
+        (rec_24["peak_dbfs"].as_f64().unwrap() - expected_24).abs() < 0.02,
+        "24-bit dBFS: {rec_24}"
+    );
+
+    // 4. 24-bit 48 kHz low-level signal (LSB byte = 128) preserves 24-bit dynamic range.
+    let quiet_24 = vec![[128, 0, -128, 0]; 120];
+    let vob_24_quiet = write_lpcm_vob_from_authored_video(
+        &dir,
+        "lpcm24_48k_quiet.vob",
+        (2 << 6) | 1,
+        &pack_dvd_lpcm_24bit_stereo(&quiet_24),
+    );
+    let rec_24_quiet = cli(&dir, &["--preview-audio", &path_text(&vob_24_quiet)]);
+    assert_eq!(rec_24_quiet["bit_depth"], json!(24), "{rec_24_quiet}");
+    assert_eq!(rec_24_quiet["sample_rate"], json!(48_000), "{rec_24_quiet}");
+    let expected_quiet_24 = 20.0 * (128.0f64 / 8_388_608.0).log10();
+    assert!(
+        (rec_24_quiet["peak_dbfs"].as_f64().unwrap() - expected_quiet_24).abs() < 0.05,
+        "24-bit quiet dBFS: {rec_24_quiet}"
+    );
+
+    // 5. Reserved quant=3 DVD LPCM fails honestly without affecting later runs.
+    let reserved = write_lpcm_vob_from_authored_video(&dir, "lpcm_reserved.vob", (3 << 6) | 1, &[0u8; 24]);
+    let err = cli_error(&dir, &["--preview-audio", &path_text(&reserved)]);
+    assert!(err.contains("reserved DVD LPCM"), "unexpected error: {err}");
+    let after = cli(&dir, &["--preview-audio", &path_text(&vob_24)]);
+    assert_eq!(after["bit_depth"], json!(24), "{after}");
+}
+
+/// Preview audio statistics have no fixed 30,000 ms cutoff and honour both the
+/// saved `audio.preview_stats_duration_ms` setting and `--preview-audio-stats-ms`.
+#[test]
+fn preview_audio_statistics_cutoff_is_runtime_configurable_with_no_fixed_30s_limit() {
+    let dir = scratch("preview-cutoff");
+    // 32 seconds of mono 16-bit 48 kHz DVD LPCM (exceeds the removed 30,000 ms cutoff).
+    let total_frames = 48_000 * 32usize;
+    let mut lpcm_bytes = Vec::with_capacity(total_frames * 2);
+    let sample = 12_000i16.to_be_bytes();
+    for _ in 0..total_frames {
+        lpcm_bytes.extend_from_slice(&sample);
+    }
+    let long_vob = write_lpcm_vob_from_authored_video(&dir, "long_32s.vob", 0x00, &lpcm_bytes);
+
+    // 1. Default setting (0 = unlimited) decodes the full 32,000 ms past 30,000 ms.
+    let default_rec = cli(&dir, &["--preview-audio", &path_text(&long_vob)]);
+    assert_eq!(default_rec["duration_ms"], json!(32_000), "{default_rec}");
+    assert_eq!(default_rec["sample_frames"], json!(total_frames), "{default_rec}");
+    assert_eq!(default_rec["max_duration_ms"], Value::Null, "{default_rec}");
+    assert_eq!(default_rec["reached_limit"], json!(false), "{default_rec}");
+
+    // 2. Setting `audio.preview_stats_duration_ms=120` via CLI persists and caps at 120 ms.
+    let _set = cli(
+        &dir,
+        &["--settings-set", "audio.preview_stats_duration_ms=120"],
+    );
+    let limited_rec = cli(&dir, &["--preview-audio", &path_text(&long_vob)]);
+    assert_eq!(limited_rec["duration_ms"], json!(120), "{limited_rec}");
+    assert_eq!(limited_rec["max_duration_ms"], json!(120), "{limited_rec}");
+    assert_eq!(limited_rec["reached_limit"], json!(true), "{limited_rec}");
+
+    // 3. `--preview-audio-stats-ms 31000` overrides the saved setting and decodes past 30,000 ms.
+    let above_30s = cli(
+        &dir,
+        &[
+            "--preview-audio-stats-ms",
+            "31000",
+            "--preview-audio",
+            &path_text(&long_vob),
+        ],
+    );
+    assert_eq!(above_30s["duration_ms"], json!(31_000), "{above_30s}");
+    assert_eq!(above_30s["max_duration_ms"], json!(31_000), "{above_30s}");
+    assert_eq!(above_30s["reached_limit"], json!(true), "{above_30s}");
+
+    // 4. `--preview-audio-stats-ms=0` overrides back to unlimited (full 32,000 ms).
+    let unlimited_override = cli(
+        &dir,
+        &[
+            "--preview-audio",
+            &path_text(&long_vob),
+            "--preview-audio-stats-ms=0",
+        ],
+    );
+    assert_eq!(
+        unlimited_override["duration_ms"],
+        json!(32_000),
+        "{unlimited_override}"
+    );
+    assert_eq!(
+        unlimited_override["reached_limit"],
+        json!(false),
+        "{unlimited_override}"
+    );
+
+    // 5. Invalid negative duration is refused cleanly without breaking subsequent runs.
+    let err = cli_error(
+        &dir,
+        &[
+            "--preview-audio-stats-ms",
+            "-1",
+            "--preview-audio",
+            &path_text(&long_vob),
+        ],
+    );
+    assert!(
+        err.contains("--preview-audio-stats-ms"),
+        "unexpected error: {err}"
+    );
+}

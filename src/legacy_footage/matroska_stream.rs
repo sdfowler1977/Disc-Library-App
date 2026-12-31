@@ -40,6 +40,25 @@ pub(crate) struct Timing {
 }
 
 impl Stream {
+    /// Return only the selected stream's packet locations, including each
+    /// individual lace. The video and other tracks need no payload reads.
+    pub fn pcm_spans(&mut self, index: usize) -> R<Option<(u16, Vec<(u64, usize)>)>> {
+        let track = self.audio().nth(index).ok_or("Missing Matroska audio track")?;
+        if !matches!(track.codec.as_str(), "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE") {
+            return Ok(None);
+        }
+        let number = track.number;
+        let bits = u16::try_from(track.depth).map_err(|_| "Invalid PCM depth")?;
+        let mut spans = Vec::new();
+        let mut budget = ParseBudget::system();
+        while let Some(packet) = self.advance()? {
+            if packet.track == number {
+                budget.push(&mut spans, (packet.span.start, packet.span.len()?))?;
+            }
+        }
+        Ok(Some((bits, spans)))
+    }
+
     pub fn open(path: &Path, yolo: bool) -> R<Self> {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let mut lease = BudgetLease::empty();

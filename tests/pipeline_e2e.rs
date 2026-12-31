@@ -3595,6 +3595,8 @@ mod quality;
 mod overrides;
 #[path = "../src/snapshot_png.rs"]
 mod snapshot_png;
+#[path = "../src/preview_audio.rs"]
+mod preview_audio;
 #[cfg(windows)]
 #[path = "../src/media.rs"]
 mod media;
@@ -3722,6 +3724,12 @@ mod queue {
 #[cfg(windows)]
 #[path = "../src/queue_device.rs"]
 mod queue_device;
+
+// The capture tree reports its per-frame cost through the performance
+// monitor, which reads its levels from the settings registry through the
+// engine_cli stub this harness carries.
+#[path = "../src/capture_performance.rs"]
+mod capture_performance;
 
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,

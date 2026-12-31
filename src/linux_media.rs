@@ -144,38 +144,63 @@ pub fn preview(
     media_pipeline::preview_stream_from(source, start_ms, &mut frame)
 }
 
-/// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).
-#[derive(Default)]
-pub struct PreviewAudio {
-    pub samples: std::sync::atomic::AtomicU64,
-    pub peak: std::sync::atomic::AtomicU32,
-    pub recent_peak: std::sync::atomic::AtomicU32,
-    pub done: std::sync::atomic::AtomicBool,
-}
+pub use crate::preview_audio::{PreviewAudio, PreviewAudioOptions, PreviewAudioReceipt};
 
-impl PreviewAudio {
-    pub fn db(level: u32) -> f32 {
-        if level == 0 {
-            -96.0
-        } else {
-            20.0 * (level as f32 / 32768.0).log10()
-        }
-    }
-}
-
-/// Read the audio track of a preview source and record its length.
+/// Decode or probe the audio track of a preview source and record levels.
 ///
-/// The pipeline carries the soundtrack through without decoding it, so the
-/// level of the track cannot be measured here. The length of the track is
-/// reported so the interface still shows that audio is present.
+/// MPEG-2 Program Streams (AC-3, MP2, and 16/20/24-bit DVD LPCM) are decoded
+/// in pure Rust with measured PCM peak levels and a runtime-configurable
+/// statistics duration (no fixed 30,000 ms cutoff). Other formats fall back to
+/// probing stream duration while respecting any configured duration limit.
 pub fn preview_audio(source: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
+    let max_duration_ms = crate::preview_audio::configured_max_duration_ms()?;
+    preview_audio_with_options(
+        source,
+        stats,
+        PreviewAudioOptions {
+            max_duration_ms,
+            pace_realtime: true,
+        },
+    )?;
+    Ok(())
+}
+
+/// Decode or probe preview audio with explicit options and return a structured receipt.
+pub fn preview_audio_with_options(
+    source: &Path,
+    stats: &std::sync::Arc<PreviewAudio>,
+    options: PreviewAudioOptions,
+) -> R<PreviewAudioReceipt> {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::preview_audio::uses_in_house_mpeg_ps(source) {
+        return crate::preview_audio::preview_mpeg_ps_audio_with_options(source, stats, options);
+    }
     let info = media_pipeline::probe(source)?;
     if info.audio == 0 {
         return Err("The source has no audio track".into());
     }
-    let samples = info.ticks / 100;
-    stats.samples.store(samples, Relaxed);
+    let total_ms = info.ticks / 10_000;
+    let (duration_ms, reached_limit) = match options.max_duration_ms {
+        Some(limit_ms) if total_ms >= limit_ms => (limit_ms, true),
+        _ => (total_ms, false),
+    };
+    let hz = 48_000u64;
+    let frames = duration_ms.saturating_mul(hz) / 1000;
+    stats.samples.store(frames, Relaxed);
     stats.done.store(true, Relaxed);
-    Ok(())
+    Ok(PreviewAudioReceipt {
+        codec: format!("0x{:08X}", info.audio),
+        sample_rate: hz,
+        channels: 2,
+        bit_depth: 16,
+        sample_frames: frames,
+        decoded_samples: frames,
+        duration_ms,
+        peak: stats.peak.load(Relaxed),
+        peak_dbfs: stats.peak_dbfs(),
+        recent_peak: stats.recent_peak.load(Relaxed),
+        recent_peak_dbfs: stats.recent_peak_dbfs(),
+        max_duration_ms: options.max_duration_ms,
+        reached_limit,
+    })
 }

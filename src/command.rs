@@ -16,7 +16,7 @@ fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
 /// and the `--flag=VALUE` shapes are accepted.
 fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
     use crate::overrides::set_cli_override;
-    const FLAGS: [(&str, &str); 33] = [
+    const FLAGS: [(&str, &str); 34] = [
         ("--capture-bitrate", "capture_video_bitrate_kbps"),
         ("--capture-fps", "capture_fps"),
         ("--capture-rate-control", "capture_rate_control"),
@@ -50,6 +50,7 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
         ("--capture-ad-skip-credits-bright-pct-max", "capture_ad_skip_credits_bright_pct_max"),
         ("--capture-ad-skip-credits-chroma-max", "capture_ad_skip_credits_chroma_max"),
         ("--capture-ad-skip-credits-motion-min", "capture_ad_skip_credits_motion_min"),
+        ("--preview-audio-stats-ms", crate::preview_audio::CLI_OVERRIDE_KEY),
     ];
     for (index, value) in a.iter().enumerate() {
         let container = if value == "--capture-container" {
@@ -61,6 +62,26 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
             if crate::container_recording::RecordingContainer::parse(container).is_none() {
                 return Err(format!(
                     "--capture-container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
+                ));
+            }
+        }
+        let preview_stats_raw = if value == "--preview-audio-stats-ms" {
+            Some(
+                a.get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        "--preview-audio-stats-ms requires a non-negative integer in milliseconds"
+                            .to_owned()
+                    })?,
+            )
+        } else {
+            value.strip_prefix("--preview-audio-stats-ms=")
+        };
+        if let Some(raw) = preview_stats_raw {
+            if raw.trim().parse::<u64>().is_err() {
+                return Err(format!(
+                    "--preview-audio-stats-ms must be a non-negative integer in milliseconds, not {raw:?}"
                 ));
             }
         }
@@ -203,7 +224,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
         return Ok(summary.to_string());
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "combing_detection" | "bloom_effect") {
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);
@@ -1064,6 +1085,20 @@ pub fn cli(a: &[String]) -> R<String> {
             Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)
         }
     },
+    "--preview-audio"=>{
+        let path=Path::new(arg(2)?);
+        let max_duration_ms=crate::preview_audio::configured_max_duration_ms()?;
+        let stats=std::sync::Arc::new(media::PreviewAudio::default());
+        let receipt=media::preview_audio_with_options(
+            path,
+            &stats,
+            media::PreviewAudioOptions {
+                max_duration_ms,
+                pace_realtime: false,
+            },
+        )?;
+        Ok(receipt.to_json().to_string())
+    },
     "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
     "--convert"=>cli_convert(a),
     "--import"=>cli_import(a),
@@ -1130,7 +1165,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4/MKV/MOV or audio WAV/FLAC/ALAC/M4A/MP3/MP2/AAC/AC-3/AIFF/OGG/Opus. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE, --playbook-list, --playbook-run NAME [--var K=V], --hotkey-profile FILE [--save OUT] [--macro-run NAME], --macro-run NAME [--hotkey-profile FILE], --organize DIR [--extensions LIST] [--catalog FILE] [--apply], --catalog-scan DIR [--extensions LIST] [--catalog FILE]. Control surface: --midi-control ACTION [JSON] (devices, profiles, state, bind, unbind, learn_start, learn_cancel, profile_save, profile_delete, profile_export, profile_import, profile_activate, feedback, actions, run, listen). Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--standard|--performance|--yolo] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --deliver-network SOURCE DESTINATION [FILE-NAME], --verify-network-target DIRECTORY, --memory-budget-status, --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --presets [ID [W H [TARGET]] | --auto W H [TARGET]] [--ask], --vhs-calibrate INPUT OUTPUT [options], --vhs-restore INPUT OUTPUT [options], --legacy-intake PATH [...], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS, --memory-budget-mode standard|performance|yolo, --yolo. Monitor capture: --list-displays [--json] [--layout FILE], --list-windows [--json] [--layout FILE], --capture-display IDS|all|primary|window:ID [--region X,Y,W,H] [--ai-region] [--layout FILE] --out FILE, --detect-region SOURCE [--ai-region] [--layout FILE], --capture-settings, --capture-source SPEC, --capture-region X,Y,W,H, --capture-region-mode manual|ai, --capture-dpi-framing on|off. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container hybrid_mp4|mp4|mkv|mov|ts|flv|fmp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K, --capture-ad-skip-enter-frames N, --capture-ad-skip-resume-frames N, --capture-ad-skip-chroma-min N, --capture-ad-skip-luma-min N, --capture-ad-skip-motion-min N, --capture-ad-skip-black-luma-max N, --capture-ad-skip-dark-luma-max N, --capture-ad-skip-bright-luma-min N, --capture-ad-skip-dark-scene-luma-max N, --capture-ad-skip-dark-pct-min N, --capture-ad-skip-grayscale-chroma-max N, --capture-ad-skip-low-sat-chroma-max N, --capture-ad-skip-static-motion-max N, --capture-ad-skip-audio-gate-dbfs-tenths N, --capture-ad-skip-audio-loud-dbfs-tenths N, --capture-ad-skip-credits-dark-pct-min N, --capture-ad-skip-credits-bright-pct-min N, --capture-ad-skip-credits-bright-pct-max N, --capture-ad-skip-credits-chroma-max N, --capture-ad-skip-credits-motion-min N".into())
+ _=>Err("Use --drives, --probe FILE, --preview-audio FILE [--preview-audio-stats-ms MS], --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4/MKV/MOV or audio WAV/FLAC/ALAC/M4A/MP3/MP2/AAC/AC-3/AIFF/OGG/Opus. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE, --playbook-list, --playbook-run NAME [--var K=V], --hotkey-profile FILE [--save OUT] [--macro-run NAME], --macro-run NAME [--hotkey-profile FILE], --organize DIR [--extensions LIST] [--catalog FILE] [--apply], --catalog-scan DIR [--extensions LIST] [--catalog FILE]. Control surface: --midi-control ACTION [JSON] (devices, profiles, state, bind, unbind, learn_start, learn_cancel, profile_save, profile_delete, profile_export, profile_import, profile_activate, feedback, actions, run, listen). Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--standard|--performance|--yolo] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --deliver-network SOURCE DESTINATION [FILE-NAME], --verify-network-target DIRECTORY, --memory-budget-status, --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --presets [ID [W H [TARGET]] | --auto W H [TARGET]] [--ask], --vhs-calibrate INPUT OUTPUT [options], --vhs-restore INPUT OUTPUT [options], --legacy-intake PATH [...], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS, --memory-budget-mode standard|performance|yolo, --yolo. Monitor capture: --list-displays [--json] [--layout FILE], --list-windows [--json] [--layout FILE], --capture-display IDS|all|primary|window:ID [--region X,Y,W,H] [--ai-region] [--layout FILE] --out FILE, --detect-region SOURCE [--ai-region] [--layout FILE], --capture-settings, --capture-source SPEC, --capture-region X,Y,W,H, --capture-region-mode manual|ai, --capture-dpi-framing on|off. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container hybrid_mp4|mp4|mkv|mov|ts|flv|fmp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K, --capture-ad-skip-enter-frames N, --capture-ad-skip-resume-frames N, --capture-ad-skip-chroma-min N, --capture-ad-skip-luma-min N, --capture-ad-skip-motion-min N, --capture-ad-skip-black-luma-max N, --capture-ad-skip-dark-luma-max N, --capture-ad-skip-bright-luma-min N, --capture-ad-skip-dark-scene-luma-max N, --capture-ad-skip-dark-pct-min N, --capture-ad-skip-grayscale-chroma-max N, --capture-ad-skip-low-sat-chroma-max N, --capture-ad-skip-static-motion-max N, --capture-ad-skip-audio-gate-dbfs-tenths N, --capture-ad-skip-audio-loud-dbfs-tenths N, --capture-ad-skip-credits-dark-pct-min N, --capture-ad-skip-credits-bright-pct-min N, --capture-ad-skip-credits-bright-pct-max N, --capture-ad-skip-credits-chroma-max N, --capture-ad-skip-credits-motion-min N".into())
  }
 }
 
@@ -1530,6 +1565,53 @@ mod ad_skip_cli_tests {
             assert!(
                 capture_cli_overrides(&vec_s).is_err(),
                 "out-of-range CLI threshold must be refused: {vec_s:?}"
+            );
+        }
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn preview_audio_stats_ms_cli_override_accepts_uncapped_values_and_rejects_invalid() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let args: Vec<String> = [
+            "disc-library",
+            "--preview-audio-stats-ms",
+            "60000",
+            "--help",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = capture_cli_overrides(&args).expect("60000 ms override must succeed");
+        assert_eq!(filtered, vec!["disc-library", "--help"]);
+        assert_eq!(
+            crate::preview_audio::configured_max_duration_ms().unwrap(),
+            Some(60_000)
+        );
+
+        let zero_args: Vec<String> = [
+            "disc-library",
+            "--preview-audio-stats-ms=0",
+            "--help",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = capture_cli_overrides(&zero_args).expect("0 ms unlimited override must succeed");
+        assert_eq!(filtered, vec!["disc-library", "--help"]);
+        assert_eq!(crate::preview_audio::configured_max_duration_ms().unwrap(), None);
+
+        for bad in [
+            vec!["disc-library", "--preview-audio-stats-ms", "-1"],
+            vec!["disc-library", "--preview-audio-stats-ms=-5"],
+            vec!["disc-library", "--preview-audio-stats-ms", "abc"],
+            vec!["disc-library", "--preview-audio-stats-ms"],
+        ] {
+            let vec_s: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(
+                capture_cli_overrides(&vec_s).is_err(),
+                "invalid --preview-audio-stats-ms must be refused: {vec_s:?}"
             );
         }
         crate::overrides::clear_cli_overrides();
