@@ -484,6 +484,15 @@ pub struct ContainerEncodeOptions {
     /// The speech-boost derivation of the primary audio, carried as one more
     /// extra track beside it. `None` records no speech-boost track.
     pub speech_boost: Option<crate::speech_boost::SpeechBoostSettings>,
+    /// True when `speech_boost.enabled` was set directly by the caller or an
+    /// explicit registry override/profile/session rather than inherited from
+    /// the built-in registry default. Standard FLV v1 carries a single legacy
+    /// audio track (`0xAF` AAC or PCM); interleaving Enhanced FLV v2 multitrack
+    /// audio tags (`0x95`) with legacy `0xAF` AAC causes standard FLV demuxers
+    /// to interpret `0x95`'s lower nibble as 11.025 kHz / 8-bit audio and emit
+    /// `PARAM_CHANGE` side data on every primary AAC frame. FLV therefore only
+    /// enables the derived multitrack speech-boost stream when explicitly asked.
+    speech_boost_explicit: bool,
     pub chapters: Vec<MarkerSpan>,
     pub subtitles: Vec<PassthroughSubtitleConfig>,
     pub target_sample_rate_hz: Option<u32>,
@@ -558,6 +567,7 @@ impl ContainerEncodeOptions {
             primary_audio_language: *b"eng",
             extra_audio_tracks: Vec::new(),
             speech_boost: None,
+            speech_boost_explicit: true,
             chapters: Vec::new(),
             subtitles: Vec::new(),
             target_sample_rate_hz: None,
@@ -1254,6 +1264,7 @@ impl ContainerEncodeOptions {
             "speech_boost.limiter_lookahead_ms",
             &mut speech_boost.limiter_lookahead_ms,
         );
+        let speech_boost_explicit = is_explicit("speech_boost.enabled");
         if let Ok(value) = reg.get_bool("speech_boost.enabled") {
             speech_boost.enabled = value;
         }
@@ -1278,6 +1289,7 @@ impl ContainerEncodeOptions {
             crate::speech_boost::validate(&speech_boost, track_rate)?;
         }
         self.speech_boost = Some(speech_boost);
+        self.speech_boost_explicit = speech_boost_explicit;
         Ok(())
     }
 }
@@ -5481,6 +5493,7 @@ pub struct ContainerMediaSink {
     base_path: PathBuf,
     segment_index: u32,
     segment_frames: u64,
+    video_write_time: std::time::Duration,
     segment_bytes: u64,
     options: ContainerEncodeOptions,
     video_coder: VideoCoder,
@@ -5527,7 +5540,7 @@ pub struct ContainerMediaSink {
     chapters_written: usize,
 }
 
-fn reject_symlink_ancestors(path: &Path) -> R<()> {
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> R<()> {
     if let Some(parent) = path.parent() {
         for ancestor in parent.ancestors() {
             if ancestor.as_os_str().is_empty() {
@@ -6273,12 +6286,13 @@ impl ContainerMediaSink {
         // captured, so it joins the extra tracks with the primary's own geometry
         // and is fed from the primary's own samples.
         let mut extra_track_configs = options.extra_audio_tracks.clone();
-        let speech_boost_enabled = options
-            .speech_boost
-            .as_ref()
-            .is_some_and(|settings| settings.enabled && output_rate > 0);
-        if let Some(settings) = options.speech_boost.as_ref() {
-            if settings.enabled && output_rate > 0 {
+        let speech_boost_enabled = options.speech_boost.as_ref().is_some_and(|settings| {
+            settings.enabled
+                && output_rate > 0
+                && (options.container != RecordingContainer::Flv || options.speech_boost_explicit)
+        });
+        if speech_boost_enabled {
+            if let Some(settings) = options.speech_boost.as_ref() {
                 extra_track_configs.push(ExtraAudioTrackConfig {
                     name: settings.name.clone(),
                     language: settings.language,
@@ -6516,6 +6530,7 @@ impl ContainerMediaSink {
             base_path: path.to_path_buf(),
             segment_index: 1,
             segment_frames: 0,
+            video_write_time: std::time::Duration::ZERO,
             segment_bytes: 0,
             options,
             video_coder,
@@ -8117,6 +8132,12 @@ impl ContainerMediaSink {
         Ok(())
     }
 
+    /// Cumulative time spent muxing and writing encoded video samples.
+    /// Capture loops take deltas around submissions, including buffered codecs.
+    pub(crate) fn video_write_time(&self) -> std::time::Duration {
+        self.video_write_time
+    }
+
     fn write_video_sample_to_backend(
         &mut self,
         sample_bytes: &[u8],
@@ -8126,6 +8147,7 @@ impl ContainerMediaSink {
     ) -> R<()> {
         self.segment_bytes += sample_bytes.len() as u64;
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
+        let write_start = std::time::Instant::now();
         Self::write_sample_bytes_to_backend(
             backend,
             &self.video_coder,
@@ -8137,6 +8159,7 @@ impl ContainerMediaSink {
             self.options.fragment_frames,
             self.options.fragment_bytes,
         )?;
+        self.video_write_time += write_start.elapsed();
         self.frame_index += 1;
         self.segment_frames += 1;
         let at_ms = self
@@ -12854,6 +12877,195 @@ mod tests {
         };
         assert!(setup_err.contains("255"), "unexpected setup error: {setup_err}");
         assert!(!too_many_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flv_aac_with_default_registry_avoids_param_change_and_preserves_explicit_multitrack() {
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-flv-aac-default-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default registry (where speech_boost.enabled is BuiltInDefault=true) must
+        //    produce a standard single-audio-track FLV v10.1 AAC stream (0xAF only, zero
+        //    Enhanced FLV 0x95 tags) across stereo 48 kHz, stereo 44.1 kHz, mono 48 kHz,
+        //    and even when container is switched to FLV after apply_registry.
+        for (label, rate, ch, switch_after_registry) in [
+            ("stereo_48k", 48_000u32, 2usize, false),
+            ("stereo_44k1", 44_100u32, 2usize, false),
+            ("mono_48k", 48_000u32, 1usize, false),
+            ("switched_after_reg", 48_000u32, 2usize, true),
+        ] {
+            let path = dir.join(format!("default_{label}.flv"));
+            let initial_container = if switch_after_registry {
+                RecordingContainer::Mp4
+            } else {
+                RecordingContainer::Flv
+            };
+            let mut opts = ContainerEncodeOptions::basic_default(
+                initial_container,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((rate, ch)),
+            );
+            let reg = SettingsRegistry::default();
+            opts.apply_registry(&reg).unwrap();
+            opts.container = RecordingContainer::Flv;
+            opts.audio_codec = RecordingAudioCodec::Aac;
+
+            let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+            assert_eq!(
+                sink.extra_audio_tracks_carried(),
+                0,
+                "{label}: default FLV must not inject Enhanced FLV multitrack tags"
+            );
+            let samples_per_frame = (rate as usize / 30) * ch;
+            let tone = test_tone_f32(samples_per_frame / ch, ch);
+            for f in 0..12 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+                sink.push_audio(&tone).unwrap();
+            }
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[0..4], b"FLV\x01");
+            let audit = crate::output_audit::audit_file(&path).unwrap();
+            assert!(audit.clean, "{label}: FLV audit findings: {:?}", audit.findings);
+
+            // Walk all FLV audio tags: every tag must be legacy AAC (0xAF 0x00/0x01),
+            // never Enhanced FLV SoundFormat=9 (0x95), and must decode cleanly in-house.
+            let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+            let mut pos = data_offset + 4;
+            let mut aac_seq_tags = 0usize;
+            let mut aac_raw_tags = 0usize;
+            let mut dec: Option<disc_library::media_pipeline::aac_lc::AacLcStreamDecoder> = None;
+            let mut decoded = Vec::new();
+            let mut scratch = Vec::new();
+            while pos + 11 <= bytes.len() {
+                let tag_type = bytes[pos];
+                let data_size = ((bytes[pos + 1] as usize) << 16)
+                    | ((bytes[pos + 2] as usize) << 8)
+                    | (bytes[pos + 3] as usize);
+                let payload = &bytes[pos + 11..pos + 11 + data_size];
+                if tag_type == 0x08 && !payload.is_empty() {
+                    assert_eq!(
+                        payload[0], 0xAF,
+                        "{label}: standard FLV AAC tag must use 0xAF header, got 0x{:02X}",
+                        payload[0]
+                    );
+                    match payload[1] {
+                        0 => {
+                            aac_seq_tags += 1;
+                            let (cfg_sr, cfg_ch) =
+                                disc_library::media_pipeline::aac_lc::validate_aac_lc_config(
+                                    &payload[2..],
+                                )
+                                .unwrap();
+                            assert_eq!(cfg_sr, rate);
+                            assert_eq!(usize::from(cfg_ch), ch);
+                            dec = Some(
+                                disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                                    ch, rate,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        1 => {
+                            aac_raw_tags += 1;
+                            scratch.clear();
+                            dec.as_mut()
+                                .unwrap()
+                                .decode_frame(&payload[2..], &mut scratch)
+                                .unwrap();
+                            decoded.extend_from_slice(&scratch);
+                        }
+                        other => panic!("{label}: unexpected AAC packet type {other}"),
+                    }
+                }
+                pos += 11 + data_size + 4;
+            }
+            assert_eq!(aac_seq_tags, 1, "{label}: expected exactly one AAC sequence header");
+            assert!(aac_raw_tags >= 10, "{label}: expected AAC raw frames, got {aac_raw_tags}");
+            let rms = (decoded.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+                / decoded.len().max(1) as f64)
+                .sqrt();
+            assert!(rms > 0.01, "{label}: decoded AAC audio unexpectedly silent (rms={rms})");
+        }
+
+        // 2. Explicit user override speech_boost.enabled=true on FLV must still carry
+        //    the Enhanced FLV multitrack speech-boost stream, while an FLV registry without
+        //    an override must truthfully report speech_boost.enabled=false and an FLV notice.
+        let explicit_path = dir.join("explicit_boost.flv");
+        let mut reg = SettingsRegistry::default();
+        reg.set(
+            "output.container",
+            SettingValue::Text("flv".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        let default_flv_view = reg.view("speech_boost.enabled").unwrap();
+        assert_eq!(default_flv_view.value, SettingValue::Bool(false));
+        assert_eq!(default_flv_view.default, SettingValue::Bool(false));
+        assert!(default_flv_view.notice.is_some_and(|n| n.contains("FLV")));
+        reg.set(
+            "speech_boost.enabled",
+            SettingValue::Bool(true),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        let explicit_flv_view = reg.view("speech_boost.enabled").unwrap();
+        assert_eq!(explicit_flv_view.value, SettingValue::Bool(true));
+        assert_eq!(explicit_flv_view.default, SettingValue::Bool(false));
+        assert!(explicit_flv_view.notice.is_some_and(|n| n.contains("multitrack")));
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.apply_registry(&reg).unwrap();
+        let mut sink = ContainerMediaSink::create(&explicit_path, opts).unwrap();
+        assert_eq!(
+            sink.extra_audio_tracks_carried(),
+            1,
+            "explicit speech_boost.enabled=true must still carry Enhanced FLV multitrack track"
+        );
+        let tone = test_tone_f32(1600, 2);
+        for f in 0..8 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&tone).unwrap();
+        }
+        sink.finish().unwrap();
+        let explicit_bytes = std::fs::read(&explicit_path).unwrap();
+        assert!(explicit_bytes.windows(12).any(|w| w == b"Speech Boost"));
+
+        // 3. Scoped failure: incompatible video codec (VP8) in FLV must fail cleanly
+        //    without leaving a file or affecting a subsequent ordinary FLV AAC recording.
+        let bad_path = dir.join("bad_vp8.flv");
+        let mut bad_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        bad_opts.video_codec = RecordingVideoCodec::Vp8;
+        let bad_err = match ContainerMediaSink::create(&bad_path, bad_opts) {
+            Ok(_) => panic!("VP8 in FLV must be refused"),
+            Err(err) => err,
+        };
+        assert!(bad_err.contains("FLV"), "unexpected VP8-in-FLV error: {bad_err}");
+        assert!(!bad_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
