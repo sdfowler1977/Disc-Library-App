@@ -356,7 +356,8 @@ pub const CATALOG: &[Rule] = &[
     Rule {
         id: "music_artist_album_track_title_underscore",
         name: "Artist, album, track and title, underscore",
-        description: "The artist, the album, the track number and the track title joined by underscores.",
+        description:
+            "The artist, the album, the track number and the track title joined by underscores.",
         scope: Scope::Music,
         file_template: "{artist}_{album}_{track:02}_{title}",
         folder_template: Some(MUSIC_FOLDER),
@@ -463,18 +464,27 @@ impl Config {
                         .to_owned();
                 }
                 "recursive" => {
-                    config.recursive = entry.as_bool().ok_or("The recursive switch must be true or false")?;
+                    config.recursive = entry
+                        .as_bool()
+                        .ok_or("The recursive switch must be true or false")?;
                 }
                 "workers" => {
-                    let workers = entry.as_u64().ok_or("The worker count must be a whole number")?;
+                    let workers = entry
+                        .as_u64()
+                        .ok_or("The worker count must be a whole number")?;
                     config.workers = workers;
                 }
                 "template" => {
-                    config.template = entry.as_str().ok_or("The template must be text")?.to_owned();
+                    config.template = entry
+                        .as_str()
+                        .ok_or("The template must be text")?
+                        .to_owned();
                 }
                 "folder_template" => {
-                    config.folder_template =
-                        entry.as_str().ok_or("The folder template must be text")?.to_owned();
+                    config.folder_template = entry
+                        .as_str()
+                        .ok_or("The folder template must be text")?
+                        .to_owned();
                 }
                 _ => {}
             }
@@ -516,10 +526,7 @@ impl Config {
 
     /// The rules the set applies, in order.
     fn chosen(&self) -> Vec<&'static Rule> {
-        self.rules
-            .iter()
-            .filter_map(|id| rule_by_id(id))
-            .collect()
+        self.rules.iter().filter_map(|id| rule_by_id(id)).collect()
     }
 }
 
@@ -531,10 +538,7 @@ fn choice(value: &Value, allowed: &[&str], what: &str) -> R<String> {
         .trim()
         .to_ascii_lowercase();
     if !allowed.contains(&text.as_str()) {
-        return Err(format!(
-            "The {what} must be one of {}",
-            allowed.join(", ")
-        ));
+        return Err(format!("The {what} must be one of {}", allowed.join(", ")));
     }
     Ok(text)
 }
@@ -609,11 +613,15 @@ fn tag_values(tags: &MediaTags) -> BTreeMap<&'static str, String> {
     values.insert("resolution", number(tags.resolution));
     values.insert(
         "resolution_p",
-        tags.resolution.map(|height| format!("{height}p")).unwrap_or_default(),
+        tags.resolution
+            .map(|height| format!("{height}p"))
+            .unwrap_or_default(),
     );
     values.insert(
         "hdr",
-        tags.hdr.map(|format| format.as_str().to_owned()).unwrap_or_default(),
+        tags.hdr
+            .map(|format| format.as_str().to_owned())
+            .unwrap_or_default(),
     );
     values.insert(
         "codec",
@@ -654,7 +662,9 @@ fn title_case(text: &str) -> String {
 fn apply_case(values: &mut BTreeMap<&'static str, String>, case: &str) {
     let keys = ["title", "showtitle", "artist", "album"];
     for key in keys {
-        let Some(text) = values.get(key) else { continue };
+        let Some(text) = values.get(key) else {
+            continue;
+        };
         let cased = match case {
             "lower" => text.to_lowercase(),
             "upper" => text.to_uppercase(),
@@ -666,11 +676,7 @@ fn apply_case(values: &mut BTreeMap<&'static str, String>, case: &str) {
 }
 
 /// Render one template against the tags a file states.
-fn render(
-    template: &str,
-    values: &BTreeMap<&'static str, String>,
-    separator: &str,
-) -> R<String> {
+fn render(template: &str, values: &BTreeMap<&'static str, String>, separator: &str) -> R<String> {
     let template = template.replace(" - ", separator);
     let mut out = String::new();
     let mut rest = template.as_str();
@@ -842,8 +848,8 @@ fn scan(root: &Path, recursive: bool, cancel: Option<&AtomicBool>) -> R<Vec<Path
                 return Err("Cancelled".into());
             }
         }
-        let entries = fs::read_dir(&folder)
-            .map_err(|e| format!("Cannot read {}: {e}", folder.display()))?;
+        let entries =
+            fs::read_dir(&folder).map_err(|e| format!("Cannot read {}: {e}", folder.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("Cannot read {}: {e}", folder.display()))?;
             let path = entry.path();
@@ -1026,12 +1032,7 @@ fn rendered_folder(
 }
 
 /// Plan every rename the rule set asks for.
-fn plan(
-    root: &Path,
-    items: &[Item],
-    config: &Config,
-    cancel: Option<&AtomicBool>,
-) -> R<Vec<Plan>> {
+fn plan(root: &Path, items: &[Item], config: &Config, cancel: Option<&AtomicBool>) -> R<Vec<Plan>> {
     let rules = config.chosen();
     if rules.is_empty() {
         return Err("Choose at least one naming rule".into());
@@ -1372,10 +1373,7 @@ fn action_of(fields: &Map<String, Value>) -> R<String> {
         .unwrap_or("list")
         .to_ascii_lowercase();
     if !ACTIONS.contains(&action.as_str()) {
-        return Err(format!(
-            "The action must be one of {}",
-            ACTIONS.join(", ")
-        ));
+        return Err(format!("The action must be one of {}", ACTIONS.join(", ")));
     }
     Ok(action)
 }
@@ -1420,10 +1418,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
         "list" | "presets" | "reset" => Ok(LIST_FIELDS),
         "configure" | "preview" | "apply" => Ok(WORK_FIELDS),
         "save_preset" | "load_preset" | "delete_preset" => Ok(PRESET_FIELDS),
-        _ => Err(format!(
-            "The action must be one of {}",
-            ACTIONS.join(", ")
-        )),
+        _ => Err(format!("The action must be one of {}", ACTIONS.join(", "))),
     }
 }
 
@@ -1490,8 +1485,8 @@ fn library_root(request: &Value) -> R<PathBuf> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("Choose a library folder")?;
-    let root = fs::canonicalize(requested)
-        .map_err(|e| format!("Library folder {requested}: {e}"))?;
+    let root =
+        fs::canonicalize(requested).map_err(|e| format!("Library folder {requested}: {e}"))?;
     if !root.is_dir() {
         return Err(format!("Expected a library folder at {requested}"));
     }
@@ -1513,13 +1508,10 @@ fn effective_config(request: &Value) -> R<Config> {
 /// Save a rule set as the standing setting of the operation.
 fn save_config(config: &Config) -> R<()> {
     let mut settings = crate::engine_cli::runtime_settings()?;
-    let document = serde_json::to_string(config)
-        .map_err(|e| format!("Cannot write the naming rules: {e}"))?;
+    let document =
+        serde_json::to_string(config).map_err(|e| format!("Cannot write the naming rules: {e}"))?;
     settings
-        .set_user(
-            NAME,
-            crate::settings_registry::SettingValue::Text(document),
-        )
+        .set_user(NAME, crate::settings_registry::SettingValue::Text(document))
         .map_err(|e| e.to_string())?;
     crate::engine_cli::save_runtime_settings(&settings)
 }
@@ -1531,9 +1523,6 @@ fn preset_name(request: &Value) -> R<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("Name the preset")?;
-    if name.len() > 64 {
-        return Err("The preset name is longer than 64 characters".into());
-    }
     if name.contains(['/', '\\']) {
         return Err("The preset name may not carry a path separator".into());
     }
@@ -1565,7 +1554,12 @@ fn plans_value(plans: &[Plan]) -> Value {
 
 /// The operation every surface answers to.
 pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
-    let action = action_of(request.as_object().map(|object| object).unwrap_or(&Map::new()))?;
+    let action = action_of(
+        request
+            .as_object()
+            .map(|object| object)
+            .unwrap_or(&Map::new()),
+    )?;
     let config = crate::engine_cli::library_catalog_config();
     let dir = config.catalog_dir.clone();
     let state = read_state(&dir)?;
@@ -1696,7 +1690,11 @@ mod tests {
 
     #[test]
     fn the_catalog_holds_more_than_twenty_five_rules() {
-        assert!(CATALOG.len() >= 25, "the catalog holds {} rules", CATALOG.len());
+        assert!(
+            CATALOG.len() >= 25,
+            "the catalog holds {} rules",
+            CATALOG.len()
+        );
         let mut ids: Vec<&str> = CATALOG.iter().map(|rule| rule.id).collect();
         ids.sort_unstable();
         let count = ids.len();
@@ -1709,8 +1707,16 @@ mod tests {
         let cases = [
             (MediaKind::Movie, "{title} ({year})", "Alien (1979)"),
             (MediaKind::Movie, "{title} - {year}", "Alien - 1979"),
-            (MediaKind::Series, "{showtitle} - S{season:02}E{episode:02}", "Show - S01E02"),
-            (MediaKind::Music, "{artist} - {track:02} {title}", "Artist - 03 Song"),
+            (
+                MediaKind::Series,
+                "{showtitle} - S{season:02}E{episode:02}",
+                "Show - S01E02",
+            ),
+            (
+                MediaKind::Music,
+                "{artist} - {track:02} {title}",
+                "Artist - 03 Song",
+            ),
         ];
         for (kind, template, expected) in cases {
             let mut tags = MediaTags::default();
@@ -1771,7 +1777,10 @@ mod tests {
         };
         let mut values = tag_values(&tags);
         apply_case(&mut values, "as_is");
-        assert_eq!(render("{title} - {year}", &values, ".").unwrap(), "Alien.1979");
+        assert_eq!(
+            render("{title} - {year}", &values, ".").unwrap(),
+            "Alien.1979"
+        );
     }
 
     #[test]
@@ -1784,7 +1793,10 @@ mod tests {
         };
         let mut values = tag_values(&tags);
         apply_case(&mut values, "title");
-        assert_eq!(render("{title} ({year})", &values, " - ").unwrap(), "The Matrix (1999)");
+        assert_eq!(
+            render("{title} ({year})", &values, " - ").unwrap(),
+            "The Matrix (1999)"
+        );
         let mut values = tag_values(&tags);
         apply_case(&mut values, "upper");
         assert_eq!(render("{title}", &values, " - ").unwrap(), "THE MATRIX");
@@ -1860,5 +1872,23 @@ mod tests {
             plans[0].destination,
             Path::new("/library/Alien (1979)/Alien (1979).mkv")
         );
+    }
+
+    #[test]
+    fn preset_names_have_no_arbitrary_length_cap() {
+        let long_name = "archival-movie-and-series-naming-preset-with-descriptive-label-exceeding-sixty-four-characters-for-full-library-organization";
+        assert!(long_name.len() > 64);
+        assert_eq!(
+            preset_name(&json!({ "preset": long_name })).unwrap(),
+            long_name
+        );
+        let longer_name = "a".repeat(512);
+        assert_eq!(
+            preset_name(&json!({ "preset": longer_name })).unwrap(),
+            longer_name
+        );
+        assert!(preset_name(&json!({ "preset": "   " })).is_err());
+        assert!(preset_name(&json!({ "preset": "movies/archive" })).is_err());
+        assert!(preset_name(&json!({ "preset": r"movies\archive" })).is_err());
     }
 }

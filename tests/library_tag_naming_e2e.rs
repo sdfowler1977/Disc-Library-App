@@ -22,7 +22,8 @@ struct Library {
 
 impl Library {
     fn new(test: &str) -> Self {
-        let data = std::env::temp_dir().join(format!("library-naming-{test}-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("library-naming-{test}-{}", std::process::id()));
         let root = data.join("media");
         fs::create_dir_all(&root).unwrap();
         Self { data, root }
@@ -68,7 +69,11 @@ impl Library {
         if !matches!(action.as_str(), "list" | "presets" | "reset") {
             object.insert("root".to_owned(), json!(self.root));
         }
-        let out = self.command().args([CLI, &request.to_string()]).output().unwrap();
+        let out = self
+            .command()
+            .args([CLI, &request.to_string()])
+            .output()
+            .unwrap();
         assert!(
             !out.status.success(),
             "{request}: {}",
@@ -252,7 +257,10 @@ fn a_rename_never_overwrites_and_honours_the_collision_policy() {
     assert_eq!(renamed["failed"], 0, "{renamed}");
     let names = renaming.names();
     assert!(names.contains(&"Alien - 1979.mkv".to_string()), "{names:?}");
-    assert!(names.contains(&"Alien - 1979 (1).mkv".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"Alien - 1979 (1).mkv".to_string()),
+        "{names:?}"
+    );
 
     // The skip policy leaves the file that cannot be named alone.
     let skipping = Library::new("collision-skip");
@@ -382,6 +390,153 @@ fn the_presets_are_saved_named_and_loaded() {
 }
 
 #[test]
+fn long_preset_names_save_list_load_and_delete_without_length_cap() {
+    let library = Library::new("long-preset");
+    library.media("Alien (1979).mkv");
+
+    let long_name = "archival-movie-and-series-naming-preset-with-descriptive-label-exceeding-sixty-four-characters-for-full-library-organization";
+    assert!(long_name.len() > 64);
+
+    let saved = library.action(
+        "save_preset",
+        json!({
+            "preset": long_name,
+            "rules": ["movie_title_year_dash"],
+            "case": "title"
+        }),
+    );
+    assert_eq!(saved["preset"], long_name, "{saved}");
+
+    let presets = library.action("presets", json!({}));
+    let names: Vec<&str> = presets["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|preset| preset["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&long_name), "{names:?}");
+
+    library.action("configure", json!({"rules": []}));
+    let loaded = library.action("load_preset", json!({"preset": long_name}));
+    assert_eq!(loaded["preset"], long_name, "{loaded}");
+    assert_eq!(loaded["config"]["case"], "title", "{loaded}");
+
+    let preview = library.action("preview", json!({}));
+    assert_eq!(preview["config"]["case"], "title", "{preview}");
+
+    let deleted = library.action("delete_preset", json!({"preset": long_name}));
+    assert_eq!(deleted["presets"].as_array().unwrap().len(), 0, "{deleted}");
+
+    // Blank names and names carrying path separators remain refused.
+    library
+        .refusal(json!({"action":"save_preset","preset":"   ","rules":["movie_title_year_dash"]}));
+    library.refusal(
+        json!({"action":"save_preset","preset":"bad/name","rules":["movie_title_year_dash"]}),
+    );
+}
+
+#[test]
+fn real_audio_media_survives_preview_and_apply_byte_for_byte() {
+    use disc_library::audio_track_splitter::{
+        audio_codecs::{flac, PcmTrack},
+        stream,
+    };
+
+    let library = Library::new("real-material");
+    let rate = 8000u32;
+    let samples: Vec<f32> = (0..rate)
+        .map(|frame| {
+            let t = frame as f32 / rate as f32;
+            (std::f32::consts::TAU * 440.0 * t).sin() * 0.5
+        })
+        .collect();
+    let mut track = PcmTrack::new(rate, 1, samples);
+    track.bit_depth = 16;
+
+    let flac_bytes = flac::encode_flac_with_comments(
+        &track,
+        &[
+            ("TITLE".into(), "Overdrive".into()),
+            ("ARTIST".into(), "Ensemble".into()),
+        ],
+    )
+    .unwrap();
+    let wav_bytes = stream::write_wav(&track).unwrap();
+
+    let flac_src = library
+        .root
+        .join("Incoming/Ensemble - Signals - 03 Overdrive.flac");
+    let wav_src = library
+        .root
+        .join("Incoming/Ensemble - Signals - 04 Echoes.wav");
+    fs::create_dir_all(flac_src.parent().unwrap()).unwrap();
+    fs::write(&flac_src, &flac_bytes).unwrap();
+    fs::write(&wav_src, &wav_bytes).unwrap();
+
+    let preset =
+        "real-media-music-organization-preset-with-a-name-longer-than-sixty-four-characters";
+    assert!(preset.len() > 64);
+    library.action(
+        "save_preset",
+        json!({
+            "preset": preset,
+            "rules": ["music_artist_album_track_title_underscore"],
+            "folders": "rule",
+            "collision": "rename",
+            "workers": 0
+        }),
+    );
+    library.action("load_preset", json!({"preset": preset}));
+
+    let preview = library.action("preview", json!({}));
+    assert_eq!(preview["files"], 2, "{preview}");
+    assert_eq!(preview["renamed"], 2, "{preview}");
+    assert!(flac_src.exists() && wav_src.exists());
+
+    let applied = library.action("apply", json!({}));
+    assert_eq!(applied["renamed"], 2, "{applied}");
+    assert_eq!(applied["failed"], 0, "{applied}");
+
+    let flac_dst = library
+        .root
+        .join("Ensemble/Signals/Ensemble_Signals_03_Overdrive.flac");
+    let wav_dst = library
+        .root
+        .join("Ensemble/Signals/Ensemble_Signals_04_Echoes.wav");
+    assert!(
+        flac_dst.exists(),
+        "renamed FLAC missing: {:?}",
+        library.names()
+    );
+    assert!(
+        wav_dst.exists(),
+        "renamed WAV missing: {:?}",
+        library.names()
+    );
+
+    let flac_after = fs::read(&flac_dst).unwrap();
+    let wav_after = fs::read(&wav_dst).unwrap();
+    assert_eq!(flac_after, flac_bytes);
+    assert_eq!(wav_after, wav_bytes);
+
+    let decoded_flac = stream::decode_input(
+        stream::detect_format(&flac_after).unwrap(),
+        &flac_after,
+        &flac_dst,
+    )
+    .unwrap();
+    assert_eq!(decoded_flac.frames() as u32, rate);
+
+    let decoded_wav = stream::decode_input(
+        stream::detect_format(&wav_after).unwrap(),
+        &wav_after,
+        &wav_dst,
+    )
+    .unwrap();
+    assert_eq!(decoded_wav.frames() as u32, rate);
+}
+
+#[test]
 fn the_worker_count_is_honoured_and_the_cores_are_used_by_default() {
     let library = Library::new("workers");
     library.media("Alien (1979).mkv");
@@ -466,10 +621,7 @@ fn the_served_tool_carries_the_same_actions_and_refusals() {
 
     let call = |input: Value| rpc::tool_call(port, &key, NAME, input);
     let listed = call(json!({"action":"list"}));
-    assert!(
-        listed["rules"].as_array().unwrap().len() >= 25,
-        "{listed}"
-    );
+    assert!(listed["rules"].as_array().unwrap().len() >= 25, "{listed}");
     let configured = call(json!({
         "action":"configure",
         "rules":["movie_title_year_dash"],
