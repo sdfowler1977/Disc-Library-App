@@ -24,7 +24,7 @@
 
 #[cfg(test)]
 mod calibration;
-mod dsp;
+pub(crate) mod dsp;
 mod features;
 mod model_data;
 pub mod models;
