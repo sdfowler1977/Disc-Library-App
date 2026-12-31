@@ -3110,6 +3110,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "library_export" => {
             crate::library_export::validate_request_fields(fields)?;
         }
+        "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -7645,6 +7646,7 @@ pub fn help() -> String {
              [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
              [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --media-version-grouping [scan|list|group|ungroup|prefer|restore] JSON    Library versions by root and members\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
@@ -7937,6 +7939,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -8540,6 +8543,9 @@ fn operation_defaults_inner(
     }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
+    }
+    if name == "media_version_grouping" {
+        crate::media_version_grouping::validate(&values, true)?;
     }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
@@ -9162,6 +9168,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             video_outpainting::operation(&x, Some(cancel), None)
         }
+        "media_version_grouping" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::media_version_grouping::operation(&x, Some(cancel))
+        }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
@@ -9384,6 +9395,10 @@ pub(crate) fn gui_outpainting(input: &str, progress: &video_outpainting::Progres
     video_outpainting::operation(&fields, Some(&progress.cancel), Some(progress))
 }
 
+pub(crate) fn version_panel_defaults() -> R<Value> {
+    merged_operation_fields("media_version_grouping", &json!({}), true, true)
+}
+
 pub(crate) fn generation_panel_defaults() -> R<Value> {
     merged_operation_fields("generation_loss_detection", &json!({}), true, true)
 }
@@ -9544,6 +9559,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -9865,6 +9881,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             name,
             "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
                 | "audio_tremolo"
+                | "media_version_grouping"
                 | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
@@ -11219,6 +11236,7 @@ fn run_operation_inner(
         }
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),

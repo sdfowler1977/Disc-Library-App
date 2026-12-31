@@ -207,6 +207,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         name,
         "tiff_sequence_export"
             | "tga_sequence_export"
+            | "media_version_grouping"
             | "video_outpainting"
             | "generation_loss_detection"
             | "combing_detection"
@@ -284,7 +285,7 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
         | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
         | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-        | "preview_viewport" | "autopilot" | "watch_state"
+        | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping"
         | "vhs_calibration" | "vhs_restore" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
         | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
