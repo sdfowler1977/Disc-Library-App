@@ -51,6 +51,7 @@ pub mod live_chapter_markers;
 pub mod live_voice_chain;
 pub mod media_hub;
 pub mod media_organizer;
+pub mod media_versions;
 pub mod memory_budget;
 pub mod midi_control;
 pub mod midi_file;
