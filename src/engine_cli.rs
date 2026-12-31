@@ -8951,6 +8951,9 @@ fn operation_defaults_inner(
     if name == "audio_bitcrusher" {
         crate::settings_registry::validate_bitcrusher_defaults(&values)?;
     }
+    if name == "audio_declipping" {
+        crate::audio_declipping_media::validate_defaults(&values)?;
+    }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
     }
@@ -9682,6 +9685,11 @@ pub fn operation_cancellable(
             bitcrusher_operation(&fields, Some(cancel))
         }
         "replay_gain_tagging" => replay_gain_operation(input, false, cancel),
+        "audio_declipping" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_declipping_media::operation(&x, Some(cancel))
+        }
         "media_version_grouping" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10482,6 +10490,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_tremolo"
                 | "media_version_grouping"
                 | "bloom_effect"
+                | "audio_declipping"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -11933,6 +11942,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_declipping" => {
+            sync_memory_budget_settings()?;
+            crate::audio_declipping_media::operation(&x, crate::net::operation_token().as_deref())
         }
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),

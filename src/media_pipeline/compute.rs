@@ -859,19 +859,34 @@ impl ConversionSchedule {
 
     /// Run one window, collecting each result at its logical index.
     pub fn ordered<T: Send + Sync>(&self, tasks: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        self.ordered_measured(tasks, f).0
+    }
+
+    /// Run one window, collecting each result at its logical index and
+    /// returning the measured number of OS threads that executed work.
+    pub fn ordered_measured<T: Send + Sync>(
+        &self,
+        tasks: usize,
+        f: impl Fn(usize) -> T + Sync,
+    ) -> (Vec<T>, usize) {
+        if tasks == 0 {
+            return (Vec::new(), 0);
+        }
         let slots: Vec<OnceLock<T>> = (0..tasks).map(|_| OnceLock::new()).collect();
         let work = |i: usize| {
             slots[i].get_or_init(|| f(i));
         };
-        if NESTED_JOB.with(Cell::get) {
+        let participated = if NESTED_JOB.with(Cell::get) {
             (0..tasks).for_each(work);
+            1
         } else {
-            let _ = self.dispatch(tasks, work);
-        }
-        slots
+            self.dispatch(tasks, work)
+        };
+        let values = slots
             .into_iter()
             .map(|slot| slot.into_inner().expect("completed stripe"))
-            .collect()
+            .collect();
+        (values, participated)
     }
 
     fn dispatch(&self, tasks: usize, f: impl Fn(usize) + Sync) -> usize {

@@ -92,7 +92,7 @@ pub(crate) fn decode(path: &Path, index: usize, check: Check<'_>) -> R<AudioBloc
         precise: None,
     };
     let (mut sound, _, _, _) =
-        read_matroska_audio_track_inner(path, index, None, false, Some(&mut clock))?;
+        read_matroska_audio_track_inner(path, index, None, false, Some(&mut clock), None)?;
     sound.source_f64_samples = clock.precise;
     clock.starts.push(sound.frames());
     if clock.starts.len() < 2 || clock.starts.windows(2).any(|w| w[1] <= w[0]) {

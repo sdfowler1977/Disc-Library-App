@@ -13,6 +13,7 @@ mod guided;
 mod audio_io;
 mod preview_audio;
 mod bitcrusher_media;
+mod audio_declipping_media;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;

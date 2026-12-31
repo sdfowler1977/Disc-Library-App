@@ -1037,6 +1037,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "replay_gain_tagging"
+                | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_vibrato"

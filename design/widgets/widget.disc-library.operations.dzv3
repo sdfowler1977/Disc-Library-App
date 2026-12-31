@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:63991117e605ed025954ba6406aa92fc8365d044a356c36ed62778e9067a436a",
+  "content_digest": "sha256:63700549e5ce2c10d552ff11150070b038e312c97c43ef930fd8948a712afc0e",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1957,6 +1957,24 @@
         "mix:float",
         "track:uint",
         "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "audio_declipping": {
+      "label": "Audio declipping",
+      "actions": ["render", "analyze"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "negative_threshold:float",
+        "sensitivity:float",
+        "min_run:uint",
+        "headroom_db:float",
+        "max_lift_db:float",
+        "track:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"

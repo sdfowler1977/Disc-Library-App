@@ -203,7 +203,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
         return Ok(summary.to_string());
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "replay_gain_tagging" | "media_version_grouping" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "replay_gain_tagging" | "audio_declipping" | "media_version_grouping" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);

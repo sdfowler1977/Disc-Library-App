@@ -10638,6 +10638,26 @@ fn operation_tool_loudness_normalizer(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_declipping(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type":"string","enum":["render","analyze"]},
+                    "source": {"type":"string","minLength":1},
+                    "output": {"type":"string","minLength":1},
+                    "track": {"type":"integer","minimum":0},
+                    "threshold": {"type":"number","exclusiveMinimum":0},
+                    "negative_threshold": {"type":"number","exclusiveMinimum":0},
+                    "sensitivity": {"type":"number","minimum":0,"maximum":1},
+                    "min_run": {"type":"integer","minimum":1},
+                    "max_lift_db": {"type":"number","exclusiveMinimum":0},
+                    "headroom_db": {"type":"number","minimum":0},
+                    "workers": {"type":"integer","minimum":0},
+                    "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
+                    "overwrite": {"type":"boolean"}
+                });
+}
+
 fn operation_tool_audio_vibrato(entry: &mut V) {
     entry["inputSchema"] = crate::vibrato::schema();
 }
@@ -12599,6 +12619,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("caption_burn_in", operation_tool_caption_burn_in),
     ("replay_gain_tagging", operation_tool_replay_gain_tagging),
     ("loudness_normalizer", operation_tool_loudness_normalizer),
+    ("audio_declipping", operation_tool_audio_declipping),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
@@ -12768,6 +12789,11 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::replay_gain_tagging::operation(&merged, cancel);
+        }
+        if k == "audio_declipping" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::audio_declipping_media::operation(&merged, Some(cancel));
         }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
