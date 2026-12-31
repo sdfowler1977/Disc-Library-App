@@ -1994,6 +1994,10 @@ pub struct SettingView {
     pub visible: bool,
     /// How many readers read the setting.
     pub reader_count: u32,
+    /// Optional container- or context-specific note explaining when a
+    /// setting's effective default or runtime behavior depends on another
+    /// active setting (for example FLV single-track audio compatibility).
+    pub notice: Option<&'static str>,
 }
 
 /// One thing the audit found.
@@ -3752,7 +3756,7 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
         // how speech is recognised, and the front-end the track runs through.
         DescriptorSpec::new(
             "speech_boost.enabled",
-            "Write the extra speech track",
+            "Write the extra speech track (off by default for FLV)",
             ValueType::Bool,
             Unit::None,
             DefaultSpec::Bool(true),
@@ -5415,6 +5419,46 @@ impl SettingsRegistry {
         }
     }
 
+    /// Whether the active recording container is standard FLV.
+    pub fn is_flv_container(&self) -> bool {
+        self.effective("output.container")
+            .and_then(|(value, _)| value.as_text().map(|s| s.eq_ignore_ascii_case("flv")))
+            .unwrap_or(false)
+    }
+
+    /// Container-aware built-in default for `key`.
+    ///
+    /// Standard FLV v1 carries a single legacy audio track (`0xAF` AAC/PCM);
+    /// interleaving Enhanced FLV multitrack audio tags (`0x95`) causes
+    /// standard FLV demuxers to misinterpret `0x95` and emit `PARAM_CHANGE`
+    /// on every primary AAC frame. `speech_boost.enabled` therefore defaults
+    /// to `false` when `output.container` is `flv`, while remaining `true`
+    /// for multitrack containers and always honoring explicit overrides.
+    pub fn effective_default(&self, key: &str) -> Option<SettingValue> {
+        let descriptor = self.descriptor(key)?;
+        if key == "speech_boost.enabled" && self.is_flv_container() {
+            return Some(SettingValue::Bool(false));
+        }
+        Some(descriptor.default.clone())
+    }
+
+    /// Optional container/context notice for a setting when its active
+    /// container-specific behavior differs from the general default.
+    pub fn container_notice(&self, key: &str) -> Option<&'static str> {
+        if key == "speech_boost.enabled" && self.is_flv_container() {
+            let explicit_on = self.effective(key).is_some_and(|(value, origin)| {
+                value.as_bool() == Some(true) && origin != Origin::BuiltInDefault
+            });
+            if explicit_on {
+                Some("FLV multitrack override active: writes Enhanced FLV extra speech track")
+            } else {
+                Some("Off by default for FLV single-track compatibility; enable explicitly for Enhanced FLV multitrack")
+            }
+        } else {
+            None
+        }
+    }
+
     /// The value a setting holds and the layer it came from.
     ///
     /// The layers are walked from the highest to the lowest and the first one
@@ -5437,7 +5481,12 @@ impl SettingsRegistry {
         if let Some(value) = self.profile.get(key) {
             return Some((value.clone(), Origin::Profile));
         }
-        Some((descriptor.default.clone(), Origin::BuiltInDefault))
+        let default = if key == "speech_boost.enabled" && self.is_flv_container() {
+            SettingValue::Bool(false)
+        } else {
+            descriptor.default.clone()
+        };
+        Some((default, Origin::BuiltInDefault))
     }
 
     /// The value one layer holds for a key, for a caller that resolves the
@@ -5533,9 +5582,12 @@ impl SettingsRegistry {
             .ok_or_else(|| RegistryError::UnknownKey {
                 key: key.to_owned(),
             })?;
+        let effective_default = self
+            .effective_default(key)
+            .unwrap_or_else(|| descriptor.default.clone());
         let (value, origin) = self.effective(key).unwrap_or_else(|| {
             (
-                descriptor.default.clone(),
+                effective_default.clone(),
                 Origin::BuiltInDefault,
             )
         });
@@ -5544,12 +5596,13 @@ impl SettingsRegistry {
             label: descriptor.label,
             kind: descriptor.kind,
             unit: descriptor.unit,
-            default: descriptor.default.clone(),
+            default: effective_default,
             value,
             origin,
             visible_modes: descriptor.visible_modes,
             visible: descriptor.visible_modes.contains(&self.mode()),
             reader_count: descriptor.reader_count,
+            notice: self.container_notice(key),
         })
     }
 
@@ -6611,6 +6664,46 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// Resolve the same pitch controls for a partial saved preset or a render.
+/// Paths and permission to replace an existing file apply only to one run.
+pub fn vibrato_config(
+    fields: &Map<String, Value>,
+    saved: bool,
+) -> Result<disc_library::audio_vibrato::Config, String> {
+    use disc_library::audio_vibrato::{Config, Waveform};
+    let mut config = Config::default();
+    for (key, value) in fields {
+        let number = || value.as_f64().ok_or_else(|| format!("Invalid {key}"));
+        match key.as_str() {
+            "waveform" => config.waveform = match value.as_str() {
+                Some("sine") => Waveform::Sine,
+                Some("triangle") => Waveform::Triangle,
+                Some("smoothed_square") => Waveform::SmoothedSquare,
+                _ => return Err("Invalid vibrato waveform".into()),
+            },
+            "rate_hz" => config.rate_hz = number()?,
+            "depth_cents" => config.depth_cents = number()?,
+            "phase_deg" => config.phase_deg = number()?,
+            "fade_in_ms" => config.fade_in_ms = number()?,
+            "stereo_offset_deg" => config.stereo_offset_deg = number()?,
+            "mix" => config.mix = number()?,
+            "square_smoothing" => config.square_smoothing = number()?,
+            "track" | "buffer_frames" | "workers" if value.as_u64().is_some() => {}
+            "bitrate_kbps" if value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) => {}
+            "resource_mode" if matches!(value.as_str(), Some("auto" | "standard" | "performance" | "yolo")) => {}
+            "format" if value.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)) => {}
+            "overwrite" if value == false || (!saved && value == true) => {}
+            "source" | "output" if !saved && value.is_string() => {}
+            "source" | "output" | "overwrite" if saved => {
+                return Err(format!("Specify {key} for the individual vibrato render"));
+            }
+            _ => return Err(format!("Invalid vibrato field {key}")),
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// Validate a parsed setting value against its descriptor rule and any
 /// key-specific bounds (such as `restore_presets.target_height` and
 /// user-authored custom presets for `restore_presets.default_preset`).
@@ -6630,6 +6723,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_vibrato" {
+        let fields = serde_json::from_str(value.as_text().ok_or("Expected vibrato settings")?)
+            .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
+        vibrato_config(&fields, true)?;
+    }
     match descriptor.key {
         "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
             disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
@@ -6849,7 +6947,7 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
 
 /// The JSON one setting is described by.
 pub fn view_to_json(view: &SettingView) -> Value {
-    json!({
+    let mut obj = json!({
         "key": view.key,
         "label": view.label,
         "type": view.kind.label(),
@@ -6860,7 +6958,13 @@ pub fn view_to_json(view: &SettingView) -> Value {
         "modes": view.visible_modes.iter().map(|m| m.key()).collect::<Vec<_>>(),
         "visible": view.visible,
         "readers": view.reader_count,
-    })
+    });
+    if let Some(notice) = view.notice {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("notice".to_owned(), Value::String(notice.to_owned()));
+        }
+    }
+    obj
 }
 
 /// Answer a request about the settings.
@@ -7008,6 +7112,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
     ),
     (
+        "silence_splitting",
+        "Silence splitting for audio and video. Analyze source, split to an output folder, trim to a file, or export chapters to XML or JSON. Audio tracks start at 1. Workers 0 selects all available cores.",
+        r#"{"threshold_db":-48.0,"min_silence_ms":500,"keep_silence_ms":100,"min_segment_ms":1000,"audio_track":1,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -7138,7 +7247,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dpx_sequence_export",
-        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, version, sample_format, transfer, colorimetric, hdr_metadata, mastering_primaries, mastering_white_point, mastering_min_luminance, mastering_luminance, max_content_light_level, max_frame_average_light_level, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
     ),
     (
@@ -7210,6 +7319,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "psd_sequence",
         "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, codec, bitrate_kbps)",
         r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
+    ),
+    (
+        "library_playlists",
+        "Local anonymous playlists for the built-in library player (name, new_name, path, items, index, from, to, file, output, mode, seed)",
+        r#"{"mode":"sequential"}"#,
     ),
     (
         "farbfeld_sequence",
@@ -7341,6 +7455,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_phaser",
         "Audio phaser for recordings and video soundtracks. Cascaded all-pass stages with a sinusoidal sweep. Select a zero-based track or leave it blank for all tracks. Output extension selects the container. (source, output, stages, rate_hz, depth, center_hz, feedback, stereo_phase_deg, mix, track, bitrate_kbps, workers, resource_mode, overwrite)",
         r#"{"stages":4,"rate_hz":0.5,"depth":0.8,"center_hz":1000,"feedback":0.25,"stereo_phase_deg":90,"mix":0.5,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_vibrato",
+        "Vibrato for audio files and video soundtracks. Set waveform (sine, triangle or smoothed_square), rate_hz, depth_cents, phase_deg, fade_in_ms, stereo_offset_deg, mix (0 dry to 1 wet) and square_smoothing. Supply source and output. Track 0 processes all tracks in file order. The result reports compensated latency per track.",
+        r#"{"waveform":"sine","rate_hz":5,"depth_cents":35,"phase_deg":0,"fade_in_ms":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.1,"track":0,"format":"auto","bitrate_kbps":0,"buffer_frames":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "audio_reverb",
@@ -8580,10 +8699,58 @@ static STUDIO_SPECS_6: &[DescriptorSpec] = &[
         BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
-        DefaultSpec::Text("bt709"),
-        Rule::Choice(&["linear", "bt709"]),
+        "dpx_sequence_export.version", "DPX header revision", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("v2"),
+        Rule::Choice(&["v1", "v2"]),
         BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.sample_format", "DPX sample format family", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("integer"),
+        Rule::Choice(&["integer", "bit1", "float16", "float32", "float64"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "linear", "bt709", "pq", "hlg"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.colorimetric", "DPX colorimetric specification", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "bt709", "bt2020"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.hdr_metadata", "How DPX export handles the source HDR metadata", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("preserve"),
+        Rule::Choice(&["preserve", "replace"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_primaries", "DPX mastering display chromaticity coordinates (six comma-separated numbers)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_white_point", "DPX mastering white point (x,y)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_min_luminance", "DPX mastering display minimum luminance in nits (-1 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(-1.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_luminance", "DPX mastering display peak luminance in nits (0 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_content_light_level", "DPX maximum content light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_frame_average_light_level", "DPX maximum frame average light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
@@ -9332,6 +9499,12 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         DefaultSpec::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "library_playlists.mode", "Order the built-in library player walks a playlist in", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("sequential"),
+        Rule::Choice(&["sequential", "shuffle", "repeat_one", "repeat_all"]),
+        BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,
@@ -10278,6 +10451,16 @@ static STUDIO_SPECS_13: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    DescriptorSpec::new(
+        "silence_splitting.threshold_db", "Silence ceiling (dBFS)",
+        ValueType::Float, Unit::Decibels, DefaultSpec::Float(-48.0),
+        Rule::BoundedFloat { min: f64::MIN, max: 0.0 }, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new("silence_splitting.min_silence_ms", "Minimum silence", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(500), Rule::Positive, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.keep_silence_ms", "Silence kept on each side", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(100), Rule::NonNegativeU64, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.min_segment_ms", "Minimum segment length", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(1000), Rule::NonNegativeU64, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.audio_track", "Detection audio track (first is 1)", ValueType::Int, Unit::Count, DefaultSpec::Int(1), Rule::Positive, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.workers", "Silence analysis workers (0 uses all cores)", ValueType::Int, Unit::Count, DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 1),
 // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
         DescriptorSpec::new(
@@ -15202,6 +15385,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
+        || key == "library_playlists"
+        || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")
         || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")

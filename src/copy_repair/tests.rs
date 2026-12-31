@@ -1062,15 +1062,6 @@ fn single_donor_uses_block_parallel_scan_across_workers() {
 #[test]
 fn block_size_above_64_mib_is_accepted_and_streams_under_budget() {
     let above_cap: u64 = 128 * 1024 * 1024;
-    let parsed = Options::parse(&json!({
-        "source": "/tmp/source.bin",
-        "copies": ["/tmp/copy.bin"],
-        "block_size": above_cap,
-        "resource_mode": "standard",
-    }))
-    .unwrap();
-    assert_eq!(parsed.block_size, above_cap);
-
     let scratch = Scratch::new_exclusive("large-block");
     let intact = pattern(32 * 1024, 97);
     let mut damaged = intact.clone();
@@ -1092,16 +1083,15 @@ fn block_size_above_64_mib_is_accepted_and_streams_under_budget() {
         ceiling: Ceiling::Bytes(baseline.saturating_add(16 * 1024)),
         reserve: None,
     });
-    let answer = run(&Options {
-        source: source.clone(),
-        copies: vec![copy],
-        output: Some(output.clone()),
-        action: Action::Preview,
-        block_size: above_cap,
-        workers: 2,
-        resource_mode: ResourceMode::Standard,
-        ..Options::default()
-    })
+    let answer = operation(&json!({
+        "source": source.to_string_lossy(),
+        "copies": [copy.to_string_lossy()],
+        "output": output.to_string_lossy(),
+        "action": "preview",
+        "block_size": above_cap,
+        "workers": 2,
+        "resource_mode": "standard",
+    }))
     .unwrap();
     assert_eq!(answer["block_size"], json!(above_cap));
     assert_eq!(answer["blocks"]["total"], json!(1));

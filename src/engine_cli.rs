@@ -2406,6 +2406,20 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "library_playlists" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The library playlist action must be text")?,
+            };
+            let allowed = crate::library_playlists::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown library_playlists field {key:?}"));
+                }
+            }
+        }
         "farbfeld_sequence" => {
             let action = match fields.get("action") {
                 None => "export",
@@ -7595,6 +7609,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --library-playlists JSON                     Local playlists, playback order and M3U8 import/export\n\
          --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
          --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
@@ -7607,6 +7622,9 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
+         --audio-vibrato SOURCE OUTPUT [--waveform sine|triangle|smoothed_square] [--rate-hz HZ] [--depth-cents CENTS]\n\
+             [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
+             [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
@@ -7636,6 +7654,10 @@ pub fn help() -> String {
 --ad-breaks auto     '{"source":"recording.mp4"}'
 --combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
 --combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
+--silence-splitting analyze  '{"source":"recording.wav","threshold_db":-48,"min_silence_ms":500}'
+--silence-splitting split    '{"source":"concert.mp4","output":"tracks","keep_silence_ms":80,"min_segment_ms":1000,"audio_track":1,"workers":0}'
+--silence-splitting trim     '{"source":"recording.wav","output":"trimmed.wav","overwrite":false}'
+--silence-splitting chapters '{"source":"concert.mp4","output":"chapters.xml"}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7735,6 +7757,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if name == "audio_phaser" {
         return crate::audio_phaser::arguments(args);
+    }
+    if name == "audio_vibrato" {
+        return crate::vibrato::arguments(args);
     }
     if name == "photo_slideshow" {
         return match args {
@@ -7896,6 +7921,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "source_scroll"
             | "streaming_outputs"
             | "ad_breaks"
+            | "silence_splitting"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -8247,6 +8273,15 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("capture_container") {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if let Some(container) = crate::container_recording::RecordingContainer::parse(&normalized) {
+            let _ = reg.set_session(
+                "output.container",
+                SettingValue::Text(container.key().to_owned()),
+            );
+        }
+    }
     if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
@@ -8373,6 +8408,9 @@ fn operation_defaults_inner(
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
     }
+    if name == "silence_splitting" && values.contains_key("overwrite") {
+        return Err("Set overwrite for each export".into());
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -8447,6 +8485,9 @@ fn operation_defaults_inner(
                 return Err(format!("Provide {key} with the operation, not as a saved default"));
             }
         }
+    }
+    if name == "audio_vibrato" {
+        crate::settings_registry::vibrato_config(&values, true)?;
     }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
@@ -8987,6 +9028,15 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             bloom_operation(&x, cancel)
         }
+        "silence_splitting" => {
+            let x = operation_input(name, input, false)?;
+            crate::silence_splitting::operation(&x, Some(cancel))
+        }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::vibrato::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9191,6 +9241,14 @@ pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
     bloom_media::preview(&request)
 }
 
+pub(crate) fn silence_panel_defaults() -> R<Value> {
+    merged_operation_fields("silence_splitting", &json!({}), true, true)
+}
+
+pub(crate) fn vibrato_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_vibrato", &json!({}), true, true)
+}
+
 pub(crate) fn gui_target_quality(
     input: &str,
     progress: &crate::scene_cut::target_quality::Progress,
@@ -9335,6 +9393,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "motion_blur"
             | "watercolor_effect"
             | "psd_sequence"
+            | "library_playlists"
             | "farbfeld_sequence"
             | "dds_sequence"
             | "sgi_rgb_sequence"
@@ -9507,6 +9566,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         (None, false)
     };
+    // The library playlist reads a different set of fields for each action,
+    // so a saved setting the action does not read is left out rather than
+    // carried into a request the action would refuse.
+    let library_playlists_allowed = if name == "library_playlists" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed = crate::library_playlists::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // A Targa sequence reads one picture source or one timeline edit, so a
     // saved path of the kind the request does not name is dropped rather than
     // carried into a request that would refuse both at once.
@@ -9597,7 +9670,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser"
                 | "audio_tremolo"
                 | "bloom_effect"
                 | "watch_state"
@@ -9606,6 +9679,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "color_scopes"
                 | "rolling_shutter"
                 | "combing_detection"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9819,6 +9893,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(ref allowed) = psd_sequence_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(ref allowed) = library_playlists_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "sgi_rgb_sequence" {
             let action = explicit
                 .get("action")
@@ -9878,6 +9955,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
+        "silence_splitting" => Some("silence_splitting."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "audio_visualization" => Some("audio_visualization."),
@@ -9900,6 +9978,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "psd_sequence" => Some("psd_sequence."),
+        "library_playlists" => Some("library_playlists."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "copy_repair" => Some("copy_repair."),
         "verified_copy_repair" => Some("copy_repair."),
@@ -10134,6 +10213,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(allowed) = &library_playlists_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if let Some(excluded) = &tga_sequence_excluded {
                 if excluded.iter().any(|key| key == field) {
                     continue;
@@ -10167,6 +10251,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
+                None if name == "speech_boost"
+                    && field == "enabled"
+                    && origin == Origin::BuiltInDefault =>
+                {
+                    // Standalone `--speech-boost` targets multitrack audio/video
+                    // containers (MKA/MKV/MP4/MOV), so a recording-container
+                    // default such as FLV must not disable offline speech boost
+                    // unless the caller explicitly saved `speech_boost.enabled`.
+                    continue
+                }
                 None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
@@ -10189,6 +10283,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // import let built-in codec/bitrate defaults stay implicit
                     // so explicit bitrate_kbps selects H.264 while default
                     // imports preserve the lossless b64a path.
+                    continue
+                }
+                None if name == "library_playlists"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // The built-in order is where the player starts, not a
+                    // choice the caller made, so it does not ride into a
+                    // request: a bare play resumes the session's own order and
+                    // a bare set_mode still names the order it wants. Only an
+                    // order the user saved drives a request that repeats none.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -10897,6 +11001,7 @@ fn run_operation_inner(
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "psd_sequence" => crate::psd_sequence::operation(&x),
+        "library_playlists" => crate::library_playlists::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
@@ -10926,6 +11031,7 @@ fn run_operation_inner(
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
+        "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10967,6 +11073,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::audio_phaser::operation(&x, &stop)
+        }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            crate::vibrato::operation(&x, None)
         }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
@@ -13880,6 +13990,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 }
                 "ui.window_backend" => {
                     crate::overrides::remove_cli_override("window_backend");
+                }
+                "output.container" => {
+                    crate::overrides::remove_cli_override("capture_container");
                 }
                 _ => {}
             }
