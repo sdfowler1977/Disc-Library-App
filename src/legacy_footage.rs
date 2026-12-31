@@ -11,6 +11,8 @@ pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
+    pub(crate) mod matroska_sound;
+    pub(crate) mod matroska_audio;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -919,6 +921,11 @@ fn scan_matroska_header_and_clusters(
     matroska_header(file, budget, None)
 }
 
+pub(crate) fn matroska_tracks(path: &Path) -> Result<Vec<MkvTrack>, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    Ok(scan_matroska_header_and_clusters(&mut file, &mut ParseBudget::system())?.tracks)
+}
+
 fn matroska_header(
     file: &mut File,
     budget: &mut ParseBudget,
@@ -1597,6 +1604,17 @@ pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets
 pub(crate) fn matroska_compressed_audio(
     path: &Path,
 ) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
+    let audio = matroska_timed_audio(path)?;
+    if audio.iter().flatten().any(|t| t.audio_delay_ms != 0) {
+        return Err("Matroska audio begins after the first picture; its offset cannot be represented".into());
+    }
+    Ok(audio)
+}
+
+/// For muxers that support both a delayed picture and a delayed soundtrack.
+pub(crate) fn matroska_timed_audio(
+    path: &Path,
+) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system();
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
@@ -1665,6 +1683,7 @@ pub(crate) fn matroska_compressed_audio(
             media_start: u64::try_from(delay / 1_000_000_000)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
+            audio_delay_ms: 0,
         });
     }
     let mut first_time = vec![None; audio.len()];
@@ -1702,16 +1721,18 @@ pub(crate) fn matroska_compressed_audio(
     let video_time = first_video_time.ok_or("Matroska has no picture blocks")?;
     for (track, audio_time) in output.iter_mut().zip(first_time) {
         let audio_time = audio_time.ok_or("Matroska AAC track has no timestamp")?;
-        let delay_ns = video_time - audio_time;
-        if delay_ns < 0 {
-            return Err(
-                "Matroska audio begins after the first picture; its offset cannot be represented"
-                    .into(),
-            );
+        let delay = u64::try_from((video_time.abs_diff(audio_time) + 500_000) / 1_000_000)
+            .map_err(|_| "Matroska track delay exceeds output precision")?;
+        if video_time < audio_time {
+            track.audio_delay_ms = delay;
+        } else {
+            track.video_delay_ms = delay;
         }
-        track.video_delay_ms = u64::try_from(delay_ns.checked_add(500_000).ok_or("Matroska audio delay overflow")? / 1_000_000)
-            .map_err(|_| "Matroska picture delay exceeds output precision")?;
     }
+    // Match the preferred-first order used for decoded soundtracks and
+    // MP4 passthrough. Sort complete tracks only after all per-track timing
+    // and payloads have been associated with their original track numbers.
+    output.sort_by_key(|track| !track.spec.language_iso639_2.eq_ignore_ascii_case(b"eng"));
     Ok(Some(output))
 }
 
@@ -1808,6 +1829,7 @@ pub(crate) fn read_matroska_audio_tracks_in_order(
             idx,
             Some(budget.remaining() as u64),
             false,
+            None,
         )?;
         budget.claim_items::<f32>(track.samples.capacity())?;
         out.push((track, is_default));
@@ -2211,15 +2233,25 @@ pub(crate) fn read_matroska_audio_track(
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
     let (sound, _, bytes_read, decode_peak_bytes) =
-        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true, None)?;
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+pub(crate) fn read_matroska_audio_track_with_peak(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
     sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
+    read_matroska_audio_track_inner(path, track_index, budget_bytes, sort_english_first, None)
+}
+
+pub(crate) fn read_matroska_audio_track_inner(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+    mut timeline: Option<&mut matroska_audio::Timeline<'_>>,
 ) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
@@ -2292,6 +2324,14 @@ fn read_matroska_audio_track_inner(
         }
         let span = packet.span;
         let len = span.len()?;
+        if let Some(clock) = timeline.as_deref_mut() {
+            let decoded = match &sink {
+                MkvStreamDecode::Aac { pcm, .. } | MkvStreamDecode::Alac { pcm, .. }
+                | MkvStreamDecode::Pcm { pcm } => Some(pcm.len() / track.channels),
+                _ => None,
+            };
+            clock.packet(file, track, packet, decoded)?;
+        }
         bytes_read = bytes_read.checked_add(len as u64).ok_or("Matroska audio size overflow")?;
         let live = match &mut sink {
             MkvStreamDecode::Aac { dec, pcm } => {
@@ -2701,6 +2741,50 @@ fn scan_avi_headers_streaming(
         Ok(())
     })?;
     Ok((streams, movie))
+}
+
+/// Physical PCM packet locations for edits that keep all AVI indexes intact.
+pub(crate) fn avi_audio_spans(
+    file: &mut File,
+    index: usize,
+) -> Result<(Vec<u8>, usize, bool, Vec<(u64, usize)>), String> {
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(file, &mut budget)?;
+    let audio = streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds");
+    let count = audio.clone().count();
+    let (id, track) = audio.into_iter().nth(index)
+        .ok_or_else(|| format!("AVI audio track {index} does not exist"))?;
+    let mut spans = Vec::new();
+    movie.ok_or("Missing AVI movie")?;
+    // OpenDML recordings may continue in any number of RIFF/AVIX
+    // segments. Keep the original packet offsets and index entries.
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    avi_chunks(file, MediaSpan { start: 0, end }, |file, tag, part| {
+        if tag != b"RIFF" {
+            return Ok(());
+        }
+        let (kind, body) = avi_list(file, part)?;
+        if !matches!(&kind, b"AVI " | b"AVIX") {
+            return Ok(());
+        }
+        avi_chunks(file, body, |file, tag, span| {
+            if tag == b"LIST" {
+                let (kind, movie) = avi_list(file, span)?;
+                if &kind == b"movi" {
+                    avi_movie(file, movie, |_, tag, packet| {
+                        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
+                            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
+                        {
+                            budget.push(&mut spans, (packet.start, packet.len()?))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    })?;
+    Ok((track.format.clone(), count, streams.iter().any(|s| s.kind == *b"vids"), spans))
 }
 
 fn read_avi_audio_track_inner(

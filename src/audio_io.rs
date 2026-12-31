@@ -96,7 +96,7 @@ fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
     }
 }
 
-fn clean_track_name(name: &str) -> String {
+pub(crate) fn clean_track_name(name: &str) -> String {
     let filtered: String = name.chars().filter(|c| !c.is_control()).collect();
     let trimmed = filtered.trim();
     if trimmed.is_empty()
