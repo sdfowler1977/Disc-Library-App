@@ -1019,3 +1019,88 @@ mod win_projector_tests {
         unregister_projector_window(fake_hwnd);
     }
 }
+
+/// Request an orderly shutdown or suspend, restoring our original privileges
+/// immediately after the OS call. Never force applications closed.
+pub fn request_power(sleep: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    type Handle = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Privileges {
+        count: u32,
+        luid: [u32; 2],
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
+        fn AdjustTokenPrivileges(
+            token: Handle,
+            disable: i32,
+            new: *const Privileges,
+            size: u32,
+            old: *mut Privileges,
+            used: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ExitWindowsEx(flags: u32, reason: u32) -> i32;
+    }
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn SetSuspendState(hibernate: u8, force: u8, disable_wake: u8) -> u8;
+    }
+    let name: Vec<u16> = "SeShutdownPrivilege".encode_utf16().chain([0]).collect();
+    let mut grant = Privileges {
+        count: 1,
+        attributes: 2,
+        ..Default::default()
+    };
+    let mut old = Privileges::default();
+    let mut used = 0;
+    let mut token = null_mut();
+    // SAFETY: input is terminated, the token and single-entry privilege buffers
+    // are live across the calls, and only a successfully opened handle is closed.
+    unsafe {
+        if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut grant.luid) == 0
+            || OpenProcessToken(GetCurrentProcess(), 0x28, &mut token) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let changed = AdjustTokenPrivileges(
+            token,
+            0,
+            &grant,
+            std::mem::size_of::<Privileges>() as u32,
+            &mut old,
+            &mut used,
+        );
+        let err = std::io::Error::last_os_error();
+        let result = if changed == 0 || err.raw_os_error() != Some(0) {
+            Err(err.to_string())
+        } else {
+            let ok = if sleep {
+                SetSuspendState(0, 0, 0) != 0
+            } else {
+                ExitWindowsEx(0x8, 0x8004_0000) != 0
+            };
+            let result = if ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            };
+            AdjustTokenPrivileges(token, 0, &old, 0, null_mut(), null_mut());
+            result
+        };
+        crate::win_kernel::CloseHandle(token);
+        result
+    }
+}

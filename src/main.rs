@@ -201,6 +201,7 @@ mod picture_clock;
 use disc_library::{design_widgets, preview_viewport};
 mod studio_viewport;
 mod queue;
+mod queue_completion_actions;
 mod queue_device;
 mod serve_controls;
 mod watch_folder_convert_live;

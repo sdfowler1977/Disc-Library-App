@@ -13312,6 +13312,16 @@ impl OperationPanel {
             });
             return fields;
         }
+        if self.kind == "conversion_queue_completion_actions" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "id" => self.action == "cancel",
+                key => {
+                    self.action == "configure"
+                        && matches!(key, "power" | "countdown_seconds" | "failed_jobs" | "backend")
+                }
+            });
+            return fields;
+        }
         if self.kind == "teletext_subtitles" {
             fields.retain(|spec| match spec.split(':').next() {
                 Some("output") => self.action != "inspect",

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:99dc7ecbd12242704d1f28464448bf4970542ec2e5161ccc7a35e2d5ba986ca1",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3831,6 +3831,22 @@
         "backoff_ceiling_ms:uint",
         "backoff_growth:float",
         "duration_ms:uint",
+        "id:uint"
+      ]
+    },
+    "conversion_queue_completion_actions": {
+      "label": "Queue completion actions",
+      "actions": [
+        "status",
+        "configure",
+        "start",
+        "cancel"
+      ],
+      "fields": [
+        "power:choice:none|sleep|shutdown",
+        "countdown_seconds:uint",
+        "failed_jobs:choice:skip|proceed",
+        "backend:choice:os|simulated",
         "id:uint"
       ]
     },
