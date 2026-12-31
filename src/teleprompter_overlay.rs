@@ -1233,8 +1233,10 @@ impl Overlay {
     /// Draw the script for `elapsed_ms` and composite it over the picture.
     ///
     /// When `explicit_workers` is true, the caller's requested worker count is
-    /// honoured per R16 without clamping to the shared pool's CPU core count
-    /// (bounded only by the indivisible chroma row count `rows`).
+    /// honoured under the shared R16 resource policy (`src/memory_budget.rs`,
+    /// [`crate::memory_budget::MemoryPolicy`]) without clamping to the shared
+    /// pool's CPU core count (bounded only by the indivisible chroma row count
+    /// `rows`).
     #[allow(clippy::too_many_arguments)]
     fn apply<T: YuvSample>(
         &mut self,
@@ -1280,8 +1282,9 @@ impl Overlay {
         let chroma_width = width.div_ceil(step_x);
         let rows = height.div_ceil(step);
         let jobs = if explicit_workers {
-            // Honour explicit user-requested worker counts per R16 without
-            // clamping to CPU cores; at most one band per indivisible chroma row.
+            // Honour explicit user-requested worker counts under the shared R16
+            // resource policy (`src/memory_budget.rs`) without clamping to CPU
+            // cores; at most one band per indivisible chroma row.
             workers.min(rows)
         } else {
             active_pool_threads(workers.min(rows))
@@ -1345,7 +1348,10 @@ impl Overlay {
     }
 }
 
-/// Resolve the compute topology and worker count per R4 and R16:
+/// Resolve the compute topology and worker count using the shared R4 multicore
+/// CPU baseline (`src/media_pipeline/compute.rs`,
+/// [`crate::media_pipeline::compute::ComputeTopology`]) and shared R16 resource
+/// policy (`src/memory_budget.rs`, [`crate::memory_budget::MemoryPolicy`]):
 /// - Accelerators remain enabled when available (`active_topology(true)`).
 /// - `yolo` lifts software memory ceilings (`MemoryPolicy::Yolo`, `u64::MAX`)
 ///   and without an explicit worker count uses all available host CPU cores.
@@ -1364,7 +1370,8 @@ fn resolve_topology(yolo: bool, explicit_workers: Option<u32>) -> (ComputeTopolo
             count
         }
         None => {
-            // Automatic scheduling uses all discovered host CPU cores (minimum 1).
+            // Shared R4 multicore baseline (`src/media_pipeline/compute.rs`):
+            // automatic scheduling uses all discovered host CPU cores (>= 1).
             topology.default_workers.max(1)
         }
     };
@@ -2036,7 +2043,7 @@ fn render(
         Container::Mov => mp4::Mp4Brand::QuickTime,
     });
     writer.set_picture_rate(clock, delta)?;
-    let indices = writer.add_source_audio(header.as_slice(), tracks)?;
+    let source_audio = mp4::extract_source_audio(header.as_slice(), tracks, options.yolo)?;
     drop(header);
     let mut encoder: Option<(Encoder, crate::memory_budget::BudgetLease)> = None;
 
@@ -2189,7 +2196,7 @@ fn render(
     };
     let mut audio_tracks = 0usize;
     let mut audio_samples = 0u64;
-    for (audio, index) in tracks.iter().filter(|t| t.is_audio()).zip(indices) {
+    for (audio, source_track) in tracks.iter().filter(|t| t.is_audio()).zip(source_audio) {
         check()?;
         if audio.sample_durations.len() != audio.sizes.len() {
             return Err("Incomplete source audio timing".into());
@@ -2208,6 +2215,7 @@ fn render(
         if keep == 0 {
             continue;
         }
+        let index = writer.add_source_audio_track(source_track)?;
         audio_tracks += 1;
         let largest = audio.sizes[..keep].iter().copied().max().unwrap_or(0) as usize;
         let _memory = crate::memory_budget::BudgetLease::reserve(

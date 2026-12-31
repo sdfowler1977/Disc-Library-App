@@ -7112,15 +7112,10 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
     ),
     (
-
         "teleprompter_overlay",
-
         "Teleprompter overlay: scroll a script over video, preview it, or display a live session. Start and status publish transparent frames. Render keeps all soundtracks and source timing unless a rate is selected. Cancel a render with a console interrupt or notifications/cancelled using the request ID (report, preview, render, start, pause, resume, restart, status, stop; source, output, text, script, session, action, font_size, line_spacing, speed, text_color, background_color, text_opacity, background_opacity, margin_left, margin_right, margin_top, margin_bottom, alignment, mirror, start_delay_ms, loop_script, at_ms, width, height, fps, fps_den, codec, container, bitrate_kbps, quality, duration_ms, workers, overwrite, yolo)",
-
         r##"{"font_size":6,"line_spacing":1.25,"speed":1.0,"text_color":"#FFFFFF","background_color":"#000000","text_opacity":1.0,"background_opacity":0.55,"margin_left":48,"margin_right":48,"margin_top":48,"margin_bottom":48,"alignment":"center","mirror":false,"start_delay_ms":0,"loop_script":false,"fps":0,"fps_den":1,"codec":"h264","container":"mp4","bitrate_kbps":8000}"##,
-
     ),
-
     (
         "silence_splitting",
         "Silence splitting for audio and video. Analyze source, split to an output folder, trim to a file, or export chapters to XML or JSON. Audio tracks start at 1. Workers 0 selects all available cores.",
@@ -8350,113 +8345,41 @@ static STUDIO_SPECS_4: &[DescriptorSpec] = &[
         DefaultSpec::Bool(true), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-
         "teleprompter_overlay.codec", "Video codec", ValueType::Text, Unit::Choice,
-
-        DefaultSpec::Text("h264"),
-
-        Rule::Choice(&["h264", "hevc"]),
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Text("h264"), Rule::Choice(&["h264", "hevc"]), BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.container", "Video container", ValueType::Text, Unit::Choice,
-
-        DefaultSpec::Text("mp4"),
-
-        Rule::Choice(&["mp4", "mov"]),
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Text("mp4"), Rule::Choice(&["mp4", "mov"]), BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.margin_left", "Left margin", ValueType::Int, Unit::Pixels,
-
-        DefaultSpec::Int(48),
-
-        Rule::NonNegativeU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.margin_right", "Right margin", ValueType::Int, Unit::Pixels,
-
-        DefaultSpec::Int(48),
-
-        Rule::NonNegativeU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.margin_top", "Top margin", ValueType::Int, Unit::Pixels,
-
-        DefaultSpec::Int(48),
-
-        Rule::NonNegativeU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.margin_bottom", "Bottom margin", ValueType::Int, Unit::Pixels,
-
-        DefaultSpec::Int(48),
-
-        Rule::NonNegativeU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.bitrate_kbps", "Video target bitrate", ValueType::Int, Unit::KilobitsPerSecond,
-
-        DefaultSpec::Int(8000),
-
-        Rule::PositiveU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.fps", "Frame rate numerator (zero keeps source timing or uses 30 fps live)", ValueType::Int, Unit::FramesPerSecond,
-
-        DefaultSpec::Int(0),
-
-        Rule::NonNegativeU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
-
         "teleprompter_overlay.fps_den", "Frame rate denominator", ValueType::Int, Unit::Count,
-
-        DefaultSpec::Int(1),
-
-        Rule::PositiveU32,
-
-        BOTH_MODES, 2,
-
+        DefaultSpec::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
     ),
-
     DescriptorSpec::new(
         "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
         DefaultSpec::Text("auto"),

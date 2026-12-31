@@ -417,6 +417,113 @@ struct SubtitleState {
     len_rel: u64,
 }
 
+/// A sanitized audio track descriptor extracted from a source MP4 `moov` box
+/// so picture-only edits can declare and remux only the soundtracks they keep
+/// without retaining the full source `moov` buffer during video encoding.
+pub struct SourceAudioTrack {
+    name: String,
+    language: [u8; 3],
+    timescale: u32,
+    alternate_group: u16,
+    enabled: bool,
+    start_delay_ms: u64,
+    media_start: u64,
+    entry: AccountedVec<u8>,
+}
+
+/// Extract sanitized audio sample descriptions from a source MP4 `moov` box.
+///
+/// Rebuilding them as AAC would lose extended decoder configurations, PCM byte
+/// order, and codecs that can be remuxed without an encoder. Callers can hold
+/// these compact descriptors across a video pass and declare only the tracks
+/// that survive trimming via [`Mp4Writer::add_source_audio_track`].
+pub fn extract_source_audio(
+    moov: &[u8],
+    tracks: &[Mp4Track],
+    yolo: bool,
+) -> R<Vec<SourceAudioTrack>> {
+    let mut audio = tracks.iter().filter(|t| t.is_audio());
+    let mut extracted = Vec::new();
+    for (code, (start, end)) in iter_boxes(moov) {
+        if &code != b"trak" {
+            continue;
+        }
+        let Some(mdia) = find_box(&moov[start..end], b"mdia") else { continue };
+        if find_box(mdia, b"hdlr").and_then(|h| h.get(8..12)) != Some(b"soun") {
+            continue;
+        }
+        let track = audio.next().ok_or("Cannot read all source audio tracks")?;
+        let stsd = find_box(mdia, b"minf")
+            .and_then(|m| find_box(m, b"stbl"))
+            .and_then(|s| find_box(s, b"stsd"))
+            .ok_or("Missing audio format")?;
+        // ISO/IEC 14496-12 §8.4.2 (`mdhd` timescale >= 1) and §8.5.2 (`stsd` entry_count == 1).
+        if track.timescale == 0 || stsd.get(4..8) != Some(&1u32.to_be_bytes()) {
+            return Err("A sound track needs a valid clock and a single sample description".into());
+        }
+        // ISO/IEC 14496-12 §8.6.6 (`elst` version 1): `media_time` is signed int(64) (`<= i64::MAX`).
+        if track.media_start > i64::MAX as u64 {
+            return Err("Audio start exceeds the media clock".into());
+        }
+        let (kind, (a, b)) = iter_boxes(&stsd[8..]).next().ok_or("Invalid audio format")?;
+        let body = &stsd[8 + a..8 + b];
+        // ISO/IEC 14496-12 §12.2.3: base AudioSampleEntry header is 28 bytes.
+        if body.len() < 28 || &kind == b"enca" {
+            return Err("Cannot copy an incomplete or protected audio format".into());
+        }
+        let mut entry = AccountedVec::try_with_exact_capacity(
+            8 + body.len(), "mp4_writer:audio_entry", "audio format", yolo,
+        )?;
+        let entry_start = begin_box_into(&mut entry, &kind)?;
+        // Keep sound fields and playback extensions, omitting the old
+        // data reference, vendor ID and any embedded user metadata.
+        // ISO/IEC 14496-12 §12.2.3 / Apple QuickTime SoundSampleDescription:
+        // v0 header = 28 bytes, v1 = 44 bytes, v2 = 64 bytes.
+        let header_len = match u16::from_be_bytes([body[8], body[9]]) {
+            1 => 44,
+            2 => 64,
+            _ => 28,
+        };
+        let header = body.get(..header_len).ok_or("Incomplete audio description")?;
+        entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1])?;
+        entry.extend_from_slice(&header[8..12])?;
+        entry.extend_from_slice(&[0; 4])?;
+        entry.extend_from_slice(&header[16..])?;
+        let extensions = &body[header_len..];
+        let mut offset = 0;
+        for (tag, (_, end)) in iter_boxes(extensions) {
+            if !super::metadata::FORBIDDEN_MP4_BOXES.contains(&&tag)
+                && !matches!(&tag, b"udta" | b"meta")
+            {
+                entry.extend_from_slice(&extensions[offset..end])?;
+            }
+            offset = end;
+        }
+        // Some sound formats include an unboxed decoder configuration.
+        entry.extend_from_slice(&extensions[offset..])?;
+        end_box_into(&mut entry, entry_start)?;
+        let name = if super::metadata::looks_like_provenance(&track.name) {
+            String::new()
+        } else {
+            track.name.clone()
+        };
+        extracted.push(SourceAudioTrack {
+            name,
+            language: track.language,
+            timescale: track.timescale,
+            alternate_group: track.alternate_group,
+            enabled: track.enabled,
+            start_delay_ms: track.start_delay_ms,
+            media_start: track.media_start,
+            entry,
+        });
+    }
+    if audio.next().is_some() {
+        return Err("Missing audio sample description".into());
+    }
+    Ok(extracted)
+}
+
 enum AudioEntry {
     Encoded { codec: AudioCodec, channels: u16 },
     Copied(AccountedVec<u8>),
@@ -795,77 +902,29 @@ impl Mp4Writer {
         )
     }
 
+    /// Declare one previously extracted source audio track.
+    pub fn add_source_audio_track(&mut self, source: SourceAudioTrack) -> R<usize> {
+        let index = self.add_audio_entry(
+            source.name,
+            source.language,
+            source.timescale,
+            source.alternate_group,
+            AudioEntry::Copied(source.entry),
+        );
+        self.set_audio_default(index, source.enabled);
+        self.set_audio_lead_ms(index, source.start_delay_ms);
+        self.set_audio_media_start(index, source.media_start)?;
+        Ok(index)
+    }
+
     /// Retain the sample descriptions of a picture-only edit. Rebuilding
     /// them as AAC would lose extended decoder configurations, PCM byte
     /// order and codecs that can be remuxed without an encoder.
     pub fn add_source_audio(&mut self, moov: &[u8], tracks: &[Mp4Track]) -> R<Vec<usize>> {
-        let mut audio = tracks.iter().filter(|t| t.is_audio());
-        let mut indices = Vec::new();
-        for (code, (start, end)) in iter_boxes(moov) {
-            if &code != b"trak" {
-                continue;
-            }
-            let Some(mdia) = find_box(&moov[start..end], b"mdia") else { continue };
-            if find_box(mdia, b"hdlr").and_then(|h| h.get(8..12)) != Some(b"soun") {
-                continue;
-            }
-            let track = audio.next().ok_or("Cannot read all source audio tracks")?;
-            let stsd = find_box(mdia, b"minf")
-                .and_then(|m| find_box(m, b"stbl"))
-                .and_then(|s| find_box(s, b"stsd"))
-                .ok_or("Missing audio format")?;
-            if track.timescale == 0 || stsd.get(4..8) != Some(&1u32.to_be_bytes()) {
-                return Err("A sound track needs a valid clock and a single sample description".into());
-            }
-            let (kind, (a, b)) = iter_boxes(&stsd[8..]).next().ok_or("Invalid audio format")?;
-            let body = &stsd[8 + a..8 + b];
-            if body.len() < 28 || &kind == b"enca" {
-                return Err("Cannot copy an incomplete or protected audio format".into());
-            }
-            let mut entry = AccountedVec::try_with_exact_capacity(
-                8 + body.len(), "mp4_writer:audio_entry", "audio format", self.yolo,
-            )?;
-            let start = begin_box_into(&mut entry, &kind)?;
-            // Keep sound fields and playback extensions, omitting the old
-            // data reference, vendor ID and any embedded user metadata.
-            let header_len = match u16::from_be_bytes([body[8], body[9]]) {
-                1 => 44,
-                2 => 64,
-                _ => 28,
-            };
-            let header = body.get(..header_len).ok_or("Incomplete audio description")?;
-            entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1])?;
-            entry.extend_from_slice(&header[8..12])?;
-            entry.extend_from_slice(&[0; 4])?;
-            entry.extend_from_slice(&header[16..])?;
-            let extensions = &body[header_len..];
-            let mut offset = 0;
-            for (tag, (_, end)) in iter_boxes(extensions) {
-                if !super::metadata::FORBIDDEN_MP4_BOXES.contains(&&tag)
-                    && !matches!(&tag, b"udta" | b"meta")
-                {
-                    entry.extend_from_slice(&extensions[offset..end])?;
-                }
-                offset = end;
-            }
-            // Some sound formats include an unboxed decoder configuration.
-            entry.extend_from_slice(&extensions[offset..])?;
-            end_box_into(&mut entry, start)?;
-            let name = if super::metadata::looks_like_provenance(&track.name) {
-                String::new()
-            } else {
-                track.name.clone()
-            };
-            let index = self.add_audio_entry(
-                name, track.language, track.timescale, track.alternate_group, AudioEntry::Copied(entry),
-            );
-            self.set_audio_default(index, track.enabled);
-            self.set_audio_lead_ms(index, track.start_delay_ms);
-            self.set_audio_media_start(index, track.media_start)?;
-            indices.push(index);
-        }
-        if audio.next().is_some() {
-            return Err("Missing audio sample description".into());
+        let extracted = extract_source_audio(moov, tracks, self.yolo)?;
+        let mut indices = Vec::with_capacity(extracted.len());
+        for source in extracted {
+            indices.push(self.add_source_audio_track(source)?);
         }
         Ok(indices)
     }
@@ -1543,16 +1602,14 @@ impl Mp4Writer {
     /// changed which language a player opened by default, and made verification
     /// compare the digests in a different order from the one they were built in.
     fn ordered_audio(&self) -> Vec<usize> {
-        (0..self.audio.len())
-            .filter(|&i| !self.audio[i].sizes.is_empty())
-            .collect()
+        (0..self.audio.len()).collect()
     }
 
     fn audio_duration_ms(&self) -> u32 {
         self.audio
             .iter()
-            .filter(|state| !state.sizes.is_empty())
             .map(|state| {
+                // ISO/IEC 14496-12 §8.4.2 (`mdhd`): media timescale must be non-zero (>= 1).
                 let sr = u64::from(state.timescale.max(1));
                 let ticks: u64 = if state.durations.is_empty() {
                     (state.sizes.len() as u64) * u64::from(state.samples_per_channel.max(1))
@@ -6742,6 +6799,34 @@ mod tests {
                 expected_name
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_but_empty_audio_track_is_preserved_in_shared_mp4_writer() {
+        let dir = crate::media_pipeline::scratch_dir("mp4-empty-audio", "preserved");
+        let path = dir.join("empty-audio.mp4");
+        let mut writer =
+            Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).expect("writer");
+        writer.set_video_config(vec![
+            1, 66, 0xC0, 42, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xC0, 0x1F, 1, 0, 0, 0xF0,
+        ]);
+        writer.add_audio(AudioTrackSpec::aac(
+            "Stereo",
+            *b"eng",
+            48_000,
+            2,
+            [0x11, 0x90],
+        ));
+        writer.finish().expect("finish");
+
+        let tracks = read_tracks(&path).expect("read_tracks");
+        let audio: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(audio.len(), 1, "declared-but-empty audio track must remain muxed");
+        assert!(audio[0].sizes.is_empty());
+        assert_eq!(audio[0].codec, "mp4a");
+        assert_eq!(audio[0].name, "Stereo");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

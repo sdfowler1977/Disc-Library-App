@@ -2108,3 +2108,107 @@ fn explicit_workers_above_host_cores_and_yolo_render_on_real_video() {
     assert!(tracks.iter().any(|t| t.is_video()));
     assert!(tracks.iter().any(|t| t.is_audio()));
 }
+
+#[test]
+fn declared_empty_audio_survives_shared_writer_and_teleprompter_omits_trimmed_tracks_cleanly() {
+    let dir = scratch("empty-audio-audit");
+    let empty_audio_mp4 = dir.path().join("empty-audio.mp4");
+    let (w, h) = (320, 180);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 30, 600));
+    let mut writer = Mp4Writer::create(
+        &empty_audio_mp4,
+        w as u32,
+        h as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_picture_rate(30, 1).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let aac = AacEncoder::new(48_000, 2, 128);
+    writer.add_audio(AudioTrackSpec::aac(
+        "SilentDeclared",
+        *b"eng",
+        48_000,
+        2,
+        aac.audio_specific_config(),
+    ));
+    let y = vec![48u8; w * h];
+    let uv = vec![128u8; w * h / 4];
+    for frame in 0..6u64 {
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &y, &uv, &uv, frame * 1_000_000 / 30, frame == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    // Shared Mp4Writer must keep the declared-but-empty sound track so callers
+    // and the product output audit see the true layout.
+    let tracks = mp4::read_tracks(&empty_audio_mp4).unwrap();
+    assert!(
+        tracks.iter().any(|t| t.is_audio() && t.sizes.is_empty()),
+        "shared Mp4Writer must preserve declared-but-empty audio tracks"
+    );
+
+    let audit_run = process(dir.path())
+        .args(["--output-audit", empty_audio_mp4.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let audit_text = String::from_utf8_lossy(&audit_run.stdout);
+    let audit_json: Value = serde_json::from_str(audit_text.trim())
+        .unwrap_or_else(|e| panic!("audit JSON parse failed ({e}): stdout={audit_text} stderr={}", String::from_utf8_lossy(&audit_run.stderr)));
+    assert_eq!(
+        audit_json["clean"],
+        json!(false),
+        "output audit must truthfully report an empty sound track: {audit_json}"
+    );
+    let findings = audit_json["findings"].as_array().expect("findings array");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.as_str().is_some_and(|s| s.contains("the sound track carries no samples"))),
+        "output audit must report empty sound track finding: {audit_json}"
+    );
+
+    // Rendering that source through teleprompter_overlay does not write an
+    // empty audio track; its output audits cleanly with audio_tracks == 0.
+    let rendered = dir.path().join("prompter-from-empty-audio.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": empty_audio_mp4,
+            "output": rendered,
+            "text": "CLEAN RENDER",
+            "font_size": 3,
+            "margin_left": 8,
+            "margin_right": 8,
+            "margin_top": 8,
+            "margin_bottom": 8,
+        }),
+    );
+    assert_eq!(receipt["frames"], json!(6));
+    assert_eq!(receipt["audio_tracks"], json!(0));
+    assert_eq!(receipt["audio_samples"], json!(0));
+    let out_tracks = mp4::read_tracks(&rendered).unwrap();
+    assert!(out_tracks.iter().all(|t| !t.is_audio()));
+
+    let clean_audit = process(dir.path())
+        .args(["--output-audit", rendered.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clean_audit.status.success(),
+        "teleprompter render should audit clean: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean_audit.stdout),
+        String::from_utf8_lossy(&clean_audit.stderr)
+    );
+    let clean_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&clean_audit.stdout).trim()).unwrap();
+    assert_eq!(clean_json["clean"], json!(true), "{clean_json}");
+    assert_eq!(clean_json["findings"], json!([]), "{clean_json}");
+}
