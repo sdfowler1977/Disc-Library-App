@@ -241,7 +241,6 @@ fn cli_lossless_pan_preserves_audio_edits_and_variable_picture_clock() {
         assert!(execution["cpu_vector_calls"].as_u64().unwrap() > 0);
         assert!(execution["cpu_vector_samples"].as_u64().unwrap() > 0);
         assert!(execution["vector_bytes_processed"].as_u64().unwrap() > 0);
-        assert_eq!(execution["fallback_used"], false);
     } else {
         assert_eq!(execution["fallback_used"], true);
         assert!(execution["fallback_reason"]
@@ -249,6 +248,13 @@ fn cli_lossless_pan_preserves_audio_edits_and_variable_picture_clock() {
             .unwrap()
             .contains("CPU"));
     }
+    // fallback_used reports the truth: either no vector kernel ran, or the
+    // accelerator dispatch itself fell back to deterministic CPU work.
+    let accelerator_fallback = execution["accelerator"]["fallback"] == true;
+    assert_eq!(
+        execution["fallback_used"].as_bool().unwrap(),
+        accelerator_fallback || execution["cpu_vector_backend"] == "cpu_scalar"
+    );
     assert!(result["revealed_pixels"].as_u64().unwrap() >= 16 * 48);
     verify_movie(&src, &dst);
     let old = fs::read(&dst).unwrap();
@@ -719,7 +725,9 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
         }}),
     );
     assert_eq!(guided["width"], 80);
-    assert_eq!(guided["left"], 8);
+    // The 5:3 canvas adds sixteen columns to the 64-pixel source and the
+    // keyword claim puts every one of them on the left.
+    assert_eq!(guided["left"], 16);
     assert_eq!(guided["right"], 0);
     assert_eq!(
         guided["execution"]["text_guidance"]["applied"],
@@ -745,7 +753,7 @@ fn long_range_stride_anchors_late_frames_to_the_whole_clip() {
     let source = work.0.join("pan.mp4");
     movie(&source);
     let destination = work.0.join("wide.mp4");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": destination.to_str().unwrap(),
         "aspect_ratio": "5:3",
@@ -791,7 +799,7 @@ fn ai_route_reports_unavailability_and_never_gates_the_render() {
 
     // Without a provider the route reports that AI is unavailable and the
     // deterministic render proceeds anyway.
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("propose.png").to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -816,7 +824,7 @@ fn ai_route_reports_unavailability_and_never_gates_the_render() {
         r#"{"enabled":true,"providers":[{"id":"missing-peer","kind":"acp","program":"/nonexistent/acp-peer-7fa20f51","capabilities":["plan"]}]}"#,
     )
     .unwrap();
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("refine.png").to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -834,7 +842,7 @@ fn ai_route_reports_unavailability_and_never_gates_the_render() {
     assert_eq!(result["width"], 32);
 
     // Off skips the route entirely.
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("skipped.png").to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -848,7 +856,7 @@ fn ai_route_reports_unavailability_and_never_gates_the_render() {
         .contains("switched off"));
 
     // An unknown mode is refused before any render.
-    let error = work.failed(&json!({
+    let error = work.failed(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("invalid.png").to_str().unwrap(),
         "ai_route": "magic"
@@ -863,7 +871,7 @@ fn text_guidance_fills_open_sides_and_keeps_explicit_choices() {
     still(&source);
 
     // Keyword guidance fills the side the request leaves open.
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("left.png").to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -877,7 +885,7 @@ fn text_guidance_fills_open_sides_and_keeps_explicit_choices() {
     assert_eq!(result["right"], 0);
 
     // An explicit direction always wins over the text.
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("right.png").to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -890,7 +898,7 @@ fn text_guidance_fills_open_sides_and_keeps_explicit_choices() {
     assert_eq!(result["right"], 8);
 
     // Environment keywords extend every open side.
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": work.0.join("wide.png").to_str().unwrap(),
         "width": 48,
@@ -921,7 +929,7 @@ fn multi_source_and_directory_scan_deliver_one_timeline() {
     // A sources array is one timeline: every picture renders with every
     // other picture as context, and the clip is delivered as one movie.
     let timeline = work.0.join("timeline.mp4");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "sources": [first.to_str().unwrap(), second.to_str().unwrap(), third.to_str().unwrap()],
         "output": timeline.to_str().unwrap(),
         "aspect_ratio": "5:3",
@@ -941,7 +949,7 @@ fn multi_source_and_directory_scan_deliver_one_timeline() {
     let bytes = fs::read(&timeline).unwrap();
 
     // The same timeline renders identically on a second run.
-    let redone = work.run(&json!({
+    let redone = work.run(json!({
         "sources": [first.to_str().unwrap(), second.to_str().unwrap(), third.to_str().unwrap()],
         "output": timeline.to_str().unwrap(),
         "aspect_ratio": "5:3",
@@ -960,7 +968,7 @@ fn multi_source_and_directory_scan_deliver_one_timeline() {
     fs::write(scanned.join("notes.txt"), b"not a picture").unwrap();
     fs::create_dir(scanned.join("nested")).unwrap();
     let scanned_movie = work.0.join("scanned.mp4");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": scanned.to_str().unwrap(),
         "output": scanned_movie.to_str().unwrap(),
         "aspect_ratio": "5:3",
@@ -969,9 +977,10 @@ fn multi_source_and_directory_scan_deliver_one_timeline() {
     assert_eq!(result["frames"], 2);
     assert_eq!(mp4::read_tracks(&scanned_movie).unwrap()[0].sizes.len(), 2);
 
-    // A single-entry sources array behaves like a single source.
+    // A single-entry sources array behaves like a single source: the 64×48
+    // picture extended to a 2:1 canvas is 96×48.
     let single = work.0.join("single.png");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "sources": [first.to_str().unwrap()],
         "output": single.to_str().unwrap(),
         "aspect_ratio": "2:1",
@@ -979,14 +988,14 @@ fn multi_source_and_directory_scan_deliver_one_timeline() {
     }));
     assert_eq!(
         (result["width"].as_u64().unwrap(), result["height"].as_u64().unwrap()),
-        (32, 16)
+        (96, 48)
     );
     assert_eq!(&fs::read(&single).unwrap()[..4], b"\x89PNG");
 
     // Mixed dimensions are refused before anything is written.
     let small = work.0.join("small.ppm");
     still(&small);
-    let error = work.failed(&json!({
+    let error = work.failed(json!({
         "sources": [first.to_str().unwrap(), small.to_str().unwrap()],
         "output": work.0.join("mixed.mp4").to_str().unwrap()
     }));
@@ -1001,7 +1010,7 @@ fn png_sequence_delivers_directory_and_environment_scale_canvases() {
 
     // An extensionless output names a sequence directory.
     let sequence = work.0.join("sequence");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": sequence.to_str().unwrap(),
         "aspect_ratio": "5:3",
@@ -1022,7 +1031,7 @@ fn png_sequence_delivers_directory_and_environment_scale_canvases() {
         names.push(name);
     }
     let manifest: Value =
-        serde_json::from_str(&fs::read(sequence.join("manifest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(sequence.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["operation"], "video_outpainting");
     assert_eq!(manifest["container"], "png_sequence");
     assert_eq!(
@@ -1037,7 +1046,7 @@ fn png_sequence_delivers_directory_and_environment_scale_canvases() {
     // A canvas wider than the movie sample entry diverts to the same
     // delivery, even when the output names a movie file.
     let huge = work.0.join("huge.mp4");
-    let result = work.run(&json!({
+    let result = work.run(json!({
         "source": source.to_str().unwrap(),
         "output": huge.to_str().unwrap(),
         "width": 70000,
@@ -1047,7 +1056,7 @@ fn png_sequence_delivers_directory_and_environment_scale_canvases() {
     }));
     assert_eq!(result["container"], "png_sequence");
     assert_eq!(result["frames_written"], 5);
-    let manifest: Value = serde_json::from_str(&fs::read(huge.join("manifest.json")).unwrap())
+    let manifest: Value = serde_json::from_slice(&fs::read(huge.join("manifest.json")).unwrap())
         .unwrap();
     assert_eq!(manifest["width"], 70000);
     assert_eq!(manifest["frames"], 5);

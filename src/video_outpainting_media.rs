@@ -157,7 +157,7 @@ pub(super) fn settings(x: &Value) -> R<Settings> {
         })?,
         accelerator: match x.get("accelerator").map(Value::as_str) {
             None | Some(None) => Ok(d.accelerator),
-            Some(Some(s)) => crate::halftone_print::AcceleratorMode::parse(s),
+            Some(Some(s)) => disc_library::halftone_print::AcceleratorMode::parse(s),
         }?,
     };
     settings.validate()?;
@@ -405,14 +405,19 @@ fn multi_source(
         } else if frame.width != width || frame.height != height {
             return Err("Every source must share the source dimensions".into());
         }
+        // Every picture lives at the 16-bit working scale, matching the
+        // movie path: an 8-bit source expands by its own peak so the plane
+        // quantizer and the 16-bit sequence frames stay honest.
+        let peak = ((1u32 << frame.depth.min(16)) - 1).max(1);
+        let expand = |v: u16| ((u32::from(v) * 65535 + peak / 2) / peak) as u16;
         pictures.push(
             (0..frame.width * frame.height)
                 .map(|i| {
                     [
-                        frame.red[i],
-                        frame.green[i],
-                        frame.blue[i],
-                        frame.alpha.as_ref().map_or(65535, |a| a[i]),
+                        expand(frame.red[i]),
+                        expand(frame.green[i]),
+                        expand(frame.blue[i]),
+                        expand(frame.alpha.as_ref().map_or(65535, |a| a[i])),
                     ]
                 })
                 .collect(),
@@ -465,13 +470,16 @@ fn multi_source(
             height,
             fps: (30, 1),
             frame_count: count,
-            bit_depth: depth,
+            // An opaque picture set is delivered as a native YUV timeline:
+            // H.264 that software decoders read directly. A transparent set
+            // keeps the 16-bit RGBA container.
+            bit_depth: if alpha { depth } else { 8 },
             chroma: Chroma::Yuv420,
             has_alpha: alpha,
             color: Default::default(),
             color_explicit: false,
             icc_profile: None,
-            is_native_yuv: false,
+            is_native_yuv: !alpha,
             audio_tracks: 0,
             audio_track_estimated_bytes: Vec::new(),
             audio_track_compressed_bytes: Vec::new(),
@@ -483,7 +491,7 @@ fn multi_source(
         destination(&sources[0], output, overwrite)?;
         let (temporary, mut file) = mp4::open_unique_scratch_file(output, format)?;
         let stage = Stage(temporary);
-        let (encoder, visual, chroma) = Encoder::new(c, &header, opt, policy.mode)?;
+        let (mut encoder, visual, chroma) = Encoder::new(c, &header, opt, policy.mode)?;
         let codec = String::from_utf8_lossy(&visual.codec).into_owned();
         let mut writer = Mp4Writer::create_with_file(
             &stage.0,
@@ -751,7 +759,7 @@ fn ai_route(request: &Value, original: &Value) -> R<(Value, Value)> {
     let mut accepted = serde_json::Map::new();
     let mut rejected: Vec<String> = Vec::new();
     for (key, value) in proposal.as_object().cloned().unwrap_or_default() {
-        match validate_proposal(&key, value) {
+        match validate_proposal(&key, &value) {
             Ok(()) => {
                 accepted.insert(key, value);
             }
@@ -850,7 +858,7 @@ fn validate_proposal(key: &str, value: &Value) -> Result<(), String> {
         "long_range_stride" => whole(value, 1),
         "blend" | "temporal_strength" | "scene_cut_threshold" => fraction(value),
         "protect_source" | "long_range" | "coarse_to_fine" => {
-            value.as_bool().map(|_| ()).ok_or("expected a boolean")
+            value.as_bool().map(|_| ()).ok_or_else(|| "expected a boolean".into())
         }
         "accelerator" => match value.as_str() {
             Some("auto") | Some("gpu") | Some("npu") | Some("simd") | Some("cpu") => Ok(()),
@@ -898,8 +906,8 @@ fn text_guidance(x: &Value) -> (Value, Value) {
     let mut request = x.clone();
     let mut applied: Vec<String> = Vec::new();
     let joined: String = [x.get("text"), x.get("prompt")]
-        .iter()
-        .filter_map(|v| v.as_str())
+        .into_iter()
+        .filter_map(|v| v.and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
@@ -907,10 +915,22 @@ fn text_guidance(x: &Value) -> (Value, Value) {
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
         .collect();
-    let mut horizontal = x.get("horizontal").and_then(Value::as_str).map(str::to_owned);
-    let mut vertical = x.get("vertical").and_then(Value::as_str).map(str::to_owned);
-    let explicit_horizontal = x.get("horizontal").and_then(Value::as_str).is_some();
-    let explicit_vertical = x.get("vertical").and_then(Value::as_str).is_some();
+    // A carried "both" is the default the settings layer injects into every
+    // request, not a choice the request made: it leaves the slot open for
+    // keyword guidance instead of blocking it.
+    let carried = |key: &str| x.get(key).and_then(Value::as_str);
+    let mut horizontal = match carried("horizontal") {
+        None | Some("both") => None,
+        Some(value) => Some(value.to_owned()),
+    };
+    let mut vertical = match carried("vertical") {
+        None | Some("both") => None,
+        Some(value) => Some(value.to_owned()),
+    };
+    let explicit_horizontal = carried("horizontal").is_some_and(|value| value != "both");
+    let explicit_vertical = carried("vertical").is_some_and(|value| value != "both");
+    let mut fired_horizontal = false;
+    let mut fired_vertical = false;
     for word in &words {
         let (key, value) = match *word {
             "left" => ("horizontal", "left"),
@@ -924,10 +944,10 @@ fn text_guidance(x: &Value) -> (Value, Value) {
         } else {
             &mut vertical
         };
-        if *key == "horizontal" && explicit_horizontal {
+        if key == "horizontal" && explicit_horizontal {
             continue;
         }
-        if *key == "vertical" && explicit_vertical {
+        if key == "vertical" && explicit_vertical {
             continue;
         }
         if slot.as_deref() == Some(value) {
@@ -938,6 +958,11 @@ fn text_guidance(x: &Value) -> (Value, Value) {
             *slot = Some("both".to_owned());
         } else {
             *slot = Some(value.to_owned());
+        }
+        if key == "horizontal" {
+            fired_horizontal = true;
+        } else {
+            fired_vertical = true;
         }
     }
     if joined.contains("zoom out")
@@ -950,27 +975,23 @@ fn text_guidance(x: &Value) -> (Value, Value) {
     {
         if !explicit_horizontal && horizontal.as_deref() != Some("both") {
             horizontal = Some("both".to_owned());
+            fired_horizontal = true;
         }
         if !explicit_vertical && vertical.as_deref() != Some("both") {
             vertical = Some("both".to_owned());
+            fired_vertical = true;
         }
     }
-    // Record the keys the guidance wrote into the request.
-    for (key, slot) in [("horizontal", &horizontal), ("vertical", &vertical)] {
-        if x.get(key).and_then(Value::as_str).is_none()
-            && slot.is_some()
-            && !applied.iter().any(|k| k == key)
-        {
-            applied.push(key.to_owned());
-        }
-    }
-    if let Some(value) = &horizontal {
-        if x.get("horizontal").and_then(Value::as_str).is_none() {
+    // Record the keys the guidance actually wrote into the request.
+    if fired_horizontal {
+        applied.push("horizontal".to_owned());
+        if let Some(value) = &horizontal {
             request["horizontal"] = json!(value);
         }
     }
-    if let Some(value) = &vertical {
-        if x.get("vertical").and_then(Value::as_str).is_none() {
+    if fired_vertical {
+        applied.push("vertical".to_owned());
+        if let Some(value) = &vertical {
             request["vertical"] = json!(value);
         }
     }
@@ -1010,7 +1031,8 @@ fn report(c: Canvas, frames: usize, depth: u8, alpha: bool, metrics: &Metrics) -
         "left":c.left,"top":c.top,"right":c.width-c.source_width-c.left,"bottom":c.height-c.source_height-c.top,
         "revealed_pixels":metrics.revealed_pixels,"propagated_pixels":metrics.propagated_pixels,
         "excluded_neighbours":metrics.excluded_neighbours,
-        "execution":{"device_id":accelerator.device_id,"engine":engine,"worker_threads":metrics.cpu_workers,
+        "execution":{"device_id":accelerator.device_id,"device_name":accelerator.device_name,
+            "engine":engine,"worker_threads":metrics.cpu_workers,
             "cpu_vector_backend":vector_backend,"cpu_vector_calls":metrics.cpu_vector_calls,
             "cpu_vector_samples":metrics.cpu_vector_samples,
             "vector_bytes_processed":metrics.cpu_vector_samples.saturating_mul(size_of::<Pixel>() * 2),
@@ -1786,7 +1808,7 @@ mod tests {
         assert!(opt.coarse_to_fine);
         assert_eq!(
             opt.accelerator,
-            crate::halftone_print::AcceleratorMode::Auto
+            disc_library::halftone_print::AcceleratorMode::Auto
         );
         request["long_range"] = json!(false);
         request["long_range_stride"] = json!(8);
@@ -1798,14 +1820,14 @@ mod tests {
         assert!(!opt.coarse_to_fine);
         assert_eq!(
             opt.accelerator,
-            crate::halftone_print::AcceleratorMode::Npu
+            disc_library::halftone_print::AcceleratorMode::Npu
         );
         request["accelerator"] = json!("cuda");
         assert!(settings(&request).is_err());
         request["accelerator"] = json!(" AUTO ");
         assert_eq!(
             settings(&request).unwrap().accelerator,
-            crate::halftone_print::AcceleratorMode::Auto
+            disc_library::halftone_print::AcceleratorMode::Auto
         );
         request["long_range"] = json!("yes");
         assert!(settings(&request).is_err());
@@ -1904,9 +1926,9 @@ mod tests {
     #[test]
     fn destination_sequence_rejects_files_and_existing_directories() {
         let dir = std::env::temp_dir().join(format!(
-            "outpainting-sequence-{}-{}",
+            "outpainting-sequence-{}-{:?}",
             std::process::id(),
-            std::thread::current().id().as_u64()
+            std::thread::current().id()
         ));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("not-a-directory");

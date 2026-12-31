@@ -16946,6 +16946,12 @@ impl App {
                 self.operation.workers.clear();
                 let defaults = crate::engine_cli::outpainting_defaults()?;
                 self.operation.bool_defaults.insert("protect_source".into(), defaults["protect_source"] == true);
+                // The panel must show the engine's own switches, otherwise the
+                // first tap inverts a setting that is already on.
+                self.operation.bool_defaults.insert("long_range".into(), defaults["long_range"] == true);
+                self.operation
+                    .bool_defaults
+                    .insert("coarse_to_fine".into(), defaults["coarse_to_fine"] == true);
                 self.operation.remap_defaults = defaults;
             }
             if value == "generation_loss_detection" {
@@ -21428,7 +21434,8 @@ impl App {
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
                     || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
-                    || (self.operation.kind == "preview_viewport" && key == "fit");
+                    || (self.operation.kind == "preview_viewport" && key == "fit")
+                    || (self.operation.kind == "video_outpainting" && key == "accelerator");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -21538,7 +21545,11 @@ impl App {
                     } else if self.operation.kind == "video_outpainting" {
                         match *choice {
                             "both" => "Both", "left" => "Left", "right" => "Right",
-                            "top" => "Top", "bottom" => "Bottom", other => other,
+                            "top" => "Top", "bottom" => "Bottom",
+                            "auto" => "Auto", "gpu" => "GPU", "npu" => "NPU",
+                            "simd" => "SIMD", "cpu" => "CPU",
+                            "propose" => "Propose", "refine" => "Refine", "off" => "Off",
+                            other => other,
                         }
                     } else if self.operation.kind == "video_stabilizer" {
                         match *choice {

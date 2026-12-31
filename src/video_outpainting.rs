@@ -538,7 +538,15 @@ impl GlobalGuidance {
         let base = Self::fit_field(coarse, cw, ch, spacing.div_ceil(BLOCK).max(1), stop)?;
         let fine = Self::fit_field(
             |x, y| {
-                let prediction = base.at(x as f64, y as f64);
+                // The coarse fit normalizes over its own (cw-1, ch-1) grid,
+                // so map the full-resolution position onto that grid before
+                // evaluating the plan: the internal normalization then lands
+                // on the same point the fine fit normalizes to, and the two
+                // coefficient sets share one basis.
+                let prediction = base.at(
+                    x as f64 * (cw - 1) as f64 / (width - 1).max(1) as f64,
+                    y as f64 * (ch - 1) as f64 / (height - 1).max(1) as f64,
+                );
                 let pixel = pixels[y * width + x];
                 std::array::from_fn(|channel| f64::from(pixel[channel]) - prediction[channel])
             },
@@ -567,7 +575,7 @@ impl GlobalGuidance {
             spacing,
             stop,
             &coefficients,
-        );
+        )?;
         Ok(Self {
             coefficients,
             confidence,
@@ -585,7 +593,7 @@ impl GlobalGuidance {
         spacing: usize,
         stop: Stop<'_>,
         coefficients: &[[f64; 6]; 4],
-    ) -> [f64; 4] {
+    ) -> R<[f64; 4]> {
         let spacing = spacing.div_ceil(2).max(1);
         let mut means = [0.0; 4];
         let mut squares = [0.0; 4];
@@ -616,7 +624,7 @@ impl GlobalGuidance {
             }
         }
         let count = samples.max(1) as f64;
-        std::array::from_fn(|channel| {
+        Ok(std::array::from_fn(|channel| {
             let mean = means[channel] / count;
             let variance = squares[channel] - count * mean * mean;
             if variance <= f64::EPSILON {
@@ -628,7 +636,7 @@ impl GlobalGuidance {
             } else {
                 (1.0 - residual[channel] / variance).clamp(0.0, 1.0)
             }
-        })
+        }))
     }
 
     fn at(self, x: f64, y: f64) -> [f64; 4] {
@@ -1699,7 +1707,7 @@ impl Settings {
         let acceptable = |backend: &str| want.is_empty() || backend == want;
         let policy = crate::memory_budget::shared_system_policy();
         let capacity = policy.capacity.accelerator_total;
-        let budget = if policy.is_yolo() {
+        let budget = if policy.mode.is_yolo() {
             u64::MAX
         } else if policy.accelerator_ceiling() < capacity {
             policy.accelerator_ceiling()
@@ -1745,7 +1753,7 @@ impl Settings {
         struct RestoreDevice(Option<String>);
         impl Drop for RestoreDevice {
             fn drop(&mut self) {
-                *disc_os_ffi::compute::JOB_DEVICE.lock() = self.0.take();
+                disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
             }
         }
         let _restore =
@@ -1773,7 +1781,8 @@ impl Settings {
             || (0..len).step_by(step).any(|index| {
                 let reference = Self::box_reference(c, old, index);
                 (0..4).any(|channel| {
-                    (output[channel * len + index] - reference[channel] as f32 / 65535.0).abs()
+                    (f64::from(output[channel * len + index]) - reference[channel] / 65535.0)
+                        .abs()
                         > 2e-3 + 2e-3 * reference[channel].abs() / 65535.0
                 })
             });
@@ -1812,9 +1821,9 @@ impl Settings {
                 (output[channel * len + at] * 65535.0).round().clamp(0.0, 65535.0) as u16
             });
         }
-        receipt.device_id = id;
         receipt.backend = device.backend.clone();
         receipt.device_name = format!("{} ({})", device.name, id);
+        receipt.device_id = id;
         receipt.device_count = device_count;
         receipt.transfer_bytes = transferred;
         receipt.dispatch_used = true;
@@ -2204,7 +2213,7 @@ mod tests {
             .render_with_context(24, 12, &context, 7, Some(&old), &topology, &|| false)
             .unwrap();
         assert_eq!(pixels, again);
-        let mut off = Settings {
+        let off = Settings {
             long_range: false,
             ..opt
         };
