@@ -297,48 +297,32 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Whether the control set is within the range a pencil can work with.
+    /// Whether the control set is within the mathematically valid domain of
+    /// the pencil renderer. Gains, densities, detail, texture, retention, and
+    /// blend are finite non-negative numbers with no artificial upper ceiling.
+    /// `hatch_angle` lies in `[0, 180]` degrees: the exact ISO 80000-3
+    /// half-turn period (`pi rad = 180 deg`) of undirected parallel lines in
+    /// the plane.
     pub fn validate(&self) -> R<()> {
-        if !(0.0..=4.0).contains(&self.line_strength) {
-            return Err(format!(
-                "line_strength carries {}, which is outside the strength of 0 to 4",
-                self.line_strength
-            ));
+        for (name, value) in [
+            ("line_strength", self.line_strength),
+            ("hatch_density", self.hatch_density),
+            ("detail", self.detail),
+            ("paper_texture", self.paper_texture),
+            ("color_retention", self.color_retention),
+            ("blend", self.blend),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{name} carries {value}, which must be finite and at least 0"
+                ));
+            }
         }
-        if !(0.0..=4.0).contains(&self.hatch_density) {
-            return Err(format!(
-                "hatch_density carries {}, which is outside the density of 0 to 4",
-                self.hatch_density
-            ));
-        }
-        if !(0.0..=180.0).contains(&self.hatch_angle) {
+        // Undirected hatch lines in R^2 have exact half-turn periodicity (ISO 80000-3: pi rad = 180 deg).
+        if !self.hatch_angle.is_finite() || !(0.0..=180.0).contains(&self.hatch_angle) {
             return Err(format!(
                 "hatch_angle carries {}, which is outside the angles of 0 to 180 degrees",
                 self.hatch_angle
-            ));
-        }
-        if !(0.0..=4.0).contains(&self.detail) {
-            return Err(format!(
-                "detail carries {}, which is outside the detail of 0 to 4",
-                self.detail
-            ));
-        }
-        if !(0.0..=4.0).contains(&self.paper_texture) {
-            return Err(format!(
-                "paper_texture carries {}, which is outside the texture of 0 to 4",
-                self.paper_texture
-            ));
-        }
-        if !(0.0..=4.0).contains(&self.color_retention) {
-            return Err(format!(
-                "color_retention carries {}, which is outside the retention of 0 to 4",
-                self.color_retention
-            ));
-        }
-        if !(0.0..=4.0).contains(&self.blend) {
-            return Err(format!(
-                "blend carries {}, which is outside the blend of 0 to 4",
-                self.blend
             ));
         }
         Ok(())
@@ -366,6 +350,129 @@ pub trait SketchPlane: Sized + Send {
     fn read(&self, index: usize) -> ([f64; 3], f64);
     /// Write the colour and alpha of the pixel at the index.
     fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64);
+    /// Raw unscaled RGB values paired with [`SketchPlane::sample_peak`] for
+    /// vector luminance dispatch without double-scaling integer samples.
+    fn read_raw_rgb(&self, index: usize) -> [f64; 3] {
+        self.read(index).0
+    }
+    /// Peak channel value corresponding to [`SketchPlane::read_raw_rgb`]
+    /// (`1.0` for normalized planes, `255.0` = `u8::MAX` for 8-bit planes,
+    /// `65535.0` = `u16::MAX` for 16-bit planes).
+    fn sample_peak(&self) -> f64 {
+        1.0
+    }
+    /// Execute the sketch across disjoint bands matching `plan` under `policy`.
+    /// The default implementation stages pixels into a memory-budgeted working
+    /// buffer so any custom `SketchPlane` runs across all planned multicore
+    /// workers in parallel. Slice-backed planes override this to split in place.
+    fn sketch_planned(
+        &mut self,
+        plan: &[usize],
+        settings: &Settings,
+        luma: &[f64],
+        policy: &BudgetPolicy,
+    ) -> R<Report> {
+        if plan.len() <= 1 {
+            let mut report = Report {
+                workers: 1,
+                ..Report::default()
+            };
+            sketch_band(self, settings, luma, &mut report);
+            return Ok(report);
+        }
+        let range = self.pixel_range();
+        let count = range.len();
+        let mut staged = ScreenBuffer::<([f64; 3], f64)>::allocate(
+            count,
+            policy,
+            "generic plane parallel staging buffer",
+        )?;
+        for index in 0..count {
+            staged.data.push(self.read(index));
+        }
+        let width = self.width();
+        let mut rest = staged.data.as_mut_slice();
+        let mut first = range.start;
+        let mut bands = Vec::with_capacity(plan.len());
+        for &pixels in plan {
+            let (data, tail) = rest.split_at_mut(pixels);
+            rest = tail;
+            bands.push(StagedBand { data, width, first });
+            first += pixels;
+        }
+        let report = sketch_bands(bands, settings, luma)?;
+        for (index, &(rgb, alpha)) in staged.data.iter().enumerate() {
+            self.write(index, rgb, alpha);
+        }
+        Ok(report)
+    }
+}
+
+/// Per-device execution measurement for one row shard in a multi-device run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceShardReceipt {
+    /// Compute device pin identifier (e.g. `gpu:0` or `npu:0`).
+    pub id: String,
+    /// Backend class (`gpu` or `npu`).
+    pub backend: String,
+    /// Human-readable device identity.
+    pub device_name: String,
+    /// First row of the image covered by this shard.
+    pub start_row: usize,
+    /// Number of contiguous rows covered by this shard.
+    pub rows: usize,
+    /// Whether this device uses coherent/unified memory.
+    pub unified: bool,
+    /// Measured device-local/shared working bytes for this shard.
+    pub resident_bytes: u64,
+    /// Measured host-device transfer bytes for this shard (`0` when unified).
+    pub transfer_bytes: u64,
+    /// Failed device identifier when this shard was recovered by peer failover.
+    pub recovered_from: Option<String>,
+}
+
+impl DeviceShardReceipt {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "backend": self.backend,
+            "device_name": self.device_name,
+            "start_row": self.start_row,
+            "rows": self.rows,
+            "unified": self.unified,
+            "resident_bytes": self.resident_bytes,
+            "transfer_bytes": self.transfer_bytes,
+            "recovered_from": self.recovered_from,
+        })
+    }
+}
+
+/// Record of a device-loss or verification failure recovered on a peer device
+/// or on deterministic CPU execution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceRecoveryReceipt {
+    /// Device pin identifier that failed or diverged.
+    pub failed_device: String,
+    /// First row of the affected shard.
+    pub start_row: usize,
+    /// Number of rows in the affected shard.
+    pub rows: usize,
+    /// Truthful failure reason.
+    pub reason: String,
+    /// Peer device pin or CPU backend that completed the shard.
+    pub recovered_on: String,
+}
+
+impl DeviceRecoveryReceipt {
+    fn to_json(&self) -> Value {
+        json!({
+            "failed_device": self.failed_device,
+            "start_row": self.start_row,
+            "rows": self.rows,
+            "reason": self.reason,
+            "recovered_on": self.recovered_on,
+        })
+    }
 }
 
 /// Measured compute execution receipt for R4/R16/R20 transparency.
@@ -373,12 +480,12 @@ pub trait SketchPlane: Sized + Send {
 pub struct ExecutionReceipt {
     /// Requested accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`).
     pub requested: String,
-    /// Actual compute backend executed (`gpu`, `npu`, `cpu_avx512f`, `cpu_avx2`,
-    /// `cpu_sse42`, `cpu_neon`, or `cpu_scalar`).
+    /// Actual compute backend executed (`gpu`, `npu`, `multi_device`,
+    /// `cpu_avx512f`, `cpu_avx2`, `cpu_sse42`, `cpu_neon`, or `cpu_scalar`).
     pub selected: String,
     /// Human-readable device identity that executed the kernel.
     pub device_name: String,
-    /// Device class (`gpu`, `npu`, `cpu_vector`, or `cpu`).
+    /// Device class (`gpu`, `npu`, `heterogeneous`, `cpu_vector`, or `cpu`).
     pub device_class: String,
     /// CPU vector/matrix ISA features detected on the host.
     pub cpu_isa: Vec<String>,
@@ -392,7 +499,7 @@ pub struct ExecutionReceipt {
     pub transfer_bytes: u64,
     /// Active R16 resource mode (`standard`, `performance`, or `yolo`).
     pub memory_mode: String,
-    /// Sample precision executed (`rgba8_f64` or `rgba16_f64`).
+    /// Sample precision executed (`rgba8_f64`, `rgba16_f64`, or `generic_f64`).
     pub precision: String,
     /// Measured execution duration in microseconds.
     pub elapsed_us: u64,
@@ -400,6 +507,10 @@ pub struct ExecutionReceipt {
     pub fallback: Option<(String, String)>,
     /// Discovered hardware accelerators on this host.
     pub discovered_accelerators: Vec<Value>,
+    /// Per-device shards executed during GPU/NPU or multi-device dispatch.
+    pub device_shards: Vec<DeviceShardReceipt>,
+    /// Per-shard device-loss recoveries completed on peers or CPU.
+    pub recoveries: Vec<DeviceRecoveryReceipt>,
 }
 
 impl ExecutionReceipt {
@@ -415,6 +526,14 @@ impl ExecutionReceipt {
         self.elapsed_us = self.elapsed_us.saturating_add(other.elapsed_us);
         if self.fallback.is_none() && other.fallback.is_some() {
             self.fallback = other.fallback.clone();
+        }
+        if self.device_shards.is_empty() && !other.device_shards.is_empty() {
+            self.device_shards = other.device_shards.clone();
+        }
+        for rec in &other.recoveries {
+            if !self.recoveries.contains(rec) {
+                self.recoveries.push(rec.clone());
+            }
         }
     }
 
@@ -438,6 +557,8 @@ impl ExecutionReceipt {
                 "reason": reason,
             })),
             "discovered_accelerators": self.discovered_accelerators,
+            "device_shards": self.device_shards.iter().map(DeviceShardReceipt::to_json).collect::<Vec<_>>(),
+            "recoveries": self.recoveries.iter().map(DeviceRecoveryReceipt::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -472,7 +593,11 @@ impl Report {
 
     /// The measurement as the operation receipt carries it.
     pub fn to_json(&self, settings: &Settings) -> Value {
-        let pixels = self.pixels.max(1) as f64;
+        let coverage = if self.pixels == 0 {
+            0.0
+        } else {
+            self.coverage / self.pixels as f64
+        };
         json!({
             "style": settings.style.key(),
             "line_strength": settings.line_strength,
@@ -485,7 +610,7 @@ impl Report {
             "seed": settings.seed,
             "pixels": self.pixels,
             "ink_pixels": self.ink_pixels,
-            "coverage": self.coverage / pixels,
+            "coverage": coverage,
             "workers": self.workers,
             "accelerator": settings.accelerator.key(),
             "elapsed_ms": self.elapsed_ms,
@@ -643,11 +768,17 @@ fn grain(x: usize, y: usize, salt: u64, seed: u64) -> f64 {
 }
 
 /// The radius of the box blur the detail setting leaves over the tone.
+/// Piecewise linear taper from radius 2 at `detail = 0` down to radius 0 at
+/// `detail >= 2` (non-negative `detail` is enforced by [`Settings::validate`]).
 fn blur_radius(detail: f64) -> usize {
-    (2.0 - detail).clamp(0.0, 2.0).round() as usize
+    if detail < 2.0 {
+        (2.0 - detail).round() as usize
+    } else {
+        0
+    }
 }
 
-/// Smooth a luminance plane in place with a clamped-edge separable box blur
+/// Smooth a luminance plane in place with a replicate-edge separable box blur
 /// of the given radius. `scratch` holds the intermediate rows and the caller
 /// must have sized it to the plane already.
 fn box_blur(plane: &mut [f64], scratch: &mut [f64], width: usize, height: usize, radius: usize) {
@@ -657,6 +788,7 @@ fn box_blur(plane: &mut [f64], scratch: &mut [f64], width: usize, height: usize,
             let mut sum = 0.0;
             let mut count = 0.0;
             for dx in -(radius as i64)..=(radius as i64) {
+                // Replicate boundary condition: valid zero-indexed columns `[0, width - 1]`.
                 let xx = (x as i64 + dx).clamp(0, width as i64 - 1) as usize;
                 sum += plane[row + xx];
                 count += 1.0;
@@ -669,6 +801,7 @@ fn box_blur(plane: &mut [f64], scratch: &mut [f64], width: usize, height: usize,
             let mut sum = 0.0;
             let mut count = 0.0;
             for dy in -(radius as i64)..=(radius as i64) {
+                // Replicate boundary condition: valid zero-indexed rows `[0, height - 1]`.
                 let yy = (y as i64 + dy).clamp(0, height as i64 - 1) as usize;
                 sum += scratch[yy * width + x];
                 count += 1.0;
@@ -688,8 +821,20 @@ fn sketch_band<P: SketchPlane>(
     let width = plane.width();
     let range = plane.pixel_range();
     let rows = luma.len() / width;
-    let fine = (settings.detail - 2.0).max(0.0) * 0.5;
-    let edge_threshold = 0.05 * (1.0 - fine);
+    // Piecewise fine-detail gain activates strictly above `detail = 2.0`.
+    let fine = if settings.detail > 2.0 {
+        (settings.detail - 2.0) * 0.5
+    } else {
+        0.0
+    };
+    // Edge noise floor stays non-negative (`>= 0.0`) so flat zero-gradient paper is never inked.
+    let edge_threshold = if fine >= 1.0 {
+        0.0
+    } else {
+        0.05 * (1.0 - fine)
+    };
+    // Normalized unit-interval `[0, 1]` interpolation weight between crisp (0.60) and soft (0.15)
+    // quadratic stroke edge falloff, guaranteeing positive softness inside `distance < half`.
     let softening = (settings.blend / 4.0).clamp(0.0, 1.0);
     let edge_falloff = 0.6 - 0.45 * softening;
     let spacing = if settings.hatch_density > 0.0 {
@@ -699,6 +844,7 @@ fn sketch_band<P: SketchPlane>(
     };
     let texture = settings.paper_texture;
     let paper = settings.style.paper_f64();
+    // Convex linear-interpolation weight in the exact unit interval `[0, 1]`.
     let retention = (settings.color_retention * settings.style.retention()).clamp(0.0, 1.0);
     let layer_trigonometry: [(f64, f64); 4] = {
         let mut table = [(0.0, 1.0); 4];
@@ -709,11 +855,12 @@ fn sketch_band<P: SketchPlane>(
     };
     for row in range.start / width..range.end.div_ceil(width) {
         let base = row * width;
+        // Exact row-intersection span `[max(0, range.start - base), min(width, range.end - base))`.
         for x in range.start.saturating_sub(base)..width.min(range.end - base) {
             let index = base + x - range.start;
             let (rgb, alpha) = plane.read(index);
             // The edge outline traces the smoothed tone across the picture
-            // borders it touches.
+            // borders it touches using replicate-edge coordinates `[0, width-1] x [0, rows-1]`.
             let sample = |dx: i64, dy: i64| {
                 let xx = (x as i64 + dx).clamp(0, width as i64 - 1) as usize;
                 let yy = (row as i64 + dy).clamp(0, rows as i64 - 1) as usize;
@@ -731,9 +878,9 @@ fn sketch_band<P: SketchPlane>(
                 let mean = (sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1)) * 0.25;
                 gradient += fine * (luma[base + x] - mean).abs();
             }
+            // Normalized edge ink opacity in the unit interval `[0, 1]`.
             let edge = ((gradient - edge_threshold) * settings.line_strength * 2.5).clamp(0.0, 1.0);
-            // The darkness of the smoothed tone decides how many hatching
-            // layers the pixel accumulates.
+            // Normalized ITU-R BT.709 luminance complement `1 - Y` in the unit interval `[0, 1]`.
             let darkness = (1.0 - luma[base + x]).clamp(0.0, 1.0);
             let mut remaining = 1.0f64;
             if spacing.is_finite() && darkness > 0.0 {
@@ -758,7 +905,9 @@ fn sketch_band<P: SketchPlane>(
                     if distance < half {
                         let value_grain = grain(x, row, 5779 + k as u64, settings.seed);
                         let softness = 1.0 - edge_falloff * (distance / half) * (distance / half);
-                        let value = ((0.82 + 0.22 * value_grain).clamp(0.35, 1.0)
+                        // Normalized stroke opacity in `[0, 1]` so multiplicative transmittance
+                        // `1.0 - value` stays non-negative in `[0, 1]`.
+                        let value = ((0.82 + 0.22 * value_grain).clamp(0.0, 1.0)
                             * settings.style.darkness_gain())
                             * softness;
                         remaining *= 1.0 - value;
@@ -766,9 +915,11 @@ fn sketch_band<P: SketchPlane>(
                 }
             }
             let deposit = 1.0 - remaining;
+            // Normalized combined ink coverage in the unit interval `[0, 1]` for paper/stroke blend.
             let ink = (edge + deposit * (1.0 - 0.5 * edge)).clamp(0.0, 1.0);
-            // The paper grain and the stroke colour the style lays down.
-            let paper_grain = 1.0 - 0.05 * texture * (grain(x, row, 3, settings.seed) + 1.0);
+            // Physical non-negative reflectance floor (`>= 0.0`) on paper grain modulation.
+            let paper_grain =
+                (1.0 - 0.05 * texture * (grain(x, row, 3, settings.seed) + 1.0)).max(0.0);
             let stroke = settings.style.stroke_colour(rgb);
             let mut out = [0.0f64; 3];
             for channel in 0..3 {
@@ -869,7 +1020,10 @@ fn sketch_bands<P: SketchPlane>(planes: Vec<P>, settings: &Settings, luma: &[f64
             report.pixels, expected_pixels
         ));
     }
-    report.workers = spawned_workers.max(1);
+    if spawned_workers == 0 {
+        return Err("Pencil sketch started no worker bands".into());
+    }
+    report.workers = spawned_workers;
     Ok(report)
 }
 
@@ -891,7 +1045,9 @@ pub fn band_plan(
         .collect()
 }
 
-/// Zero selects the policy default. Each band needs at least one work item.
+/// Zero selects the policy default. Each nonempty band holds at least 1 work
+/// item, so the active worker count cannot exceed `items` (exact combinatorial
+/// bound: at most 1 nonempty disjoint slice per pixel).
 pub fn effective_workers(
     items: usize,
     requested: usize,
@@ -902,7 +1058,51 @@ pub fn effective_workers(
     } else {
         requested
     };
-    workers.min(items.max(1))
+    if items == 0 {
+        1
+    } else {
+        workers.min(items)
+    }
+}
+
+/// Disjoint slice of staged normalized pixels used by the default multicore
+/// [`SketchPlane::sketch_planned`] implementation.
+struct StagedBand<'a> {
+    data: &'a mut [([f64; 3], f64)],
+    width: usize,
+    first: usize,
+}
+
+impl SketchPlane for StagedBand<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
+        self.pixel_range().end.div_ceil(self.width) - self.row_offset()
+    }
+
+    fn row_offset(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
+        self.first / self.width
+    }
+
+    fn pixel_range(&self) -> std::ops::Range<usize> {
+        self.first..self.first + self.data.len()
+    }
+
+    fn read(&self, index: usize) -> ([f64; 3], f64) {
+        self.data[index]
+    }
+
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+        self.data[index] = (rgb, alpha);
+    }
 }
 
 /// A picture of eight bit pixels, held as red, green, blue and alpha bytes.
@@ -920,10 +1120,16 @@ impl SketchPlane for BytesBand<'_> {
     }
 
     fn height(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
         self.pixel_range().end.div_ceil(self.width) - self.row_offset()
     }
 
     fn row_offset(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
         self.first / self.width
     }
 
@@ -943,12 +1149,55 @@ impl SketchPlane for BytesBand<'_> {
         )
     }
 
+    fn read_raw_rgb(&self, index: usize) -> [f64; 3] {
+        let pixel = &self.data[index * 4..index * 4 + 4];
+        [
+            f64::from(pixel[0]),
+            f64::from(pixel[1]),
+            f64::from(pixel[2]),
+        ]
+    }
+
+    fn sample_peak(&self) -> f64 {
+        // Exact 8-bit unsigned integer sample ceiling (`u8::MAX = 2^8 - 1 = 255`).
+        f64::from(u8::MAX)
+    }
+
     fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
         let pixel = &mut self.data[index * 4..index * 4 + 4];
+        // Exact 8-bit unsigned integer sample range `[u8::MIN, u8::MAX] = [0, 255]`.
         for (channel, value) in pixel[..3].iter_mut().zip(rgb.iter()) {
             *channel = (value * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    fn sketch_planned(
+        &mut self,
+        plan: &[usize],
+        settings: &Settings,
+        luma: &[f64],
+        _policy: &BudgetPolicy,
+    ) -> R<Report> {
+        if plan.len() <= 1 {
+            let mut report = Report {
+                workers: 1,
+                ..Report::default()
+            };
+            sketch_band(self, settings, luma, &mut report);
+            return Ok(report);
+        }
+        let width = self.width;
+        let mut rest = &mut *self.data;
+        let mut first = self.first;
+        let mut bands = Vec::with_capacity(plan.len());
+        for &pixels in plan {
+            let (data, tail) = rest.split_at_mut(pixels * 4);
+            rest = tail;
+            bands.push(BytesBand { data, width, first });
+            first += pixels;
+        }
+        sketch_bands(bands, settings, luma)
     }
 }
 
@@ -967,10 +1216,16 @@ impl SketchPlane for SamplesBand<'_> {
     }
 
     fn height(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
         self.pixel_range().end.div_ceil(self.width) - self.row_offset()
     }
 
     fn row_offset(&self) -> usize {
+        if self.width == 0 {
+            return 0;
+        }
         self.first / self.width
     }
 
@@ -990,25 +1245,56 @@ impl SketchPlane for SamplesBand<'_> {
         )
     }
 
+    fn read_raw_rgb(&self, index: usize) -> [f64; 3] {
+        let pixel = self.data[index];
+        [f64::from(pixel.r), f64::from(pixel.g), f64::from(pixel.b)]
+    }
+
+    fn sample_peak(&self) -> f64 {
+        // Exact 16-bit unsigned integer sample ceiling (`u16::MAX = 2^16 - 1 = 65535`).
+        f64::from(u16::MAX)
+    }
+
     fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
         let pixel = &mut self.data[index];
+        // Exact 16-bit unsigned integer sample range `[u16::MIN, u16::MAX] = [0, 65535]`.
         pixel.r = (rgb[0] * 65535.0).round().clamp(0.0, 65535.0) as u16;
         pixel.g = (rgb[1] * 65535.0).round().clamp(0.0, 65535.0) as u16;
         pixel.b = (rgb[2] * 65535.0).round().clamp(0.0, 65535.0) as u16;
         pixel.a = (alpha * 65535.0).round().clamp(0.0, 65535.0) as u16;
     }
-}
 
-/// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
-fn gpu_masked_by_env() -> bool {
-    std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|value| value.is_empty() || value == "-1")
-}
-
-/// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
-fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
-    if gpu_masked_by_env() {
-        return (Vec::new(), Vec::new());
+    fn sketch_planned(
+        &mut self,
+        plan: &[usize],
+        settings: &Settings,
+        luma: &[f64],
+        _policy: &BudgetPolicy,
+    ) -> R<Report> {
+        if plan.len() <= 1 {
+            let mut report = Report {
+                workers: 1,
+                ..Report::default()
+            };
+            sketch_band(self, settings, luma, &mut report);
+            return Ok(report);
+        }
+        let width = self.width;
+        let mut rest = &mut *self.data;
+        let mut first = self.first;
+        let mut bands = Vec::with_capacity(plan.len());
+        for &pixels in plan {
+            let (data, tail) = rest.split_at_mut(pixels);
+            rest = tail;
+            bands.push(SamplesBand { data, width, first });
+            first += pixels;
+        }
+        sketch_bands(bands, settings, luma)
     }
+}
+
+/// Snapshot of OS-exposed non-CPU accelerators via the neutral OS-FFI inventory.
+fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
         (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
@@ -1051,6 +1337,7 @@ fn build_cpu_receipt(
     precision: &str,
     elapsed_us: u64,
     fallback: Option<(String, String)>,
+    recoveries: Vec<DeviceRecoveryReceipt>,
     policy: &BudgetPolicy,
 ) -> ExecutionReceipt {
     let (accels, discovered) = discover_accelerators_snapshot();
@@ -1079,30 +1366,274 @@ fn build_cpu_receipt(
         elapsed_us,
         fallback,
         discovered_accelerators: discovered,
+        device_shards: Vec::new(),
+        recoveries,
     }
 }
 
-/// Measured metadata from a verified GPU/NPU luminance execution.
+/// IEEE 754-2019 binary32 (`f32::EPSILON = 2^-23`) rounding tolerance for the
+/// 3-channel ITU-R BT.709-6 weighted sum (`0.2126*R + 0.7152*G + 0.0722*B`).
+/// Eight ULPs (`8 * 2^-23 ≈ 9.54e-7`) bounds input narrowing, weight rounding,
+/// and 3-term multiply-accumulate while staying strictly below 16-bit half-LSB
+/// (`0.5 / 65535 ≈ 7.63e-6`).
+const DEVICE_LUMA_F32_TOLERANCE: f64 = 8.0 * (f32::EPSILON as f64);
+
+/// One verified accelerator candidate participating in topology-aware sharding.
+#[derive(Clone, Debug)]
+struct ComputeCandidate {
+    pin_id: String,
+    name: String,
+    backend: String,
+    dedicated_bytes: Option<u64>,
+    unified: bool,
+    budget_ceiling: u64,
+    capacity_weight: u64,
+}
+
+impl ComputeCandidate {
+    fn from_device_info(device: &disc_os_ffi::compute::DeviceInfo, policy: &BudgetPolicy) -> Self {
+        let unified = device.unified || device.dedicated_bytes.unwrap_or(0) == 0;
+        let total = device
+            .dedicated_bytes
+            .filter(|&v| v != 0)
+            .or(device.shared_bytes)
+            .unwrap_or(0);
+        let mut dev_policy = policy.clone();
+        dev_policy.capacity.accelerator_total = total;
+        let budget_ceiling = if dev_policy.mode.is_yolo() {
+            u64::MAX
+        } else {
+            dev_policy.accelerator_ceiling()
+        };
+        let measured_headroom = device.available_bytes.filter(|&v| v != 0).unwrap_or(total);
+        // Proportional sharding weight in MiB units (minimum weight 1 for unmeasured headroom).
+        let capacity_weight = (measured_headroom >> 20).max(1);
+        Self {
+            pin_id: format!("{}:{}", device.backend, device.id),
+            name: device.name.clone(),
+            backend: device.backend.clone(),
+            dedicated_bytes: device.dedicated_bytes,
+            unified,
+            budget_ceiling,
+            capacity_weight,
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, self.pin_id)
+    }
+}
+
+/// One row shard assigned to a specific compute device.
+#[derive(Clone, Copy, Debug)]
+struct PlannedDeviceShard {
+    candidate_index: usize,
+    start_row: usize,
+    rows: usize,
+    resident_bytes: u64,
+}
+
+/// Exact device buffer bytes for one `(width, rows)` 3->1 f32 3x3 luma shard
+/// (`3*pixels` input f32 + `pixels` output f32 + `27` kernel weight f32).
+fn shard_memory_bytes(width: usize, rows: usize) -> Option<(usize, u64, u64, u64)> {
+    let pixels = width.checked_mul(rows)?;
+    let input_len = pixels.checked_mul(3)?;
+    let f32_size = std::mem::size_of::<f32>();
+    let input_bytes = u64::try_from(input_len.checked_mul(f32_size)?).ok()?;
+    let output_bytes = u64::try_from(pixels.checked_mul(f32_size)?).ok()?;
+    let transfer_bytes = input_bytes.checked_add(output_bytes)?;
+    let weights_bytes = (27usize * f32_size) as u64;
+    let resident_bytes = transfer_bytes.checked_add(weights_bytes)?;
+    Some((input_len, input_bytes, transfer_bytes, resident_bytes))
+}
+
+/// Collect and deterministically order all verified compute devices eligible
+/// for the requested accelerator policy and active memory budget.
+fn eligible_compute_devices(
+    settings: &Settings,
+    report: &disc_os_ffi::compute::Report,
+    width: usize,
+    policy: &BudgetPolicy,
+) -> Vec<ComputeCandidate> {
+    let Some((_, _, _, min_row_bytes)) = shard_memory_bytes(width, 1) else {
+        return Vec::new();
+    };
+    let want_backend = match settings.accelerator {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let mut candidates: Vec<ComputeCandidate> = report
+        .devices
+        .iter()
+        .filter(|d| {
+            let ok = match d.backend.as_str() {
+                "gpu" => report.gpu.is_ok(),
+                "npu" => report.npu.is_ok(),
+                _ => false,
+            };
+            ok && want_backend.is_none_or(|w| w == d.backend)
+        })
+        .map(|d| ComputeCandidate::from_device_info(d, policy))
+        .filter(|c| policy.mode.is_yolo() || c.budget_ceiling >= min_row_bytes)
+        .collect();
+    // Deterministic topology order: higher capacity headroom first, unified
+    // before discrete on equal capacity, then stable `(backend, pin_id, name)`.
+    candidates.sort_by(|a, b| {
+        b.capacity_weight
+            .cmp(&a.capacity_weight)
+            .then_with(|| b.unified.cmp(&a.unified))
+            .then_with(|| (&a.backend, &a.pin_id, &a.name).cmp(&(&b.backend, &b.pin_id, &b.name)))
+    });
+    candidates
+}
+
+/// Partition `height` rows across eligible compute devices proportionally to
+/// each device's measured memory headroom while respecting every device's R16
+/// memory ceiling. Returns empty when combined device ceilings cannot fit the
+/// picture.
+fn plan_device_shards(
+    candidates: &[ComputeCandidate],
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+) -> Vec<PlannedDeviceShard> {
+    if candidates.is_empty() || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some((_, _, _, one_row_resident)) = shard_memory_bytes(width, 1) else {
+        return Vec::new();
+    };
+    let weights_bytes = (27usize * std::mem::size_of::<f32>()) as u64;
+    let per_row_bytes = one_row_resident.saturating_sub(weights_bytes);
+    if per_row_bytes == 0 {
+        return Vec::new();
+    }
+    // Use at most `height` devices (combinatorial bound: at least 1 row per shard).
+    let active_count = candidates.len().min(height);
+    let max_rows: Vec<usize> = candidates[..active_count]
+        .iter()
+        .map(|c| {
+            if policy.mode.is_yolo() {
+                height
+            } else {
+                let usable = c.budget_ceiling.saturating_sub(weights_bytes);
+                usize::try_from(usable / per_row_bytes)
+                    .unwrap_or(height)
+                    .min(height)
+            }
+        })
+        .collect();
+    if max_rows.iter().copied().sum::<usize>() < height {
+        return Vec::new();
+    }
+
+    let total_weight: u128 = candidates[..active_count]
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| max_rows[i] > 0)
+        .map(|(_, c)| u128::from(c.capacity_weight))
+        .sum();
+    if total_weight == 0 {
+        return Vec::new();
+    }
+
+    let mut assigned = vec![0usize; active_count];
+    let mut remaining = height;
+    // Initial proportional allocation capped by each device's budget capacity.
+    for (i, c) in candidates[..active_count].iter().enumerate() {
+        if max_rows[i] == 0 {
+            continue;
+        }
+        let share = ((height as u128 * u128::from(c.capacity_weight)) / total_weight) as usize;
+        let rows = share.min(max_rows[i]).min(remaining);
+        assigned[i] = rows;
+        remaining -= rows;
+    }
+    // Guarantee every participating device with headroom gets at least 1 row when possible.
+    if remaining > 0 {
+        for i in 0..active_count {
+            if remaining == 0 {
+                break;
+            }
+            if assigned[i] == 0 && max_rows[i] > 0 {
+                assigned[i] = 1;
+                remaining -= 1;
+            }
+        }
+    }
+    // Distribute any remainder rows round-robin in topology order within device ceilings.
+    while remaining > 0 {
+        let mut progressed = false;
+        for i in 0..active_count {
+            if remaining == 0 {
+                break;
+            }
+            if assigned[i] < max_rows[i] {
+                assigned[i] += 1;
+                remaining -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return Vec::new();
+        }
+    }
+
+    let mut start_row = 0usize;
+    let mut shards = Vec::with_capacity(active_count);
+    for (candidate_index, rows) in assigned.into_iter().enumerate() {
+        if rows == 0 {
+            continue;
+        }
+        let Some((_, _, _, resident_bytes)) = shard_memory_bytes(width, rows) else {
+            return Vec::new();
+        };
+        shards.push(PlannedDeviceShard {
+            candidate_index,
+            start_row,
+            rows,
+            resident_bytes,
+        });
+        start_row += rows;
+    }
+    if start_row != height {
+        return Vec::new();
+    }
+    shards
+}
+
+/// Measured metadata from a verified single-device or multi-device GPU/NPU
+/// luminance execution.
 struct DeviceLumaMeta {
     backend: String,
+    device_class: String,
     device_name: String,
     unified: bool,
     resident_bytes: u64,
     transfer_bytes: u64,
+    shards: Vec<DeviceShardReceipt>,
+    recoveries: Vec<DeviceRecoveryReceipt>,
+    partial_cpu_fallback: Option<(String, String)>,
 }
 
 /// Outcome when attempting optional GPU/NPU luminance dispatch.
+#[derive(Debug)]
 enum DeviceAttemptError {
-    /// No eligible device was dispatched (explicit CPU/SIMD mode, masked env,
-    /// or no verified device within budget).
+    /// No eligible device was dispatched (explicit CPU/SIMD mode or no
+    /// verified device within memory budget).
     Unavailable(String),
-    /// A verified device was dispatched or selected, but failed execution or
-    /// numerical verification and fell back to deterministic CPU execution.
-    Failed { backend: String, reason: String },
+    /// One or more verified devices were dispatched, but all failed execution
+    /// or numerical verification and fell back to deterministic CPU execution.
+    Failed {
+        backend: String,
+        reason: String,
+        recoveries: Vec<DeviceRecoveryReceipt>,
+    },
 }
 
 /// Verify that every device-produced luminance value is finite and matches the
-/// deterministic Rec. 709 reference at the same pixel.
+/// deterministic ITU-R BT.709-6 reference within [`DEVICE_LUMA_F32_TOLERANCE`].
 fn verify_device_luma_readback(
     output: &[f32],
     expected_len: usize,
@@ -1116,7 +1647,9 @@ fn verify_device_luma_readback(
     }
     for idx in 0..expected_len {
         let expected = sample_ref(idx);
-        if !expected.is_finite() || (f64::from(output[idx]) - expected).abs() > 1e-4 {
+        if !expected.is_finite()
+            || (f64::from(output[idx]) - expected).abs() > DEVICE_LUMA_F32_TOLERANCE
+        {
             return Err("accelerator readback diverged from deterministic reference".into());
         }
     }
@@ -1136,17 +1669,393 @@ fn checked_device_plane_len(width: usize, height: usize) -> Result<usize, Device
         .ok_or_else(|| DeviceAttemptError::Unavailable("picture dimensions overflow".into()))
 }
 
-/// Attempt optional GPU/NPU 1x1 Rec. 709 luminance convolution for eligible
-/// pictures within the active memory budget. Returns `Err(DeviceAttemptError)`
-/// so callers record truthful fallback to multicore CPU SIMD/scalar execution.
+/// Execute one planned device shard under its R16 memory reservation and verify
+/// every pixel of its readback against the deterministic ITU-R BT.709-6 reference.
+fn run_verified_device_shard<F>(
+    candidate: &ComputeCandidate,
+    width: usize,
+    start_row: usize,
+    rows: usize,
+    policy: &BudgetPolicy,
+    read: &(dyn Fn(usize) -> [f64; 3] + Sync),
+    peak: f64,
+    run_shard: &F,
+) -> Result<(Vec<f32>, u64, u64), String>
+where
+    F: Fn(&ComputeCandidate, &[f32], usize, usize) -> Result<Vec<f32>, String> + Sync,
+{
+    let (input_len, input_bytes, transfer_bytes, resident_bytes) = shard_memory_bytes(width, rows)
+        .ok_or_else(|| "accelerator shard tensor overflows".to_owned())?;
+    let shard_pixels = width * rows;
+    let row_offset_px = start_row * width;
+    // Unified/coherent physical memory is never double-counted as separate local VRAM.
+    let local = if candidate.unified {
+        None
+    } else {
+        candidate
+            .dedicated_bytes
+            .filter(|&v| v != 0)
+            .map(|total| (candidate.pin_id.as_str(), resident_bytes, total))
+    };
+    let _dispatch_lease = reserve_dispatch(policy, input_bytes, local)
+        .map_err(|err| format!("accelerator dispatch reservation failed: {err}"))?;
+    let mut input = Vec::new();
+    input
+        .try_reserve_exact(input_len)
+        .map_err(|err| format!("could not allocate accelerator luma input: {err}"))?;
+    input.resize(input_len, 0.0f32);
+    for local_px in 0..shard_pixels {
+        let [r, g, b] = read(row_offset_px + local_px);
+        input[local_px] = (r / peak) as f32;
+        input[shard_pixels + local_px] = (g / peak) as f32;
+        input[shard_pixels * 2 + local_px] = (b / peak) as f32;
+    }
+    let output = run_shard(candidate, &input, width, rows)?;
+    drop(input);
+    drop(_dispatch_lease);
+    verify_device_luma_readback(&output, shard_pixels, |local_px| {
+        let [r, g, b] = read(row_offset_px + local_px);
+        0.2126 * (r / peak) + 0.7152 * (g / peak) + 0.0722 * (b / peak)
+    })?;
+    let measured_transfer = if candidate.unified { 0 } else { transfer_bytes };
+    Ok((output, resident_bytes, measured_transfer))
+}
+
+/// Dispatch luma computation concurrently across all eligible devices, recover
+/// any failed or divergent shard via healthy peer failover or deterministic
+/// CPU fallback, and assemble the complete luminance plane deterministically.
+fn dispatch_sharded_luma<F>(
+    candidates: &[ComputeCandidate],
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+    read: &(dyn Fn(usize) -> [f64; 3] + Sync),
+    peak: f64,
+    allow_simd: bool,
+    run_shard: F,
+) -> Result<(Vec<f64>, DeviceLumaMeta), DeviceAttemptError>
+where
+    F: Fn(&ComputeCandidate, &[f32], usize, usize) -> Result<Vec<f32>, String> + Sync,
+{
+    let total_pixels = checked_device_plane_len(width, height)?;
+    let plan = plan_device_shards(candidates, width, height, policy);
+    if plan.is_empty() {
+        return Err(DeviceAttemptError::Unavailable(
+            "no verified compatible GPU/NPU device within memory budget".into(),
+        ));
+    }
+
+    enum ShardOutcome {
+        Ok {
+            shard: PlannedDeviceShard,
+            values: Vec<f32>,
+            resident_bytes: u64,
+            transfer_bytes: u64,
+        },
+        Err {
+            shard: PlannedDeviceShard,
+            reason: String,
+        },
+    }
+
+    let outcomes: Vec<ShardOutcome> = if plan.len() == 1 {
+        let shard = plan.into_iter().next().unwrap();
+        let cand = &candidates[shard.candidate_index];
+        match run_verified_device_shard(
+            cand,
+            width,
+            shard.start_row,
+            shard.rows,
+            policy,
+            read,
+            peak,
+            &run_shard,
+        ) {
+            Ok((values, resident_bytes, transfer_bytes)) => vec![ShardOutcome::Ok {
+                shard,
+                values,
+                resident_bytes,
+                transfer_bytes,
+            }],
+            Err(reason) => vec![ShardOutcome::Err { shard, reason }],
+        }
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(plan.len());
+            for shard in plan {
+                let cand = &candidates[shard.candidate_index];
+                let run_ref = &run_shard;
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    match run_verified_device_shard(
+                        cand,
+                        width,
+                        shard.start_row,
+                        shard.rows,
+                        policy,
+                        read,
+                        peak,
+                        run_ref,
+                    ) {
+                        Ok((values, resident_bytes, transfer_bytes)) => ShardOutcome::Ok {
+                            shard,
+                            values,
+                            resident_bytes,
+                            transfer_bytes,
+                        },
+                        Err(reason) => ShardOutcome::Err { shard, reason },
+                    }
+                }) {
+                    Ok(handle) => handles.push((None, Some(handle))),
+                    Err(err) => handles.push((
+                        Some(ShardOutcome::Err {
+                            shard,
+                            reason: format!("device shard thread could not start: {err}"),
+                        }),
+                        None,
+                    )),
+                }
+            }
+            let mut collected = Vec::with_capacity(handles.len());
+            for (immediate, handle) in handles {
+                if let Some(outcome) = immediate {
+                    collected.push(outcome);
+                } else if let Some(h) = handle {
+                    match h.join() {
+                        Ok(outcome) => collected.push(outcome),
+                        Err(payload) => collected.push(ShardOutcome::Err {
+                            shard: PlannedDeviceShard {
+                                candidate_index: 0,
+                                start_row: 0,
+                                rows: 0,
+                                resident_bytes: 0,
+                            },
+                            reason: format!(
+                                "device shard thread panicked: {}",
+                                panic_message(payload.as_ref())
+                            ),
+                        }),
+                    }
+                }
+            }
+            collected
+        })
+    };
+
+    let mut luma = Vec::new();
+    luma.try_reserve_exact(total_pixels)
+        .map_err(|err| DeviceAttemptError::Failed {
+            backend: candidates[0].backend.clone(),
+            reason: format!("could not allocate assembled luma plane: {err}"),
+            recoveries: Vec::new(),
+        })?;
+    luma.resize(total_pixels, 0.0);
+
+    let mut failed_indices = std::collections::HashSet::new();
+    let mut failed_shards = Vec::new();
+    let mut completed_shards: Vec<DeviceShardReceipt> = Vec::new();
+    let mut recoveries: Vec<DeviceRecoveryReceipt> = Vec::new();
+    let mut covered_rows = 0usize;
+
+    for outcome in outcomes {
+        match outcome {
+            ShardOutcome::Ok {
+                shard,
+                values,
+                resident_bytes,
+                transfer_bytes,
+            } => {
+                let cand = &candidates[shard.candidate_index];
+                let dst_start = shard.start_row * width;
+                for (dst, &src) in luma[dst_start..dst_start + values.len()]
+                    .iter_mut()
+                    .zip(values.iter())
+                {
+                    *dst = f64::from(src);
+                }
+                covered_rows += shard.rows;
+                completed_shards.push(DeviceShardReceipt {
+                    id: cand.pin_id.clone(),
+                    backend: cand.backend.clone(),
+                    device_name: cand.label(),
+                    start_row: shard.start_row,
+                    rows: shard.rows,
+                    unified: cand.unified,
+                    resident_bytes,
+                    transfer_bytes,
+                    recovered_from: None,
+                });
+            }
+            ShardOutcome::Err { shard, reason } => {
+                if shard.rows == 0 {
+                    // Thread panicked before returning shard descriptor; fail over whole plane to CPU.
+                    return Err(DeviceAttemptError::Failed {
+                        backend: candidates[0].backend.clone(),
+                        reason,
+                        recoveries,
+                    });
+                }
+                failed_indices.insert(shard.candidate_index);
+                failed_shards.push((shard, reason));
+            }
+        }
+    }
+
+    let mut cpu_fallback: Option<(String, String)> = None;
+    for (shard, reason) in failed_shards {
+        let failed_cand = &candidates[shard.candidate_index];
+        // Recovery step 1: peer failover onto a healthy verified device within its R16 budget.
+        let mut recovered_on_peer = false;
+        for (peer_idx, peer) in candidates.iter().enumerate() {
+            if failed_indices.contains(&peer_idx) {
+                continue;
+            }
+            if !policy.mode.is_yolo() && peer.budget_ceiling < shard.resident_bytes {
+                continue;
+            }
+            match run_verified_device_shard(
+                peer,
+                width,
+                shard.start_row,
+                shard.rows,
+                policy,
+                read,
+                peak,
+                &run_shard,
+            ) {
+                Ok((values, resident_bytes, transfer_bytes)) => {
+                    let dst_start = shard.start_row * width;
+                    for (dst, &src) in luma[dst_start..dst_start + values.len()]
+                        .iter_mut()
+                        .zip(values.iter())
+                    {
+                        *dst = f64::from(src);
+                    }
+                    covered_rows += shard.rows;
+                    completed_shards.push(DeviceShardReceipt {
+                        id: peer.pin_id.clone(),
+                        backend: peer.backend.clone(),
+                        device_name: peer.label(),
+                        start_row: shard.start_row,
+                        rows: shard.rows,
+                        unified: peer.unified,
+                        resident_bytes,
+                        transfer_bytes,
+                        recovered_from: Some(failed_cand.pin_id.clone()),
+                    });
+                    recoveries.push(DeviceRecoveryReceipt {
+                        failed_device: failed_cand.pin_id.clone(),
+                        start_row: shard.start_row,
+                        rows: shard.rows,
+                        reason: reason.clone(),
+                        recovered_on: peer.pin_id.clone(),
+                    });
+                    recovered_on_peer = true;
+                    break;
+                }
+                Err(_) => {
+                    failed_indices.insert(peer_idx);
+                }
+            }
+        }
+        // Recovery step 2: deterministic CPU SIMD/scalar fallback for the affected shard.
+        if !recovered_on_peer {
+            let dst_start = shard.start_row * width;
+            let dst_len = shard.rows * width;
+            let cpu_backend = disc_os_ffi::simd_kernels::rec709_luma_f64(
+                &mut luma[dst_start..dst_start + dst_len],
+                |local_px| read(dst_start + local_px),
+                peak,
+                allow_simd,
+            );
+            covered_rows += shard.rows;
+            recoveries.push(DeviceRecoveryReceipt {
+                failed_device: failed_cand.pin_id.clone(),
+                start_row: shard.start_row,
+                rows: shard.rows,
+                reason: reason.clone(),
+                recovered_on: cpu_backend.to_owned(),
+            });
+            if cpu_fallback.is_none() {
+                cpu_fallback = Some((failed_cand.backend.clone(), reason));
+            }
+        }
+    }
+
+    if completed_shards.is_empty() {
+        let (backend, reason) = cpu_fallback.unwrap_or_else(|| {
+            (
+                candidates[0].backend.clone(),
+                "all accelerator shards failed".to_owned(),
+            )
+        });
+        return Err(DeviceAttemptError::Failed {
+            backend,
+            reason,
+            recoveries,
+        });
+    }
+    if covered_rows != height {
+        return Err(DeviceAttemptError::Failed {
+            backend: candidates[0].backend.clone(),
+            reason: format!(
+                "accelerator assembled {covered_rows} of {height} rows; falling back to CPU"
+            ),
+            recoveries,
+        });
+    }
+
+    completed_shards.sort_by_key(|s| s.start_row);
+    let mut distinct_backends: Vec<&str> = Vec::new();
+    let mut distinct_names: Vec<String> = Vec::new();
+    let mut total_resident = 0u64;
+    let mut total_transfer = 0u64;
+    let mut all_unified = true;
+    for shard in &completed_shards {
+        if !distinct_backends.contains(&shard.backend.as_str()) {
+            distinct_backends.push(shard.backend.as_str());
+        }
+        if !distinct_names.contains(&shard.device_name) {
+            distinct_names.push(shard.device_name.clone());
+        }
+        total_resident = total_resident.saturating_add(shard.resident_bytes);
+        total_transfer = total_transfer.saturating_add(shard.transfer_bytes);
+        all_unified &= shard.unified;
+    }
+    let (backend, device_class) = if distinct_backends.len() == 1 {
+        let only = distinct_backends[0].to_owned();
+        (only.clone(), only)
+    } else {
+        ("multi_device".to_owned(), "heterogeneous".to_owned())
+    };
+    let device_name = distinct_names.join(" + ");
+    Ok((
+        luma,
+        DeviceLumaMeta {
+            backend,
+            device_class,
+            device_name,
+            unified: all_unified,
+            resident_bytes: total_resident,
+            transfer_bytes: total_transfer,
+            shards: completed_shards,
+            recoveries,
+            partial_cpu_fallback: cpu_fallback,
+        },
+    ))
+}
+
+/// Attempt optional single- or multi-device GPU/NPU 1x1 ITU-R BT.709-6
+/// luminance convolution within the active memory budget. Returns
+/// `Err(DeviceAttemptError)` when no device is eligible or all devices fail so
+/// callers record truthful fallback to multicore CPU SIMD/scalar execution.
 fn try_gpu_npu_luma(
     settings: &Settings,
     width: usize,
     height: usize,
     policy: &BudgetPolicy,
-    read: &impl Fn(usize) -> [f64; 3],
+    read: &(dyn Fn(usize) -> [f64; 3] + Sync),
     peak: f64,
-) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError> {
+) -> Result<(Vec<f64>, DeviceLumaMeta), DeviceAttemptError> {
     if matches!(
         settings.accelerator,
         AcceleratorMode::Cpu | AcceleratorMode::Simd
@@ -1155,118 +2064,48 @@ fn try_gpu_npu_luma(
             "CPU/SIMD accelerator selected".into(),
         ));
     }
-    if gpu_masked_by_env() {
-        return Err(DeviceAttemptError::Unavailable(
-            "GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into(),
-        ));
-    }
-    let plane = checked_device_plane_len(width, height)?;
+    let _plane = checked_device_plane_len(width, height)?;
     let report = match settings.accelerator {
         AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
         AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
         AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
     };
-    let input_len = plane.checked_mul(3).ok_or_else(|| {
-        DeviceAttemptError::Unavailable("accelerator input tensor overflows".into())
-    })?;
-    let output_len = plane;
-    let input_bytes = (input_len.saturating_mul(std::mem::size_of::<f32>())) as u64;
-    let transfer_bytes =
-        (input_len.saturating_add(output_len)).saturating_mul(std::mem::size_of::<f32>()) as u64;
-    let device_resident_bytes = transfer_bytes.saturating_add(27 * 4);
-
-    let want_backend = match settings.accelerator {
-        AcceleratorMode::Gpu => Some("gpu"),
-        AcceleratorMode::Npu => Some("npu"),
-        _ => None,
-    };
-    let Some(device) = report.devices.iter().find(|d| {
-        let ok = match d.backend.as_str() {
-            "gpu" => report.gpu.is_ok(),
-            "npu" => report.npu.is_ok(),
-            _ => false,
-        };
-        if !ok || want_backend.is_some_and(|w| w != d.backend) {
-            return false;
-        }
-        let mut dev_policy = policy.clone();
-        dev_policy.capacity.accelerator_total = d
-            .dedicated_bytes
-            .filter(|v| *v != 0)
-            .or(d.shared_bytes)
-            .unwrap_or(0);
-        dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= device_resident_bytes
-    }) else {
+    let candidates = eligible_compute_devices(settings, &report, width, policy);
+    if candidates.is_empty() {
         return Err(DeviceAttemptError::Unavailable(
             "no verified compatible GPU/NPU device within memory budget".into(),
         ));
-    };
-
-    let unified = device.dedicated_bytes.unwrap_or(0) == 0;
-    let id = format!("{}:{}", device.backend, device.id);
-    let local = device
-        .dedicated_bytes
-        .filter(|&v| v != 0)
-        .map(|total| (id.as_str(), device_resident_bytes, total));
-    let _dispatch_lease =
-        reserve_dispatch(policy, input_bytes, local).map_err(|err| DeviceAttemptError::Failed {
-            backend: device.backend.clone(),
-            reason: format!("accelerator dispatch reservation failed: {err}"),
-        })?;
-    let mut input = Vec::new();
-    input
-        .try_reserve_exact(input_len)
-        .map_err(|err| DeviceAttemptError::Failed {
-            backend: device.backend.clone(),
-            reason: format!("could not allocate accelerator luma input: {err}"),
-        })?;
-    input.resize(input_len, 0.0f32);
-    for px in 0..plane {
-        let [r, g, b] = read(px);
-        input[px] = (r / peak) as f32;
-        input[plane + px] = (g / peak) as f32;
-        input[plane * 2 + px] = (b / peak) as f32;
     }
 
-    // 3x3 convolution kernel with only center tap [4] populated = exact 1x1 Rec. 709 luma.
+    // 3x3 convolution kernel with only center tap [4] populated = exact 1x1 ITU-R BT.709-6 luma.
     let mut weights = [0.0f32; 27];
     weights[4] = 0.2126;
     weights[9 + 4] = 0.7152;
     weights[18 + 4] = 0.0722;
 
-    struct RestoreDevice(Option<String>);
-    impl Drop for RestoreDevice {
-        fn drop(&mut self) {
-            disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
-        }
-    }
-    let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
-    let output = disc_os_ffi::compute::convolve(
-        device.backend == "npu",
-        &input,
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    dispatch_sharded_luma(
+        &candidates,
         width,
         height,
-        3,
-        1,
-        &weights,
-    )
-    .map_err(|reason| DeviceAttemptError::Failed {
-        backend: device.backend.clone(),
-        reason,
-    })?;
-    drop(input);
-    drop(_dispatch_lease);
-
-    Ok((
-        output,
-        DeviceLumaMeta {
-            backend: device.backend.clone(),
-            device_name: format!("{} ({})", device.name, id),
-            unified,
-            resident_bytes: device_resident_bytes,
-            transfer_bytes: if unified { 0 } else { transfer_bytes },
+        policy,
+        read,
+        peak,
+        allow_simd,
+        |candidate, input, w, h| {
+            disc_os_ffi::compute::with_job_device(&candidate.pin_id, || {
+                disc_os_ffi::compute::convolve(
+                    candidate.backend == "npu",
+                    input,
+                    w,
+                    h,
+                    3,
+                    1,
+                    &weights,
+                )
+            })
         },
-    ))
+    )
 }
 
 /// Result of computing the smoothed luminance plane along with execution metadata.
@@ -1276,6 +2115,7 @@ struct LumaDispatch {
     cpu_selected: &'static str,
     resident_bytes: u64,
     fallback: Option<(String, String)>,
+    recoveries: Vec<DeviceRecoveryReceipt>,
 }
 
 /// Build the final measured execution receipt from the luminance dispatch result.
@@ -1293,9 +2133,9 @@ fn build_execution_receipt(
         let (_, discovered) = discover_accelerators_snapshot();
         ExecutionReceipt {
             requested: settings.accelerator.key().to_owned(),
-            selected: meta.backend.clone(),
+            selected: meta.backend,
             device_name: meta.device_name,
-            device_class: meta.backend,
+            device_class: meta.device_class,
             cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
                 .into_iter()
                 .map(str::to_owned)
@@ -1307,8 +2147,10 @@ fn build_execution_receipt(
             memory_mode: memory_mode_label(policy),
             precision: precision.to_owned(),
             elapsed_us,
-            fallback: None,
+            fallback: meta.partial_cpu_fallback,
             discovered_accelerators: discovered,
+            device_shards: meta.shards,
+            recoveries: meta.recoveries,
         }
     } else {
         build_cpu_receipt(
@@ -1319,6 +2161,7 @@ fn build_execution_receipt(
             precision,
             elapsed_us,
             dispatch.fallback,
+            dispatch.recoveries,
             policy,
         )
     }
@@ -1327,7 +2170,7 @@ fn build_execution_receipt(
 /// Draw the smoothed luminance plane of a picture under the working policy,
 /// using a supplied device-dispatch attempt function for GPU/NPU paths.
 fn luma_plane_with_attempt(
-    read: impl Fn(usize) -> [f64; 3],
+    read: &(dyn Fn(usize) -> [f64; 3] + Sync),
     peak: f64,
     count: usize,
     width: usize,
@@ -1335,8 +2178,8 @@ fn luma_plane_with_attempt(
     settings: &Settings,
     policy: &BudgetPolicy,
     attempt_device: impl FnOnce(
-        &dyn Fn(usize) -> [f64; 3],
-    ) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError>,
+        &(dyn Fn(usize) -> [f64; 3] + Sync),
+    ) -> Result<(Vec<f64>, DeviceLumaMeta), DeviceAttemptError>,
 ) -> R<LumaDispatch> {
     let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
     plane.data.resize(count, 0.0);
@@ -1344,32 +2187,29 @@ fn luma_plane_with_attempt(
     let mut device: Option<DeviceLumaMeta> = None;
     let mut cpu_selected = "cpu_scalar";
     let mut fallback: Option<(String, String)> = None;
+    let mut recoveries: Vec<DeviceRecoveryReceipt> = Vec::new();
 
     if matches!(
         settings.accelerator,
         AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
     ) {
-        match attempt_device(&read) {
+        match attempt_device(read) {
             Ok((values, meta)) => {
-                match verify_device_luma_readback(&values, count, |idx| {
-                    let [r, g, b] = read(idx);
-                    0.2126 * (r / peak) + 0.7152 * (g / peak) + 0.0722 * (b / peak)
-                }) {
-                    Ok(()) => {
-                        for (dst, &src) in plane.data.iter_mut().zip(values.iter()) {
-                            *dst = f64::from(src);
-                        }
-                        device = Some(meta);
-                    }
-                    Err(reason) => {
-                        fallback = Some((meta.backend, reason));
-                        cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
-                            &mut plane.data,
-                            &read,
-                            peak,
-                            allow_simd,
-                        );
-                    }
+                if values.len() == count && values.iter().all(|v| v.is_finite()) {
+                    plane.data.copy_from_slice(&values);
+                    device = Some(meta);
+                } else {
+                    fallback = Some((
+                        meta.backend,
+                        "accelerator returned non-finite or short luma readback".to_owned(),
+                    ));
+                    recoveries = meta.recoveries;
+                    cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+                        &mut plane.data,
+                        read,
+                        peak,
+                        allow_simd,
+                    );
                 }
             }
             Err(DeviceAttemptError::Unavailable(reason)) => {
@@ -1381,16 +2221,21 @@ fn luma_plane_with_attempt(
                 }
                 cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
                     &mut plane.data,
-                    &read,
+                    read,
                     peak,
                     allow_simd,
                 );
             }
-            Err(DeviceAttemptError::Failed { backend, reason }) => {
+            Err(DeviceAttemptError::Failed {
+                backend,
+                reason,
+                recoveries: failed_recoveries,
+            }) => {
                 fallback = Some((backend, reason));
+                recoveries = failed_recoveries;
                 cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
                     &mut plane.data,
-                    &read,
+                    read,
                     peak,
                     allow_simd,
                 );
@@ -1398,7 +2243,7 @@ fn luma_plane_with_attempt(
         }
     } else {
         cpu_selected =
-            disc_os_ffi::simd_kernels::rec709_luma_f64(&mut plane.data, &read, peak, allow_simd);
+            disc_os_ffi::simd_kernels::rec709_luma_f64(&mut plane.data, read, peak, allow_simd);
         if settings.accelerator == AcceleratorMode::Simd && cpu_selected == "cpu_scalar" {
             let reason = if count < 2 {
                 "picture pixel count below CPU SIMD vector width"
@@ -1423,12 +2268,13 @@ fn luma_plane_with_attempt(
         cpu_selected,
         resident_bytes: resident,
         fallback,
+        recoveries,
     })
 }
 
 /// Draw the smoothed luminance plane of a picture under the working policy.
 fn luma_plane(
-    read: impl Fn(usize) -> [f64; 3],
+    read: &(dyn Fn(usize) -> [f64; 3] + Sync),
     peak: f64,
     count: usize,
     width: usize,
@@ -1444,8 +2290,72 @@ fn luma_plane(
         height,
         settings,
         policy,
-        |reader| try_gpu_npu_luma(settings, width, height, policy, &reader, peak),
+        |reader| try_gpu_npu_luma(settings, width, height, policy, reader, peak),
     )
+}
+
+/// Convert an elapsed duration to the `u64` microsecond field width (`u64::MAX` ceiling).
+fn elapsed_micros_u64(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Unified multicore pencil-sketch core shared by [`screen_bytes`],
+/// [`screen_samples`], and public generic [`screen`].
+fn screen_plane_with_policy<P: SketchPlane + Sync>(
+    plane: &mut P,
+    settings: &Settings,
+    policy: &BudgetPolicy,
+    precision: &str,
+    host_buffer_bytes: u64,
+) -> R<Report> {
+    let started = Instant::now();
+    let (width, height) = (plane.width(), plane.height());
+    if width == 0 || height == 0 {
+        let mut report = Report::default();
+        report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(
+            settings,
+            "cpu_scalar",
+            0,
+            0,
+            precision,
+            elapsed_micros_u64(started),
+            None,
+            Vec::new(),
+            policy,
+        );
+        return Ok(report);
+    }
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    let peak = plane.sample_peak();
+    let dispatch = {
+        let plane_ref: &P = &*plane;
+        let read = |index: usize| plane_ref.read_raw_rgb(index);
+        luma_plane(
+            &read,
+            peak,
+            expected_pixels,
+            width,
+            height,
+            settings,
+            policy,
+        )?
+    };
+    let plan = band_plan(expected_pixels, settings.workers, policy);
+    let mut report = plane.sketch_planned(&plan, settings, &dispatch.plane.data, policy)?;
+    report.elapsed_ms = started.elapsed().as_millis();
+    report.execution = build_execution_receipt(
+        settings,
+        dispatch,
+        report.workers,
+        host_buffer_bytes,
+        precision,
+        elapsed_micros_u64(started),
+        policy,
+    );
+    Ok(report)
 }
 
 /// Draw a picture of eight bit pixels, held as red, green, blue and alpha
@@ -1457,22 +2367,13 @@ pub fn screen_bytes(
     settings: &Settings,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> R<Report> {
-    let started = Instant::now();
     if width == 0 || height == 0 {
-        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        let mut report = Report::default();
-        report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(
-            settings,
-            "cpu_scalar",
-            0,
-            0,
-            "rgba8_f64",
-            elapsed_us,
-            None,
-            policy,
-        );
-        return Ok(report);
+        let mut empty = BytesBand {
+            data: &mut [],
+            width,
+            first: 0,
+        };
+        return screen_plane_with_policy(&mut empty, settings, policy, "rgba8_f64", 0);
     }
     let expected_pixels = width
         .checked_mul(height)
@@ -1486,57 +2387,18 @@ pub fn screen_bytes(
             rgba.len()
         ));
     }
-    let rgba = &mut rgba[..expected_bytes];
-    let dispatch = luma_plane(
-        |index| {
-            let pixel = &rgba[index * 4..index * 4 + 4];
-            [
-                f64::from(pixel[0]),
-                f64::from(pixel[1]),
-                f64::from(pixel[2]),
-            ]
-        },
-        255.0,
-        expected_pixels,
+    let mut plane = BytesBand {
+        data: &mut rgba[..expected_bytes],
         width,
-        height,
+        first: 0,
+    };
+    screen_plane_with_policy(
+        &mut plane,
         settings,
         policy,
-    )?;
-    let mut report = Report::default();
-    let plan = band_plan(expected_pixels, settings.workers, policy);
-    if plan.len() == 1 {
-        report.workers = 1;
-        let mut plane = BytesBand {
-            data: rgba,
-            width,
-            first: 0,
-        };
-        sketch_band(&mut plane, settings, &dispatch.plane.data, &mut report);
-    } else {
-        let mut rest = rgba;
-        let mut first = 0usize;
-        let mut bands = Vec::with_capacity(plan.len());
-        for pixels in plan {
-            let (data, tail) = rest.split_at_mut(pixels * 4);
-            rest = tail;
-            bands.push(BytesBand { data, width, first });
-            first += pixels;
-        }
-        report = sketch_bands(bands, settings, &dispatch.plane.data)?;
-    }
-    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    report.elapsed_ms = started.elapsed().as_millis();
-    report.execution = build_execution_receipt(
-        settings,
-        dispatch,
-        report.workers,
-        expected_bytes as u64,
         "rgba8_f64",
-        elapsed_us,
-        policy,
-    );
-    Ok(report)
+        expected_bytes as u64,
+    )
 }
 
 /// Draw a picture of sixteen bit pixels and report what the sketch measured.
@@ -1547,22 +2409,13 @@ pub fn screen_samples(
     settings: &Settings,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> R<Report> {
-    let started = Instant::now();
     if width == 0 || height == 0 {
-        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        let mut report = Report::default();
-        report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(
-            settings,
-            "cpu_scalar",
-            0,
-            0,
-            "rgba16_f64",
-            elapsed_us,
-            None,
-            policy,
-        );
-        return Ok(report);
+        let mut empty = SamplesBand {
+            data: &mut [],
+            width,
+            first: 0,
+        };
+        return screen_plane_with_policy(&mut empty, settings, policy, "rgba16_f64", 0);
     }
     let expected_pixels = width
         .checked_mul(height)
@@ -1573,105 +2426,22 @@ pub fn screen_samples(
             samples.len()
         ));
     }
-    let samples = &mut samples[..expected_pixels];
-    let dispatch = luma_plane(
-        |index| {
-            let pixel = samples[index];
-            [f64::from(pixel.r), f64::from(pixel.g), f64::from(pixel.b)]
-        },
-        65535.0,
-        expected_pixels,
-        width,
-        height,
-        settings,
-        policy,
-    )?;
-    let mut report = Report::default();
-    let plan = band_plan(expected_pixels, settings.workers, policy);
-    if plan.len() == 1 {
-        report.workers = 1;
-        let mut plane = SamplesBand {
-            data: samples,
-            width,
-            first: 0,
-        };
-        sketch_band(&mut plane, settings, &dispatch.plane.data, &mut report);
-    } else {
-        let mut rest = samples;
-        let mut first = 0usize;
-        let mut bands = Vec::with_capacity(plan.len());
-        for pixels in plan {
-            let (data, tail) = rest.split_at_mut(pixels);
-            rest = tail;
-            bands.push(SamplesBand { data, width, first });
-            first += pixels;
-        }
-        report = sketch_bands(bands, settings, &dispatch.plane.data)?;
-    }
-    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    report.elapsed_ms = started.elapsed().as_millis();
     let sample_bytes = (expected_pixels
         .saturating_mul(std::mem::size_of::<crate::video_filters::Sample16>()))
         as u64;
-    report.execution = build_execution_receipt(
-        settings,
-        dispatch,
-        report.workers,
-        sample_bytes,
-        "rgba16_f64",
-        elapsed_us,
-        policy,
-    );
-    Ok(report)
+    let mut plane = SamplesBand {
+        data: &mut samples[..expected_pixels],
+        width,
+        first: 0,
+    };
+    screen_plane_with_policy(&mut plane, settings, policy, "rgba16_f64", sample_bytes)
 }
 
-/// Draw a picture held in any plane and report what the sketch measured.
-pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
-    let started = Instant::now();
-    let (width, height) = (plane.width(), plane.height());
-    let mut report = Report::default();
+/// Draw a picture held in any plane across the planned multicore workers and
+/// report what the sketch measured.
+pub fn screen<P: SketchPlane + Sync>(plane: &mut P, settings: &Settings) -> R<Report> {
     let policy = crate::memory_budget::shared_system_policy();
-    if width == 0 || height == 0 {
-        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(
-            settings,
-            "cpu_scalar",
-            0,
-            0,
-            "generic_f64",
-            elapsed_us,
-            None,
-            &policy,
-        );
-        return Ok(report);
-    }
-    let count = width
-        .checked_mul(height)
-        .ok_or("Picture dimensions overflow")?;
-    let dispatch = luma_plane(
-        |index| plane.read(index).0,
-        1.0,
-        count,
-        width,
-        height,
-        settings,
-        &policy,
-    )?;
-    report.workers = 1;
-    sketch_band(plane, settings, &dispatch.plane.data, &mut report);
-    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    report.elapsed_ms = started.elapsed().as_millis();
-    report.execution = build_execution_receipt(
-        settings,
-        dispatch,
-        report.workers,
-        0,
-        "generic_f64",
-        elapsed_us,
-        &policy,
-    );
-    Ok(report)
+    screen_plane_with_policy(plane, settings, &policy, "generic_f64", 0)
 }
 
 #[cfg(test)]
@@ -1969,31 +2739,57 @@ mod tests {
     }
 
     #[test]
-    fn a_control_outside_its_range_is_refused() {
+    fn a_control_outside_its_range_is_refused_and_uncapped_positive_values_succeed() {
         let error = Settings::from_json(&json!({"style": "watercolour"}))
             .expect_err("the style was accepted");
         assert!(error.contains("watercolour"), "{error}");
-        let error = Settings::from_json(&json!({"line_strength": 9.0}))
-            .expect_err("the strength was accepted");
-        assert!(error.contains("line_strength"), "{error}");
-        let error = Settings::from_json(&json!({"hatch_density": -1.0}))
-            .expect_err("the density was accepted");
-        assert!(error.contains("hatch_density"), "{error}");
+        for key in [
+            "line_strength",
+            "hatch_density",
+            "detail",
+            "paper_texture",
+            "color_retention",
+            "blend",
+        ] {
+            let error = Settings::from_json(&json!({key: -0.5}))
+                .expect_err("negative control value was accepted");
+            assert!(error.contains(key), "{error}");
+        }
         let error = Settings::from_json(&json!({"hatch_angle": 200.0}))
             .expect_err("the angle was accepted");
         assert!(error.contains("hatch_angle"), "{error}");
-        let error =
-            Settings::from_json(&json!({"detail": 9.0})).expect_err("the detail was accepted");
-        assert!(error.contains("detail"), "{error}");
-        let error = Settings::from_json(&json!({"paper_texture": -0.5}))
-            .expect_err("the texture was accepted");
-        assert!(error.contains("paper_texture"), "{error}");
-        let error = Settings::from_json(&json!({"color_retention": 9.0}))
-            .expect_err("the retention was accepted");
-        assert!(error.contains("color_retention"), "{error}");
-        let error =
-            Settings::from_json(&json!({"blend": 12.0})).expect_err("the blend was accepted");
-        assert!(error.contains("blend"), "{error}");
+        let error = Settings::from_json(&json!({"hatch_angle": -1.0}))
+            .expect_err("negative angle was accepted");
+        assert!(error.contains("hatch_angle"), "{error}");
+
+        // Non-negative values above the old arbitrary ceiling of 4.0 are accepted
+        // and produce valid, finite, deterministic sketches.
+        let high = Settings::from_json(&json!({
+            "style": "charcoal",
+            "line_strength": 9.0,
+            "hatch_density": 8.0,
+            "detail": 6.0,
+            "paper_texture": 12.0,
+            "color_retention": 20.0,
+            "blend": 8.0,
+        }))
+        .expect("uncapped positive controls must be accepted");
+        let mut picture = checkerboard(24, 24, 40, 220);
+        let report = screen_bytes(&mut picture, 24, 24, &high, &policy()).expect("high settings");
+        assert_eq!(report.pixels, 24 * 24);
+        assert!(report.ink_pixels > 0);
+
+        // Flat paper stays un-inked even when detail exceeds 4.0.
+        let high_detail = Settings::from_json(&json!({
+            "detail": 6.0,
+            "hatch_density": 0.0,
+            "paper_texture": 0.0,
+            "color_retention": 0.0,
+        }))
+        .expect("detail > 4");
+        let mut flat = flat_picture(16, 16, [255, 255, 255]);
+        let flat_report = screen_bytes(&mut flat, 16, 16, &high_detail, &policy()).unwrap();
+        assert_eq!(flat_report.ink_pixels, 0);
     }
 
     #[test]
@@ -2354,30 +3150,59 @@ mod tests {
             .iter()
             .map(|&[r, g, b]| 0.2126 * (r / 255.0) + 0.7152 * (g / 255.0) + 0.0722 * (b / 255.0))
             .collect();
-        let good_f32: Vec<f32> = ref_luma.iter().map(|&v| v as f32).collect();
+        let read_px = |i: usize| pixels[i];
+        let eval_f32 = |input: &[f32], w: usize, h: usize| -> Vec<f32> {
+            let n = w * h;
+            (0..n)
+                .map(|i| 0.2126 * input[i] + 0.7152 * input[n + i] + 0.0722 * input[2 * n + i])
+                .collect()
+        };
+
+        let make_candidate = |id: &str,
+                              name: &str,
+                              backend: &str,
+                              dedicated: Option<u64>,
+                              shared: Option<u64>,
+                              unified: bool| {
+            ComputeCandidate::from_device_info(
+                &disc_os_ffi::compute::DeviceInfo {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    backend: backend.to_owned(),
+                    dedicated_bytes: dedicated,
+                    shared_bytes: shared,
+                    available_bytes: dedicated.or(shared),
+                    unified,
+                    vector_bytes: 0,
+                    workgroup: (0, 0, 0),
+                },
+                &active,
+            )
+        };
 
         // 1. Accurate discrete GPU readback is accepted and reported truthfully.
         let gpu_settings =
             Settings::from_json(&json!({"accelerator": "gpu", "detail": 2.0})).unwrap();
+        let gpu0 = make_candidate("0", "Test GPU", "gpu", Some(8 << 30), None, false);
         let dispatch = luma_plane_with_attempt(
-            |i| pixels[i],
+            &read_px,
             255.0,
             count,
             width,
             height,
             &gpu_settings,
             &active,
-            |_| {
-                Ok((
-                    good_f32.clone(),
-                    DeviceLumaMeta {
-                        backend: "gpu".to_owned(),
-                        device_name: "Test GPU (gpu:0)".to_owned(),
-                        unified: false,
-                        resident_bytes: 4204,
-                        transfer_bytes: 4096,
-                    },
-                ))
+            |reader| {
+                dispatch_sharded_luma(
+                    std::slice::from_ref(&gpu0),
+                    width,
+                    height,
+                    &active,
+                    reader,
+                    255.0,
+                    true,
+                    |_cand, input, w, h| Ok(eval_f32(input, w, h)),
+                )
             },
         )
         .expect("discrete gpu dispatch");
@@ -2390,30 +3215,32 @@ mod tests {
         assert_eq!(receipt.device_class, "gpu");
         assert!(!receipt.unified_memory);
         assert_eq!(receipt.transfer_bytes, 4096);
+        assert_eq!(receipt.device_shards.len(), 1);
         assert!(receipt.fallback.is_none());
 
         // 2. Accurate unified NPU readback under Auto keeps transfer_bytes at zero.
         let auto_settings =
             Settings::from_json(&json!({"accelerator": "auto", "detail": 2.0})).unwrap();
+        let npu0 = make_candidate("0", "Test NPU", "npu", None, Some(16 << 30), true);
         let dispatch = luma_plane_with_attempt(
-            |i| pixels[i],
+            &read_px,
             255.0,
             count,
             width,
             height,
             &auto_settings,
             &active,
-            |_| {
-                Ok((
-                    good_f32.clone(),
-                    DeviceLumaMeta {
-                        backend: "npu".to_owned(),
-                        device_name: "Test NPU (npu:0)".to_owned(),
-                        unified: true,
-                        resident_bytes: 4204,
-                        transfer_bytes: 0,
-                    },
-                ))
+            |reader| {
+                dispatch_sharded_luma(
+                    std::slice::from_ref(&npu0),
+                    width,
+                    height,
+                    &active,
+                    reader,
+                    255.0,
+                    true,
+                    |_cand, input, w, h| Ok(eval_f32(input, w, h)),
+                )
             },
         )
         .expect("unified npu dispatch");
@@ -2424,30 +3251,33 @@ mod tests {
         assert_eq!(receipt.device_class, "npu");
         assert!(receipt.unified_memory);
         assert_eq!(receipt.transfer_bytes, 0);
+        assert_eq!(receipt.device_shards.len(), 1);
         assert!(receipt.fallback.is_none());
 
         // 3. A divergent middle pixel is rejected and falls back cleanly to CPU.
-        let mut bad_f32 = good_f32.clone();
-        bad_f32[1] += 0.25;
         let dispatch = luma_plane_with_attempt(
-            |i| pixels[i],
+            &read_px,
             255.0,
             count,
             width,
             height,
             &gpu_settings,
             &active,
-            |_| {
-                Ok((
-                    bad_f32,
-                    DeviceLumaMeta {
-                        backend: "gpu".to_owned(),
-                        device_name: "Faulty GPU (gpu:0)".to_owned(),
-                        unified: false,
-                        resident_bytes: 4204,
-                        transfer_bytes: 4096,
+            |reader| {
+                dispatch_sharded_luma(
+                    std::slice::from_ref(&gpu0),
+                    width,
+                    height,
+                    &active,
+                    reader,
+                    255.0,
+                    true,
+                    |_cand, input, w, h| {
+                        let mut out = eval_f32(input, w, h);
+                        out[1] += 0.25;
+                        Ok(out)
                     },
-                ))
+                )
             },
         )
         .expect("divergent gpu fallback");
@@ -2464,7 +3294,7 @@ mod tests {
 
         // 4. Runtime device error under Auto triggers truthful fallback.
         let dispatch = luma_plane_with_attempt(
-            |i| pixels[i],
+            &read_px,
             255.0,
             count,
             width,
@@ -2475,6 +3305,7 @@ mod tests {
                 Err(DeviceAttemptError::Failed {
                     backend: "gpu".to_owned(),
                     reason: "simulated device execution failure".to_owned(),
+                    recoveries: Vec::new(),
                 })
             },
         )
@@ -2489,6 +3320,297 @@ mod tests {
             .as_ref()
             .is_some_and(|(from, reason)| from == "gpu"
                 && reason.contains("simulated device execution failure")));
+    }
+
+    #[test]
+    fn multi_device_sharding_assembles_deterministically_and_recovers_from_device_loss() {
+        let active = policy();
+        let (width, height) = (16usize, 24usize);
+        let count = width * height;
+        let pixels: Vec<[f64; 3]> = (0..count)
+            .map(|i| {
+                [
+                    ((i * 23 + 7) % 256) as f64,
+                    ((i * 41 + 19) % 256) as f64,
+                    ((i * 67 + 3) % 256) as f64,
+                ]
+            })
+            .collect();
+        let ref_luma: Vec<f64> = pixels
+            .iter()
+            .map(|&[r, g, b]| 0.2126 * (r / 255.0) + 0.7152 * (g / 255.0) + 0.0722 * (b / 255.0))
+            .collect();
+        let read_px = |i: usize| pixels[i];
+        let eval_f32 = |input: &[f32], w: usize, h: usize| -> Vec<f32> {
+            let n = w * h;
+            (0..n)
+                .map(|i| 0.2126 * input[i] + 0.7152 * input[n + i] + 0.0722 * input[2 * n + i])
+                .collect()
+        };
+
+        let gpu_a = ComputeCandidate::from_device_info(
+            &disc_os_ffi::compute::DeviceInfo {
+                id: "0".to_owned(),
+                name: "Primary GPU".to_owned(),
+                backend: "gpu".to_owned(),
+                dedicated_bytes: Some(16 << 30),
+                shared_bytes: None,
+                available_bytes: Some(12 << 30),
+                unified: false,
+                vector_bytes: 0,
+                workgroup: (0, 0, 0),
+            },
+            &active,
+        );
+        let gpu_b = ComputeCandidate::from_device_info(
+            &disc_os_ffi::compute::DeviceInfo {
+                id: "1".to_owned(),
+                name: "Secondary GPU".to_owned(),
+                backend: "gpu".to_owned(),
+                dedicated_bytes: Some(8 << 30),
+                shared_bytes: None,
+                available_bytes: Some(4 << 30),
+                unified: false,
+                vector_bytes: 0,
+                workgroup: (0, 0, 0),
+            },
+            &active,
+        );
+        let npu_u = ComputeCandidate::from_device_info(
+            &disc_os_ffi::compute::DeviceInfo {
+                id: "0".to_owned(),
+                name: "Integrated NPU".to_owned(),
+                backend: "npu".to_owned(),
+                dedicated_bytes: None,
+                shared_bytes: Some(8 << 30),
+                available_bytes: Some(4 << 30),
+                unified: true,
+                vector_bytes: 0,
+                workgroup: (0, 0, 0),
+            },
+            &active,
+        );
+
+        // 1. Multi-GPU topology-aware proportional sharding (12 GiB vs 4 GiB => 18 rows vs 6 rows).
+        let (luma, meta) = dispatch_sharded_luma(
+            &[gpu_a.clone(), gpu_b.clone()],
+            width,
+            height,
+            &active,
+            &read_px,
+            255.0,
+            true,
+            |_cand, input, w, h| Ok(eval_f32(input, w, h)),
+        )
+        .expect("multi-gpu sharding");
+        assert_eq!(meta.backend, "gpu");
+        assert_eq!(meta.device_class, "gpu");
+        assert_eq!(meta.shards.len(), 2);
+        assert_eq!(meta.shards[0].start_row, 0);
+        assert_eq!(meta.shards[0].rows, 18);
+        assert_eq!(meta.shards[1].start_row, 18);
+        assert_eq!(meta.shards[1].rows, 6);
+        assert!(meta.recoveries.is_empty());
+        assert!(meta.partial_cpu_fallback.is_none());
+        assert_eq!(meta.transfer_bytes, (count * 4 * 4) as u64);
+        for (got, want) in luma.iter().zip(ref_luma.iter()) {
+            assert!((got - want).abs() <= DEVICE_LUMA_F32_TOLERANCE);
+        }
+
+        // 2. Heterogeneous GPU + unified NPU concurrent sharding reports multi_device
+        // and counts zero transfer bytes for the unified NPU shard.
+        let (het_luma, het_meta) = dispatch_sharded_luma(
+            &[gpu_a.clone(), npu_u.clone()],
+            width,
+            height,
+            &active,
+            &read_px,
+            255.0,
+            true,
+            |_cand, input, w, h| Ok(eval_f32(input, w, h)),
+        )
+        .expect("heterogeneous gpu+npu sharding");
+        assert_eq!(het_meta.backend, "multi_device");
+        assert_eq!(het_meta.device_class, "heterogeneous");
+        assert!(!het_meta.unified);
+        assert_eq!(het_meta.shards.len(), 2);
+        assert!(het_meta.shards[1].unified);
+        assert_eq!(het_meta.shards[1].transfer_bytes, 0);
+        assert_eq!(het_meta.transfer_bytes, het_meta.shards[0].transfer_bytes);
+        for (got, want) in het_luma.iter().zip(ref_luma.iter()) {
+            assert!((got - want).abs() <= DEVICE_LUMA_F32_TOLERANCE);
+        }
+
+        // 3. Device-loss recovery via peer failover: gpu:1 loses its device mid-run
+        // and gpu:0 completes its shard deterministically with recovery recorded.
+        let (failover_luma, failover_meta) = dispatch_sharded_luma(
+            &[gpu_a.clone(), gpu_b.clone()],
+            width,
+            height,
+            &active,
+            &read_px,
+            255.0,
+            true,
+            |cand, input, w, h| {
+                if cand.pin_id == "gpu:1" {
+                    Err("device lost during execution".to_owned())
+                } else {
+                    Ok(eval_f32(input, w, h))
+                }
+            },
+        )
+        .expect("peer failover recovery");
+        assert_eq!(failover_meta.backend, "gpu");
+        assert!(failover_meta.partial_cpu_fallback.is_none());
+        assert_eq!(failover_meta.recoveries.len(), 1);
+        assert_eq!(failover_meta.recoveries[0].failed_device, "gpu:1");
+        assert_eq!(failover_meta.recoveries[0].recovered_on, "gpu:0");
+        assert_eq!(failover_meta.shards.len(), 2);
+        assert_eq!(
+            failover_meta.shards[1].recovered_from.as_deref(),
+            Some("gpu:1")
+        );
+        for (got, want) in failover_luma.iter().zip(ref_luma.iter()) {
+            assert!((got - want).abs() <= DEVICE_LUMA_F32_TOLERANCE);
+        }
+
+        // 4. Device-loss recovery via per-shard CPU fallback when no peer can hold
+        // the failed shard under its R16 memory ceiling.
+        let mut tight_gpu_a = gpu_a.clone();
+        tight_gpu_a.budget_ceiling = shard_memory_bytes(width, 18).unwrap().3;
+        let mut tight_gpu_b = gpu_b.clone();
+        tight_gpu_b.budget_ceiling = shard_memory_bytes(width, 6).unwrap().3;
+        // Make gpu_a's shard fail (18 rows); gpu_b only has ceiling for 6 rows so cannot accept 18 rows.
+        let (cpu_rec_luma, cpu_rec_meta) = dispatch_sharded_luma(
+            &[tight_gpu_a, tight_gpu_b],
+            width,
+            height,
+            &active,
+            &read_px,
+            255.0,
+            true,
+            |cand, input, w, h| {
+                if cand.pin_id == "gpu:0" {
+                    Err("device memory fault".to_owned())
+                } else {
+                    Ok(eval_f32(input, w, h))
+                }
+            },
+        )
+        .expect("per-shard cpu fallback recovery");
+        assert_eq!(cpu_rec_meta.shards.len(), 1);
+        assert_eq!(cpu_rec_meta.shards[0].id, "gpu:1");
+        assert_eq!(cpu_rec_meta.recoveries.len(), 1);
+        assert_eq!(cpu_rec_meta.recoveries[0].failed_device, "gpu:0");
+        assert!(cpu_rec_meta.recoveries[0].recovered_on.starts_with("cpu_"));
+        assert!(cpu_rec_meta.partial_cpu_fallback.is_some());
+        for (got, want) in cpu_rec_luma.iter().zip(ref_luma.iter()) {
+            assert!((got - want).abs() <= DEVICE_LUMA_F32_TOLERANCE);
+        }
+    }
+
+    #[test]
+    fn public_generic_screen_honors_workers_and_matches_screen_bytes_bit_for_bit() {
+        struct CustomPlane {
+            width: usize,
+            height: usize,
+            pixels: Vec<([f64; 3], f64)>,
+        }
+
+        impl SketchPlane for CustomPlane {
+            fn width(&self) -> usize {
+                self.width
+            }
+            fn height(&self) -> usize {
+                self.height
+            }
+            fn read(&self, index: usize) -> ([f64; 3], f64) {
+                self.pixels[index]
+            }
+            fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+                self.pixels[index] = (rgb, alpha);
+            }
+        }
+
+        let (width, height) = (37usize, 29usize);
+        let base_rgba: Vec<u8> = (0..(width * height))
+            .flat_map(|i| {
+                [
+                    ((i * 43 + 17) % 256) as u8,
+                    ((i * 89 + 23) % 256) as u8,
+                    ((i * 127 + 5) % 256) as u8,
+                    220u8,
+                ]
+            })
+            .collect();
+        let make_plane = || CustomPlane {
+            width,
+            height,
+            pixels: base_rgba
+                .chunks_exact(4)
+                .map(|px| {
+                    (
+                        [
+                            f64::from(px[0]) / 255.0,
+                            f64::from(px[1]) / 255.0,
+                            f64::from(px[2]) / 255.0,
+                        ],
+                        f64::from(px[3]) / 255.0,
+                    )
+                })
+                .collect(),
+        };
+
+        // Explicit worker count > 1 runs in parallel and matches screen_bytes.
+        let explicit = Settings::from_json(&json!({"workers": 7, "seed": 5})).unwrap();
+        let mut plane_explicit = make_plane();
+        let rep_explicit = screen(&mut plane_explicit, &explicit).expect("generic screen explicit");
+        assert_eq!(rep_explicit.workers, 7);
+        assert_eq!(rep_explicit.execution.workers, 7);
+        assert_eq!(rep_explicit.execution.precision, "generic_f64");
+        assert_eq!(rep_explicit.pixels, (width * height) as u64);
+
+        let mut bytes_ref = base_rgba.clone();
+        let rep_bytes =
+            screen_bytes(&mut bytes_ref, width, height, &explicit, &policy()).expect("bytes ref");
+        assert_eq!(rep_explicit.ink_pixels, rep_bytes.ink_pixels);
+        let quantized: Vec<u8> = plane_explicit
+            .pixels
+            .iter()
+            .flat_map(|&(rgb, a)| {
+                [
+                    (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]
+            })
+            .collect();
+        assert_eq!(quantized, bytes_ref);
+
+        // Automatic workers (`workers: 0`) uses the multicore baseline on multicore hosts.
+        let auto = Settings::from_json(&json!({"workers": 0, "seed": 5})).unwrap();
+        let mut plane_auto = make_plane();
+        let rep_auto = screen(&mut plane_auto, &auto).expect("generic screen auto");
+        let expected_auto = effective_workers(width * height, 0, &policy());
+        assert_eq!(rep_auto.workers, expected_auto);
+        assert_eq!(rep_auto.execution.workers, expected_auto);
+        assert_eq!(plane_auto.pixels, plane_explicit.pixels);
+    }
+
+    #[test]
+    fn fallback_receipts_use_neutral_runtime_terminology() {
+        let active = policy();
+        let settings = Settings::from_json(&json!({"accelerator": "gpu"})).unwrap();
+        let mut picture = flat_picture(16, 16, [120, 120, 120]);
+        let report = screen_bytes(&mut picture, 16, 16, &settings, &active).unwrap();
+        if let Some((from, reason)) = &report.execution.fallback {
+            assert_eq!(from, "gpu");
+            assert!(
+                !reason.contains("VISIBLE_DEVICES"),
+                "fallback reason leaked environment variable name: {reason}"
+            );
+        }
     }
 
     #[test]

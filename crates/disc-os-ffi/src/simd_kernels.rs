@@ -171,10 +171,13 @@ pub fn narrow_u16_to_u8(v: u16) -> u8 {
     ((u32::from(v) * 255 + 32_767) / 65_535) as u8
 }
 
-/// Rec. 709 luminance from RGB with the supplied channel peak (1, 255 or 65535).
+/// ITU-R BT.709-6 luminance (`Y = 0.2126*R + 0.7152*G + 0.0722*B`) from RGB
+/// with the supplied channel peak (1, 255 = `u8::MAX`, or 65535 = `u16::MAX`).
 /// Divide before weighting and keep the scalar order of additions, even on
 /// processors with fused multiply-add.
-/// Return the kernel that processed full vectors, or scalar for a short plane.
+/// Return the kernel that processed full hardware SIMD vectors (exact ISA `f64`
+/// register lane widths: SSE4.2 / NEON 128-bit = 2 lanes, AVX2 256-bit = 4
+/// lanes, AVX-512F 512-bit = 8 lanes), or `cpu_scalar` for a short plane.
 pub fn rec709_luma_f64(
     out: &mut [f64],
     read: impl Fn(usize) -> [f64; 3],

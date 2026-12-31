@@ -259,11 +259,18 @@ fn decode_prores_rgba16(
     data: &[u8],
     width: usize,
     height: usize,
+    color: Option<&mut disc_library::time_remap::ColorMetadata>,
 ) -> Result<disc_library::time_remap::Picture, String> {
     let decoded = disc_library::mezzanine_codecs::decode_prores_frame_within_budget(
         data,
         data.len(),
     )?;
+    if let Some(color) = color {
+        color.primaries = u16::from(decoded.primaries);
+        color.transfer_characteristics = u16::from(decoded.transfer);
+        color.matrix_coefficients = u16::from(decoded.matrix);
+        color.full_range = decoded.full_range;
+    }
     if decoded.width as usize != width || decoded.height as usize != height {
         return Err(format!(
             "ProRes frame is {}x{} but the track is {width}x{height}",
@@ -1015,8 +1022,14 @@ fn decode_png_sample_rgb16(
     sample: &[u8],
     width: usize,
     height: usize,
+    color: Option<&mut disc_library::time_remap::ColorMetadata>,
 ) -> Result<disc_library::time_remap::Picture, String> {
     let (decoded, _) = crate::color_scopes::decode_still_picture(path, sample, true)?;
+    if let Some(color) = color {
+        color.primaries = decoded.primaries.unwrap_or(color.primaries);
+        color.transfer_characteristics = decoded.transfer.unwrap_or(color.transfer_characteristics);
+        color.matrix_coefficients = decoded.matrix.unwrap_or(color.matrix_coefficients);
+    }
     if decoded.width != width || decoded.height != height {
         return Err("PNG picture dimensions differ from the track".into());
     }
@@ -1157,6 +1170,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                     &sample,
                     video.width as usize,
                     video.height as usize,
+                    None,
                 )?));
             }
             (
@@ -1176,6 +1190,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                     &sample,
                     video.width as usize,
                     video.height as usize,
+                    None,
                 )?));
             }
             (
@@ -2169,7 +2184,7 @@ enum PrecisionReaderBackend {
 pub struct PrecisionVideoReader {
     header: PrecisionHeader,
     backend: PrecisionReaderBackend,
-    cache: std::collections::HashMap<usize, PrecisionFrame>,
+    cache: std::collections::HashMap<usize, (PrecisionFrame, disc_library::time_remap::ColorMetadata)>,
     lru: std::collections::VecDeque<usize>,
     max_cached_frames: usize,
     bytes_read: u64,
@@ -2187,12 +2202,15 @@ impl PictureTiming {
     pub(crate) fn apply(&self, writer: &mut Mp4Writer, delay_ms: u64) -> Result<(), String> {
         // Round absolute boundaries on the source clock so fractional frame
         // periods do not accumulate drift over the length of the movie.
+        // SI exact conversion: 1 s = 1_000_000_000 ns (half-unit rounding +500_000_000).
         let (scale, _) = mp4::delayed_rate(self.timescale, 1, delay_ms)?;
         let tick = |ns: u64| (u128::from(ns) * u128::from(scale) + 500_000_000) / 1_000_000_000;
         let mut durations = Vec::new();
-        durations.try_reserve_exact(self.boundaries_ns.len() - 1)
+        durations
+            .try_reserve_exact(self.boundaries_ns.len() - 1)
             .map_err(|e| format!("Cannot allocate picture durations: {e}"))?;
         for pair in self.boundaries_ns.windows(2) {
+            // ISO/IEC 14496-12 `stts` `sample_delta` is an unsigned 32-bit integer (`u32::MAX`).
             let duration = u32::try_from(tick(pair[1]) - tick(pair[0]))
                 .map_err(|_| "Picture duration exceeds the movie clock range")?;
             if duration == 0 {
@@ -2415,17 +2433,33 @@ impl PrecisionVideoReader {
             return Err("The video has invalid presentation times".into());
         }
         let (num, den) = self.header.fps;
-        if times.len() < 3 || num == 0 || times.iter().enumerate().all(|(i, &ns)| {
-            let fixed = i as u128 * 1_000_000_000 * u128::from(den) / u128::from(num);
-            fixed.abs_diff(u128::from(ns)) <= 1
-        }) {
+        // Fewer than 3 boundaries (< 2 frames) cannot exhibit variable frame durations.
+        // A 1 ns tolerance covers exact integer division truncation on rational `10^9 * den / num`.
+        if times.len() < 3
+            || num == 0
+            || times.iter().enumerate().all(|(i, &ns)| {
+                let fixed = i as u128 * 1_000_000_000 * u128::from(den) / u128::from(num);
+                fixed.abs_diff(u128::from(ns)) <= 1
+            })
+        {
             return Ok(None);
         }
+        // Fallback clock scale is 1 microsecond (`1_000_000` ticks/s, SI exact).
         let timescale = match &self.backend {
             PrecisionReaderBackend::Mp4 { video, .. } => video.timescale,
             _ => 1_000_000,
         };
-        Ok(Some(PictureTiming { boundaries_ns: times, timescale }))
+        Ok(Some(PictureTiming {
+            boundaries_ns: times,
+            timescale,
+        }))
+    }
+
+    pub(crate) fn hdr_boxes(&self) -> &[([u8; 4], Vec<u8>)] {
+        match &self.backend {
+            PrecisionReaderBackend::Mp4 { video, .. } => &video.hdr_boxes,
+            _ => &[],
+        }
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -2507,9 +2541,14 @@ impl PrecisionVideoReader {
         }
     }
 
-    fn cache_put(&mut self, index: usize, frame: PrecisionFrame) {
+    fn cache_put(
+        &mut self,
+        index: usize,
+        frame: PrecisionFrame,
+        color: disc_library::time_remap::ColorMetadata,
+    ) {
         let fb = precision_frame_bytes(&frame);
-        if let Some(prev) = self.cache.insert(index, frame) {
+        if let Some((prev, _)) = self.cache.insert(index, (frame, color)) {
             self.cache_bytes = self
                 .cache_bytes
                 .saturating_sub(precision_frame_bytes(&prev))
@@ -2518,7 +2557,7 @@ impl PrecisionVideoReader {
         }
         while self.cache.len() > self.max_cached_frames {
             if let Some(evict) = self.lru.pop_front() {
-                if let Some(old) = self.cache.remove(&evict) {
+                if let Some((old, _)) = self.cache.remove(&evict) {
                     self.cache_bytes = self
                         .cache_bytes
                         .saturating_sub(precision_frame_bytes(&old));
@@ -2532,6 +2571,15 @@ impl PrecisionVideoReader {
     }
 
     pub fn load_frame(&mut self, display_index: usize) -> Result<PrecisionFrame, String> {
+        self.load_frame_with_color(display_index).map(|(frame, _)| frame)
+    }
+
+    /// RGB pictures store pixels only. Keep their decoded colour tags with
+    /// the corresponding frame, including on cache hits and timeline seeks.
+    pub(crate) fn load_frame_with_color(
+        &mut self,
+        display_index: usize,
+    ) -> Result<(PrecisionFrame, disc_library::time_remap::ColorMetadata), String> {
         if display_index >= self.header.frame_count {
             return Err(format!(
                 "Requested source frame {display_index} exceeds clip length {}",
@@ -2542,7 +2590,7 @@ impl PrecisionVideoReader {
         // second copy into the streaming cache wastes memory and distorts
         // cache_resident_bytes().
         if let PrecisionReaderBackend::Loaded { frames, .. } = &self.backend {
-            return Ok(frames[display_index].clone());
+            return Ok((frames[display_index].clone(), self.header.color));
         }
         if let Some(cached) = self.cache.get(&display_index) {
             return Ok(cached.clone());
@@ -2562,18 +2610,23 @@ impl PrecisionVideoReader {
             PrecisionReaderBackend::Loaded { .. } => 0,
         };
         let before_decoded = self.frames_decoded;
-        let decoded = self.decode_frame_uncached(display_index)?;
+        let mut color = self.header.color;
+        let decoded = self.decode_frame_uncached(display_index, &mut color)?;
         if self.frames_decoded == before_decoded
             && !matches!(self.backend, PrecisionReaderBackend::Loaded { .. })
         {
             self.frames_decoded = self.frames_decoded.saturating_add(1);
         }
         self.bytes_read = self.bytes_read.saturating_add(est_read);
-        self.cache_put(display_index, decoded.clone());
-        Ok(decoded)
+        self.cache_put(display_index, decoded.clone(), color);
+        Ok((decoded, color))
     }
 
-    fn decode_frame_uncached(&mut self, display_index: usize) -> Result<PrecisionFrame, String> {
+    fn decode_frame_uncached(
+        &mut self,
+        display_index: usize,
+        frame_color: &mut disc_library::time_remap::ColorMetadata,
+    ) -> Result<PrecisionFrame, String> {
         use std::io::{Read, Seek, SeekFrom};
         use disc_library::parse_budget::{BoundedReader, ParseBudget};
         let read_raw = |file: &mut std::fs::File, offset: u64, len: usize| -> Result<Vec<u8>, String> {
@@ -2609,7 +2662,7 @@ impl PrecisionVideoReader {
                 if video.codec == "png " {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(decode_png_sample_rgb16(
-                        path, &sample, w, h,
+                        path, &sample, w, h, (!self.header.color_explicit).then_some(frame_color),
                     )?));
                 }
                 if video.codec == "b64a" {
@@ -2624,7 +2677,7 @@ impl PrecisionVideoReader {
                 {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
-                        &sample, w, h,
+                        &sample, w, h, (!self.header.color_explicit).then_some(frame_color),
                     )?));
                 }
                 if matches!(video.codec.as_str(), "hvc1" | "hev1") {
@@ -2750,7 +2803,7 @@ impl PrecisionVideoReader {
                 }
                 self.frames_decoded = self.frames_decoded.saturating_add(decoded_here);
                 for (disp_i, pf) in extra_cached {
-                    self.cache_put(disp_i, pf);
+                    self.cache_put(disp_i, pf, self.header.color);
                 }
                 result.ok_or_else(|| "H.264 decoder returned no picture".into())
             }
@@ -2781,7 +2834,9 @@ impl PrecisionVideoReader {
                     }
                     "V_QUICKTIME" => {
                         let raw = read_raw(file, off, len)?;
-                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(&raw, w, h)?))
+                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
+                            &raw, w, h, (!self.header.color_explicit).then_some(frame_color),
+                        )?))
                     }
                     "V_MPEGH/ISO/HEVC" => {
                         let gop_start = (0..=dec_idx)
@@ -2855,7 +2910,7 @@ impl PrecisionVideoReader {
                             }
                         }
                         for (idx_i, pf) in extra_cached {
-                            self.cache_put(idx_i, pf);
+                            self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
                     }
@@ -2969,7 +3024,7 @@ impl PrecisionVideoReader {
                             }
                         }
                         for (idx_i, pf) in extra_cached {
-                            self.cache_put(idx_i, pf);
+                            self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "AVI H.264 returned no frame".into())
                     }
@@ -4886,7 +4941,12 @@ pub(crate) fn write_with_audio_and_chapters(
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
     if let Some(timing) = timing {
-        timing.apply(&mut writer, compressed.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms))?;
+        timing.apply(
+            &mut writer,
+            compressed
+                .and_then(|t| t.first())
+                .map_or(0, |t| t.video_delay_ms),
+        )?;
     }
     for (track, enc, sound) in &audio_encoders {
         let mut pcm: Vec<i16> = sound
@@ -5042,7 +5102,12 @@ pub(crate) fn write_rgba_mov_with_audio(
         writer.write_video_sample(&png, true)?;
     }
     if let Some(timing) = timing {
-        timing.apply(&mut writer, compressed.and_then(|t| t.first()).map_or(0, |t| t.video_delay_ms))?;
+        timing.apply(
+            &mut writer,
+            compressed
+                .and_then(|t| t.first())
+                .map_or(0, |t| t.video_delay_ms),
+        )?;
     }
     for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
         let mut pcm: Vec<i16> = sound

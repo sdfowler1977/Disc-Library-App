@@ -212,8 +212,7 @@ impl Drop for ServeHarness {
 /// never on the frame number. This is the published grain, copied from the
 /// engine's own description of itself.
 fn pencil_grain(x: usize, y: usize, salt: u64, seed: u64) -> f64 {
-    let mut mixed = (x as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut mixed = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9)
         ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
@@ -286,7 +285,11 @@ fn reference_sketch(
         let rgb = read_rgb(index);
         luma[index] = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
     }
-    let radius = (2.0 - detail).clamp(0.0, 2.0).round() as usize;
+    let radius = if detail < 2.0 {
+        (2.0 - detail).round() as usize
+    } else {
+        0
+    };
     if radius > 0 {
         let mut scratch = vec![0.0f64; width * height];
         for y in 0..height {
@@ -349,10 +352,19 @@ fn reference_sketch(
             let gy = (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1))
                 - (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1));
             let gradient = (gx * gx + gy * gy).sqrt() * 0.25;
-            let fine = ((detail - 2.0) / 2.0).max(0.0);
+            let fine = if detail > 2.0 {
+                (detail - 2.0) / 2.0
+            } else {
+                0.0
+            };
             let surround = (sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1)) / 4.0;
             let contrast = gradient + fine * (luma[index] - surround).abs();
-            let edge = ((contrast - 0.05 * (1.0 - fine)) * line_strength * 2.5).clamp(0.0, 1.0);
+            let edge_threshold = if fine >= 1.0 {
+                0.0
+            } else {
+                0.05 * (1.0 - fine)
+            };
+            let edge = ((contrast - edge_threshold) * line_strength * 2.5).clamp(0.0, 1.0);
             let darkness = (1.0 - luma[index]).clamp(0.0, 1.0);
             let mut remaining = 1.0f64;
             if spacing.is_finite() && darkness > 0.0 {
@@ -374,8 +386,7 @@ fn reference_sketch(
                     if distance < half {
                         let value_grain = pencil_grain(x, y, 5779 + k as u64, seed);
                         let softness = 1.0 - edge_falloff * (distance / half) * (distance / half);
-                        let value = ((0.82 + 0.22 * value_grain).clamp(0.35, 1.0)
-                            * darkness_gain)
+                        let value = ((0.82 + 0.22 * value_grain).clamp(0.0, 1.0) * darkness_gain)
                             * softness;
                         remaining *= 1.0 - value;
                     }
@@ -383,7 +394,7 @@ fn reference_sketch(
             }
             let deposit = 1.0 - remaining;
             let ink = (edge + deposit * (1.0 - 0.5 * edge)).clamp(0.0, 1.0);
-            let paper_grain = 1.0 - 0.05 * texture * (pencil_grain(x, y, 3, seed) + 1.0);
+            let paper_grain = (1.0 - 0.05 * texture * (pencil_grain(x, y, 3, seed) + 1.0)).max(0.0);
             let stroke = style_stroke(style, rgb);
             let mut pixel = [0.0f64; 3];
             for channel in 0..3 {
@@ -605,7 +616,11 @@ fn planes_of(colour: [u8; 3]) -> (u8, u8, u8) {
 /// A real H.264 Baseline picture in an MP4, built bit-exactly here with
 /// lossless I_PCM macroblocks so the decoded picture is the authored one.
 /// `colour_of` names the backdrop colour of each 16x16 macroblock.
-fn build_encoded_picture(width: usize, height: usize, colour_of: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+fn build_encoded_picture(
+    width: usize,
+    height: usize,
+    colour_of: impl Fn(usize, usize) -> [u8; 3],
+) -> Vec<u8> {
     assert_eq!(width % 16, 0);
     assert_eq!(height % 16, 0);
     let mb_w = (width / 16) as u32;
@@ -992,7 +1007,9 @@ fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Vec<Vec<u8>>) {
             sizes.push(uniform);
         } else {
             let o = 12 + i * 4;
-            sizes.push(u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize);
+            sizes.push(
+                u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize,
+            );
         }
     }
     let mut chunk_offsets = Vec::new();
@@ -1000,15 +1017,23 @@ fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Vec<Vec<u8>>) {
         let n = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
         for i in 0..n {
             let o = 8 + i * 4;
-            chunk_offsets.push(u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize);
+            chunk_offsets.push(
+                u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize,
+            );
         }
     } else if let Some(co64) = find_box(stbl, b"co64") {
         let n = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
         for i in 0..n {
             let o = 8 + i * 8;
             chunk_offsets.push(u64::from_be_bytes([
-                co64[o], co64[o + 1], co64[o + 2], co64[o + 3],
-                co64[o + 4], co64[o + 5], co64[o + 6], co64[o + 7],
+                co64[o],
+                co64[o + 1],
+                co64[o + 2],
+                co64[o + 3],
+                co64[o + 4],
+                co64[o + 5],
+                co64[o + 6],
+                co64[o + 7],
             ]) as usize);
         }
     }
@@ -1102,7 +1127,10 @@ fn write_rgb8_png(path: &Path, width: usize, height: usize, pixels: &[[u8; 3]]) 
 }
 
 fn read_png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
-    assert!(bytes.len() >= 33 && &bytes[..8] == b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+    assert!(
+        bytes.len() >= 33 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+        "invalid PNG signature"
+    );
     assert_eq!(&bytes[12..16], b"IHDR", "first PNG chunk must be IHDR");
     let ihdr = &bytes[16..29];
     let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
@@ -1257,7 +1285,10 @@ fn a_real_still_is_sketched_and_the_bytes_match_the_published_geometry() {
         "the pencil laid no graphite on the picture"
     );
     let coverage = measured["coverage"].as_f64().expect("the coverage");
-    assert!(coverage > 0.0 && coverage <= 1.0, "coverage out of range: {coverage}");
+    assert!(
+        coverage > 0.0 && coverage <= 1.0,
+        "coverage out of range: {coverage}"
+    );
     assert!(measured["workers"].as_u64().expect("the workers") >= 1);
     assert_cpu_execution(measured);
     assert_eq!(measured["execution"]["precision"], json!("rgba8_f64"));
@@ -1265,18 +1296,7 @@ fn a_real_still_is_sketched_and_the_bytes_match_the_published_geometry() {
     let (out_width, out_height, written) = read_ppm(&output);
     assert_eq!((out_width, out_height), (width, height));
 
-    let expected = reference_sketch_8(
-        &rows,
-        "graphite",
-        1.0,
-        1.0,
-        30.0,
-        1.0,
-        1.0,
-        0.5,
-        1.0,
-        11,
-    );
+    let expected = reference_sketch_8(&rows, "graphite", 1.0, 1.0, 30.0, 1.0, 1.0, 0.5, 1.0, 11);
     assert_eq!(
         written, expected,
         "the sketched picture does not match the published pencil geometry"
@@ -1330,9 +1350,7 @@ fn a_white_paper_with_every_control_at_zero_stays_clean() {
 
     let (_, _, written) = read_ppm(&output);
     assert!(
-        written
-            .iter()
-            .all(|px| *px == [244, 241, 232]),
+        written.iter().all(|px| *px == [244, 241, 232]),
         "the white paper did not stay the clean graphite paper colour"
     );
 }
@@ -1367,9 +1385,15 @@ fn the_styles_draw_the_picture_differently() {
         let (_, _, written) = read_ppm(&output);
         pictures.push(written);
     }
-    assert_ne!(pictures[0], pictures[1], "the coloured pencil drew like graphite");
+    assert_ne!(
+        pictures[0], pictures[1],
+        "the coloured pencil drew like graphite"
+    );
     assert_ne!(pictures[0], pictures[2], "the charcoal drew like graphite");
-    assert_ne!(pictures[1], pictures[2], "the charcoal drew like the coloured pencil");
+    assert_ne!(
+        pictures[1], pictures[2],
+        "the charcoal drew like the coloured pencil"
+    );
 
     let warmth = |pixels: &[[u8; 3]]| -> f64 {
         pixels
@@ -1430,8 +1454,7 @@ fn the_seed_draws_a_different_but_stable_sketch() {
         "the same seed drew a different grain the second time"
     );
     assert_eq!(
-        first["pencil_sketch"]["ink_pixels"],
-        again["pencil_sketch"]["ink_pixels"],
+        first["pencil_sketch"]["ink_pixels"], again["pencil_sketch"]["ink_pixels"],
         "the same seed measured a different amount of graphite"
     );
     assert_ne!(
@@ -1463,7 +1486,10 @@ fn the_served_surface_sketches_the_same_picture() {
 
     let server = ServeHarness::start(&home);
     assert!(
-        server.tool_names().iter().any(|name| name == "pencil_sketch"),
+        server
+            .tool_names()
+            .iter()
+            .any(|name| name == "pencil_sketch"),
         "the catalog does not carry the pencil"
     );
     let tool = server.tool("pencil_sketch");
@@ -1499,13 +1525,29 @@ fn the_served_surface_sketches_the_same_picture() {
         json!(["auto", "gpu", "npu", "simd", "cpu"]),
         "the published accelerator enum does not match the pencil"
     );
-    assert_eq!(properties["line_strength"]["minimum"], json!(0));
-    assert_eq!(properties["line_strength"]["maximum"], json!(4));
+    for uncapped in [
+        "line_strength",
+        "hatch_density",
+        "detail",
+        "paper_texture",
+        "color_retention",
+        "blend",
+        "seed",
+        "workers",
+    ] {
+        assert_eq!(
+            properties[uncapped]["minimum"],
+            json!(0),
+            "{uncapped} must declare non-negative minimum 0"
+        );
+        assert!(
+            properties[uncapped].get("maximum").is_none(),
+            "{uncapped} must not carry an artificial maximum: {}",
+            properties[uncapped]
+        );
+    }
+    assert_eq!(properties["hatch_angle"]["minimum"], json!(0));
     assert_eq!(properties["hatch_angle"]["maximum"], json!(180));
-    assert_eq!(properties["detail"]["minimum"], 0);
-    assert_eq!(properties["detail"]["maximum"], 4);
-    assert_eq!(properties["seed"]["minimum"], json!(0));
-    assert_eq!(properties["workers"]["minimum"], json!(0));
     assert_eq!(properties["bitrate_kbps"]["maximum"], json!(u32::MAX));
 
     let served_output = home.join("served.ppm");
@@ -1551,9 +1593,8 @@ fn upper_detail_values_reveal_fine_contours_over_cli_and_rpc() {
         assert_eq!(result["pencil_sketch"]["detail"], detail);
         assert_cpu_execution(&result["pencil_sketch"]);
         let pixels = read_ppm(&output).2;
-        let expected = reference_sketch_8(
-            &rows, "graphite", 1.0, 0.0, 45.0, detail, 0.0, 0.0, 1.0, 0,
-        );
+        let expected =
+            reference_sketch_8(&rows, "graphite", 1.0, 0.0, 45.0, detail, 0.0, 0.0, 1.0, 0);
         assert_eq!(pixels, expected, "detail {detail}");
         if let Some(last) = previous {
             assert_ne!(pixels, last, "detail {detail} had no effect");
@@ -1589,13 +1630,31 @@ fn the_sketch_refuses_a_request_it_cannot_run() {
         &json!({
             "source": source,
             "output": output,
-            "line_strength": 9.0,
+            "line_strength": -1.0,
         }),
     );
     assert!(
         range.contains("line_strength"),
         "the refusal did not name the field: {range}"
     );
+
+    // Positive control values above the old artificial cap of 4.0 succeed over CLI.
+    let uncapped_output = home.join("uncapped.ppm");
+    let uncapped = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": uncapped_output,
+            "line_strength": 9.0,
+            "hatch_density": 6.0,
+            "detail": 6.0,
+            "paper_texture": 5.0,
+            "color_retention": 6.0,
+            "blend": 6.0,
+        }),
+    );
+    assert_eq!(uncapped["pencil_sketch"]["line_strength"], json!(9.0));
+    assert!(uncapped_output.is_file());
 
     let angle = cli_err(
         &home,
@@ -1698,9 +1757,11 @@ fn variable_frame_times_and_audio_packets_survive_the_sketch() {
 
     let home = ScratchDir::new("timing");
     let picture = home.join("picture.mp4");
-    fs::write(&picture, build_encoded_picture(32, 16, |x, y| {
-        [(x * 7) as u8, (y * 13) as u8, 90]
-    })).unwrap();
+    fs::write(
+        &picture,
+        build_encoded_picture(32, 16, |x, y| [(x * 7) as u8, (y * 13) as u8, 90]),
+    )
+    .unwrap();
     let tracks = mp4::read_tracks(&picture).unwrap();
     let avc = tracks.iter().find(|t| t.is_video()).unwrap();
     let sample = mp4::read_sample(&mut fs::File::open(&picture).unwrap(), avc, 0).unwrap();
@@ -1714,7 +1775,8 @@ fn variable_frame_times_and_audio_packets_survive_the_sketch() {
     assert_eq!(packets.len(), 6);
     for (depth, extension) in [(8, "mov"), (8, "mp4"), (16, "mov")] {
         let source = home.join(format!("source-{depth}-{extension}.mov"));
-        let mut writer = Mp4Writer::create(&source, 32, 16, 23, &MediaTags::default(), &[]).unwrap();
+        let mut writer =
+            Mp4Writer::create(&source, 32, 16, 23, &MediaTags::default(), &[]).unwrap();
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_picture_rate(90_000, durations[0]).unwrap();
         let frame = if depth == 16 {
@@ -1726,14 +1788,20 @@ fn variable_frame_times_and_audio_packets_survive_the_sketch() {
             sample.clone()
         };
         let sound = writer.add_audio(AudioTrackSpec::aac(
-            "", *b"eng", 48_000, 1, encoder.audio_specific_config(),
+            "",
+            *b"eng",
+            48_000,
+            1,
+            encoder.audio_specific_config(),
         ));
         for _ in durations {
             writer.write_video_sample(&frame, true).unwrap();
         }
         writer.set_video_durations(&durations).unwrap();
         for packet in &packets {
-            writer.write_audio_sample_with_duration(sound, &packet.data, 1024).unwrap();
+            writer
+                .write_audio_sample_with_duration(sound, &packet.data, 1024)
+                .unwrap();
         }
         writer.finish().unwrap();
 
@@ -1762,13 +1830,17 @@ fn variable_frame_times_and_audio_packets_survive_the_sketch() {
 fn a_real_clip_is_sketched_frame_by_frame() {
     let home = ScratchDir::new("clip");
     let source = home.join("clip.mp4");
-    let encoded = build_encoded_picture(64, 48, |x, _| {
-        if x < 2 {
-            [0, 0, 0]
-        } else {
-            [255, 255, 255]
-        }
-    });
+    let encoded = build_encoded_picture(
+        64,
+        48,
+        |x, _| {
+            if x < 2 {
+                [0, 0, 0]
+            } else {
+                [255, 255, 255]
+            }
+        },
+    );
     fs::write(&source, &encoded).unwrap();
     let output = home.join("sketch.mov");
 
@@ -1787,7 +1859,10 @@ fn a_real_clip_is_sketched_frame_by_frame() {
     assert_eq!(result["width"], json!(64));
     assert_eq!(result["height"], json!(48));
     assert_eq!(result["frames"], json!(1));
-    assert!(result["codec"].is_string(), "the clip receipt names no codec");
+    assert!(
+        result["codec"].is_string(),
+        "the clip receipt names no codec"
+    );
 
     let measured = &result["pencil_sketch"];
     assert_eq!(measured["pixels"], json!(64u64 * 48));
@@ -1829,7 +1904,13 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
     let source = home.join("source-16bit.mov");
     fs::write(
         &source,
-        build_quicktime_raw_mov(width, height, *b"b64a", 0x0040, &[raw_frame.clone(), raw_frame.clone()]),
+        build_quicktime_raw_mov(
+            width,
+            height,
+            *b"b64a",
+            0x0040,
+            &[raw_frame.clone(), raw_frame.clone()],
+        ),
     )
     .unwrap();
 
@@ -1858,7 +1939,10 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
         assert!(measured["ink_pixels"].as_u64().expect("the inked pixels") > 0);
 
         let (fourcc, samples) = inspect_isobmff_video_samples(&fs::read(&output).unwrap());
-        assert_eq!(&fourcc, b"b64a", "the sketched clip must carry b64a samples");
+        assert_eq!(
+            &fourcc, b"b64a",
+            "the sketched clip must carry b64a samples"
+        );
         assert_eq!(samples.len(), 2);
         let frames: Vec<Vec<[u16; 4]>> = samples.iter().map(|s| unpack_b64a_frame(s)).collect();
         (result, frames)
@@ -1898,13 +1982,19 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
                 actual, want,
                 "16-bit sketch mismatch frame={frame_idx} pixel={index}"
             );
-            assert_eq!(actual[3], alpha16, "the 16-bit alpha was not preserved verbatim");
+            assert_eq!(
+                actual[3], alpha16,
+                "the 16-bit alpha was not preserved verbatim"
+            );
         }
     }
 
     // A different seed draws a different, still stable, variation.
     let (_, turned) = sketch("turned", 9, 1.0);
-    assert_eq!(turned[0], turned[1], "the turned sketch shimmered across frames");
+    assert_eq!(
+        turned[0], turned[1],
+        "the turned sketch shimmered across frames"
+    );
     assert_ne!(
         turned[0], frames[0],
         "the seed changed nothing in the drawing"
@@ -1912,7 +2002,18 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
 
     let (_, fine) = sketch("fine", 5, 3.5);
     let expected = reference_sketch_16(
-        &frame_pixels, width, height, "graphite", 1.0, 1.0, 45.0, 3.5, 1.0, 0.5, 1.0, 5,
+        &frame_pixels,
+        width,
+        height,
+        "graphite",
+        1.0,
+        1.0,
+        45.0,
+        3.5,
+        1.0,
+        0.5,
+        1.0,
+        5,
     );
     assert_eq!(fine[0], expected);
     assert_eq!(fine[1], expected);
@@ -1953,7 +2054,10 @@ fn explicit_worker_counts_are_honoured_without_clamping() {
         json!(65),
         "the worker count of 65 was clamped"
     );
-    assert_eq!(sixty_five["pencil_sketch"]["execution"]["workers"], json!(65));
+    assert_eq!(
+        sixty_five["pencil_sketch"]["execution"]["workers"],
+        json!(65)
+    );
 
     let ninety_six = run("ninety-six", json!(96));
     assert_eq!(
@@ -1961,11 +2065,17 @@ fn explicit_worker_counts_are_honoured_without_clamping() {
         json!(96),
         "the worker count of 96 was clamped"
     );
-    assert_eq!(ninety_six["pencil_sketch"]["execution"]["workers"], json!(96));
+    assert_eq!(
+        ninety_six["pencil_sketch"]["execution"]["workers"],
+        json!(96)
+    );
 
     let automatic = run("automatic", json!(0));
     assert!(
-        automatic["pencil_sketch"]["workers"].as_u64().expect("the workers") >= 1,
+        automatic["pencil_sketch"]["workers"]
+            .as_u64()
+            .expect("the workers")
+            >= 1,
         "the automatic worker count is zero"
     );
 }
@@ -2027,7 +2137,13 @@ fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
     let rows: Vec<Vec<[u8; 3]>> = (0..16)
         .map(|y| {
             (0..32)
-                .map(|x| [((x * 8) % 256) as u8, ((y * 16) % 256) as u8, (((x + y) * 5) % 256) as u8])
+                .map(|x| {
+                    [
+                        ((x * 8) % 256) as u8,
+                        ((y * 16) % 256) as u8,
+                        (((x + y) * 5) % 256) as u8,
+                    ]
+                })
                 .collect()
         })
         .collect();
@@ -2066,24 +2182,48 @@ fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
 
     assert_eq!(bytes_cpu, bytes_simd);
     assert_eq!(res_cpu["pencil_sketch"]["accelerator"], json!("cpu"));
-    assert_eq!(res_cpu["pencil_sketch"]["execution"]["requested"], json!("cpu"));
-    assert_eq!(res_cpu["pencil_sketch"]["execution"]["selected"], json!("cpu_scalar"));
-    assert_eq!(res_cpu["pencil_sketch"]["execution"]["device_class"], json!("cpu"));
+    assert_eq!(
+        res_cpu["pencil_sketch"]["execution"]["requested"],
+        json!("cpu")
+    );
+    assert_eq!(
+        res_cpu["pencil_sketch"]["execution"]["selected"],
+        json!("cpu_scalar")
+    );
+    assert_eq!(
+        res_cpu["pencil_sketch"]["execution"]["device_class"],
+        json!("cpu")
+    );
     assert!(res_cpu["pencil_sketch"]["execution"]["fallback"].is_null());
 
     assert_eq!(res_simd["pencil_sketch"]["accelerator"], json!("simd"));
-    assert_eq!(res_simd["pencil_sketch"]["execution"]["requested"], json!("simd"));
-    assert_eq!(res_simd["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
-    assert_eq!(res_simd["pencil_sketch"]["execution"]["device_class"], json!(expected_simd_class));
+    assert_eq!(
+        res_simd["pencil_sketch"]["execution"]["requested"],
+        json!("simd")
+    );
+    assert_eq!(
+        res_simd["pencil_sketch"]["execution"]["selected"],
+        json!(expected_simd)
+    );
+    assert_eq!(
+        res_simd["pencil_sketch"]["execution"]["device_class"],
+        json!(expected_simd_class)
+    );
     assert!(res_simd["pencil_sketch"]["execution"]["fallback"].is_null());
 
     assert_eq!(res_auto["pencil_sketch"]["accelerator"], json!("auto"));
-    assert_eq!(res_auto["pencil_sketch"]["execution"]["requested"], json!("auto"));
+    assert_eq!(
+        res_auto["pencil_sketch"]["execution"]["requested"],
+        json!("auto")
+    );
     if res_auto["pencil_sketch"]["execution"]["selected"] != json!("gpu")
         && res_auto["pencil_sketch"]["execution"]["selected"] != json!("npu")
     {
         assert_eq!(bytes_cpu, bytes_auto);
-        assert_eq!(res_auto["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+        assert_eq!(
+            res_auto["pencil_sketch"]["execution"]["selected"],
+            json!(expected_simd)
+        );
     }
 
     for (accel, res, bytes) in [("gpu", &res_gpu, &bytes_gpu), ("npu", &res_npu, &bytes_npu)] {
@@ -2091,8 +2231,14 @@ fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
         assert_eq!(res["pencil_sketch"]["execution"]["requested"], json!(accel));
         if res["pencil_sketch"]["execution"]["selected"] != json!(accel) {
             assert_eq!(&bytes_cpu, bytes);
-            assert_eq!(res["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
-            assert_eq!(res["pencil_sketch"]["execution"]["fallback"]["from"], json!(accel));
+            assert_eq!(
+                res["pencil_sketch"]["execution"]["selected"],
+                json!(expected_simd)
+            );
+            assert_eq!(
+                res["pencil_sketch"]["execution"]["fallback"]["from"],
+                json!(accel)
+            );
             assert!(
                 res["pencil_sketch"]["execution"]["fallback"]["reason"]
                     .as_str()
@@ -2106,7 +2252,10 @@ fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
     let bad_cli_out = home.join("bad-cli-accel.ppm");
     let cli_bad = cli_err(&home, &req(&bad_cli_out, "quantum"));
     assert!(cli_bad.contains("quantum"), "{cli_bad}");
-    assert!(!bad_cli_out.exists(), "invalid CLI accelerator must not write an output file");
+    assert!(
+        !bad_cli_out.exists(),
+        "invalid CLI accelerator must not write an output file"
+    );
 
     // Verify served MCP RPC publishes the accelerator enum, honors modes, and
     // keeps invalid-accelerator refusals scoped to the failed call.
@@ -2120,21 +2269,36 @@ fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
     let bad_out = home.join("bad-accel.ppm");
     let err = server.call_err(req(&bad_out, "quantum"));
     assert!(err.contains("quantum"), "{err}");
-    assert!(!bad_out.exists(), "invalid accelerator must not write an output file");
+    assert!(
+        !bad_out.exists(),
+        "invalid accelerator must not write an output file"
+    );
 
     let out_rpc_simd = home.join("rpc-simd.ppm");
     let res_rpc_simd = server.call_ok(req(&out_rpc_simd, "simd"));
     assert_eq!(bytes_cpu, fs::read(&out_rpc_simd).unwrap());
     assert_eq!(res_rpc_simd["pencil_sketch"]["accelerator"], json!("simd"));
-    assert_eq!(res_rpc_simd["pencil_sketch"]["execution"]["requested"], json!("simd"));
-    assert_eq!(res_rpc_simd["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+    assert_eq!(
+        res_rpc_simd["pencil_sketch"]["execution"]["requested"],
+        json!("simd")
+    );
+    assert_eq!(
+        res_rpc_simd["pencil_sketch"]["execution"]["selected"],
+        json!(expected_simd)
+    );
 
     let out_rpc_gpu = home.join("rpc-gpu.ppm");
     let res_rpc_gpu = server.call_ok(req(&out_rpc_gpu, "gpu"));
     assert_eq!(res_rpc_gpu["pencil_sketch"]["accelerator"], json!("gpu"));
-    assert_eq!(res_rpc_gpu["pencil_sketch"]["execution"]["requested"], json!("gpu"));
+    assert_eq!(
+        res_rpc_gpu["pencil_sketch"]["execution"]["requested"],
+        json!("gpu")
+    );
     if res_rpc_gpu["pencil_sketch"]["execution"]["selected"] != json!("gpu") {
         assert_eq!(bytes_cpu, fs::read(&out_rpc_gpu).unwrap());
-        assert_eq!(res_rpc_gpu["pencil_sketch"]["execution"]["fallback"]["from"], json!("gpu"));
+        assert_eq!(
+            res_rpc_gpu["pencil_sketch"]["execution"]["fallback"]["from"],
+            json!("gpu")
+        );
     }
 }
