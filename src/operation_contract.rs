@@ -32,6 +32,8 @@ fn properties_silence_splitting(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_teleprompter_overlay(_name: &str, props: &mut Value) {
+    // 32-bit unsigned field representation (`0..=u32::MAX` = 4,294,967,295),
+    // matching Rust `u32` and ISO/IEC 14496-12 32-bit unsigned box fields.
     for key in [
         "margin_left",
         "margin_right",
@@ -46,8 +48,11 @@ fn properties_teleprompter_overlay(_name: &str, props: &mut Value) {
     props["codec"]["description"] =
         json!("Output video codec. Soundtracks keep their original encoding.");
     props["container"]["description"] = json!("Output container, independent of the filename.");
+    // ITU-T H.264 §7.4.2.2 / ITU-T H.265 §7.4.3.3.1: 8-bit luma QP range `0..=51`.
     props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+    // Strictly positive millisecond duration (`>= 1`).
     props["duration_ms"] = json!({"type":"integer","minimum":1});
+    // Positive 32-bit unsigned field representation (`1..=u32::MAX`).
     for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
         props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     }

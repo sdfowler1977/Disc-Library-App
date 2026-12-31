@@ -1910,7 +1910,9 @@ impl Mp4Writer {
         entry_body.extend_from_slice(&sample_bits.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+        // ISO/IEC 14496-12 §12.2.3: AudioSampleEntry.samplerate is a 16.16
+        // unsigned fixed-point value; the integer part fits in u16::MAX (0xFFFF).
+        entry_body.extend_from_slice(&(sr.min(u32::from(u16::MAX)) << 16).to_be_bytes());
         entry_body.extend_from_slice(&codec_cfg);
         box_wrap(fourcc, &entry_body)
     }
@@ -1923,6 +1925,7 @@ impl Mp4Writer {
         let sample_entry = Self::audio_entry(
             &spec.codec,
             spec.channels,
+            // ISO/IEC 14496-12 §8.4.2 (`mdhd`): media timescale must be non-zero (>= 1).
             spec.sample_rate.max(1),
             avg_bps,
             header,
@@ -1945,6 +1948,7 @@ impl Mp4Writer {
         use_co64: bool,
     ) -> R<()> {
         let state = &self.audio[track];
+        // ISO/IEC 14496-12 §8.4.2 (`mdhd`): media timescale must be non-zero (>= 1).
         let sr = state.timescale.max(1);
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
@@ -2001,8 +2005,15 @@ impl Mp4Writer {
             AudioEntry::Copied(bytes) => bytes.as_slice(),
             AudioEntry::Encoded { codec, channels } => {
                 let bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
-                let seconds = (f64::from(media_dur) / f64::from(sr)).max(0.1);
-                let bps = ((bytes as f64 * 8.0) / seconds).clamp(64_000.0, 1_536_000.0) as u32;
+                // ISO/IEC 14496-1 §7.2.6.6 (`DecoderConfigDescriptor`):
+                // `avgBitrate` is unsigned int(32) in bits/s (0..=u32::MAX; 0 = unspecified).
+                let bps = if media_dur == 0 {
+                    0
+                } else {
+                    ((bytes as f64 * 8.0 * f64::from(sr)) / f64::from(media_dur))
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u32
+                };
                 generated = Self::audio_entry(codec, *channels, sr, bps, &state.header);
                 generated.as_slice()
             }
@@ -2641,6 +2652,75 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     full_box(b"hdlr", 0, 0, &body)
 }
 
+fn audio_description_for_spec(spec: &AudioTrackSpec, avg_bps: u32, header: &[u8]) -> Vec<u8> {
+    let sr = spec.sample_rate.max(1);
+    let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
+        AudioCodec::Aac {
+            audio_specific_config,
+        } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+        AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(header)),
+        AudioCodec::Alac { magic_cookie } => {
+            let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
+            (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
+        }
+        AudioCodec::Pcm { depth } => {
+            let fmt = PcmFormat::output(*depth);
+            let cfg = if matches!(
+                fmt.depth,
+                PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+            ) {
+                let flag = u16::from(fmt.order == PcmOrder::Little);
+                box_wrap(b"enda", &flag.to_be_bytes())
+            } else {
+                Vec::new()
+            };
+            (fmt.entry, fmt.depth.bits(), cfg)
+        }
+    };
+
+    let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 8]);
+    entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+    entry_body.extend_from_slice(&sample_bits.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+    entry_body.extend_from_slice(&codec_cfg);
+    let sample_entry = box_wrap(fourcc, &entry_body);
+
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    full_box(b"stsd", 0, 0, &stsd_body)
+}
+
+/// Sample table for a replacement sound stream stored in one contiguous chunk.
+/// The caller supplies durations in the original media clock, preserving edits.
+pub fn audio_sample_table(
+    spec: &AudioTrackSpec,
+    bitrate: u32,
+    offset: u64,
+    durations: &[u32],
+    sizes: &[u32],
+    yolo: bool,
+) -> R<Vec<u8>> {
+    let count = u32::try_from(sizes.len()).map_err(|_| "Too many audio packets")?;
+    if count == 0 || durations.len() != sizes.len() {
+        return Err("Incomplete replacement audio table".into());
+    }
+    let mut out = AccountedVec::new("soundtrack sample table", yolo);
+    let start = begin_box_into(&mut out, b"stbl")?;
+    out.extend_from_slice(&audio_description_for_spec(spec, bitrate, &[]))?;
+    write_stts_into(&mut out, durations, count, 1)?;
+    out.extend_from_slice(&write_stsc_single_chunk(count))?;
+    write_stsz_into(&mut out, sizes)?;
+    out.extend_from_slice(&write_stco_or_co64(offset, false))?;
+    end_box_into(&mut out, start)?;
+    Ok(out.into_parts().0)
+}
+
 fn audio_description(
     fourcc: &[u8; 4], channels: u16, bits: u16, rate: u32, config: &[u8],
 ) -> Vec<u8> {
@@ -3012,7 +3092,7 @@ fn iter_boxes(data: &[u8]) -> BoxIter<'_> {
 
 /// The boxes inside a byte range, as a four character code and a payload range.
 /// Kept for callers added on master after this lane replaced the collector with iter_boxes.
-fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
+pub fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
     iter_boxes(data).collect()
 }
 
@@ -3220,14 +3300,14 @@ pub fn read_mp4_title(path: &Path) -> R<Option<String>> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TopLevelAtom {
-    pub(crate) tag: [u8; 4],
-    pub(crate) pos: u64,
-    pub(crate) header_len: u64,
-    pub(crate) size: u64,
+pub struct TopLevelAtom {
+    pub tag: [u8; 4],
+    pub pos: u64,
+    pub header_len: u64,
+    pub size: u64,
 }
 
-pub(crate) fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
+pub fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
     let mut atoms = Vec::new();
     let mut pos = 0u64;
     while pos + 8 <= file_len {

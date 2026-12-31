@@ -252,6 +252,12 @@ impl Default for ColorSpace {
 impl ColorSpace {
     /// Resolve the colour space from a source track, falling back to the
     /// customary choice for the picture size.
+    ///
+    /// Reference values:
+    /// - ITU-T H.273 / ISO/IEC 23091-2 Table 4 `MatrixCoefficients`: `1` = BT.709,
+    ///   `5` = BT.470BG, `6` = SMPTE 170M (BT.601), `9` = BT.2020 NCL.
+    /// - SMPTE ST 296 / ITU-R BT.709-6 HD minimum active picture width `1280` px
+    ///   (1280×720 HD -> BT.709; `< 1280` SD -> BT.601).
     pub fn from_track(matrix: Option<u8>, full_range: Option<bool>, width: u32) -> Self {
         let matrix = matrix
             .map(u16::from)
@@ -264,6 +270,11 @@ impl ColorSpace {
     }
 
     /// Luma weights `(Kr, Kb)` for the active H.273 matrix coefficients.
+    ///
+    /// Reference values:
+    /// - ITU-R BT.601-7 / SMPTE 170M: `Kr = 0.299`, `Kb = 0.114`.
+    /// - ITU-R BT.2020-2 (NCL): `Kr = 0.2627`, `Kb = 0.0593`.
+    /// - ITU-R BT.709-6: `Kr = 0.2126`, `Kb = 0.0722`.
     fn luma_weights(&self) -> (f64, f64) {
         match self.matrix {
             5 | 6 => (0.299, 0.114), // BT.601 / SMPTE 170M
@@ -273,6 +284,11 @@ impl ColorSpace {
     }
 
     /// Convert an eight bit red, green and blue triple into luma and chroma.
+    ///
+    /// Reference values (ITU-T H.273 §8.3, 8-bit sample depth):
+    /// - Full range: `0..=255` (`u8::MIN..=u8::MAX`).
+    /// - Video/narrow range: luma `16..=235` (span `219`), chroma `16..=240`
+    ///   centred at `128` (span `224`).
     pub fn rgb_to_yuv(&self, rgb: [u8; 3]) -> (f32, f32, f32) {
         let (kr, kb) = self.luma_weights();
         let kg = 1.0 - kr - kb;
@@ -287,6 +303,7 @@ impl ColorSpace {
         } else {
             (16.0, 219.0, 224.0)
         };
+        // ITU-T H.273 §8.3 8-bit unsigned code range [0, 255] (u8::MIN..=u8::MAX).
         let y = (y_min + y_span * y_norm).clamp(0.0, 255.0);
         let u = (128.0 + c_span * cb).clamp(0.0, 255.0);
         let v = (128.0 + c_span * cr).clamp(0.0, 255.0);
@@ -309,6 +326,7 @@ impl ColorSpace {
         let r = yn + 2.0 * (1.0 - kr) * cr;
         let b = yn + 2.0 * (1.0 - kb) * cb;
         let g = (yn - kr * r - kb * b) / kg;
+        // ITU-T H.273 §8.3 8-bit RGB channel code range [0, 255] (u8::MIN..=u8::MAX).
         let clamp = |value: f64| (value * 255.0).round().clamp(0.0, 255.0) as u8;
         [clamp(r), clamp(g), clamp(b)]
     }
@@ -452,11 +470,14 @@ fn uint_field(input: &Value, key: &str) -> R<Option<u64>> {
     }
 }
 
+/// Parse a 32-bit unsigned integer field (`0..=u32::MAX` = 4,294,967,295,
+/// matching Rust `u32` and ISO/IEC 14496-12 32-bit unsigned box fields).
 fn u32_field(input: &Value, key: &str, default: u32) -> R<u32> {
     let value = uint_field(input, key)?.unwrap_or(u64::from(default));
     u32::try_from(value).map_err(|_| format!("{key} exceeds the 32-bit field range"))
 }
 
+/// Parse a strictly positive 32-bit unsigned integer field (`1..=u32::MAX`).
 fn positive_field(input: &Value, key: &str, default: u32) -> R<u32> {
     let value = u32_field(input, key, default)?;
     if value == 0 {
@@ -587,12 +608,14 @@ pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
         config.background_color = parse_color(&text)?;
     }
     if let Some(opacity) = number_field(input, "text_opacity")? {
+        // Porter-Duff (1984) / ISO/IEC 15948 normalized alpha opacity range [0.0, 1.0].
         if !(0.0..=1.0).contains(&opacity) {
             return Err("text_opacity must be between 0 and 1".into());
         }
         config.text_opacity = opacity as f32;
     }
     if let Some(opacity) = number_field(input, "background_opacity")? {
+        // Porter-Duff (1984) / ISO/IEC 15948 normalized alpha opacity range [0.0, 1.0].
         if !(0.0..=1.0).contains(&opacity) {
             return Err("background_opacity must be between 0 and 1".into());
         }
@@ -676,6 +699,7 @@ fn cell_advance(font: &Font) -> f64 {
 fn wrap_script(config: &OverlayConfig, font: &Font, usable_width: u32) -> Vec<String> {
     let advance = cell_advance(font);
     let scale = f64::from(config.font_size);
+    // Minimum 1 character per line ensures character-level wrapping always makes progress.
     let max_cells = if advance > 0.0 {
         ((f64::from(usable_width) / (advance * scale)).floor() as usize).max(1)
     } else {
@@ -712,6 +736,8 @@ fn wrap_script(config: &OverlayConfig, font: &Font, usable_width: u32) -> Vec<St
     lines
 }
 
+/// Convert a positive floating-point pixel metric into the 32-bit unsigned
+/// pixel range `1..=u32::MAX` (minimum 1 pixel raster unit, maximum `u32::MAX`).
 fn metric(pixels: f64, field: &str) -> R<u32> {
     if !pixels.is_finite() || pixels <= 0.0 || pixels.round() > f64::from(u32::MAX) {
         return Err(format!("{field} produces an unrepresentable pixel size"));
@@ -719,6 +745,8 @@ fn metric(pixels: f64, field: &str) -> R<u32> {
     Ok((pixels.round() as u32).max(1))
 }
 
+/// Exact native bitmap height of the built-in 5×7 glyph face in
+/// `crate::motion_graphics` is 7 rows.
 fn glyph_height(font_size: u32) -> R<u32> {
     font_size
         .checked_mul(7)
@@ -772,14 +800,17 @@ pub fn layout_for(config: &OverlayConfig, width: u32, height: u32) -> R<Layout> 
 
 /// Width of one laid out line in pixels.
 fn line_width(line: &str, font: &Font, cell_width: u32) -> u32 {
-    let advance = cell_advance(font).max(1.0);
+    let advance = cell_advance(font);
+    if advance <= 0.0 {
+        return 0;
+    }
     let mut cells = 0.0f64;
     for character in line.chars() {
         cells += glyph_for(font, character)
             .map(|glyph| glyph.advance)
             .unwrap_or(advance);
     }
-    ((cells / advance * f64::from(cell_width)).round() as u32).max(0)
+    (cells / advance * f64::from(cell_width)).round() as u32
 }
 
 /// Stamp one glyph into a coverage map, scaling the built-in bitmap with area
@@ -813,6 +844,7 @@ fn stamp_glyph(
         if py < 0 || py >= i64::from(picture_height) {
             continue;
         }
+        // Half-open source texel bounds `[0, rows)` ensuring >= 1 sampled texel and in-bounds indexing.
         let sy0 = (u64::from(ty) * rows / u64::from(cell_height)).min(rows - 1);
         let sy1 = ((u64::from(ty) + 1) * rows / u64::from(cell_height)).clamp(sy0 + 1, rows);
         for tx in 0..cell_width {
@@ -820,6 +852,7 @@ fn stamp_glyph(
             if px < 0 || px >= i64::from(picture_width) {
                 continue;
             }
+            // Half-open source texel bounds `[0, bits)` ensuring >= 1 sampled texel and in-bounds indexing.
             let sx0 = (u64::from(tx) * bits / u64::from(cell_width)).min(bits - 1);
             let sx1 = ((u64::from(tx) + 1) * bits / u64::from(cell_width)).clamp(sx0 + 1, bits);
             let mut sum = 0.0f64;
@@ -834,6 +867,7 @@ fn stamp_glyph(
             if count <= 0.0 {
                 continue;
             }
+            // 8-bit unsigned coverage range [0, 255] (u8::MIN..=u8::MAX).
             let value = (sum / count * 255.0).round().clamp(0.0, 255.0) as u8;
             if value == 0 {
                 continue;
@@ -865,6 +899,7 @@ fn draw_missing_glyph(
     } else {
         x
     };
+    // Minimum 1-pixel raster unit so the placeholder corner marks remain drawable at small cells.
     let inset = i64::from((cell_width / 6).max(1));
     let left = draw_x + inset;
     let right = draw_x + i64::from(cell_width) - inset;
@@ -904,12 +939,16 @@ fn draw_script(
     let origin_x = i64::from(layout.origin_x);
     let origin_y = i64::from(layout.origin_y);
     let band_top = origin_y;
+    // Clip the prompter band bottom to the frame height `[0, picture_height]` for slice safety.
     let band_bottom = (origin_y + i64::from(layout.visible_height)).min(i64::from(picture_height));
     let row_width = picture_width as usize;
     let text_coverage =
         &mut text_coverage[band_top as usize * row_width..band_bottom as usize * row_width];
     let line_height = i64::from(layout.line_height);
-    let advance = cell_advance(font).max(1.0);
+    let advance = cell_advance(font);
+    if advance <= 0.0 {
+        return;
+    }
 
     // Line `i` sits at `reading_y + i * line_height - scroll` and reaches into
     // the prompter area while its top is above the bottom of the area and its
@@ -921,6 +960,7 @@ fn draw_script(
     {
         return;
     }
+    // Restrict line iteration to valid indices `0..layout.lines.len()`.
     let first = (band_top - reading_y + scroll)
         .div_euclid(line_height)
         .max(0);
@@ -936,8 +976,7 @@ fn draw_script(
         if bottom <= band_top || top >= band_bottom {
             continue;
         }
-        // The prompter band runs the full width of the prompter area so the
-        // script stays readable over a bright picture.
+        // Intersect the line span with the visible prompter band `[band_top, band_bottom)`.
         let band_y0 = top.max(band_top);
         let band_y1 = bottom.min(band_bottom);
         for py in band_y0..band_y1 {
@@ -1012,6 +1051,7 @@ impl YuvSample for u8 {
         f32::from(self)
     }
     fn quantized(value: f32, maximum: f32) -> Self {
+        // ITU-T H.264 §6.2 / H.265 §6.2 unsigned sample range `[0, 2^bit_depth - 1]`.
         value.round().clamp(0.0, maximum) as u8
     }
 }
@@ -1021,6 +1061,7 @@ impl YuvSample for u16 {
         f32::from(self)
     }
     fn quantized(value: f32, maximum: f32) -> Self {
+        // ITU-T H.264 §6.2 / H.265 §6.2 unsigned sample range `[0, 2^bit_depth - 1]`.
         value.round().clamp(0.0, maximum) as u16
     }
 }
@@ -1044,7 +1085,11 @@ fn composite<T: YuvSample>(
     band_color: [u8; 3],
     bit_depth: u8,
 ) {
+    if picture_width == 0 || picture_height == 0 {
+        return;
+    }
     let sample_scale = (1u32 << bit_depth.saturating_sub(8)) as f32;
+    // ITU-T H.264 §6.2 / H.265 §6.2: `bit_depth`-bit unsigned code max `2^bit_depth - 1`.
     let sample_max = ((1u32 << bit_depth) - 1) as f32;
     let scale_color = |color| {
         let (y, u, v) = space.rgb_to_yuv(color);
@@ -1052,12 +1097,14 @@ fn composite<T: YuvSample>(
     };
     let (text_y, text_u, text_v) = scale_color(text_color);
     let (band_y, band_u, band_v) = scale_color(band_color);
-    let width = (picture_width as usize).max(1);
+    let width = picture_width as usize;
+    // Plane slice safety bound: never index past `y_plane`.
     let height = (picture_height as usize).min(y_plane.len() / width);
 
     for row in 0..height {
         for column in 0..width {
             let index = row * width + column;
+            // Porter-Duff (1984) normalized alpha [0.0, 1.0].
             let alpha_band = (band_alpha * f32::from(band_coverage[index]) / 255.0).clamp(0.0, 1.0);
             let alpha_text = (text_alpha * f32::from(text_coverage[index]) / 255.0).clamp(0.0, 1.0);
             if alpha_band <= 0.0 && alpha_text <= 0.0 {
@@ -1073,10 +1120,12 @@ fn composite<T: YuvSample>(
     if u_plane.is_empty() || v_plane.is_empty() {
         return;
     }
+    // ITU-T H.264 Table 6-1 / H.265 Table 6-1 non-zero chroma subsampling stride (`>= 1`).
     let chroma_step_x = chroma_step_x.max(1) as usize;
     let chroma_step_y = chroma_step_y.max(1) as usize;
-    let chroma_width = width.div_ceil(chroma_step_x).max(1);
+    let chroma_width = width.div_ceil(chroma_step_x);
     let chroma_height = height.div_ceil(chroma_step_y);
+    // Plane slice safety bound: never index past `u_plane` or `v_plane`.
     let available_rows = (u_plane.len() / chroma_width).min(v_plane.len() / chroma_width);
     for row in 0..chroma_height.min(available_rows) {
         for column in 0..chroma_width {
@@ -1102,6 +1151,7 @@ fn composite<T: YuvSample>(
             if count <= 0.0 {
                 continue;
             }
+            // Porter-Duff (1984) normalized alpha [0.0, 1.0].
             let alpha_band = (band_alpha * band_sum / count / 255.0).clamp(0.0, 1.0);
             let alpha_text = (text_alpha * text_sum / count / 255.0).clamp(0.0, 1.0);
             if alpha_band <= 0.0 && alpha_text <= 0.0 {
@@ -1181,6 +1231,10 @@ impl Overlay {
     }
 
     /// Draw the script for `elapsed_ms` and composite it over the picture.
+    ///
+    /// When `explicit_workers` is true, the caller's requested worker count is
+    /// honoured per R16 without clamping to the shared pool's CPU core count
+    /// (bounded only by the indivisible chroma row count `rows`).
     #[allow(clippy::too_many_arguments)]
     fn apply<T: YuvSample>(
         &mut self,
@@ -1193,8 +1247,9 @@ impl Overlay {
         chroma_step_y: u32,
         space: ColorSpace,
         workers: usize,
+        explicit_workers: bool,
         bit_depth: u8,
-    ) {
+    ) -> R<()> {
         use crate::media_pipeline::compute::{active_pool_threads, parallel_for};
         self.draw(config, elapsed_ms);
         let width = self.picture_width as usize;
@@ -1219,12 +1274,18 @@ impl Overlay {
             );
         };
         // Bands end on chroma row boundaries so adjacent jobs never share
-        // samples. The pool limits dispatch even for a large explicit request.
+        // samples (ITU-T H.264 Table 6-1 subsampling stride >= 1).
         let step_x = chroma_step_x.max(1) as usize;
         let step = chroma_step_y.max(1) as usize;
         let chroma_width = width.div_ceil(step_x);
         let rows = height.div_ceil(step);
-        let jobs = active_pool_threads(workers.min(rows));
+        let jobs = if explicit_workers {
+            // Honour explicit user-requested worker counts per R16 without
+            // clamping to CPU cores; at most one band per indivisible chroma row.
+            workers.min(rows)
+        } else {
+            active_pool_threads(workers.min(rows))
+        };
         if jobs <= 1
             || y_plane.len() != width * height
             || u_plane.is_empty()
@@ -1232,27 +1293,89 @@ impl Overlay {
             || u_plane.len() != rows * chroma_width
         {
             blend(0, self.picture_height, y_plane, u_plane, v_plane);
-            return;
+            return Ok(());
         }
         let band = rows.div_ceil(jobs);
         let luma = band * step * width;
         let chroma = band * chroma_width;
-        let bands: Vec<_> = y_plane
-            .chunks_mut(luma)
-            .zip(u_plane.chunks_mut(chroma))
-            .zip(v_plane.chunks_mut(chroma))
-            .map(std::sync::Mutex::new)
-            .collect();
-        parallel_for(bands.len(), |index| {
-            let mut planes = bands[index].lock().unwrap_or_else(|e| e.into_inner());
-            let ((y, u), v) = &mut *planes;
-            blend(index * luma, (y.len() / width) as u32, y, u, v);
-        });
+        if explicit_workers && jobs > active_pool_threads(jobs) {
+            let mut slices: Vec<_> = y_plane
+                .chunks_mut(luma)
+                .zip(u_plane.chunks_mut(chroma))
+                .zip(v_plane.chunks_mut(chroma))
+                .enumerate()
+                .collect();
+            let first = slices.remove(0);
+            std::thread::scope(|scope| -> R<()> {
+                let mut handles = Vec::new();
+                handles
+                    .try_reserve_exact(slices.len())
+                    .map_err(|e| format!("Cannot allocate teleprompter workers: {e}"))?;
+                for (index, ((y, u), v)) in slices {
+                    let handle = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            blend(index * luma, (y.len() / width) as u32, y, u, v);
+                        })
+                        .map_err(|e| format!("Cannot start teleprompter worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let (index, ((y, u), v)) = first;
+                blend(index * luma, (y.len() / width) as u32, y, u, v);
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| "Teleprompter worker failed".to_owned())?;
+                }
+                Ok(())
+            })?;
+        } else {
+            let bands: Vec<_> = y_plane
+                .chunks_mut(luma)
+                .zip(u_plane.chunks_mut(chroma))
+                .zip(v_plane.chunks_mut(chroma))
+                .map(std::sync::Mutex::new)
+                .collect();
+            parallel_for(bands.len(), |index| {
+                let mut planes = bands[index].lock().unwrap_or_else(|e| e.into_inner());
+                let ((y, u), v) = &mut *planes;
+                blend(index * luma, (y.len() / width) as u32, y, u, v);
+            });
+        }
+        Ok(())
     }
+}
+
+/// Resolve the compute topology and worker count per R4 and R16:
+/// - Accelerators remain enabled when available (`active_topology(true)`).
+/// - `yolo` lifts software memory ceilings (`MemoryPolicy::Yolo`, `u64::MAX`)
+///   and without an explicit worker count uses all available host CPU cores.
+/// - An explicit non-zero worker count is honoured as requested without
+///   clamping to the host core count.
+fn resolve_topology(yolo: bool, explicit_workers: Option<u32>) -> (ComputeTopology, usize) {
+    let mut topology = crate::media_pipeline::active_topology(true);
+    if yolo {
+        topology.memory.policy = crate::media_pipeline::types::MemoryPolicy::Yolo;
+        topology.memory.resident_ceiling_bytes = u64::MAX;
+    }
+    let effective_workers = match explicit_workers {
+        Some(workers) => {
+            let count = workers as usize;
+            topology.default_workers = count;
+            count
+        }
+        None => {
+            // Automatic scheduling uses all discovered host CPU cores (minimum 1).
+            topology.default_workers.max(1)
+        }
+    };
+    (topology, effective_workers)
 }
 
 /// The chroma geometry of a decoded picture: how many luma samples share one
 /// chroma sample, worked out from the size of the chroma plane.
+///
+/// Reference values: ITU-T H.264 Table 6-1 / ITU-T H.265 Table 6-1
+/// (`SubWidthC`, `SubHeightC`): 4:2:0 = `(2, 2)`, 4:2:2 = `(2, 1)`, 4:4:4 = `(1, 1)`.
 fn chroma_geometry(width: u32, height: u32, chroma_samples: usize) -> (u32, u32) {
     let w = width as usize;
     let h = height as usize;
@@ -1319,6 +1442,7 @@ fn checkerboard(width: u32, height: u32, space: ColorSpace) -> PrompterPicture {
                 [40, 40, 46]
             };
             let (luma, chroma_u, chroma_v) = space.rgb_to_yuv(color);
+            // ITU-T H.273 §8.3 8-bit unsigned sample range [0, 255] (u8::MIN..=u8::MAX).
             y[index] = luma.round().clamp(0.0, 255.0) as u8;
             let chroma_index = (row / 2) * chroma_width + (column / 2);
             u[chroma_index] = chroma_u.round().clamp(0.0, 255.0) as u8;
@@ -1390,11 +1514,8 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
     }
     let at_ms = uint_field(input, "at_ms")?
         .unwrap_or_else(|| session.map_or(0, |s| s.elapsed_ms(now_ms())));
-    let mut topology = crate::media_pipeline::active_topology(yolo);
-    if workers_req != 0 {
-        topology.default_workers = workers_req as usize;
-    }
-    let effective_workers = topology.default_workers.max(1);
+    let explicit_workers = (workers_req != 0).then_some(workers_req);
+    let (_topology, effective_workers) = resolve_topology(yolo, explicit_workers);
     let _preview_memory;
     let mut picture = match &source {
         Some(source) => {
@@ -1436,8 +1557,9 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
         chroma_step_y,
         space,
         effective_workers,
+        explicit_workers.is_some(),
         8,
-    );
+    )?;
     let frame = picture_to_frame(&picture, space, chroma_step_x, chroma_step_y)?;
     let bytes = crate::color_scopes::media::encode_png(&frame)?;
     let written = write_output(&output, &bytes, overwrite)?;
@@ -1461,10 +1583,14 @@ fn picture_to_frame(
 ) -> R<crate::color_scopes::Frame> {
     let width = picture.width as usize;
     let height = picture.height as usize;
+    if width == 0 || height == 0 {
+        return Err("The preview picture size must be greater than zero".into());
+    }
     let cells = width.saturating_mul(height);
+    // ITU-T H.264 Table 6-1 / H.265 Table 6-1 non-zero chroma subsampling stride (`>= 1`).
     let step_x = chroma_step_x.max(1) as usize;
     let step_y = chroma_step_y.max(1) as usize;
-    let chroma_width = width.div_ceil(step_x).max(1);
+    let chroma_width = width.div_ceil(step_x);
     let mut red = vec![0u16; cells];
     let mut green = vec![0u16; cells];
     let mut blue = vec![0u16; cells];
@@ -1475,12 +1601,14 @@ fn picture_to_frame(
                 (128.0, 128.0)
             } else {
                 let chroma_index = (row / step_y) * chroma_width + (column / step_x);
+                // Slice safety bound: clamp index to `0..len`.
                 (
                     f32::from(picture.u[chroma_index.min(picture.u.len() - 1)]),
                     f32::from(picture.v[chroma_index.min(picture.v.len() - 1)]),
                 )
             };
             let color = space.yuv_to_rgb(f32::from(picture.y[index]), u, v);
+            // ISO/IEC 15948 §12.5 8-to-16-bit full-range scaling factor `u16::MAX / u8::MAX = 257`.
             red[index] = u16::from(color[0]) * 257;
             green[index] = u16::from(color[1]) * 257;
             blue[index] = u16::from(color[2]) * 257;
@@ -1528,6 +1656,7 @@ fn render_options(input: &Value) -> R<RenderOptions> {
         .ok_or("The teleprompter overlay needs a source video to render over")?;
     let output =
         path_field(input, "output")?.ok_or("The teleprompter overlay needs an output path")?;
+    // ITU-T H.264 §7.4.2.2 / ITU-T H.265 §7.4.3.3.1: 8-bit luma QP range is `0..=51`.
     let quality = match uint_field(input, "quality")? {
         Some(value) if value <= 51 => Some(value as u8),
         Some(_) => return Err("quality must be between 0 and 51".into()),
@@ -1646,6 +1775,9 @@ impl Encoder {
         }
         match config.codec {
             VideoCodec::H264 => {
+                // ITU-T H.264 Annex A Baseline/Main/High profiles encode 8-bit samples
+                // (`bit_depth_luma_minus8 == 0`); > 8-bit sources require HEVC Main 10
+                // (ITU-T H.265 Annex A.3.3).
                 if bit_depth > 8 {
                     return Err(format!(
                         "H.264 output cannot preserve this {bit_depth}-bit source. Select HEVC to keep the decoded precision."
@@ -1660,6 +1792,7 @@ impl Encoder {
                 );
                 if let Some(crf) = options.quality {
                     settings.rate_control = h264::RateControlMode::Crf { crf };
+                    // ITU-T H.264 §7.4.2.2: 8-bit luma QP range is `0..=51`.
                     settings.qp_min = 0;
                     settings.qp_max = 51;
                 }
@@ -1871,6 +2004,7 @@ fn render(
                 config.fps,
                 config.fps_den,
             )?;
+            // ISO/IEC 14496-12 §8.7.3.2 (`stsz`) / §8.6.1.2 (`stts`): 32-bit `sample_count` max `u32::MAX`.
             if options.duration_ms.is_none() && frames > u64::from(u32::MAX) {
                 return Err(
                     "The selected fps exceeds the MP4 sample count for this duration".into(),
@@ -1881,13 +2015,7 @@ fn render(
     };
     let space = ColorSpace::from_track(video.matrix_coefficients, video.full_range, width);
     let (fps_num, fps_den) = h264::normalize_frame_rate(clock, delta);
-    let mut topology = crate::media_pipeline::active_topology(options.yolo);
-    if let Some(workers) = options.workers {
-        // An explicit worker count is honoured as asked; the pipeline bounds
-        // it only by the work the frame actually carries.
-        topology.default_workers = workers as usize;
-    }
-    let effective_workers = topology.default_workers.max(1);
+    let (topology, effective_workers) = resolve_topology(options.yolo, options.workers);
     check()?;
     let stage = Stage::create(&options.output)?;
     let mut writer = mp4::Mp4Writer::create_with_file(
@@ -1955,6 +2083,7 @@ fn render(
                 truncated = true;
                 return Ok(false);
             }
+            // ISO/IEC 14496-12 §8.7.3.2 (`stsz`): 32-bit `sample_count` max `u32::MAX`.
             if frames >= u64::from(u32::MAX) {
                 return Err("The picture count exceeds the MP4 sample table".into());
             }
@@ -1995,8 +2124,9 @@ fn render(
                     chroma_step_y,
                     space,
                     effective_workers,
+                    options.workers.is_some(),
                     picture_depth,
-                );
+                )?;
             } else {
                 overlay.apply(
                     config,
@@ -2008,8 +2138,9 @@ fn render(
                     chroma_step_y,
                     space,
                     effective_workers,
+                    options.workers.is_some(),
                     8,
-                );
+                )?;
             }
             check()?;
             if encoder.is_none() {
@@ -2288,6 +2419,7 @@ impl LiveFrame {
 
     pub fn due(&self) -> bool {
         let (num, den) = self.session.rate();
+        // SI definition: 1 second = 1,000,000,000 nanoseconds (10^9 ns/s).
         self.session.state == "running"
             && self.drawn_at.elapsed().as_nanos() * u128::from(num)
                 >= 1_000_000_000 * u128::from(den)
@@ -2534,18 +2666,21 @@ mod tests {
                 let mut y = vec![32u8; 640 * 362];
                 let mut u = vec![125u8; y.len() / (sx * sy) as usize];
                 let mut v = vec![127u8; u.len()];
-                overlay.apply(
-                    &config,
-                    154,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                    sx,
-                    sy,
-                    ColorSpace::default(),
-                    workers,
-                    8,
-                );
+                overlay
+                    .apply(
+                        &config,
+                        154,
+                        &mut y,
+                        &mut u,
+                        &mut v,
+                        sx,
+                        sy,
+                        ColorSpace::default(),
+                        workers,
+                        workers > 1,
+                        8,
+                    )
+                    .unwrap();
                 (y, u, v)
             };
             let serial = draw(1);
@@ -2562,18 +2697,21 @@ mod tests {
         let mut y = vec![403u16; 640 * 360];
         let mut u = vec![511u16; 320 * 180];
         let mut v = vec![517u16; 320 * 180];
-        overlay.apply(
-            &config,
-            0,
-            &mut y,
-            &mut u,
-            &mut v,
-            2,
-            2,
-            ColorSpace::default(),
-            1,
-            10,
-        );
+        overlay
+            .apply(
+                &config,
+                0,
+                &mut y,
+                &mut u,
+                &mut v,
+                2,
+                2,
+                ColorSpace::default(),
+                1,
+                false,
+                10,
+            )
+            .unwrap();
         assert_eq!(y[0], 403, "uncovered luma remains an exact 10-bit sample");
         assert!(
             y.iter().any(|&sample| sample != 403),
@@ -2987,9 +3125,21 @@ mod tests {
                 let mut y = vec![32u8; (w * h) as usize];
                 let mut u = vec![128u8; cw * ch];
                 let mut v = vec![128u8; cw * ch];
-                overlay.apply(
-                    &config, 0, &mut y, &mut u, &mut v, sx, sy, space, workers, 8,
-                );
+                overlay
+                    .apply(
+                        &config,
+                        0,
+                        &mut y,
+                        &mut u,
+                        &mut v,
+                        sx,
+                        sy,
+                        space,
+                        workers,
+                        workers > 1,
+                        8,
+                    )
+                    .unwrap();
                 (y, u, v)
             };
             let serial = run(1);
@@ -3318,5 +3468,56 @@ mod tests {
         assert_eq!(resumed["session"]["state"], "running");
         let stopped = operation(&json!({"action": "stop", "session": "prompter"})).unwrap();
         assert_eq!(stopped["stopped"], true);
+    }
+
+    #[test]
+    fn explicit_worker_counts_above_host_cores_and_yolo_topology_are_honored() {
+        let host_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let (yolo_topo, yolo_workers) = resolve_topology(true, None);
+        assert_eq!(
+            yolo_topo.memory.policy,
+            crate::media_pipeline::types::MemoryPolicy::Yolo
+        );
+        assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+        assert!(yolo_topo.accelerators_enabled);
+        assert_eq!(yolo_workers, host_cores);
+
+        let requested = (host_cores + 4) as u32;
+        let (explicit_topo, effective) = resolve_topology(false, Some(requested));
+        assert_eq!(explicit_topo.default_workers, requested as usize);
+        assert_eq!(effective, requested as usize);
+
+        let mut config = config_with("R16 EXPLICIT WORKERS");
+        config.text_color = [250, 210, 40];
+        config.background_color = [18, 34, 62];
+        let mut overlay = Overlay::new(&config, 320, 180, false).unwrap();
+        let mut run = |workers, explicit| {
+            let mut y = vec![48u8; 320 * 180];
+            let mut u = vec![128u8; 160 * 90];
+            let mut v = vec![128u8; 160 * 90];
+            overlay
+                .apply(
+                    &config,
+                    0,
+                    &mut y,
+                    &mut u,
+                    &mut v,
+                    2,
+                    2,
+                    ColorSpace::default(),
+                    workers,
+                    explicit,
+                    8,
+                )
+                .unwrap();
+            (y, u, v)
+        };
+        let serial = run(1, false);
+        let explicit_high = run(requested as usize, true);
+        assert!(serial.0.iter().any(|&sample| sample != 48));
+        assert_eq!(serial, explicit_high);
     }
 }

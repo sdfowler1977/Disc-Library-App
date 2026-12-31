@@ -359,12 +359,38 @@ fn video_track(path: &Path) -> disc_library::media_pipeline::mp4::Mp4Track {
         .unwrap()
 }
 
+fn decode_png_rgba(bytes: &[u8]) -> Result<disc_library::web_page::Picture, String> {
+    let image = disc_library::jpeg2000::image_io::decode_png_with_options(bytes, true)?;
+    let count = image.width * image.height;
+    let to_u8 = |comp: &disc_library::jpeg2000::codestream::Component, idx: usize| -> u8 {
+        let value = comp.samples[idx];
+        if comp.bit_depth > 8 {
+            (value >> (comp.bit_depth - 8)) as u8
+        } else {
+            value as u8
+        }
+    };
+    let mut pixels = Vec::with_capacity(count);
+    for i in 0..count {
+        let r = to_u8(&image.components[0], i);
+        let g = image.components.get(1).map_or(r, |c| to_u8(c, i));
+        let b = image.components.get(2).map_or(r, |c| to_u8(c, i));
+        let a = image.components.get(3).map_or(255, |c| to_u8(c, i));
+        pixels.push(disc_library::web_page::Rgba { r, g, b, a });
+    }
+    Ok(disc_library::web_page::Picture {
+        width: image.width as u32,
+        height: image.height as u32,
+        pixels,
+    })
+}
+
 fn live_pixels(response: &Value) -> Vec<disc_library::web_page::Rgba> {
     let frame = &response["frame"];
     let bytes = fs::read(frame["path"].as_str().unwrap()).unwrap();
     assert_eq!(frame["bytes"], bytes.len());
     assert_eq!(frame["elapsed_ms"], response["session"]["elapsed_ms"]);
-    let image = disc_library::web_page::decode_png(&bytes).unwrap();
+    let image = decode_png_rgba(&bytes).unwrap();
     assert_eq!((image.width, image.height), (320, 180));
     assert_eq!(image.pixels[0].a, 0);
     assert!(image.pixels.iter().any(|p| p.a > 0 && p.a < 255));
@@ -608,7 +634,7 @@ fn overflowing_fonts_refuse_only_the_request_and_publish_nothing() {
         &dir,
         json!({"action":"preview","text":"TEST","output":output,"width":320,"height":180}),
     );
-    assert!(disc_library::web_page::decode_png(&fs::read(output).unwrap()).is_ok());
+    assert!(decode_png_rgba(&fs::read(output).unwrap()).is_ok());
     assert!(process(&dir)
         .arg("--settings-describe")
         .output()
@@ -1388,7 +1414,7 @@ fn odd_sized_420_preview_preserves_chroma_alignment() {
         );
         assert_eq!(receipt["width"], json!(width));
         assert_eq!(receipt["height"], json!(height));
-        let image = disc_library::web_page::decode_png(&fs::read(&preview).unwrap()).unwrap();
+        let image = decode_png_rgba(&fs::read(&preview).unwrap()).unwrap();
         assert_eq!((image.width, image.height), (width, height));
         // Top row sits above the prompter band and stays neutral dark gray (no chroma wrap).
         for x in [0usize, width as usize / 2, width as usize - 1] {
@@ -1469,7 +1495,7 @@ fn bt2020_source_preserves_matrix_and_overlay_colours_in_preview_and_render() {
             "margin_bottom": 0,
         }),
     );
-    let image = disc_library::web_page::decode_png(&fs::read(&preview).unwrap()).unwrap();
+    let image = decode_png_rgba(&fs::read(&preview).unwrap()).unwrap();
     let top_px = image.pixels[10 * w + w / 2];
     assert!(
         top_px.r <= 25 && top_px.g >= 230 && top_px.b <= 25,
@@ -1959,6 +1985,7 @@ fn the_merged_surface_carries_both_operations() {
     for (name, label) in [
         ("teleprompter_overlay", "Teleprompter overlay"),
         ("teletext_subtitles", "Teletext subtitles"),
+        ("audio_stereo_widening", "Stereo widening"),
     ] {
         let entry = &document["controls"][name];
         assert!(entry.is_object(), "the widget must carry {name}");
@@ -1971,7 +1998,11 @@ fn the_merged_surface_carries_both_operations() {
         );
     }
 
-    for name in ["teleprompter_overlay", "teletext_subtitles"] {
+    for name in [
+        "teleprompter_overlay",
+        "teletext_subtitles",
+        "audio_stereo_widening",
+    ] {
         assert!(
             disc_library::settings_registry::OPERATIONS
                 .iter()
@@ -1989,7 +2020,11 @@ fn the_merged_surface_carries_both_operations() {
         "params": {},
     }));
     let tools = listed["tools"].as_array().unwrap();
-    for name in ["teleprompter_overlay", "teletext_subtitles"] {
+    for name in [
+        "teleprompter_overlay",
+        "teletext_subtitles",
+        "audio_stereo_widening",
+    ] {
         let tool = tools
             .iter()
             .find(|tool| tool["name"] == json!(name))
@@ -2014,8 +2049,16 @@ fn the_merged_surface_carries_both_operations() {
         .iter()
         .find(|tool| tool["name"] == json!("teletext_subtitles"))
         .unwrap();
+    let stereo = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("audio_stereo_widening"))
+        .unwrap();
     assert_ne!(
         prompter["inputSchema"], teletext["inputSchema"],
+        "each operation must keep its own schema"
+    );
+    assert_ne!(
+        prompter["inputSchema"], stereo["inputSchema"],
         "each operation must keep its own schema"
     );
     assert!(
@@ -2026,4 +2069,42 @@ fn the_merged_surface_carries_both_operations() {
         teletext["inputSchema"]["properties"]["page"].is_object(),
         "the teletext work must keep its page field: {teletext}"
     );
+    assert!(
+        stereo["inputSchema"]["properties"]["width"].is_object(),
+        "the stereo widening work must keep its width field: {stereo}"
+    );
+}
+
+#[test]
+fn explicit_workers_above_host_cores_and_yolo_render_on_real_video() {
+    let dir = scratch("explicit-workers-yolo");
+    let source = write_recording(dir.path());
+    let output = dir.path().join("prompter-yolo.mp4");
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let requested_workers = (host_cores + 4) as u64;
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": source,
+            "output": output,
+            "text": "R16 WORKERS AND YOLO",
+            "font_size": 2,
+            "margin_left": 8,
+            "margin_right": 8,
+            "margin_top": 8,
+            "margin_bottom": 8,
+            "workers": requested_workers,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(receipt["workers"], json!(requested_workers));
+    assert_eq!(receipt["frames"], json!(FRAMES));
+    assert!(output.is_file());
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&output).unwrap();
+    assert!(tracks.iter().any(|t| t.is_video()));
+    assert!(tracks.iter().any(|t| t.is_audio()));
 }
