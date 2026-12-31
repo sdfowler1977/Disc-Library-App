@@ -114,7 +114,7 @@ fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
             }
             props["block_size"]["minimum"] = json!(2);
             props["adaptive_window"]["minimum"] = json!(4);
-        
+
 }
 
 #[inline(never)]
@@ -137,7 +137,7 @@ fn properties_webp_sequence(_name: &str, props: &mut Value) {
                 let min = u32::from(matches!(key, "start_number" | "digits"));
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
-        
+
 }
 
 #[inline(never)]
@@ -154,7 +154,7 @@ fn properties_pcx_sequence(_name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":max});
             }
             props["overwrite"] = json!({"type":"boolean"});
-        
+
 }
 
 #[inline(never)]
@@ -167,7 +167,7 @@ fn properties_jpeg_sequence(_name: &str, props: &mut Value) {
                 let min = u32::from(matches!(key, "start_number" | "digits"));
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
-        
+
 }
 
 #[inline(never)]
@@ -193,14 +193,14 @@ fn properties_vhs_restore(_name: &str, props: &mut Value) {
             props["deinterlace"]["enum"] = json!([
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
-        
+
 }
 
 #[inline(never)]
 fn properties_audio_track_splitter(_name: &str, props: &mut Value) {
 
             props["input"] = json!({"type":"string","minLength":1});
-        
+
 }
 
 #[inline(never)]
@@ -210,7 +210,7 @@ fn properties_web_page(_name: &str, props: &mut Value) {
             props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
             props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
             props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
-        
+
 }
 
 #[inline(never)]
@@ -232,7 +232,7 @@ fn properties_video_filters(name: &str, props: &mut Value) {
                     props[key] = json!({"type":"integer"});
                 }
             }
-        
+
 }
 
 #[inline(never)]
@@ -256,7 +256,7 @@ fn properties_capture_playbooks(_name: &str, props: &mut Value) {
                 limits["properties"][key] = json!({"type":["integer","null"],"minimum":0});
             }
             props["limits"] = limits;
-        
+
 }
 
 #[inline(never)]
@@ -265,7 +265,7 @@ fn properties_timeline_edl(_name: &str, props: &mut Value) {
 
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
-        
+
 }
 
 #[inline(never)]
@@ -282,7 +282,7 @@ fn properties_nested_sequences(_name: &str, props: &mut Value) {
                 "parent":text.clone(),"sequence":text.clone(),"track":uint,
                 "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
                 "transition":{"type":"string","enum":["C","D"]}}));
-        
+
 }
 
 #[inline(never)]
@@ -291,7 +291,7 @@ fn properties_qoi_sequence(_name: &str, props: &mut Value) {
 
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
-        
+
 }
 
 #[inline(never)]
@@ -301,7 +301,7 @@ fn properties_bmp_sequence(_name: &str, props: &mut Value) {
             props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
-        
+
 }
 
 #[inline(never)]
@@ -382,7 +382,7 @@ fn properties_jpeg_xl_sequence_export(_name: &str, props: &mut Value) {
                 "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
             });
             props["yolo"] = json!({"type":"boolean"});
-        
+
 }
 
 #[inline(never)]
@@ -399,7 +399,7 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
             for key in ["ink", "paper"] {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
-        
+
 }
 
 #[inline(never)]
@@ -459,7 +459,7 @@ fn properties_tilt_shift(_name: &str, props: &mut Value) {
                     "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
                 }))
             });
-        
+
 }
 
 #[inline(never)]
@@ -523,7 +523,7 @@ fn properties_watercolor_effect(_name: &str, props: &mut Value) {
             props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
             props["workers"] = json!({"type":"integer","minimum":0});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
-        
+
 }
 
 #[inline(never)]
@@ -550,7 +550,7 @@ fn properties_psd_sequence(_name: &str, props: &mut Value) {
             props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
             props["read_cache_frames"] = json!({"type":"integer","minimum":0});
             props["queue_depth"] = json!({"type":"integer","minimum":0});
-        
+
 }
 
 #[inline(never)]
@@ -583,7 +583,7 @@ fn properties_dds_sequence(_name: &str, props: &mut Value) {
             props["read_cache_frames"] = uint.clone();
             props["memory_budget_mb"] = uint.clone();
             props["folder"] = text.clone();
-        
+
 }
 
 #[inline(never)]
@@ -602,7 +602,7 @@ fn properties_sgi_rgb_sequence(_name: &str, props: &mut Value) {
             props["frame_step"] = json!({"type":"integer","minimum":1});
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
-        
+
 }
 
 #[inline(never)]
@@ -611,7 +611,7 @@ fn properties_proxy_smartrender(_name: &str, props: &mut Value) {
 
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
-        
+
 }
 
 #[inline(never)]
@@ -620,7 +620,7 @@ fn properties_media_organizer(_name: &str, props: &mut Value) {
 
             props["tag_source"] = text.clone();
             props["extensions"]["items"] = text;
-        
+
 }
 
 #[inline(never)]
@@ -630,7 +630,7 @@ fn properties_transport_srt(_name: &str, props: &mut Value) {
 
             props["packets"]["items"] =
                 record(json!({"kind":uint,"pts_ms":uint,"payload_base64":text}));
-        
+
 }
 
 #[inline(never)]
@@ -638,7 +638,7 @@ fn properties_codec_widgets(_name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
 
             props["commands"]["items"] = record(json!({"widget":text,"command":text}));
-        
+
 }
 
 #[inline(never)]
@@ -651,7 +651,7 @@ fn properties_live_chapter_markers(_name: &str, props: &mut Value) {
                 json!({"id":uint,"at_ms":uint,"label":{"type":"string","minLength":0},
                 "source":{"type":["string","null"]},"metadata":{"anyOf":[metadata,{"type":"null"}]}}),
             );
-        
+
 }
 
 #[inline(never)]
@@ -671,7 +671,7 @@ fn properties_subtitle_image_recognition(_name: &str, props: &mut Value) {
             props["space_gap"] = json!({"type":"integer","minimum":0});
             props["workers"] = json!({"type":"integer","minimum":0});
             props["overwrite"] = json!({"type":"boolean"});
-        
+
 }
 
 #[inline(never)]
@@ -681,7 +681,7 @@ fn properties_watch_folder_auto_convert(_name: &str, props: &mut Value) {
             props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
             props["queue"] = text.clone();
             props["stream"] = json!({"type":"boolean"});
-        
+
 }
 
 #[inline(never)]
@@ -717,7 +717,7 @@ fn properties_midi_control(_name: &str, props: &mut Value) {
                 "value":{"type":"integer","minimum":0,"maximum":16383},
                 "event":text
             }));
-        
+
 }
 
 #[inline(never)]
@@ -765,7 +765,7 @@ fn properties_rolling_shutter(_name: &str, props: &mut Value) {
 
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
-        
+
 }
 
 #[inline(never)]
@@ -793,7 +793,7 @@ fn properties_tiff_sequence_export(_name: &str, props: &mut Value) {
                 "type": ["string", "array"],
                 "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
             });
-        
+
 }
 
 #[inline(never)]
@@ -848,7 +848,7 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
                     {"type": "object", "additionalProperties": {"type": "string"}}
                 ]
             });
-        
+
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[

@@ -55,6 +55,7 @@ pub mod live_chapter_markers;
 pub mod midi_control;
 pub mod midi_file;
 pub mod media_organizer;
+pub mod media_versions;
 pub mod library_export;
 pub mod library_playlists;
 pub mod media_hub;
