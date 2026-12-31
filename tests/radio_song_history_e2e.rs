@@ -277,7 +277,10 @@ fn saved_settings_drive_retention_and_audio_retention() {
     let f = Files::new();
     let recording = f.silent_wav("recording.wav", 4000);
 
-    f.success(&["--settings-set", "radio_song_history.retention_seconds=3600"]);
+    f.success(&[
+        "--settings-set",
+        "radio_song_history.retention_seconds=3600",
+    ]);
     f.success(&["--settings-set", "radio_song_history.keep_audio=true"]);
 
     let got = f.success(&["--settings-get", "radio_song_history.retention_seconds"]);
@@ -302,7 +305,21 @@ fn saved_settings_drive_retention_and_audio_retention() {
     assert!(!Path::new(&audio_path).is_absolute());
     assert!(f.song_audio().join(&audio_path).is_file());
     assert!(recording.is_file());
-    assert_eq!(recorded["entry"]["audio_saved"], false);
+    assert_eq!(recorded["entry"]["audio_saved"], true);
+
+    // Filtering by has_audio and audio_saved finds the kept-audio entry.
+    let saved_filter = f.run(json!({
+        "action": "filter",
+        "has_audio": true,
+        "audio_saved": true,
+    }));
+    assert_eq!(saved_filter["total"], 1);
+    assert_eq!(saved_filter["entries"][0]["title"], "So What");
+    let unsaved_filter = f.run(json!({
+        "action": "filter",
+        "audio_saved": false,
+    }));
+    assert_eq!(unsaved_filter["total"], 0);
 
     // An explicit request field outranks the saved setting.
     let explicit = f.run(json!({
@@ -342,11 +359,7 @@ fn saved_settings_drive_retention_and_audio_retention() {
 fn worker_counts_are_honored_and_the_results_stay_the_same() {
     let f = Files::new();
     for index in 0..6u64 {
-        f.record(
-            &format!("Song {index}"),
-            "Miles Davis",
-            1_000 + index * 180,
-        );
+        f.record(&format!("Song {index}"), "Miles Davis", 1_000 + index * 180);
     }
 
     // An explicit worker count is honored and does not change the answer.
@@ -473,7 +486,10 @@ fn late_audio_is_saved_and_prune_only_touches_owned_copies() {
     let listed = f.run(json!({"action": "list"}));
     assert_eq!(listed["total"], 1);
     assert_eq!(listed["entries"][0]["id"], recent_id);
-    let kept_audio = listed["entries"][0]["audio_path"].as_str().unwrap().to_owned();
+    let kept_audio = listed["entries"][0]["audio_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(f.song_audio().join(&kept_audio).is_file());
     assert!(first_recording.is_file());
     assert!(second_recording.is_file());
@@ -547,16 +563,38 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
             "started_epoch_secs": 2000, "ended_epoch_secs": 2180,
             "audio_path": recording.display().to_string(), "keep_audio": true}),
     );
-    assert_eq!(second["entry"]["audio_saved"], false);
+    assert_eq!(second["entry"]["audio_saved"], true);
     let owned = second["entry"]["audio_path"].as_str().unwrap().to_owned();
     assert!(f.song_audio().join(&owned).is_file());
+
+    // Limit schema has no uncited 1000 cap; high limits and 0 are accepted.
+    assert!(
+        props["limit"].get("maximum").is_none(),
+        "{}",
+        props["limit"]
+    );
+    let high_limit = movie_rpc::tool_call(port, &key, OP, json!({"action": "list", "limit": 1500}));
+    assert_eq!(high_limit["total"], 2);
+    assert_eq!(high_limit["returned"], 2);
+    let saved_only = movie_rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"action": "filter", "has_audio": true, "audio_saved": true}),
+    );
+    assert_eq!(saved_only["total"], 1);
+    assert_eq!(saved_only["entries"][0]["title"], "So What");
 
     let listed = movie_rpc::tool_call(port, &key, OP, json!({"action": "list", "limit": 5}));
     assert_eq!(listed["total"], 2);
     let found = movie_rpc::tool_call(port, &key, OP, json!({"action": "search", "query": "blue"}));
     assert_eq!(found["total"], 1);
-    let filtered =
-        movie_rpc::tool_call(port, &key, OP, json!({"action": "filter", "has_audio": true}));
+    let filtered = movie_rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"action": "filter", "has_audio": true}),
+    );
     assert_eq!(filtered["total"], 1);
     let status = movie_rpc::tool_call(port, &key, OP, json!({"action": "status"}));
     assert_eq!(status["entries"], 2);
@@ -582,9 +620,14 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
         json!({"action": "list", "bogus": 1}),
         json!({"action": "record", "title": "So What", "limit": 5}),
     ] {
-        let refused = movie_rpc::rpc_call(port, &key, "tools/call", json!({
-            "name": OP, "arguments": args
-        }));
+        let refused = movie_rpc::rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({
+                "name": OP, "arguments": args
+            }),
+        );
         assert_eq!(refused["isError"], true, "{args}: {refused}");
         let text = refused.to_string();
         assert!(
@@ -682,8 +725,96 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
 
     // The recording survives removal of its history entry.
     let first_id = listed["entries"][0]["id"].as_u64().unwrap();
-    let first_path = listed["entries"][0]["audio_path"].as_str().unwrap().to_owned();
+    let first_path = listed["entries"][0]["audio_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     f.run(json!({"action": "remove", "entry_id": first_id}));
     assert!(Path::new(&first_path).is_file());
     assert_eq!(f.run(json!({"action": "list"}))["total"], 1);
+}
+
+#[test]
+fn radio_recorder_history_and_song_history_share_one_consistent_store() {
+    let f = Files::new();
+
+    // 1. Legacy radio_podcast `record_station` route writes to the unified store.
+    let (url1, server1) = spawn_silent_icecast();
+    let rec1 = f.success(&[
+        "--radio-recorder",
+        "record_station",
+        &json!({
+            "url": url1,
+            "name": "Silent Jazz FM",
+            "output_dir": f.file("rec-podcast").display().to_string(),
+            "output_format": "source",
+            "duration_seconds": 5,
+            "split_on_metadata": true,
+            "write_tags": false,
+        })
+        .to_string(),
+    ]);
+    server1.join().unwrap();
+    assert_eq!(rec1["tracks_written"], 2, "{rec1}");
+
+    let song_before = f.run(json!({"action": "list"}));
+    let legacy_before = f.success(&["--radio-recorder", "history"]);
+    let status_before = f.success(&["--radio-recorder", "status"]);
+    assert_eq!(song_before["total"], 2, "{song_before}");
+    assert_eq!(legacy_before["total"], 2, "{legacy_before}");
+    assert_eq!(legacy_before["count"], 2, "{legacy_before}");
+    assert_eq!(status_before["history_count"], 2, "{status_before}");
+
+    // 2. Clearing via `radio_song_history clear` clears BOTH views together.
+    let cleared = f.run(json!({"action": "clear"}));
+    assert_eq!(cleared["removed"], 2, "{cleared}");
+    let song_after = f.run(json!({"action": "list"}));
+    let legacy_after = f.success(&["--radio-recorder", "history"]);
+    let status_after = f.success(&["--radio-recorder", "status"]);
+    assert_eq!(song_after["total"], 0, "{song_after}");
+    assert_eq!(legacy_after["total"], 0, "{legacy_after}");
+    assert_eq!(legacy_after["count"], 0, "{legacy_after}");
+    assert_eq!(status_after["history_count"], 0, "{status_after}");
+
+    // 3. Store-backed `radio_recorder record` route populates BOTH views too.
+    let (url2, server2) = spawn_silent_icecast();
+    let rec2 = f.success(&[
+        "--radio-recorder",
+        &json!({
+            "action": "record",
+            "store_path": f.file("radio_store.json").display().to_string(),
+            "stream_url": url2,
+            "output_dir": f.file("rec-store").display().to_string(),
+            "output_format": "flac",
+            "duration_secs": 5,
+            "split_songs": true,
+            "max_tracks": 2,
+            "write_tags": false,
+        })
+        .to_string(),
+    ]);
+    server2.join().unwrap();
+    assert_eq!(rec2["receipt"]["tracks_saved"], 2, "{rec2}");
+
+    let song_store = f.run(json!({"action": "list"}));
+    let legacy_store = f.success(&["--radio-recorder", "history"]);
+    assert_eq!(song_store["total"], 2, "{song_store}");
+    assert_eq!(legacy_store["total"], 2, "{legacy_store}");
+    assert_eq!(legacy_store["count"], 2, "{legacy_store}");
+}
+
+#[test]
+fn cli_list_and_filter_do_not_truncate_at_fifty_or_cap_at_thousand() {
+    let f = Files::new();
+    for i in 0..55u64 {
+        f.record(&format!("Song {i:03}"), "Miles Davis", 10_000 + i * 200);
+    }
+
+    let omitted = f.run(json!({"action": "list"}));
+    assert_eq!(omitted["total"], 55);
+    assert_eq!(omitted["returned"], 55);
+
+    let high_limit = f.run(json!({"action": "list", "limit": 2000}));
+    assert_eq!(high_limit["total"], 55);
+    assert_eq!(high_limit["returned"], 55);
 }

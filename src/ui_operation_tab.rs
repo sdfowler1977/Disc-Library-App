@@ -702,7 +702,7 @@ fn format_radio_song_history_lines(response: &OperationValue) -> Vec<String> {
                 format!("Radio songs: {returned} of {total} shown (from {offset})"),
             );
             if let Some(arr) = response["entries"].as_array() {
-                for e in arr.iter().take(12) {
+                for e in arr {
                     let st = e["station_name"].as_str().unwrap_or("");
                     let title = e["title"].as_str().unwrap_or("Song");
                     let artist = e["artist"].as_str().unwrap_or("");
@@ -21017,7 +21017,6 @@ impl App {
                 ("radio_recorder", "wishlist_add") => "Add wish",
                 ("radio_recorder", "wishlist_remove") => "Del wish",
                 ("radio_recorder", "history") => "History",
-                ("radio_song_history", "status") => "Status",
                 ("radio_song_history", "record") => "Record song",
                 ("radio_song_history", "list") => "List",
                 ("radio_song_history", "search") => "Search",
@@ -21155,6 +21154,8 @@ impl App {
             c.txt(x + 124, 270, width - 148,
                 &format!("Selected {} of {total}   ·   {name}", index + 1), 14, true, WHITE);
             308
+        } else if self.operation.kind == "radio_song_history" {
+            216 + action_rows * action_row_step + 46
         } else if action_rows > 1 {
             216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
         } else {
@@ -22263,7 +22264,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening");
+                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "radio_song_history");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -38015,6 +38016,38 @@ mod operation_tests {
         .expect("radio_song_history formatted lines");
         assert!(lines.iter().any(|l| l.contains("So What")), "{lines:?}");
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
+        if let Ok(path) = std::env::var("DISC_LIBRARY_RADIO_SONG_HISTORY_PNG") {
+            let mut wide = Canvas::new(1440, 810);
+            app.draw(&mut wide);
+            let (w, h) = (wide.w as usize, wide.h as usize);
+            fs::write(path, crate::snapshot_png::encode(w, h, wide.data(), &[])).unwrap();
+        }
+        // Action buttons and field pagination buttons must never overlap.
+        app.draw(&mut canvas);
+        let action_hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("op:action:"))
+            .collect();
+        let field_nav_hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|h| h.action.starts_with("op:fields:"))
+            .collect();
+        assert!(!field_nav_hits.is_empty(), "record action must paginate fields");
+        for a in &action_hits {
+            for f in &field_nav_hits {
+                let overlaps = a.x < f.x + f.w
+                    && a.x + a.w > f.x
+                    && a.y < f.y + f.h
+                    && a.y + a.h > f.y;
+                assert!(
+                    !overlaps,
+                    "action button {} ({},{},{},{}) overlaps field nav {} ({},{},{},{})",
+                    a.action, a.x, a.y, a.w, a.h, f.action, f.x, f.y, f.w, f.h
+                );
+            }
+        }
 
         // The workers control is on the panel and its value reaches the request.
         app.action("op:field:workers").unwrap();
@@ -38022,6 +38055,33 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["workers"], serde_json::json!(3), "{payload}");
+
+        // Formatting list results does not truncate at 12 entries and marks saved audio.
+        let entries: Vec<OperationValue> = (0..15)
+            .map(|i| {
+                serde_json::json!({
+                    "station_name": "Jazz FM",
+                    "title": format!("Track {i:02}"),
+                    "artist": "Miles Davis",
+                    "started_epoch_secs": 1_700_000_000u64 + i as u64 * 180,
+                    "wishlist_matched": false,
+                    "audio_saved": i == 14,
+                })
+            })
+            .collect();
+        let list_resp = serde_json::json!({
+            "action": "list",
+            "total": 15,
+            "returned": 15,
+            "offset": 0,
+            "entries": entries,
+        });
+        let (list_lines, _) = operation_result_lines("radio_song_history", Some(&list_resp), "")
+            .expect("list formatted lines");
+        assert!(
+            list_lines.iter().any(|l| l.contains("Track 14") && l.contains("audio")),
+            "15th entry and saved-audio tag must not be truncated: {list_lines:?}"
+        );
 
         // A scoped failure is refused with a readable message.
         app.action("op:action:record").unwrap();

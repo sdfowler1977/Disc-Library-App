@@ -35,6 +35,8 @@ disc-library --radio-song-history filter '{"query":"jazz","workers":4}'
 | `radio_song_history.workers` | 0 | Workers for the history scans, audio copies and pruning. Zero uses the automatic multicore count. |
 
 There is no cap on the number of entries; retention is the only aging rule.
+Omitting `limit` or passing `0` returns all matching entries from `offset`;
+any positive `limit` is honored without an artificial upper cap.
 Per-run fields override the saved controls.
 
 | Action | Purpose | Fields |
@@ -74,16 +76,29 @@ the same way the rest of the library scales its parallel work.
 ## Storage and audio ownership
 
 The history is one JSON document, `radio_song_history.json`, inside the
-radio state directory (`radio-podcast` under the data directory). Audio the
-history keeps is copied into a sibling `song-audio` directory under a name
-built from the entry number and a slug of the artist and title.
+radio state directory (`radio-podcast` under the data directory). Both
+`radio_song_history` and `radio_recorder history` read and write this same
+store, so recordings from every radio route and `remove`, `prune`, and
+`clear` operations stay consistent across both surfaces. If an older
+`radio_history.json` exists and `radio_song_history.json` has not been
+created yet, the existing entries are loaded from `radio_history.json` and
+persisted into `radio_song_history.json` on the next write.
+
+Audio the history keeps is copied into a sibling `song-audio` directory
+under a name built from the entry number and a slug of the artist and title;
+collision suffixes advance without an artificial collision limit (bounded
+only by Rust's `u64::MAX` counter space).
 
 A copy the history owns is removed together with its entry by prune, remove
 or clear. A path the history does not own — the absolute path of a recording
-— is a reference only and is never deleted by the history. `save_audio`
-copies the source into the history by default; `move` consumes the source
-afterwards, and `replace` swaps audio an entry already has. Only a file the
-history owns is ever replaced or deleted.
+— is a reference only and is never deleted by the history. In filters and
+entry metadata, `has_audio` is true whenever an entry carries either an
+owned copy or a linked recording path, whereas `audio_saved` is true only
+when the history owns a saved copy (whether kept at record/append time via
+`keep_audio` or attached later via `save_audio`). `save_audio` copies the
+source into the history by default; `move` consumes the source afterwards,
+and `replace` swaps audio an entry already has. Only a file the history owns
+is ever replaced or deleted.
 
 Automatic appends from recordings and captures copy audio only when
 `keep_audio` is on; otherwise the song is recorded with its metadata and
@@ -95,8 +110,10 @@ and parallel recording workers serialize their appends.
 
 Recorded songs carry the wall-clock window of their playback. The radio
 recorder stamps each split track when its metadata changes; live capture
-derives per-segment windows from the announced bitrate, falling back to
-proportional shares of the capture window, clamped inside it. `record`
-accepts `started_epoch_secs` and `ended_epoch_secs`, or a start plus
+derives per-segment windows from the announced bitrate using the exact
+SI/IEC unit conversion (`1 kbps = 1000 bits/s ÷ 8 bits/byte = 125 bytes/s`),
+falling back to proportional shares of the capture window, clamped inside
+the measured capture window `[window_start, window_end]`. `record` accepts
+`started_epoch_secs` and `ended_epoch_secs`, or a start plus
 `duration_seconds`; a missing end defaults to the start, and a duration-only
 request ends now. `status` reports the oldest and newest start times.

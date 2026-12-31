@@ -1025,6 +1025,7 @@ pub fn record_station_with_cancel(
             started_epoch_secs: track.started_epoch_secs,
             ended_epoch_secs: track.ended_epoch_secs,
             audio_path: Some(track.path.clone()),
+            audio_format: track.format.clone(),
             source: "radio_recorder".to_owned(),
             wishlist_matched: track.wishlist_matched,
         })

@@ -14,12 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::radio_podcast::{format_rfc3339_utc, R};
 use crate::radio_podcast::recorder_manager::{
     read_json_or_default, slug_id, state_dir, write_json_atomic,
 };
+use crate::radio_podcast::{format_rfc3339_utc, parse_rfc3339_utc, RadioHistoryEntry, R};
 
 const HISTORY_FILE: &str = "radio_song_history.json";
+const LEGACY_HISTORY_FILE: &str = "radio_history.json";
 const AUDIO_DIR: &str = "song-audio";
 const STATIONS_FILE: &str = "radio_stations.json";
 
@@ -57,6 +58,8 @@ pub struct RadioSongEntry {
     #[serde(default)]
     pub audio_path: Option<String>,
     pub audio_bytes: u64,
+    #[serde(default)]
+    pub audio_format: String,
     pub audio_saved: bool,
     pub source: String,
     pub wishlist_matched: bool,
@@ -69,6 +72,12 @@ pub struct RadioSongHistoryStore {
     pub next_id: u64,
     #[serde(default)]
     pub entries: Vec<RadioSongEntry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct LegacyRadioHistoryStore {
+    #[serde(default)]
+    entries: Vec<RadioHistoryEntry>,
 }
 
 /// A song the radio subsystem already recorded or captured; the recording
@@ -86,6 +95,7 @@ pub struct NewSongEntry {
     pub started_epoch_secs: u64,
     pub ended_epoch_secs: u64,
     pub audio_path: Option<String>,
+    pub audio_format: String,
     pub source: String,
     pub wishlist_matched: bool,
 }
@@ -118,11 +128,107 @@ fn audio_dir(dir: &Path) -> PathBuf {
 }
 
 fn load_store(dir: &Path) -> R<RadioSongHistoryStore> {
-    read_json_or_default(dir, HISTORY_FILE)
+    if store_path(dir).exists() {
+        let mut store: RadioSongHistoryStore = read_json_or_default(dir, HISTORY_FILE)?;
+        for entry in &mut store.entries {
+            if owns_audio(entry) {
+                entry.audio_saved = true;
+            }
+        }
+        return Ok(store);
+    }
+    if dir.join(LEGACY_HISTORY_FILE).exists() {
+        let legacy: LegacyRadioHistoryStore = read_json_or_default(dir, LEGACY_HISTORY_FILE)?;
+        let mut store = RadioSongHistoryStore::default();
+        for item in legacy.entries {
+            let epoch = parse_rfc3339_utc(&item.recorded_utc)
+                .ok()
+                .filter(|ts| *ts >= 0)
+                .map(|ts| ts as u64)
+                .unwrap_or(0);
+            let id = store.next_id;
+            store.next_id += 1;
+            let audio_path = (!item.path.trim().is_empty()).then_some(item.path);
+            let audio_saved = is_owned_audio_path(audio_path.as_deref());
+            store.entries.push(RadioSongEntry {
+                id,
+                station_id: String::new(),
+                station_name: item.station_name,
+                stream_url: item.stream_url,
+                artist: item.artist.unwrap_or_default(),
+                title: item.title,
+                album: String::new(),
+                genre: String::new(),
+                started_epoch_secs: epoch,
+                ended_epoch_secs: epoch,
+                duration_secs: 0,
+                audio_path,
+                audio_bytes: item.bytes,
+                audio_format: item.format,
+                audio_saved,
+                source: "radio_recorder".to_owned(),
+                wishlist_matched: item.wishlist_matched,
+                recorded_utc: item.recorded_utc,
+            });
+        }
+        return Ok(store);
+    }
+    Ok(RadioSongHistoryStore::default())
 }
 
 fn save_store(dir: &Path, store: &RadioSongHistoryStore) -> R<()> {
     write_json_atomic(dir, HISTORY_FILE, store)
+}
+
+/// Number of entries in the unified radio song history store.
+pub(crate) fn entry_count(dir: &Path) -> R<usize> {
+    Ok(load_store(dir)?.entries.len())
+}
+
+/// Legacy `radio_recorder history` view backed by the single unified song
+/// history store so every recording route and clear/remove/prune action
+/// shares the same entries.
+pub(crate) fn legacy_history_view(
+    dir: &Path,
+    limit: Option<usize>,
+) -> R<(usize, Vec<RadioHistoryEntry>)> {
+    let store = load_store(dir)?;
+    let total = store.entries.len();
+    let sorted = sorted_entries(&store.entries);
+    let selected = match limit.filter(|n| *n > 0) {
+        Some(n) => &sorted[..sorted.len().min(n)],
+        None => &sorted[..],
+    };
+    let entries = selected
+        .iter()
+        .map(|entry| {
+            let path = match &entry.audio_path {
+                Some(p) => resolve_audio_file(dir, p).display().to_string(),
+                None => String::new(),
+            };
+            let format = if !entry.audio_format.is_empty() {
+                entry.audio_format.clone()
+            } else {
+                entry
+                    .audio_path
+                    .as_deref()
+                    .map(|p| audio_extension(Path::new(p)))
+                    .unwrap_or_default()
+            };
+            RadioHistoryEntry {
+                recorded_utc: entry.recorded_utc.clone(),
+                station_name: entry.station_name.clone(),
+                stream_url: entry.stream_url.clone(),
+                title: entry.title.clone(),
+                artist: (!entry.artist.is_empty()).then(|| entry.artist.clone()),
+                path,
+                format,
+                bytes: entry.audio_bytes,
+                wishlist_matched: entry.wishlist_matched,
+            }
+        })
+        .collect();
+    Ok((total, entries))
 }
 
 fn text_field(fields: &Map<String, Value>, key: &str) -> Option<String> {
@@ -160,26 +266,23 @@ fn sorted_entries(entries: &[RadioSongEntry]) -> Vec<&RadioSongEntry> {
     sorted
 }
 
-fn page_params(fields: &Map<String, Value>) -> (usize, usize) {
+fn page_params(fields: &Map<String, Value>) -> (usize, Option<usize>) {
     let offset = u64_field(fields, "offset").unwrap_or(0) as usize;
-    let limit = u64_field(fields, "limit").filter(|l| *l > 0).unwrap_or(50) as usize;
+    let limit = u64_field(fields, "limit")
+        .filter(|l| *l > 0)
+        .and_then(|l| usize::try_from(l).ok());
     (offset, limit)
 }
 
-fn page_json(
-    action: &str,
-    entries: &[RadioSongEntry],
-    fields: &Map<String, Value>,
-) -> Value {
+fn page_json(action: &str, entries: &[RadioSongEntry], fields: &Map<String, Value>) -> Value {
     let (offset, limit) = page_params(fields);
     let sorted = sorted_entries(entries);
     let total = sorted.len();
-    let page: Vec<Value> = sorted
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|entry| entry_json(entry))
-        .collect();
+    let skipped = sorted.iter().skip(offset);
+    let page: Vec<Value> = match limit {
+        Some(count) => skipped.take(count).map(|entry| entry_json(entry)).collect(),
+        None => skipped.map(|entry| entry_json(entry)).collect(),
+    };
     let returned = page.len();
     json!({
         "action": action,
@@ -221,7 +324,11 @@ fn matches_filter(entry: &RadioSongEntry, filter: &SongFilter) -> bool {
         }
     }
     if let Some(genre) = &filter.genre {
-        if !entry.genre.to_ascii_lowercase().contains(&genre.to_ascii_lowercase()) {
+        if !entry
+            .genre
+            .to_ascii_lowercase()
+            .contains(&genre.to_ascii_lowercase())
+        {
             return false;
         }
     }
@@ -308,7 +415,12 @@ fn resolve_station(
                 Some(station.genre.clone()),
             ));
         }
-        return Ok((String::new(), by_name.unwrap_or_default(), url.clone(), None));
+        return Ok((
+            String::new(),
+            by_name.unwrap_or_default(),
+            url.clone(),
+            None,
+        ));
     }
     if let Some(name) = &by_name {
         if let Some(station) = store
@@ -350,19 +462,31 @@ fn resolve_timing(fields: &Map<String, Value>) -> R<(u64, u64)> {
     }
 }
 
-/// True when the history owns the audio file (a bare name inside the audio
-/// directory). Recording references keep their own absolute path and are
-/// never deleted by the history.
-fn owns_audio(entry: &RadioSongEntry) -> bool {
-    match &entry.audio_path {
-        Some(path) => {
+/// True when `audio_path` is a bare file name inside the history audio
+/// directory (owned/saved by the history). Recording references keep their
+/// own absolute path and are never deleted by the history.
+fn is_owned_audio_path(audio_path: Option<&str>) -> bool {
+    match audio_path {
+        Some(path) if !path.is_empty() => {
             let candidate = Path::new(path);
             !candidate.is_absolute()
                 && candidate
                     .parent()
                     .map_or(true, |parent| parent.as_os_str().is_empty())
         }
-        None => false,
+        _ => false,
+    }
+}
+
+fn owns_audio(entry: &RadioSongEntry) -> bool {
+    is_owned_audio_path(entry.audio_path.as_deref())
+}
+
+fn resolve_audio_file(dir: &Path, audio_path: &str) -> PathBuf {
+    if is_owned_audio_path(Some(audio_path)) {
+        audio_dir(dir).join(audio_path)
+    } else {
+        PathBuf::from(audio_path)
     }
 }
 
@@ -388,24 +512,20 @@ fn remove_owned_audio(dir: &Path, entry: &RadioSongEntry) -> u64 {
 /// Delete the audio the history owns for a set of entries, spread over the
 /// requested workers, and return the bytes removed. Every entry owns a
 /// distinct file, so the deletions do not contend.
-fn remove_owned_audio_batch(
-    dir: &Path,
-    entries: &[RadioSongEntry],
-    workers: usize,
-) -> u64 {
+fn remove_owned_audio_batch(dir: &Path, entries: &[RadioSongEntry], workers: usize) -> u64 {
     parallel_map(entries, workers, |entry| remove_owned_audio(dir, entry))
         .into_iter()
         .sum()
 }
 
 /// The extension a copied audio file keeps, or an empty string when the
-/// source has no usable extension.
+/// source has no usable alphanumeric extension.
 fn audio_extension(source: &Path) -> String {
     source
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
-        .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_alphanumeric()))
+        .filter(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_alphanumeric()))
         .unwrap_or_default()
 }
 
@@ -415,7 +535,9 @@ fn audio_extension(source: &Path) -> String {
 /// The name steps to the next free name whenever this one is taken, so a
 /// copy never clobbers a file already in the history and a replaced copy
 /// stays a distinct file the history can remove. `taken` holds the names
-/// reserved in the same batch, which are not on disk yet.
+/// reserved in the same batch, which are not on disk yet. Suffixes advance
+/// without an arbitrary collision cap and only fail if Rust's `u64::MAX`
+/// counter space is exhausted.
 fn reserve_audio_name(
     dir: &Path,
     entry_id: u64,
@@ -426,7 +548,7 @@ fn reserve_audio_name(
     let base = slug_id(label);
     let audio = audio_dir(dir);
     fs::create_dir_all(&audio).map_err(|e| format!("{}: {e}", audio.display()))?;
-    let mut suffix = 1;
+    let mut suffix: u64 = 1;
     loop {
         let name = match (extension.is_empty(), suffix) {
             (true, 1) => format!("{entry_id:06}-{base}"),
@@ -439,13 +561,12 @@ fn reserve_audio_name(
             taken.push(name.clone());
             return Ok((name, target));
         }
-        suffix += 1;
-        if suffix > 100_000 {
-            return Err(format!(
-                "{}: no free audio file name for entry {entry_id}",
+        suffix = suffix.checked_add(1).ok_or_else(|| {
+            format!(
+                "{}: exhausted u64 audio file suffix space for entry {entry_id}",
                 audio.display()
-            ));
-        }
+            )
+        })?;
     }
 }
 
@@ -482,10 +603,19 @@ fn insert_entry(
     let duration_secs = new.ended_epoch_secs.saturating_sub(new.started_epoch_secs);
     let audio_bytes = new
         .audio_path
-        .as_ref()
-        .and_then(|path| fs::metadata(dir.join(AUDIO_DIR).join(path)).ok())
+        .as_deref()
+        .and_then(|path| fs::metadata(resolve_audio_file(dir, path)).ok())
         .map(|m| m.len())
         .unwrap_or(0);
+    let audio_saved = is_owned_audio_path(new.audio_path.as_deref());
+    let audio_format = if !new.audio_format.is_empty() {
+        new.audio_format
+    } else {
+        new.audio_path
+            .as_deref()
+            .map(|path| audio_extension(Path::new(path)))
+            .unwrap_or_default()
+    };
     let entry = RadioSongEntry {
         id,
         station_id: new.station_id,
@@ -500,7 +630,8 @@ fn insert_entry(
         duration_secs,
         audio_path: new.audio_path,
         audio_bytes,
-        audio_saved: false,
+        audio_format,
+        audio_saved,
         source: new.source,
         wishlist_matched: new.wishlist_matched,
         recorded_utc: format_rfc3339_utc(now_epoch_secs() as i64),
@@ -552,7 +683,7 @@ fn status(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let retained_audio_bytes: u64 = store
         .entries
         .iter()
-        .filter(|entry| entry.audio_path.is_some())
+        .filter(|entry| owns_audio(entry))
         .map(|entry| entry.audio_bytes)
         .sum();
     let owned_audio_files = store
@@ -613,18 +744,21 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let wishlist_matched = bool_field(fields, "wishlist_matched").unwrap_or(false);
     let mut store = load_store(dir)?;
     let id = store.next_id;
-    let (audio_name, audio_bytes) = match audio_source {
+    let (audio_name, audio_bytes, audio_format) = match audio_source {
         Some(audio_path) => {
             let label = if artist.is_empty() {
                 title.clone()
             } else {
                 format!("{artist} - {title}")
             };
-            let (name, bytes) = retain_audio_copy(dir, Path::new(&audio_path), id, &label)?;
-            (Some(name), bytes)
+            let source_path = Path::new(&audio_path);
+            let format = audio_extension(source_path);
+            let (name, bytes) = retain_audio_copy(dir, source_path, id, &label)?;
+            (Some(name), bytes, format)
         }
-        None => (None, 0),
+        None => (None, 0, String::new()),
     };
+    let audio_saved = is_owned_audio_path(audio_name.as_deref());
     let entry = RadioSongEntry {
         id,
         station_id,
@@ -639,7 +773,8 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         duration_secs: ended_epoch_secs.saturating_sub(started_epoch_secs),
         audio_path: audio_name,
         audio_bytes,
-        audio_saved: false,
+        audio_format,
+        audio_saved,
         source,
         wishlist_matched,
         recorded_utc: format_rfc3339_utc(now_epoch_secs() as i64),
@@ -649,8 +784,7 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let retention = retention_from_fields(fields);
     let workers = resolve_workers(workers_from_fields(fields));
     let now = now_epoch_secs();
-    let (pruned, removed_audio_bytes) =
-        apply_retention(dir, &mut store, retention, now, workers);
+    let (pruned, removed_audio_bytes) = apply_retention(dir, &mut store, retention, now, workers);
     save_store(dir, &store)?;
     Ok(json!({
         "action": "record",
@@ -723,8 +857,7 @@ fn export(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     });
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("{}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
     }
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
@@ -768,8 +901,7 @@ fn save_audio(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     }
     let (audio_name, audio_bytes) = retain_audio_copy(dir, &source_path, entry_id, &label)?;
     if move_source {
-        fs::remove_file(&source_path)
-            .map_err(|e| format!("{}: {e}", source_path.display()))?;
+        fs::remove_file(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
     }
     let previous = store.entries[index].audio_path.take();
     let replaced = previous.is_some();
@@ -787,6 +919,7 @@ fn save_audio(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     }
     store.entries[index].audio_path = Some(audio_name.clone());
     store.entries[index].audio_bytes = audio_bytes;
+    store.entries[index].audio_format = audio_extension(&source_path);
     store.entries[index].audio_saved = true;
     let updated = store.entries[index].clone();
     save_store(dir, &store)?;
@@ -806,8 +939,7 @@ fn prune(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let now = u64_field(fields, "now_epoch_secs").unwrap_or_else(now_epoch_secs);
     let workers = resolve_workers(workers_from_fields(fields));
     let mut store = load_store(dir)?;
-    let (pruned, removed_audio_bytes) =
-        apply_retention(dir, &mut store, retention, now, workers);
+    let (pruned, removed_audio_bytes) = apply_retention(dir, &mut store, retention, now, workers);
     if pruned > 0 {
         save_store(dir, &store)?;
     }
@@ -1058,25 +1190,23 @@ fn append_entries_gated(dir: &Path, entries: &[NewSongEntry], keep_audio: bool) 
             }
             _ => None,
         };
-        plan.push((
-            reservation,
-            new.audio_path.as_deref().map(PathBuf::from),
-        ));
+        plan.push((reservation, new.audio_path.as_deref().map(PathBuf::from)));
     }
-    let copies: Vec<Option<(String, u64)>> = parallel_map(&plan, workers, |(reservation, source)| {
-        let (name, target) = match reservation {
-            Some(pair) => pair,
-            None => return None,
-        };
-        let source = match source {
-            Some(path) => path,
-            None => return None,
-        };
-        match copy_audio(source, target) {
-            Ok(bytes) => Some((name.clone(), bytes)),
-            Err(_) => None,
-        }
-    });
+    let copies: Vec<Option<(String, u64)>> =
+        parallel_map(&plan, workers, |(reservation, source)| {
+            let (name, target) = match reservation {
+                Some(pair) => pair,
+                None => return None,
+            };
+            let source = match source {
+                Some(path) => path,
+                None => return None,
+            };
+            match copy_audio(source, target) {
+                Ok(bytes) => Some((name.clone(), bytes)),
+                Err(_) => None,
+            }
+        });
     for (index, new) in entries.iter().enumerate() {
         let audio_path = match (keep_audio, new.audio_path.as_deref()) {
             (true, Some(_)) => copies[index].as_ref().map(|(name, _)| name.clone()),
@@ -1134,8 +1264,7 @@ pub fn resolve_workers(requested: Option<usize>) -> usize {
     if configured > 0 {
         return configured;
     }
-    if let Some(count) =
-        crate::memory_budget::shared_parallel_encodes().filter(|count| *count > 0)
+    if let Some(count) = crate::memory_budget::shared_parallel_encodes().filter(|count| *count > 0)
     {
         return count;
     }
@@ -1217,6 +1346,7 @@ mod tests {
             started_epoch_secs: started,
             ended_epoch_secs: ended,
             audio_path: None,
+            audio_format: String::new(),
             source: "recording".to_owned(),
             wishlist_matched: false,
         }
@@ -1238,7 +1368,11 @@ mod tests {
         assert_eq!(store.entries[0].id, 0);
         assert_eq!(store.entries[1].id, 1);
         assert_eq!(store.entries[0].duration_secs, 60);
-        let listed = list(&dir, &json!({"action": "list"}).as_object().unwrap().clone()).unwrap();
+        let listed = list(
+            &dir,
+            &json!({"action": "list"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
         assert_eq!(listed["total"], 2);
         assert_eq!(listed["entries"][0]["title"], "Newer Song");
         assert_eq!(listed["entries"][1]["title"], "Older Song");
@@ -1251,14 +1385,13 @@ mod tests {
         let mut second = new_entry("Second Song", 2000, 2060);
         second.genre = "Jazz".to_owned();
         second.wishlist_matched = true;
-        append_entries_to(
-            &dir,
-            &[new_entry("First Song", 1000, 1060), second],
-        )
-        .unwrap();
+        append_entries_to(&dir, &[new_entry("First Song", 1000, 1060), second]).unwrap();
         let search = search(
             &dir,
-            &json!({"action": "search", "query": "second"}).as_object().unwrap().clone(),
+            &json!({"action": "search", "query": "second"})
+                .as_object()
+                .unwrap()
+                .clone(),
         )
         .unwrap();
         assert_eq!(search["total"], 1);
@@ -1330,11 +1463,17 @@ mod tests {
     fn timing_combinations_resolve_deterministically() {
         let fields = |value: Value| value.as_object().unwrap().clone();
         assert_eq!(
-            resolve_timing(&fields(json!({"started_epoch_secs": 10, "ended_epoch_secs": 40}))).unwrap(),
+            resolve_timing(&fields(
+                json!({"started_epoch_secs": 10, "ended_epoch_secs": 40})
+            ))
+            .unwrap(),
             (10, 40)
         );
         assert_eq!(
-            resolve_timing(&fields(json!({"started_epoch_secs": 10, "duration_seconds": 30}))).unwrap(),
+            resolve_timing(&fields(
+                json!({"started_epoch_secs": 10, "duration_seconds": 30})
+            ))
+            .unwrap(),
             (10, 40)
         );
         assert_eq!(
@@ -1342,14 +1481,19 @@ mod tests {
             (10, 10)
         );
         assert_eq!(
-            resolve_timing(&fields(json!({"ended_epoch_secs": 40, "duration_seconds": 30}))).unwrap(),
+            resolve_timing(&fields(
+                json!({"ended_epoch_secs": 40, "duration_seconds": 30})
+            ))
+            .unwrap(),
             (10, 40)
         );
         assert_eq!(
             resolve_timing(&fields(json!({"ended_epoch_secs": 40}))).unwrap(),
             (40, 40)
         );
-        let started_only = resolve_timing(&fields(json!({"started_epoch_secs": 40, "ended_epoch_secs": 10})));
+        let started_only = resolve_timing(&fields(
+            json!({"started_epoch_secs": 40, "ended_epoch_secs": 10}),
+        ));
         assert!(started_only.is_err());
     }
 
@@ -1369,7 +1513,9 @@ mod tests {
         .unwrap();
         assert_eq!(saved["entry"]["audio_saved"], true);
         assert_eq!(saved["audio_bytes"], 1024);
-        assert!(audio_dir(&dir).join(saved["audio_path"].as_str().unwrap()).is_file());
+        assert!(audio_dir(&dir)
+            .join(saved["audio_path"].as_str().unwrap())
+            .is_file());
         let again = save_audio(
             &dir,
             &json!({"action": "save_audio", "entry_id": 0, "audio_path": source.display().to_string()})
@@ -1441,11 +1587,33 @@ mod tests {
             .clone(),
         )
         .unwrap();
+        assert_eq!(ignored["entry"]["audio_saved"], false);
         assert!(kept["entry"]["audio_path"].as_str().is_some());
         assert_eq!(kept["entry"]["audio_bytes"], 2048);
+        assert_eq!(kept["entry"]["audio_saved"], true);
         assert!(audio_dir(&dir)
             .join(kept["entry"]["audio_path"].as_str().unwrap())
             .is_file());
+        let saved_only = filter(
+            &dir,
+            &json!({"action": "filter", "has_audio": true, "audio_saved": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(saved_only["total"], 1);
+        assert_eq!(saved_only["entries"][0]["title"], "Kept Audio");
+        let unsaved_only = filter(
+            &dir,
+            &json!({"action": "filter", "audio_saved": false})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(unsaved_only["total"], 1);
+        assert_eq!(unsaved_only["entries"][0]["title"], "No Audio");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1493,7 +1661,11 @@ mod tests {
         let recording = dir.join("recording.wav");
         fs::write(&recording, vec![2u8; 4096]).unwrap();
         let mut owned = new_entry("Owned Song", 1000, 1060);
-        owned.audio_path = Some(retain_audio_copy(&dir, &owned_source, 0, "Owned Song").unwrap().0);
+        owned.audio_path = Some(
+            retain_audio_copy(&dir, &owned_source, 0, "Owned Song")
+                .unwrap()
+                .0,
+        );
         let mut referenced = new_entry("Referenced Song", 1001, 1061);
         referenced.audio_path = Some(recording.display().to_string());
         let mut store = load_store(&dir).unwrap();
@@ -1516,11 +1688,17 @@ mod tests {
     #[test]
     fn remove_and_clear_drop_entries() {
         let dir = temp_dir("remove-clear");
-        append_entries_to(&dir, &[new_entry("One", 1000, 1060), new_entry("Two", 2000, 2060)])
-            .unwrap();
+        append_entries_to(
+            &dir,
+            &[new_entry("One", 1000, 1060), new_entry("Two", 2000, 2060)],
+        )
+        .unwrap();
         let removed = remove(
             &dir,
-            &json!({"action": "remove", "entry_id": 0}).as_object().unwrap().clone(),
+            &json!({"action": "remove", "entry_id": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
         )
         .unwrap();
         assert_eq!(removed["entry"]["title"], "One");
@@ -1550,28 +1728,24 @@ mod tests {
         // recording; the history owns no copy of it.
         let added = append_entries_gated(&dir, &entries, false).unwrap();
         assert_eq!(added, 1);
-        let listed = list(
-            &dir,
-            &json!({"limit": 10}).as_object().unwrap().clone(),
-        )
-        .unwrap();
+        let listed = list(&dir, &json!({"limit": 10}).as_object().unwrap().clone()).unwrap();
         assert_eq!(listed["total"], 1);
         let linked = listed["entries"][0]["audio_path"].as_str().unwrap();
         assert_eq!(linked, recording.display().to_string());
         assert!(Path::new(linked).is_absolute());
-        assert!(!audio_dir(&dir).join("000000-test-artist-so-what.mp3").exists());
+        assert_eq!(listed["entries"][0]["audio_saved"], false);
+        assert!(!audio_dir(&dir)
+            .join("000000-test-artist-so-what.mp3")
+            .exists());
 
         // Keep audio on: the history owns a copy; the recording is untouched.
         let added = append_entries_gated(&dir, &entries, true).unwrap();
         assert_eq!(added, 1);
-        let listed = list(
-            &dir,
-            &json!({"limit": 10}).as_object().unwrap().clone(),
-        )
-        .unwrap();
+        let listed = list(&dir, &json!({"limit": 10}).as_object().unwrap().clone()).unwrap();
         assert_eq!(listed["total"], 2);
         let newest = &listed["entries"][0];
         assert_eq!(newest["id"], 1);
+        assert_eq!(newest["audio_saved"], true);
         let audio_path = newest["audio_path"].as_str().unwrap().to_owned();
         assert!(!Path::new(&audio_path).is_absolute());
         let copy = audio_dir(&dir).join(&audio_path);
@@ -1597,8 +1771,14 @@ mod tests {
     #[test]
     fn export_writes_sorted_filtered_json() {
         let dir = temp_dir("export");
-        append_entries_to(&dir, &[new_entry("Alpha", 1000, 1060), new_entry("Beta", 2000, 2060)])
-            .unwrap();
+        append_entries_to(
+            &dir,
+            &[
+                new_entry("Alpha", 1000, 1060),
+                new_entry("Beta", 2000, 2060),
+            ],
+        )
+        .unwrap();
         let output = dir.join("exports").join("history.json");
         let exported = export(
             &dir,
@@ -1688,7 +1868,10 @@ mod tests {
         let items: Vec<u64> = (0..64).collect();
         for workers in [1usize, 2, 3, 8, 64] {
             let doubled = parallel_map(&items, workers, |value| value * 2);
-            assert_eq!(doubled, items.iter().map(|value| value * 2).collect::<Vec<_>>());
+            assert_eq!(
+                doubled,
+                items.iter().map(|value| value * 2).collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1736,7 +1919,11 @@ mod tests {
         for index in 0..4u64 {
             let source = recordings.join(format!("take-{index}.flac"));
             fs::write(&source, format!("audio {index}")).unwrap();
-            let mut entry = new_entry(&format!("Song {index}"), 1000 + index * 60, 1060 + index * 60);
+            let mut entry = new_entry(
+                &format!("Song {index}"),
+                1000 + index * 60,
+                1060 + index * 60,
+            );
             entry.audio_path = Some(source.display().to_string());
             entries.push(entry);
         }
@@ -1752,6 +1939,98 @@ mod tests {
             assert!(copy.is_file(), "{} is missing", copy.display());
         }
         assert_eq!(names.len(), 4);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_and_legacy_view_do_not_impose_uncited_caps() {
+        let dir = temp_dir("uncapped-list");
+        let batch: Vec<NewSongEntry> = (0..65u64)
+            .map(|i| new_entry(&format!("Track {i:03}"), 1000 + i * 60, 1060 + i * 60))
+            .collect();
+        append_entries_to(&dir, &batch).unwrap();
+
+        // Omitting limit or passing 0 returns all 65 entries without truncation.
+        let all = list(
+            &dir,
+            &json!({"action": "list"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(all["total"], 65);
+        assert_eq!(all["returned"], 65);
+
+        // Passing a limit above 1000 is honored without error or clamping.
+        let high = list(
+            &dir,
+            &json!({"action": "list", "limit": 1500})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(high["total"], 65);
+        assert_eq!(high["returned"], 65);
+
+        // Legacy view reflects the exact same 65 entries and honors no-limit.
+        let (legacy_total, legacy_entries) = legacy_history_view(&dir, None).unwrap();
+        assert_eq!(legacy_total, 65);
+        assert_eq!(legacy_entries.len(), 65);
+        assert_eq!(entry_count(&dir).unwrap(), 65);
+
+        // Long alphanumeric extensions are preserved without an 8-char cap.
+        assert_eq!(
+            audio_extension(Path::new("/tmp/recording.longaudioext")),
+            "longaudioext"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_radio_history_migrates_and_stays_cleared_after_clear() {
+        let dir = temp_dir("legacy-migrate");
+        fs::write(
+            dir.join(LEGACY_HISTORY_FILE),
+            serde_json::to_string_pretty(&json!({
+                "entries": [{
+                    "recorded_utc": "2026-01-01T00:00:00Z",
+                    "station_name": "Legacy Jazz",
+                    "stream_url": "http://legacy.example/jazz",
+                    "title": "Autumn Leaves",
+                    "artist": "Cannonball Adderley",
+                    "path": "/tmp/legacy.flac",
+                    "format": "flac",
+                    "bytes": 4096,
+                    "wishlist_matched": true
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listed = list(
+            &dir,
+            &json!({"action": "list"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["entries"][0]["title"], "Autumn Leaves");
+        assert_eq!(listed["entries"][0]["audio_saved"], false);
+
+        let (legacy_total, legacy_entries) = legacy_history_view(&dir, None).unwrap();
+        assert_eq!(legacy_total, 1);
+        assert_eq!(legacy_entries[0].title, "Autumn Leaves");
+        assert_eq!(legacy_entries[0].format, "flac");
+
+        let cleared = clear(
+            &dir,
+            &json!({"action": "clear"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(cleared["removed"], 1);
+        assert_eq!(entry_count(&dir).unwrap(), 0);
+        let (after_total, after_entries) = legacy_history_view(&dir, None).unwrap();
+        assert_eq!(after_total, 0);
+        assert!(after_entries.is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 }

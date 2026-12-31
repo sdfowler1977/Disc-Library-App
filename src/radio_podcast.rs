@@ -111,7 +111,6 @@ const STATE_DIR: &str = "radio-podcast";
 const STATIONS_FILE: &str = "radio_stations.json";
 const SCHEDULES_FILE: &str = "radio_schedules.json";
 const WISHLIST_FILE: &str = "radio_wishlist.json";
-const HISTORY_FILE: &str = "radio_history.json";
 const PODCASTS_FILE: &str = "podcast_subscriptions.json";
 const RADIO_LEASE_FILE: &str = "radio_scheduler.lease.json";
 const PODCAST_LEASE_FILE: &str = "podcast_scheduler.lease.json";
@@ -998,16 +997,21 @@ fn assign_segment_timing(
         let len = segment.audio_bytes.len() as u64;
         let (start, end) = match bitrate_kbps.filter(|br| *br > 0) {
             Some(br) => {
-                let bytes_per_sec = br as u64 * 125;
+                // Exact SI/IEC unit conversion: 1 kbps = 1000 bits/s ÷ 8 bits/byte = 125 bytes/s.
+                let bytes_per_sec = br as u64 * (1000 / 8);
                 let start = (window_start + cumulative / bytes_per_sec).min(window_end);
                 cumulative += len;
                 let end = (window_start + cumulative / bytes_per_sec).min(window_end);
                 (start, end.max(start))
             }
             None => {
-                let start = (window_start + window * cumulative / total).min(window_end);
+                let start = (window_start
+                    + (window as u128 * cumulative as u128 / total as u128) as u64)
+                    .min(window_end);
                 cumulative += len;
-                let end = (window_start + window * cumulative / total).min(window_end);
+                let end = (window_start
+                    + (window as u128 * cumulative as u128 / total as u128) as u64)
+                    .min(window_end);
                 (start, end.max(start))
             }
         };
@@ -1530,11 +1534,6 @@ pub struct RadioHistoryEntry {
     pub wishlist_matched: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct RadioHistoryStore {
-    entries: Vec<RadioHistoryEntry>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RadioRequest {
@@ -1640,7 +1639,7 @@ fn radio_status(req: &RadioRequest) -> R<Value> {
     let stations: RadioStationStore = read_json_or_default(&dir, STATIONS_FILE)?;
     let schedules: RadioScheduleStore = read_json_or_default(&dir, SCHEDULES_FILE)?;
     let wishlist: RadioWishlistStore = read_json_or_default(&dir, WISHLIST_FILE)?;
-    let history: RadioHistoryStore = read_json_or_default(&dir, HISTORY_FILE)?;
+    let history_count = crate::radio_song_history::entry_count(&dir)?;
     let now = now_unix_secs();
     let active_schedules = schedules.schedules.iter().filter(|s| s.enabled).count();
     let due_schedules = schedules
@@ -1662,7 +1661,7 @@ fn radio_status(req: &RadioRequest) -> R<Value> {
         "active_schedules": active_schedules,
         "due_schedules": due_schedules,
         "wishlist_count": wishlist.items.len(),
-        "history_count": history.entries.len(),
+        "history_count": history_count,
         "default_output_dir": effective_output_dir,
         "output_format": effective_format,
         "split_on_metadata": req.split_on_metadata.unwrap_or(true),
@@ -1905,8 +1904,6 @@ fn record_single_station_impl(
     fs::create_dir_all(&station_dir).map_err(|e| format!("{}: {e}", station_dir.display()))?;
 
     let mut wishlist: RadioWishlistStore = read_json_or_default(state_root, WISHLIST_FILE)?;
-    let mut history: RadioHistoryStore = read_json_or_default(state_root, HISTORY_FILE)?;
-    let now_str = format_rfc3339_utc(now_unix_secs());
 
     let mut written_tracks = Vec::new();
     let mut wishlist_hits = 0usize;
@@ -1997,18 +1994,6 @@ fn record_single_station_impl(
             }
         }
 
-        history.entries.push(RadioHistoryEntry {
-            recorded_utc: now_str.clone(),
-            station_name: resolved_name.clone(),
-            stream_url: capture.final_url.clone(),
-            title: track_title.clone(),
-            artist: seg.artist.clone(),
-            path: path.display().to_string(),
-            format: fmt_written.clone(),
-            bytes: bytes_written,
-            wishlist_matched: !matched_ids.is_empty(),
-        });
-
         song_entries.push(crate::radio_song_history::NewSongEntry {
             station_id: String::new(),
             station_name: resolved_name.clone(),
@@ -2022,6 +2007,7 @@ fn record_single_station_impl(
                 .unwrap_or(capture.started_epoch_secs),
             ended_epoch_secs: seg.ended_epoch_secs.unwrap_or(capture.ended_epoch_secs),
             audio_path: Some(path.display().to_string()),
+            audio_format: fmt_written.clone(),
             source: "radio_recorder".to_owned(),
             wishlist_matched: !matched_ids.is_empty(),
         });
@@ -2041,15 +2027,8 @@ fn record_single_station_impl(
         }));
     }
 
-    if history.entries.len() > 2000 {
-        let drop_n = history.entries.len() - 2000;
-        history.entries.drain(0..drop_n);
-    }
     write_json_atomic(state_root, WISHLIST_FILE, &wishlist)?;
-    write_json_atomic(state_root, HISTORY_FILE, &history)?;
-    // The song history is a convenience on top of the recording; a failure
-    // there must not fail a recording that already landed on disk.
-    let _ = crate::radio_song_history::append_entries(&song_entries);
+    crate::radio_song_history::append_entries_to(state_root, &song_entries)?;
 
     Ok(json!({
         "action": "record_station",
@@ -2710,13 +2689,11 @@ fn radio_schedule_run_due(req: &RadioRequest) -> R<Value> {
 }
 
 fn radio_history(req: &RadioRequest) -> R<Value> {
-    let store: RadioHistoryStore = read_json_or_default(&state_dir(), HISTORY_FILE)?;
-    let limit = req.limit.unwrap_or(100).clamp(1, 2000);
-    let entries: Vec<&RadioHistoryEntry> = store.entries.iter().rev().take(limit).collect();
+    let (total, entries) = crate::radio_song_history::legacy_history_view(&state_dir(), req.limit)?;
     Ok(json!({
         "action": "history",
         "count": entries.len(),
-        "total": store.entries.len(),
+        "total": total,
         "entries": entries,
     }))
 }
@@ -10047,6 +10024,7 @@ pub fn capture_radio_station(
             started_epoch_secs: track.started_epoch_secs,
             ended_epoch_secs: track.ended_epoch_secs,
             audio_path: Some(track.path.clone()),
+            audio_format: track.format.clone(),
             source: "live_capture".to_owned(),
             wishlist_matched: !track.matched_wishlist_ids.is_empty(),
         })
