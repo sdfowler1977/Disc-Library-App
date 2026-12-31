@@ -26,6 +26,35 @@
 //! delivery stays in step with the picture it was cut with, and the source
 //! file is never touched.
 //!
+//! # The figures and the references they carry
+//!
+//! Every figure below names the reference it is held to, and the engine holds
+//! it to exactly that. A figure that names no reference is held to none, so
+//! it runs over the whole finite range.
+//!
+//! - `rate_hz` is held to 0 Hz as its floor, because the oscillator advances
+//!   by the rate reduced into one turn of the track's cycle, so every finite
+//!   nonnegative rate is readable;
+//! - `depth_ms` and `base_delay_ms` are held to 0 ms as their floor, because
+//!   a delay cannot run backwards;
+//! - `feedback` is held to 0 as its floor, because the comb's returned gain
+//!   cannot be negative, and carries no ceiling, because `tanh` keeps every
+//!   larger value inside the stable range;
+//! - `mix` is held between 0 and 1, because 0 is the dry programme alone and
+//!   1 is the flanged programme alone;
+//! - `phase` is held between 0 and 1, because the oscillator's cycle is one
+//!   turn and the starting phase is a position inside that turn;
+//! - `stereo_spread` is held between 0 and 1, because 0 runs every channel
+//!   on one oscillator and 1 sets the channels half a turn (180 degrees)
+//!   apart;
+//! - `output_gain_db` names no reference, so it runs over the whole finite
+//!   range of decibels, and the peak ceiling is what holds the delivery
+//!   down;
+//! - `peak_ceiling_db` is held to 0 dBFS as its ceiling, because 0 dBFS is
+//!   full scale and no delivery carries more than full scale;
+//! - `smoothing_ms` is held to 0 ms as its floor, because 0 ms moves the
+//!   figures at once.
+//!
 //! The operation at the foot of the module carries its requests and its
 //! reports as JSON, so the command line, the RPC surface and the settings
 //! panel all speak the same document.
@@ -45,9 +74,6 @@ const PI: f64 = std::f64::consts::PI;
 // ---------------------------------------------------------------------------
 // The published constants of the effect
 // ---------------------------------------------------------------------------
-
-/// The slowest modulation the engine reads, in hertz.
-const MIN_RATE_HZ: f64 = 0.01;
 
 /// The number of frames the live preview pushes at a time.
 const MONITOR_CHUNK_FRAMES: usize = 4_096;
@@ -196,6 +222,11 @@ struct Comb {
 }
 
 impl Comb {
+    /// The length of the line that holds `max_delay_frames` of delay.
+    ///
+    /// The line carries three frames beyond the longest delay, so the read
+    /// can reach the two frames it interpolates between, and never fewer than
+    /// eight frames, so the interpolation always has both neighbours to read.
     fn length(max_delay_frames: usize) -> R<usize> {
         max_delay_frames
             .checked_add(3)
@@ -226,7 +257,10 @@ impl Comb {
     /// The signal the line holds `delay_frames` frames behind the input.
     ///
     /// The read is interpolated between the two neighbouring frames, so the
-    /// sweep moves in sub-sample steps.
+    /// sweep moves in sub-sample steps. The read lands at least one frame
+    /// behind the write, so it never reads the frame being written, and at
+    /// most two frames before the end of the line, so it always has both of
+    /// the frames it interpolates between.
     fn read(&self, delay_frames: f64) -> f64 {
         let length = self.line.len();
         let delay = delay_frames.clamp(1.0, (length - 2) as f64);
@@ -295,7 +329,39 @@ fn params_of(config: &FlangerConfig) -> FrameParams {
         feedback: config.feedback,
         mix: config.mix,
         rate_hz: config.rate_hz,
-        gain: 10f64.powf(config.output_gain_db / 20.0),
+        gain: db_to_gain(config.output_gain_db),
+    }
+}
+
+/// The linear factor of a trim in decibels.
+///
+/// The trim names no reference, so it runs over the whole finite range, and
+/// the factor is saturated at the largest finite value rather than refused:
+/// the peak ceiling is what holds the delivery down, and a saturated factor
+/// still leaves every sample a finite number the ceiling can scale.
+fn db_to_gain(db: f64) -> f64 {
+    let gain = 10f64.powf(db / 20.0);
+    if gain.is_finite() {
+        gain
+    } else {
+        f64::MAX
+    }
+}
+
+/// Scale a sample by the trim's factor, saturating at the largest finite
+/// value.
+///
+/// A saturated sample is still a finite number, so the peak ceiling can
+/// scale it back down instead of meeting a value it cannot divide.
+fn scale(sample: f64, gain: f64) -> f64 {
+    if sample == 0.0 {
+        return 0.0;
+    }
+    let scaled = sample * gain;
+    if scaled.is_finite() {
+        scaled
+    } else {
+        f64::MAX.copysign(sample)
     }
 }
 
@@ -339,6 +405,10 @@ fn phase_step(rate_hz: f64, rate: u32) -> f64 {
 }
 
 /// The longest delay the sweep can reach, in frames.
+///
+/// The delay line is held in the host's addressable memory, so a sweep that
+/// would need more frames than the host can address is refused rather than
+/// attempted.
 fn max_delay_frames(rate: u32, config: &FlangerConfig) -> R<usize> {
     if !config.base_delay_ms.is_finite() || config.base_delay_ms < 0.0 {
         return Err(format!(
@@ -358,11 +428,16 @@ fn max_delay_frames(rate: u32, config: &FlangerConfig) -> R<usize> {
     if !longest_ms.is_finite() || !frames.is_finite() || frames > max_addressable {
         return Err("Flanger delay line length overflow".to_string());
     }
+    // The line holds at least one frame, so the sweep always has a frame to
+    // read.
     Ok((frames as usize).max(1))
 }
 
 /// How far ahead of the first channel the channel's oscillator stands, in
 /// turns of its cycle.
+///
+/// The spread runs from one oscillator at 0 to half a turn (180 degrees) at
+/// 1, so the two ears hear the sweep at opposite ends of the cycle.
 fn phase_offset(config: &FlangerConfig, channel: usize) -> f64 {
     if config.link_channels {
         return 0.0;
@@ -434,13 +509,14 @@ fn step_channel(state: &mut ChannelState, params: &FrameParams, rate: u32, input
     if delay_ms > state.max_delay_ms {
         state.max_delay_ms = delay_ms;
     }
+    // The comb reads the past, so the delay holds at least one frame.
     let delay_frames = (delay_ms * f64::from(rate) / 1_000.0).max(1.0);
     let wet = state.comb.process(input, delay_frames, params.feedback);
     if wet.abs() > state.peak_wet {
         state.peak_wet = wet.abs();
     }
     state.phase = (state.phase + phase_step(params.rate_hz, rate)).rem_euclid(1.0);
-    (input * (1.0 - params.mix) + wet * params.mix) * params.gain
+    scale(input * (1.0 - params.mix) + wet * params.mix, params.gain)
 }
 
 /// Join every sibling even on failure. A partial set of results cannot be
@@ -469,6 +545,8 @@ fn run_channels(
 ) -> R<usize> {
     let channels = states.len();
     let frames = planes.len() / channels;
+    // A worker carries whole channels, so at least one worker runs and no
+    // more workers run than there are channels to carry.
     let workers = limit.clamp(1, channels);
     let group = |first: usize, states: &mut [ChannelState], planes: &mut [f64]| {
         for (offset, (state, out)) in states
@@ -545,6 +623,8 @@ impl FlangerEngine {
         if rate == 0 {
             return Err("The audio track carries a sample rate of zero".to_string());
         }
+        // A programme carries at least one channel, so the engine never
+        // divides by a channel count of zero.
         let channels = channels.max(1);
         let params = params_of(config);
         let coefficient = smoothing_coefficient(rate, config.smoothing_ms);
@@ -828,6 +908,8 @@ pub fn apply_with_policy(
     if rate == 0 {
         return Err("The audio track carries a sample rate of zero".to_string());
     }
+    // A programme carries at least one channel, so the render never divides
+    // by a channel count of zero.
     let channels = track.channels.max(1);
     let frames = track.frames();
     if frames == 0 {
@@ -875,7 +957,14 @@ pub fn apply_with_policy(
     } else {
         1.0
     };
-    let ceiling_trim_db = 20.0 * trim.log10();
+    let ceiling_trim_db = if trim > 0.0 {
+        20.0 * trim.log10()
+    } else {
+        // The trim underflowed to zero against a saturated peak, so the trim
+        // is reported from the ceiling and the peak in decibels, which stay
+        // finite.
+        config.peak_ceiling_db - 20.0 * peak_mixed.log10()
+    };
 
     let mut samples = try_vec_capacity(sample_count, "flanger delivery")?;
     for frame in 0..frames {
@@ -964,8 +1053,12 @@ impl FlangerMonitor {
         policy: &BudgetPolicy,
         workers: usize,
     ) -> R<Self> {
+        // A programme carries at least one channel, so the preview never
+        // divides by a channel count of zero.
         let channels = channels.max(1);
         if channels > usize::from(u16::MAX) {
+            // The sink writes a 16-bit channel count, so the preview cannot
+            // carry more channels than that count can name.
             return Err(format!(
                 "The live preview cannot monitor {channels} channels (maximum is {})",
                 u16::MAX
@@ -1082,6 +1175,8 @@ impl FlangerMonitor {
             self.pcm.clear();
             for frame in start..end {
                 for channel in 0..channels {
+                    // The sink writes full-scale PCM, so the value is held
+                    // between minus one and one.
                     let value = block[frame * channels + channel].clamp(-1.0, 1.0);
                     if value.abs() > self.peak {
                         self.peak = value.abs();
@@ -1291,6 +1386,9 @@ fn refuse_traversal(path: &Path, subject: &str) -> R<()> {
 }
 
 /// Refuse a number below the floor the engine accepts.
+///
+/// The floor names a physical fact the figure cannot cross: zero hertz for a
+/// rate, zero milliseconds for a length, zero for a returned gain.
 fn number_at_least(value: f64, key: &str, low: f64) -> R<f64> {
     if !value.is_finite() {
         return Err(format!("{key} carries a number that is not finite"));
@@ -1303,7 +1401,37 @@ fn number_at_least(value: f64, key: &str, low: f64) -> R<f64> {
     Ok(value)
 }
 
+/// Refuse a number above the ceiling the engine accepts.
+///
+/// The ceiling names a physical fact the figure cannot cross: 0 dBFS is full
+/// scale, and no delivery carries more than full scale.
+fn number_at_most(value: f64, key: &str, high: f64) -> R<f64> {
+    if !value.is_finite() {
+        return Err(format!("{key} carries a number that is not finite"));
+    }
+    if value > high {
+        return Err(format!(
+            "{key} carries {value}, which is above the maximum {high}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Refuse a number that is not finite.
+///
+/// The figure names no reference, so the whole finite range is readable.
+fn number_finite(value: f64, key: &str) -> R<f64> {
+    if !value.is_finite() {
+        return Err(format!("{key} carries a number that is not finite"));
+    }
+    Ok(value)
+}
+
 /// Refuse a number outside the range the engine accepts.
+///
+/// The range names the two ends the figure cannot cross: the dry programme
+/// alone and the flanged programme alone, the oscillator's one turn, and the
+/// spread between one oscillator and half a turn.
 fn number_in_range(value: f64, key: &str, low: f64, high: f64) -> R<f64> {
     if !value.is_finite() {
         return Err(format!("{key} carries a number that is not finite"));
@@ -1337,7 +1465,7 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         ..FlangerConfig::default()
     };
     if let Some(value) = number_of(input, "rate_hz")? {
-        config.rate_hz = number_at_least(value, "rate_hz", MIN_RATE_HZ)?;
+        config.rate_hz = number_at_least(value, "rate_hz", 0.0)?;
     }
     if let Some(value) = number_of(input, "depth_ms")? {
         config.depth_ms = number_at_least(value, "depth_ms", 0.0)?;
@@ -1358,10 +1486,10 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         config.stereo_spread = number_in_range(value, "stereo_spread", 0.0, 1.0)?;
     }
     if let Some(value) = number_of(input, "output_gain_db")? {
-        config.output_gain_db = number_in_range(value, "output_gain_db", -60.0, 24.0)?;
+        config.output_gain_db = number_finite(value, "output_gain_db")?;
     }
     if let Some(value) = number_of(input, "peak_ceiling_db")? {
-        config.peak_ceiling_db = number_in_range(value, "peak_ceiling_db", -60.0, 0.0)?;
+        config.peak_ceiling_db = number_at_most(value, "peak_ceiling_db", 0.0)?;
     }
     if let Some(value) = number_of(input, "smoothing_ms")? {
         config.smoothing_ms = number_at_least(value, "smoothing_ms", 0.0)?;
@@ -1675,6 +1803,9 @@ fn peak(samples: &[f32]) -> f64 {
 }
 
 /// The level of a peak, in decibels below full scale.
+///
+/// A peak at or below 1e-9 is reported as -96 dBFS, which is the level of
+/// the least significant bit of a 16-bit sample.
 fn peak_dbfs(value: f64) -> f64 {
     if value <= 1e-9 {
         -96.0
@@ -1704,6 +1835,7 @@ fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
     if requested > 0 {
         requested
     } else {
+        // A render needs at least one worker, so the baseline is never zero.
         policy.runtime_limits().parallel_encodes.max(1)
     }
 }
@@ -1957,6 +2089,9 @@ fn process_source(
 fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<(Value, FlangerReport)>, usize)> {
     let total = request.sources.len();
     let total_workers = effective_workers(request.workers, policy);
+    // The requested workers are honoured: the batch runs one worker per file
+    // and each file takes a share of what is left, so every file runs at
+    // least one worker and no worker is invented.
     let batch_workers = total_workers.clamp(1, total);
     let per_file_workers = (total_workers / batch_workers).max(1);
 
@@ -2072,6 +2207,8 @@ fn monitor_source(source: &Path, request: &Request, policy: &BudgetPolicy) -> R<
     if request.downmix {
         fold_to_stereo(&mut track);
     }
+    // A programme carries at least one channel, so the preview never divides
+    // by a channel count of zero.
     let channels = track.channels.max(1);
 
     let mut monitor = FlangerMonitor::new_with_policy(
@@ -2569,16 +2706,78 @@ mod tests {
     }
 
     #[test]
-    fn the_request_refuses_a_figure_below_its_minimum() {
+    fn the_request_refuses_a_rate_below_zero() {
         let input = json!({
             "source": "probe.wav",
-            "rate_hz": 0.0,
+            "rate_hz": -0.5,
         });
         let error = request_error(&input);
         assert!(
             error.contains("rate_hz") && error.contains("minimum"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_request_reads_every_rate_the_oscillator_supports() {
+        // The oscillator advances by the rate reduced into one turn of the
+        // track's cycle, so every finite nonnegative rate is readable,
+        // including the slow ones the engine used to refuse.
+        for rate in [0.0, 0.001, 0.009_999, 0.01, 0.5, 48_000.0, 1.0e9] {
+            let input = json!({
+                "source": "probe.wav",
+                "rate_hz": rate,
+            });
+            let request = request_of(&input).unwrap();
+            assert_eq!(request.config.rate_hz, rate);
+        }
+    }
+
+    #[test]
+    fn the_request_reads_a_trim_over_the_whole_finite_range() {
+        // The trim names no reference, so the whole finite range is readable,
+        // and the ceiling is held to full scale and nothing below it.
+        for gain in [-1_000.0, -120.0, -60.0, 0.0, 24.0, 60.0, 1_000.0] {
+            let input = json!({
+                "source": "probe.wav",
+                "output_gain_db": gain,
+            });
+            let request = request_of(&input).unwrap();
+            assert_eq!(request.config.output_gain_db, gain);
+        }
+        for ceiling in [-1_000.0, -120.0, -60.0, -1.0, 0.0] {
+            let input = json!({
+                "source": "probe.wav",
+                "peak_ceiling_db": ceiling,
+            });
+            let request = request_of(&input).unwrap();
+            assert_eq!(request.config.peak_ceiling_db, ceiling);
+        }
+        let error = request_error(&json!({
+            "source": "probe.wav",
+            "peak_ceiling_db": 0.5,
+        }));
+        assert!(
+            error.contains("peak_ceiling_db") && error.contains("maximum"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_extreme_trim_leaves_the_delivery_finite() {
+        let track = tone(0.5, 48_000, 2, 220.0);
+        let config = FlangerConfig {
+            output_gain_db: f64::MAX,
+            ..FlangerConfig::default()
+        };
+        let policy = resolve_resource_policy(None);
+        let (flanged, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
+        assert!(
+            flanged.samples.iter().all(|sample| sample.is_finite()),
+            "the saturated trim left a sample that is not a number"
+        );
+        assert!(report.ceiling_trim_db.is_finite());
+        assert!(report.output_peak_dbfs <= 0.0);
     }
 
     #[test]
@@ -2647,8 +2846,15 @@ mod tests {
         assert!(validate_defaults(&high).is_ok());
 
         let mut bad = Map::new();
-        bad.insert("rate_hz".into(), json!(0.0));
-        assert!(validate_defaults(&bad).is_err());
+        bad.insert("rate_hz".into(), json!(-0.5));
+        let error = validate_defaults(&bad).expect_err("a negative rate is refused");
+        assert!(error.contains("rate_hz"), "{error}");
+
+        // Zero hertz is the floor of a rate, so a saved document may hold it:
+        // the oscillator then holds its sweep.
+        let mut slow = Map::new();
+        slow.insert("rate_hz".into(), json!(0.0));
+        assert!(validate_defaults(&slow).is_ok());
 
         let mut unknown = Map::new();
         unknown.insert("room".into(), json!("hall"));

@@ -1048,6 +1048,51 @@ fn an_out_of_range_number_is_refused() {
 }
 
 #[test]
+fn a_slow_rate_and_a_wide_trim_are_read() {
+    let scratch = Scratch::new("slow-rate");
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let output = root.join("slow.wav");
+
+    // The oscillator advances by the rate reduced into one turn of the
+    // track's cycle, so a rate below a tenth of a hertz is readable, and the
+    // trim names no reference, so it runs over the whole finite range.
+    let delivered = flanger(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "rate_hz": 0.001,
+            "output_gain_db": 36.0,
+            "peak_ceiling_db": -6.0,
+        }),
+    );
+    assert_eq!(delivered["processed"], json!(1));
+    assert!(output.exists(), "the delivery is written");
+    let report = &delivered["files"][0]["report"];
+    let peak = report["output_peak_dbfs"].as_f64().expect("a peak");
+    assert!(
+        peak <= -6.0 + 1e-3,
+        "the ceiling holds the delivery: {peak}"
+    );
+
+    // A rate below zero is still refused, because a rate cannot run backwards.
+    let failure = cli_fails(
+        &scratch.data(),
+        &[
+            "--flanger-effect",
+            &json!({"source": source, "output": root.join("negative.wav"), "rate_hz": -1.0})
+                .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        failure.contains("rate_hz"),
+        "the refused rate is named: {failure}"
+    );
+}
+
+#[test]
 fn an_unknown_waveform_is_refused_and_named() {
     let scratch = Scratch::new("waveform");
     let root = scratch.path();
@@ -1240,6 +1285,46 @@ fn the_served_mcp_surface_publishes_the_flanger() {
         assert!(
             properties[field].get("maximum").is_none(),
             "the schema does not cap {field}: {}",
+            properties[field]
+        );
+    }
+    assert_eq!(
+        properties["rate_hz"]["minimum"],
+        json!(0),
+        "the rate is held to zero hertz and no higher: {}",
+        properties["rate_hz"]
+    );
+    for field in ["output_gain_db", "peak_ceiling_db"] {
+        assert!(
+            properties[field].get("minimum").is_none(),
+            "the schema does not floor {field}: {}",
+            properties[field]
+        );
+    }
+    assert_eq!(
+        properties["peak_ceiling_db"]["maximum"],
+        json!(0),
+        "the ceiling is held to full scale: {}",
+        properties["peak_ceiling_db"]
+    );
+    for field in [
+        "rate_hz",
+        "depth_ms",
+        "base_delay_ms",
+        "feedback",
+        "mix",
+        "phase",
+        "stereo_spread",
+        "output_gain_db",
+        "peak_ceiling_db",
+        "smoothing_ms",
+    ] {
+        assert!(
+            properties[field]
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| !text.is_empty()),
+            "the schema names the reference {field} carries: {}",
             properties[field]
         );
     }

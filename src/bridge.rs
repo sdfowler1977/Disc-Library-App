@@ -10935,25 +10935,55 @@ fn operation_tool_flanger_effect(entry: &mut V) {
         json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
     );
     props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
-    props.insert("rate_hz".into(), json!({"type": "number", "minimum": 0}));
-    props.insert("depth_ms".into(), json!({"type": "number", "minimum": 0}));
-    props.insert("base_delay_ms".into(), json!({"type": "number", "minimum": 0}));
-    props.insert("feedback".into(), json!({"type": "number", "minimum": 0}));
-    props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+    props.insert(
+        "rate_hz".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep rate in hertz, zero is the floor and every nonnegative rate is read"}),
+    );
+    props.insert(
+        "depth_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep depth in milliseconds, zero is no depth"}),
+    );
+    props.insert(
+        "base_delay_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Base delay in milliseconds, zero is no base delay"}),
+    );
+    props.insert(
+        "feedback".into(),
+        json!({"type": "number", "minimum": 0, "description": "Comb feedback, zero is no feedback and no value is capped"}),
+    );
+    props.insert(
+        "mix".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is dry, 1 is wet"}),
+    );
     props.insert(
         "waveform".into(),
         json!({"type": "string", "enum": ["sine", "triangle"]}),
     );
-    props.insert("phase".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+    props.insert(
+        "phase".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Starting position in the oscillator's one turn"}),
+    );
     props.insert("link_channels".into(), json!({"type": "boolean"}));
     props.insert(
         "stereo_spread".into(),
-        json!({"type": "number", "minimum": 0, "maximum": 1}),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is one oscillator, 1 is half a turn (180 degrees) apart"}),
     );
-    props.insert("output_gain_db".into(), json!({"type": "number"}));
-    props.insert("peak_ceiling_db".into(), json!({"type": "number", "maximum": 0}));
-    props.insert("smoothing_ms".into(), json!({"type": "number", "minimum": 0}));
-    props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert(
+        "output_gain_db".into(),
+        json!({"type": "number", "description": "Output trim in decibels, the whole finite range is read"}),
+    );
+    props.insert(
+        "peak_ceiling_db".into(),
+        json!({"type": "number", "maximum": 0, "description": "Peak ceiling in dBFS, 0 dBFS is full scale"}),
+    );
+    props.insert(
+        "smoothing_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Smoothing time in milliseconds, zero moves the figures at once"}),
+    );
+    props.insert(
+        "track".into(),
+        json!({"type": "integer", "minimum": 0, "description": "Zero-based physical audio track, omitted for all"}),
+    );
     for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
         props.insert(flag_key.into(), json!({"type": "boolean"}));
     }
