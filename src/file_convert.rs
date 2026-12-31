@@ -2199,14 +2199,16 @@ fn write_wav_input(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM, 16-bit PCM,
+/// 24-bit Hi-Res PCM, 32-bit integer PCM, and 32-bit IEEE float.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
     let mut wave = pcm::Wave::open(path)?;
+    let out_bits = if wave.bits < 16 { 16 } else { wave.bits };
     Ok((
         wave.rate,
         wave.channels,
-        wave.bits,
-        wave.read(wave.samples, wave.bits)?,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
     ))
 }
 

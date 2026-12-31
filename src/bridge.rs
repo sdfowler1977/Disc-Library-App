@@ -12214,6 +12214,7 @@ fn operation_tool_portable_device_transfer(entry: &mut V) {
         "name":{"type":"string"},
         "destination":{"type":"string","minLength":1},
         "format":{"type":"string","enum":crate::portable_device_transfer::FORMATS},
+        // `file_convert::ConvertRequest::height` is `u32` (ISO/IEC 14496-12 / Matroska 32-bit picture height).
         "height":{"type":"integer","minimum":0,"maximum":u32::MAX},
         "folder_template":{"type":"string"},
         "file_template":{"type":"string"},
@@ -12733,7 +12734,12 @@ impl App for Desktop {
         if k == crate::portable_device_transfer::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
-            return crate::portable_device_transfer::operation(&merged, Some(cancel));
+            let raw = crate::portable_device_transfer::operation_json(
+                &merged.to_string(),
+                Some(cancel),
+            )?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("portable_device_transfer response: {e}"));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

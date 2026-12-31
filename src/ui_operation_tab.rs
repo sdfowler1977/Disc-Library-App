@@ -12548,6 +12548,7 @@ fn operation_result_lines(
 /// Renders a portable transfer report as readable lines. The outcome headline
 /// comes first so the result of the run is visible before any per-file detail.
 fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
+    // IEC 80000-13 binary prefixes (1024-byte steps: B, KiB, MiB, GiB, TiB).
     let bytes = |value: u64| -> String {
         const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
         let mut value = value as f64;
@@ -44109,5 +44110,64 @@ mod operation_tests {
             assert_eq!(missing["removed"], false);
             assert!(format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found")));
         }
+    }
+
+    #[test]
+    fn portable_device_transfer_gui_panel_renders_plans_and_transfers_real_audio() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("portable-transfer-gui");
+        let library = data.path.join("library");
+        let dest = data.path.join("usb");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let rate = 8_000u32;
+        let samples: Vec<f32> = (0..rate)
+            .map(|i| (i as f32 * 440.0 / rate as f32 * std::f32::consts::TAU).sin() * 0.25)
+            .collect();
+        let track = crate::audio_track_splitter::audio_codecs::PcmTrack::new(rate, 1, samples);
+        let wav_bytes = crate::audio_track_splitter::stream::write_wav(&track).unwrap();
+        fs::write(library.join("Track.wav"), &wav_bytes).unwrap();
+        fs::write(
+            library.join("Track.srt"),
+            b"1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:portable_device_transfer").unwrap();
+        app.draw(&mut canvas);
+        let scan_hits: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
+        assert!(scan_hits.contains("op:field:destination"), "{scan_hits:?}");
+        assert!(scan_hits.contains("op:execute"), "{scan_hits:?}");
+
+        app.action("op:action:transfer").unwrap();
+        app.draw(&mut canvas);
+        for (field, value) in [
+            ("root", library.to_str().unwrap()),
+            ("destination", dest.to_str().unwrap()),
+            ("items", "Track.wav"),
+            ("file_template", "Renamed"),
+            ("workers", "1"),
+        ] {
+            app.operation.fields.insert(field.into(), value.into());
+        }
+        app.action("op:choice:collision:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(report["totals"]["transferred"], 2, "{report}");
+        assert_eq!(report["totals"]["failed"], 0, "{report}");
+        assert!(
+            app.operation.result.contains("2 transferred"),
+            "{}",
+            app.operation.result
+        );
+        assert!(dest.join("Track/Renamed.wav").is_file());
+        assert!(dest.join("Track/Renamed.srt").is_file());
     }
 }

@@ -66,6 +66,90 @@ pub fn enumerate_optical_drives() -> Vec<OpticalDriveInfo> {
     out
 }
 
+/// One removable or network volume discovered through the Win32 drive-type API.
+#[cfg(windows)]
+pub struct TransferDriveInfo {
+    pub root: std::path::PathBuf,
+    pub kind: &'static str,
+    pub filesystem: String,
+    pub device: String,
+}
+
+/// Enumerate connected removable (`DRIVE_REMOVABLE = 2`) and network
+/// (`DRIVE_REMOTE = 4`) drives on Windows using `GetLogicalDrives` and
+/// `GetDriveTypeW` (Microsoft Win32 FileAPI specification), excluding fixed
+/// system volumes (`DRIVE_FIXED = 3`), optical drives (`DRIVE_CDROM = 5`),
+/// and RAM disks (`DRIVE_RAMDISK = 6`).
+#[cfg(windows)]
+pub fn enumerate_transfer_drives() -> Vec<TransferDriveInfo> {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(p: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            p: *const u16,
+            l: *mut u16,
+            n: u32,
+            s: *mut u32,
+            m: *mut u32,
+            f: *mut u32,
+            fs_buf: *mut u16,
+            fs_len: u32,
+        ) -> i32;
+        fn SetThreadErrorMode(m: u32, p: *mut u32) -> i32;
+    }
+    let mut out = Vec::new();
+    let mut old = 0u32;
+    // SAFETY: SEM_FAILCRITICALERRORS (1) prevents modal dialogs for empty removable readers.
+    unsafe { SetThreadErrorMode(1, &mut old) };
+    // SAFETY: GetLogicalDrives takes no pointers and returns a 26-bit drive letter bitmask (A-Z).
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u16 {
+        if mask & (1u32 << i) == 0 {
+            continue;
+        }
+        let w = [65 + i, 58, 92, 0];
+        // SAFETY: w is a NUL-terminated UTF-16 drive root such as "E:\".
+        let drive_type = unsafe { GetDriveTypeW(w.as_ptr()) };
+        let kind = match drive_type {
+            DRIVE_REMOVABLE => "removable",
+            DRIVE_REMOTE => "network",
+            _ => continue,
+        };
+        let mut fs_buf = [0u16; 261];
+        // SAFETY: w is NUL-terminated; optional pointers are null; fs_buf holds 261 UTF-16 units (MAX_PATH + 1).
+        let mounted = unsafe {
+            GetVolumeInformationW(
+                w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        } != 0;
+        if !mounted {
+            continue;
+        }
+        let fs_len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        let filesystem = String::from_utf16_lossy(&fs_buf[..fs_len]).to_ascii_lowercase();
+        let root_str = String::from_utf16_lossy(&w[..3]);
+        out.push(TransferDriveInfo {
+            root: std::path::PathBuf::from(&root_str),
+            kind,
+            filesystem,
+            device: root_str,
+        });
+    }
+    // SAFETY: Restores the previous thread error mode saved above.
+    unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+    out
+}
+
 #[cfg(windows)]
 pub fn mci_send_string(command: &str) -> u32 {
     #[link(name = "winmm")]

@@ -3108,7 +3108,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             crate::library_export::validate_request_fields(fields)?;
         }
         "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
-        "portable_device_transfer" => crate::portable_device_transfer::validate(fields, false)?,
+        "portable_device_transfer" => {
+            let text = Value::Object(fields.clone()).to_string();
+            crate::portable_device_transfer::validate_json(&text, false)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -8545,7 +8548,8 @@ fn operation_defaults_inner(
         crate::media_version_grouping::validate(&values, true)?;
     }
     if name == "portable_device_transfer" {
-        crate::portable_device_transfer::validate(&values, true)?;
+        let text = Value::Object(values.clone()).to_string();
+        crate::portable_device_transfer::validate_json(&text, true)?;
     }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
@@ -9163,7 +9167,8 @@ pub fn operation_cancellable(
         "portable_device_transfer" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
-            crate::portable_device_transfer::operation(&x, Some(cancel))
+            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), Some(cancel))?;
+            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
         }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
@@ -11232,7 +11237,10 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
-        "portable_device_transfer" => crate::portable_device_transfer::operation(&x, None),
+        "portable_device_transfer" => {
+            let raw = crate::portable_device_transfer::operation_json(&x.to_string(), None)?;
+            serde_json::from_str(&raw).map_err(|e| format!("portable_device_transfer response: {e}"))
+        }
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),

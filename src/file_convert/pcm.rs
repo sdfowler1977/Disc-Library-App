@@ -10,6 +10,7 @@ pub(super) struct Wave {
     pub rate: u32,
     pub channels: u16,
     pub bits: u16,
+    is_float: bool,
     stride: usize,
     pub samples: usize,
     random: u64,
@@ -43,13 +44,17 @@ impl Wave {
                     };
                     let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
                     let bits = word(14);
-                    if !matches!((tag, bits), (1, 16 | 24) | (3, 32)) {
+                    // Microsoft WAVEFORMATEX specification: WAVE_FORMAT_PCM (1)
+                    // carries unsigned 8-bit integer PCM (midpoint 128) and
+                    // signed little-endian 16-, 24-, and 32-bit PCM;
+                    // WAVE_FORMAT_IEEE_FLOAT (3) carries 32-bit IEEE 754 float.
+                    if !matches!((tag, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
                         return Err(format!("Unsupported WAV format tag {tag} ({bits}-bit)"));
                     }
-                    format = Some((rate, word(2), bits));
+                    format = Some((rate, word(2), bits, tag == 3));
                 }
                 b"data" => {
-                    let (rate, channels, depth) =
+                    let (rate, channels, depth, is_float) =
                         format.ok_or("WAV file has incomplete fmt chunk")?;
                     let stride = usize::from(depth / 8);
                     if rate == 0
@@ -65,7 +70,8 @@ impl Wave {
                         file,
                         rate,
                         channels,
-                        bits: depth.min(24),
+                        bits: if depth == 32 { 24 } else { depth },
+                        is_float,
                         stride,
                         samples: len as usize / stride,
                         random: 0x5EED_CAFE,
@@ -99,13 +105,21 @@ impl Wave {
             .map_err(|e| format!("WAV samples: {e}"))?;
         for sample in raw.chunks_exact(self.stride) {
             let v = match sample {
+                // Microsoft WAVEFORMATEX: 8-bit PCM samples are unsigned [0, 255] with silence at 128.
+                [a] => i32::from(*a) - 128,
                 [a, b] => i32::from(i16::from_le_bytes([*a, *b])),
                 [a, b, c] => i32::from_le_bytes([0, *a, *b, *c]) >> 8,
-                _ => (f64::from(f32::from_le_bytes(sample.try_into().unwrap())) * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32,
+                [a, b, c, d] if self.is_float => {
+                    (f64::from(f32::from_le_bytes([*a, *b, *c, *d])) * 8_388_608.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                }
+                [a, b, c, d] => i32::from_le_bytes([*a, *b, *c, *d]) >> 8,
+                _ => 0,
             };
             pcm.push(match (self.bits, bits) {
+                (8, 16) => v << 8,
+                (8, 24) => v << 16,
                 (16, 24) => v << 8,
                 (24, 16) => dither(v as f32 / 8_388_608.0, &mut self.random),
                 _ => v,
