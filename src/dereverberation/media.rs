@@ -145,18 +145,45 @@ pub(super) fn render(input: &Value, settings: Settings, cancel: Option<&AtomicBo
             "workers": schedule.workers, "workers_used": workers, "resource_mode": policy.mode.key()
         }))
     })?;
-    let file = File::open(&staged).map_err(|e| e.to_string())?;
+    report["bytes"] = json!(publish_staged(&staged, output, overwrite, cancel)?);
+    Ok(report)
+}
+
+/// Sync the finished staged file and publish it to `output`.
+///
+/// Windows denies FlushFileBuffers on a read-only handle, so the staged file is
+/// reopened with write access before syncing (os error 5 otherwise). A
+/// no-overwrite publish moves the staged file without replacing an existing
+/// destination, falling back to a hard link only when the filesystem rejects
+/// atomic no-replace moves; an overwrite publish renames over the destination.
+/// Returns the published size in bytes.
+fn publish_staged(
+    staged: &Path,
+    output: &Path,
+    overwrite: bool,
+    cancel: Option<&AtomicBool>,
+) -> R<u64> {
+    let file = File::options()
+        .write(true)
+        .open(staged)
+        .map_err(|e| e.to_string())?;
+    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     file.sync_all().map_err(|e| e.to_string())?;
-    report["bytes"] = json!(file.metadata().map_err(|e| e.to_string())?.len());
     drop(file);
     check_cancel(cancel)?;
     if overwrite {
-        fs::rename(&staged, output)
+        fs::rename(staged, output)
     } else {
-        fs::hard_link(&staged, output)
+        disc_os_ffi::fs::atomic_move_no_replace(staged, output).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported {
+                fs::hard_link(staged, output)
+            } else {
+                Err(e)
+            }
+        })
     }
     .map_err(|e| format!("Cannot publish {}: {e}", output.display()))?;
-    Ok(report)
+    Ok(bytes)
 }
 
 // In a matching movie container only the chosen soundtrack needs decoding.
@@ -540,4 +567,59 @@ fn matroska(
         return Err("Incomplete Matroska soundtrack".into());
     }
     writer.finish_with_chapters(None, &meta.chapters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publish_staged;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("derev-publish-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // The render postlude publishes a staged file, and Windows denies
+    // FlushFileBuffers on a read-only handle. These tests pin the publish
+    // contract that keeps the staged render durable and non-destructive.
+    #[test]
+    fn no_overwrite_publish_creates_the_output_with_the_staged_content() {
+        let dir = scratch("free");
+        let staged = dir.join("staged.wav");
+        let output = dir.join("output.wav");
+        let content = b"RIFF....WAVEfmt ";
+        fs::write(&staged, content).unwrap();
+        let bytes = publish_staged(&staged, &output, false, None).unwrap();
+        assert_eq!(bytes, content.len() as u64);
+        assert_eq!(fs::read(&output).unwrap(), content);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn overwrite_publish_replaces_an_existing_destination() {
+        let dir = scratch("over");
+        let staged = dir.join("staged.wav");
+        let output = dir.join("output.wav");
+        fs::write(&staged, b"new").unwrap();
+        fs::write(&output, b"old-longer").unwrap();
+        let bytes = publish_staged(&staged, &output, true, None).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(fs::read(&output).unwrap(), b"new");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_overwrite_publish_refuses_to_replace_an_existing_destination() {
+        let dir = scratch("exists");
+        let staged = dir.join("staged.wav");
+        let output = dir.join("output.wav");
+        fs::write(&staged, b"new").unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let err = publish_staged(&staged, &output, false, None).unwrap_err();
+        assert!(err.contains("Cannot publish"), "{err}");
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        fs::remove_dir_all(&dir).ok();
+    }
 }
