@@ -7271,6 +7271,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "save_locations",
+        "Separate save locations for audio-only and video conversion outputs (status, configure with audio_dir and video_dir, preview with name, format, kind, output override and output_dir). Empty locations keep the existing output location as the default.",
+        "{}",
+    ),
+    (
         "contact_sheet",
         "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
         "{}",
@@ -8880,6 +8885,14 @@ static STUDIO_SPECS_6: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         DefaultSpec::Text(""), Rule::CineonSourcesJson, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "save_locations.audio_dir", "Separate save location for audio-only conversion outputs (empty uses the existing output location)", ValueType::Text, Unit::Folder,
+        DefaultSpec::Text(""), Rule::OutputFolder, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "save_locations.video_dir", "Separate save location for video conversion outputs (empty uses the existing output location)", ValueType::Text, Unit::Folder,
+        DefaultSpec::Text(""), Rule::OutputFolder, BOTH_MODES, 2,
     ),
 ];
 
@@ -15470,6 +15483,8 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key == "autopilot"
         || key == "job_notifications"
         || key.starts_with("job_notifications.")
+        || key == "save_locations"
+        || key.starts_with("save_locations.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"

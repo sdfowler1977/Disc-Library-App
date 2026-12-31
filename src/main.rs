@@ -83,6 +83,7 @@ mod library_catalog;
 mod library_search;
 mod media_metadata;
 mod media_version_grouping;
+mod save_locations;
 pub use disc_library::library_export;
 pub use disc_library::library_playlists;
 pub use disc_library::intro_credits_markers;
