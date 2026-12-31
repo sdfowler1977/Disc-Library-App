@@ -44,6 +44,7 @@ mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
 mod halftone_print;
+mod privacy_pixelation;
 mod emboss_effect;
 mod oil_paint;
 mod posterize_effect;

@@ -96,6 +96,7 @@ pub mod hdr_color;
 pub mod hdr_metadata;
 pub mod color_scopes;
 pub mod halftone_print;
+pub mod privacy_pixelation;
 pub mod oil_paint;
 pub mod posterize_effect;
 pub mod kaleidoscope;

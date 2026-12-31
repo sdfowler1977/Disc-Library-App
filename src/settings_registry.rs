@@ -7236,6 +7236,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "privacy_pixelation",
+        "Privacy pixelation masks (source, output, regions with shape, place, size, rotation, feather, effect, block_size, blur_radius, color, invert, time ranges and keyframes, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "emboss_effect",
         "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range_start, time_range_end, workers, bitrate_kbps)",
         "{}",

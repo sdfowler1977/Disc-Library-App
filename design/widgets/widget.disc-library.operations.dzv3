@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:95373eae6e292c919b2642edadc5a05df7b3644c52c8e5d17d73cba1c016f9c3",
+  "content_digest": "sha256:debf116911aaed4e9f53709e4aab2b1c2e0a2a98ea3702b78bb8d45bee4bd818",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -307,6 +307,20 @@
         "ink:text",
         "paper:text",
         "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "privacy_pixelation": {
+      "label": "Privacy pixelation",
+      "fields": [
+        "source:path",
+        "output:path",
+        "regions:list:shape.text|x.float|y.float|width.float|height.float|rotation.float|feather.float|effect.text|block_size.uint|blur_radius.float|color.text|invert.bool|start_frame.uint|end_frame.uint|start_seconds.float|end_seconds.float",
+        "keyframes:list:region.uint|frame.uint|x.float|y.float|width.float|height.float|rotation.float|feather.float|block_size.uint|blur_radius.float|color.text|effect.text",
+        "invert:bool",
+        "feather:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
@@ -1851,7 +1865,13 @@
     },
     "replay_gain_tagging": {
       "label": "ReplayGain",
-      "actions": ["analyze", "write", "read", "remove", "playback"],
+      "actions": [
+        "analyze",
+        "write",
+        "read",
+        "remove",
+        "playback"
+      ],
       "fields": [
         "source:path",
         "sources:list:source.path",
@@ -1913,7 +1933,10 @@
     },
     "audio_bitcrusher": {
       "label": "Audio bitcrusher",
-      "actions": ["render", "preview"],
+      "actions": [
+        "render",
+        "preview"
+      ],
       "fields": [
         "source:path",
         "output:path",
@@ -1945,7 +1968,11 @@
     },
     "audio_stereo_widening": {
       "label": "Stereo widening",
-      "actions": ["render", "preview", "mono"],
+      "actions": [
+        "render",
+        "preview",
+        "mono"
+      ],
       "fields": [
         "source:path",
         "output:path",
@@ -2010,7 +2037,10 @@
     },
     "audio_declipping": {
       "label": "Audio declipping",
-      "actions": ["render", "analyze"],
+      "actions": [
+        "render",
+        "analyze"
+      ],
       "fields": [
         "source:path",
         "output:path",

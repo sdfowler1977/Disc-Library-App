@@ -7375,6 +7375,712 @@ pub fn posterize_span_rgba16(
     (changed, backend)
 }
 
+// ===========================================================================
+// 9. Privacy Pixelation Mask Coverage and Channel Blending (f64)
+// ===========================================================================
+
+/// Geometry and blending parameters for one placed privacy region, passed into
+/// runtime-dispatched SIMD span kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct PrivacyRegionKernel {
+    /// `0` = rectangle, `1` = ellipse.
+    pub shape: u8,
+    /// Region centre X in pixels.
+    pub cx: f64,
+    /// Region centre Y in pixels.
+    pub cy: f64,
+    /// Half-width in pixels.
+    pub half_width: f64,
+    /// Half-height in pixels.
+    pub half_height: f64,
+    /// Cosine of region rotation angle in radians.
+    pub cos_r: f64,
+    /// Sine of region rotation angle in radians.
+    pub sin_r: f64,
+    /// Edge feather distance in pixels (`<= 0.0` means hard edge).
+    pub feather: f64,
+    /// Whether the region mask is inverted.
+    pub invert: bool,
+}
+
+/// Active hardware vector backend selected at runtime for privacy pixelation
+/// mask-coverage and blending kernels. Always matches the exact kernel tier
+/// actually dispatched.
+pub fn privacy_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+fn privacy_blend_span_f64_scalar(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+) {
+    let n = r.len();
+    let dy = y as f64 + 0.5 - region.cy;
+    // IEEE 754-2008 binary64 smallest positive normal (2^-1022) prevents
+    // division by zero when evaluating normalized ellipse radius.
+    let hw_safe = region.half_width.max(f64::MIN_POSITIVE);
+    let hh_safe = region.half_height.max(f64::MIN_POSITIVE);
+    let min_half = region.half_width.min(region.half_height);
+
+    for i in 0..n {
+        let dx = (x_start + i) as f64 + 0.5 - region.cx;
+        let rx = dx * region.cos_r + dy * region.sin_r;
+        let ry = (-dx) * region.sin_r + dy * region.cos_r;
+        let distance = if region.shape == 0 {
+            (rx.abs() - region.half_width).max(ry.abs() - region.half_height)
+        } else {
+            let u = rx / hw_safe;
+            let v = ry / hh_safe;
+            ((u * u + v * v).sqrt() - 1.0) * min_half
+        };
+        let share = if region.feather <= 0.0 {
+            let hit = if region.invert {
+                distance >= 0.0
+            } else {
+                distance <= 0.0
+            };
+            if hit {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            let raw = if region.invert {
+                (region.feather + distance) / region.feather
+            } else {
+                (region.feather - distance) / region.feather
+            };
+            // Porter-Duff compositing coverage fraction is bounded to [0.0, 1.0]
+            // (Porter & Duff, SIGGRAPH 1984).
+            raw.clamp(0.0, 1.0)
+        };
+        if share > 0.0 {
+            covered[i] = 1;
+            r[i] += (eff_r[i] - r[i]) * share;
+            g[i] += (eff_g[i] - g[i]) * share;
+            b[i] += (eff_b[i] - b[i]) * share;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn privacy_blend_span_f64_avx512f(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 8;
+    let zero = _mm512_set1_pd(0.0);
+    let one = _mm512_set1_pd(1.0);
+    let v_cx = _mm512_set1_pd(region.cx);
+    let v_dy = _mm512_set1_pd(y as f64 + 0.5 - region.cy);
+    let v_cos = _mm512_set1_pd(region.cos_r);
+    let v_sin = _mm512_set1_pd(region.sin_r);
+    let v_dy_sin = _mm512_mul_pd(v_dy, v_sin);
+    let v_dy_cos = _mm512_mul_pd(v_dy, v_cos);
+    let v_hw = _mm512_set1_pd(region.half_width);
+    let v_hh = _mm512_set1_pd(region.half_height);
+    let v_hw_safe = _mm512_set1_pd(region.half_width.max(f64::MIN_POSITIVE));
+    let v_hh_safe = _mm512_set1_pd(region.half_height.max(f64::MIN_POSITIVE));
+    let v_min_half = _mm512_set1_pd(region.half_width.min(region.half_height));
+    let v_feather = _mm512_set1_pd(region.feather);
+    let v_offsets = _mm512_set_pd(7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5);
+
+    for chunk in 0..chunks {
+        let base = chunk * 8;
+        let x0 = (x_start + base) as f64;
+        let vx = _mm512_add_pd(_mm512_set1_pd(x0), v_offsets);
+        let dx = _mm512_sub_pd(vx, v_cx);
+        let rx = _mm512_add_pd(_mm512_mul_pd(dx, v_cos), v_dy_sin);
+        let neg_dx = _mm512_sub_pd(zero, dx);
+        let ry = _mm512_add_pd(_mm512_mul_pd(neg_dx, v_sin), v_dy_cos);
+
+        let distance = if region.shape == 0 {
+            let abs_rx = _mm512_max_pd(rx, _mm512_sub_pd(zero, rx));
+            let abs_ry = _mm512_max_pd(ry, _mm512_sub_pd(zero, ry));
+            _mm512_max_pd(_mm512_sub_pd(abs_rx, v_hw), _mm512_sub_pd(abs_ry, v_hh))
+        } else {
+            let u = _mm512_div_pd(rx, v_hw_safe);
+            let v = _mm512_div_pd(ry, v_hh_safe);
+            let radius = _mm512_sqrt_pd(_mm512_add_pd(_mm512_mul_pd(u, u), _mm512_mul_pd(v, v)));
+            _mm512_mul_pd(_mm512_sub_pd(radius, one), v_min_half)
+        };
+
+        let share = if region.feather <= 0.0 {
+            let hit = if region.invert {
+                _mm512_cmp_pd_mask::<_CMP_GE_OQ>(distance, zero)
+            } else {
+                _mm512_cmp_pd_mask::<_CMP_LE_OQ>(distance, zero)
+            };
+            _mm512_mask_blend_pd(hit, zero, one)
+        } else {
+            let num = if region.invert {
+                _mm512_add_pd(v_feather, distance)
+            } else {
+                _mm512_sub_pd(v_feather, distance)
+            };
+            let raw = _mm512_div_pd(num, v_feather);
+            _mm512_min_pd(_mm512_max_pd(raw, zero), one)
+        };
+
+        let cov_mask = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(share, zero);
+        if cov_mask != 0 {
+            for lane in 0..8 {
+                if (cov_mask & (1u8 << lane)) != 0 {
+                    *covered.get_unchecked_mut(base + lane) = 1;
+                }
+            }
+            let vr = _mm512_loadu_pd(r.as_ptr().add(base));
+            let vg = _mm512_loadu_pd(g.as_ptr().add(base));
+            let vb = _mm512_loadu_pd(b.as_ptr().add(base));
+            let er = _mm512_loadu_pd(eff_r.as_ptr().add(base));
+            let eg = _mm512_loadu_pd(eff_g.as_ptr().add(base));
+            let eb = _mm512_loadu_pd(eff_b.as_ptr().add(base));
+
+            let out_r = _mm512_mask_blend_pd(
+                cov_mask,
+                vr,
+                _mm512_add_pd(vr, _mm512_mul_pd(_mm512_sub_pd(er, vr), share)),
+            );
+            let out_g = _mm512_mask_blend_pd(
+                cov_mask,
+                vg,
+                _mm512_add_pd(vg, _mm512_mul_pd(_mm512_sub_pd(eg, vg), share)),
+            );
+            let out_b = _mm512_mask_blend_pd(
+                cov_mask,
+                vb,
+                _mm512_add_pd(vb, _mm512_mul_pd(_mm512_sub_pd(eb, vb), share)),
+            );
+            _mm512_storeu_pd(r.as_mut_ptr().add(base), out_r);
+            _mm512_storeu_pd(g.as_mut_ptr().add(base), out_g);
+            _mm512_storeu_pd(b.as_mut_ptr().add(base), out_b);
+        }
+    }
+
+    let tail = chunks * 8;
+    if tail < n {
+        privacy_blend_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            &eff_r[tail..],
+            &eff_g[tail..],
+            &eff_b[tail..],
+            &mut covered[tail..],
+            x_start + tail,
+            y,
+            region,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn privacy_blend_span_f64_avx2(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 4;
+    let zero = _mm256_set1_pd(0.0);
+    let one = _mm256_set1_pd(1.0);
+    let neg_zero = _mm256_set1_pd(-0.0);
+    let v_cx = _mm256_set1_pd(region.cx);
+    let v_dy = _mm256_set1_pd(y as f64 + 0.5 - region.cy);
+    let v_cos = _mm256_set1_pd(region.cos_r);
+    let v_sin = _mm256_set1_pd(region.sin_r);
+    let v_dy_sin = _mm256_mul_pd(v_dy, v_sin);
+    let v_dy_cos = _mm256_mul_pd(v_dy, v_cos);
+    let v_hw = _mm256_set1_pd(region.half_width);
+    let v_hh = _mm256_set1_pd(region.half_height);
+    let v_hw_safe = _mm256_set1_pd(region.half_width.max(f64::MIN_POSITIVE));
+    let v_hh_safe = _mm256_set1_pd(region.half_height.max(f64::MIN_POSITIVE));
+    let v_min_half = _mm256_set1_pd(region.half_width.min(region.half_height));
+    let v_feather = _mm256_set1_pd(region.feather);
+    let v_offsets = _mm256_set_pd(3.5, 2.5, 1.5, 0.5);
+
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        let x0 = (x_start + base) as f64;
+        let vx = _mm256_add_pd(_mm256_set1_pd(x0), v_offsets);
+        let dx = _mm256_sub_pd(vx, v_cx);
+        let rx = _mm256_add_pd(_mm256_mul_pd(dx, v_cos), v_dy_sin);
+        let neg_dx = _mm256_sub_pd(zero, dx);
+        let ry = _mm256_add_pd(_mm256_mul_pd(neg_dx, v_sin), v_dy_cos);
+
+        let distance = if region.shape == 0 {
+            let abs_rx = _mm256_andnot_pd(neg_zero, rx);
+            let abs_ry = _mm256_andnot_pd(neg_zero, ry);
+            _mm256_max_pd(_mm256_sub_pd(abs_rx, v_hw), _mm256_sub_pd(abs_ry, v_hh))
+        } else {
+            let u = _mm256_div_pd(rx, v_hw_safe);
+            let v = _mm256_div_pd(ry, v_hh_safe);
+            let radius = _mm256_sqrt_pd(_mm256_add_pd(_mm256_mul_pd(u, u), _mm256_mul_pd(v, v)));
+            _mm256_mul_pd(_mm256_sub_pd(radius, one), v_min_half)
+        };
+
+        let share = if region.feather <= 0.0 {
+            let hit = if region.invert {
+                _mm256_cmp_pd::<_CMP_GE_OQ>(distance, zero)
+            } else {
+                _mm256_cmp_pd::<_CMP_LE_OQ>(distance, zero)
+            };
+            _mm256_blendv_pd(zero, one, hit)
+        } else {
+            let num = if region.invert {
+                _mm256_add_pd(v_feather, distance)
+            } else {
+                _mm256_sub_pd(v_feather, distance)
+            };
+            let raw = _mm256_div_pd(num, v_feather);
+            _mm256_min_pd(_mm256_max_pd(raw, zero), one)
+        };
+
+        let cov_vec = _mm256_cmp_pd::<_CMP_GT_OQ>(share, zero);
+        let cov_bits = _mm256_movemask_pd(cov_vec);
+        if cov_bits != 0 {
+            for lane in 0..4 {
+                if (cov_bits & (1 << lane)) != 0 {
+                    *covered.get_unchecked_mut(base + lane) = 1;
+                }
+            }
+            let vr = _mm256_loadu_pd(r.as_ptr().add(base));
+            let vg = _mm256_loadu_pd(g.as_ptr().add(base));
+            let vb = _mm256_loadu_pd(b.as_ptr().add(base));
+            let er = _mm256_loadu_pd(eff_r.as_ptr().add(base));
+            let eg = _mm256_loadu_pd(eff_g.as_ptr().add(base));
+            let eb = _mm256_loadu_pd(eff_b.as_ptr().add(base));
+
+            let out_r = _mm256_blendv_pd(
+                vr,
+                _mm256_add_pd(vr, _mm256_mul_pd(_mm256_sub_pd(er, vr), share)),
+                cov_vec,
+            );
+            let out_g = _mm256_blendv_pd(
+                vg,
+                _mm256_add_pd(vg, _mm256_mul_pd(_mm256_sub_pd(eg, vg), share)),
+                cov_vec,
+            );
+            let out_b = _mm256_blendv_pd(
+                vb,
+                _mm256_add_pd(vb, _mm256_mul_pd(_mm256_sub_pd(eb, vb), share)),
+                cov_vec,
+            );
+            _mm256_storeu_pd(r.as_mut_ptr().add(base), out_r);
+            _mm256_storeu_pd(g.as_mut_ptr().add(base), out_g);
+            _mm256_storeu_pd(b.as_mut_ptr().add(base), out_b);
+        }
+    }
+
+    let tail = chunks * 4;
+    if tail < n {
+        privacy_blend_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            &eff_r[tail..],
+            &eff_g[tail..],
+            &eff_b[tail..],
+            &mut covered[tail..],
+            x_start + tail,
+            y,
+            region,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn privacy_blend_span_f64_sse41(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r.len();
+    let chunks = n / 2;
+    let zero = _mm_set1_pd(0.0);
+    let one = _mm_set1_pd(1.0);
+    let neg_zero = _mm_set1_pd(-0.0);
+    let v_cx = _mm_set1_pd(region.cx);
+    let v_dy = _mm_set1_pd(y as f64 + 0.5 - region.cy);
+    let v_cos = _mm_set1_pd(region.cos_r);
+    let v_sin = _mm_set1_pd(region.sin_r);
+    let v_dy_sin = _mm_mul_pd(v_dy, v_sin);
+    let v_dy_cos = _mm_mul_pd(v_dy, v_cos);
+    let v_hw = _mm_set1_pd(region.half_width);
+    let v_hh = _mm_set1_pd(region.half_height);
+    let v_hw_safe = _mm_set1_pd(region.half_width.max(f64::MIN_POSITIVE));
+    let v_hh_safe = _mm_set1_pd(region.half_height.max(f64::MIN_POSITIVE));
+    let v_min_half = _mm_set1_pd(region.half_width.min(region.half_height));
+    let v_feather = _mm_set1_pd(region.feather);
+    let v_offsets = _mm_set_pd(1.5, 0.5);
+
+    for chunk in 0..chunks {
+        let base = chunk * 2;
+        let x0 = (x_start + base) as f64;
+        let vx = _mm_add_pd(_mm_set1_pd(x0), v_offsets);
+        let dx = _mm_sub_pd(vx, v_cx);
+        let rx = _mm_add_pd(_mm_mul_pd(dx, v_cos), v_dy_sin);
+        let neg_dx = _mm_sub_pd(zero, dx);
+        let ry = _mm_add_pd(_mm_mul_pd(neg_dx, v_sin), v_dy_cos);
+
+        let distance = if region.shape == 0 {
+            let abs_rx = _mm_andnot_pd(neg_zero, rx);
+            let abs_ry = _mm_andnot_pd(neg_zero, ry);
+            _mm_max_pd(_mm_sub_pd(abs_rx, v_hw), _mm_sub_pd(abs_ry, v_hh))
+        } else {
+            let u = _mm_div_pd(rx, v_hw_safe);
+            let v = _mm_div_pd(ry, v_hh_safe);
+            let radius = _mm_sqrt_pd(_mm_add_pd(_mm_mul_pd(u, u), _mm_mul_pd(v, v)));
+            _mm_mul_pd(_mm_sub_pd(radius, one), v_min_half)
+        };
+
+        let share = if region.feather <= 0.0 {
+            let hit = if region.invert {
+                _mm_cmpge_pd(distance, zero)
+            } else {
+                _mm_cmple_pd(distance, zero)
+            };
+            _mm_blendv_pd(zero, one, hit)
+        } else {
+            let num = if region.invert {
+                _mm_add_pd(v_feather, distance)
+            } else {
+                _mm_sub_pd(v_feather, distance)
+            };
+            let raw = _mm_div_pd(num, v_feather);
+            _mm_min_pd(_mm_max_pd(raw, zero), one)
+        };
+
+        let cov_vec = _mm_cmpgt_pd(share, zero);
+        let cov_bits = _mm_movemask_pd(cov_vec);
+        if cov_bits != 0 {
+            if (cov_bits & 1) != 0 {
+                *covered.get_unchecked_mut(base) = 1;
+            }
+            if (cov_bits & 2) != 0 {
+                *covered.get_unchecked_mut(base + 1) = 1;
+            }
+            let vr = _mm_loadu_pd(r.as_ptr().add(base));
+            let vg = _mm_loadu_pd(g.as_ptr().add(base));
+            let vb = _mm_loadu_pd(b.as_ptr().add(base));
+            let er = _mm_loadu_pd(eff_r.as_ptr().add(base));
+            let eg = _mm_loadu_pd(eff_g.as_ptr().add(base));
+            let eb = _mm_loadu_pd(eff_b.as_ptr().add(base));
+
+            let out_r = _mm_blendv_pd(
+                vr,
+                _mm_add_pd(vr, _mm_mul_pd(_mm_sub_pd(er, vr), share)),
+                cov_vec,
+            );
+            let out_g = _mm_blendv_pd(
+                vg,
+                _mm_add_pd(vg, _mm_mul_pd(_mm_sub_pd(eg, vg), share)),
+                cov_vec,
+            );
+            let out_b = _mm_blendv_pd(
+                vb,
+                _mm_add_pd(vb, _mm_mul_pd(_mm_sub_pd(eb, vb), share)),
+                cov_vec,
+            );
+            _mm_storeu_pd(r.as_mut_ptr().add(base), out_r);
+            _mm_storeu_pd(g.as_mut_ptr().add(base), out_g);
+            _mm_storeu_pd(b.as_mut_ptr().add(base), out_b);
+        }
+    }
+
+    let tail = chunks * 2;
+    if tail < n {
+        privacy_blend_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            &eff_r[tail..],
+            &eff_g[tail..],
+            &eff_b[tail..],
+            &mut covered[tail..],
+            x_start + tail,
+            y,
+            region,
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn privacy_blend_span_f64_neon(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+) {
+    use std::arch::aarch64::*;
+
+    let n = r.len();
+    let chunks = n / 2;
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let v_cx = vdupq_n_f64(region.cx);
+    let v_dy = vdupq_n_f64(y as f64 + 0.5 - region.cy);
+    let v_cos = vdupq_n_f64(region.cos_r);
+    let v_sin = vdupq_n_f64(region.sin_r);
+    let v_dy_sin = vmulq_f64(v_dy, v_sin);
+    let v_dy_cos = vmulq_f64(v_dy, v_cos);
+    let v_hw = vdupq_n_f64(region.half_width);
+    let v_hh = vdupq_n_f64(region.half_height);
+    let v_hw_safe = vdupq_n_f64(region.half_width.max(f64::MIN_POSITIVE));
+    let v_hh_safe = vdupq_n_f64(region.half_height.max(f64::MIN_POSITIVE));
+    let v_min_half = vdupq_n_f64(region.half_width.min(region.half_height));
+    let v_feather = vdupq_n_f64(region.feather);
+    let offsets_arr = [0.5f64, 1.5f64];
+    let v_offsets = vld1q_f64(offsets_arr.as_ptr());
+
+    for chunk in 0..chunks {
+        let base = chunk * 2;
+        let x0 = (x_start + base) as f64;
+        let vx = vaddq_f64(vdupq_n_f64(x0), v_offsets);
+        let dx = vsubq_f64(vx, v_cx);
+        let rx = vaddq_f64(vmulq_f64(dx, v_cos), v_dy_sin);
+        let neg_dx = vsubq_f64(zero, dx);
+        let ry = vaddq_f64(vmulq_f64(neg_dx, v_sin), v_dy_cos);
+
+        let distance = if region.shape == 0 {
+            let abs_rx = vabsq_f64(rx);
+            let abs_ry = vabsq_f64(ry);
+            vmaxq_f64(vsubq_f64(abs_rx, v_hw), vsubq_f64(abs_ry, v_hh))
+        } else {
+            let u = vdivq_f64(rx, v_hw_safe);
+            let v = vdivq_f64(ry, v_hh_safe);
+            let radius = vsqrtq_f64(vaddq_f64(vmulq_f64(u, u), vmulq_f64(v, v)));
+            vmulq_f64(vsubq_f64(radius, one), v_min_half)
+        };
+
+        let share = if region.feather <= 0.0 {
+            let hit = if region.invert {
+                vcgeq_f64(distance, zero)
+            } else {
+                vcleq_f64(distance, zero)
+            };
+            vbslq_f64(hit, one, zero)
+        } else {
+            let num = if region.invert {
+                vaddq_f64(v_feather, distance)
+            } else {
+                vsubq_f64(v_feather, distance)
+            };
+            let raw = vdivq_f64(num, v_feather);
+            vminq_f64(vmaxq_f64(raw, zero), one)
+        };
+
+        let cov_vec = vcgtq_f64(share, zero);
+        let lane0 = vgetq_lane_u64(cov_vec, 0) != 0;
+        let lane1 = vgetq_lane_u64(cov_vec, 1) != 0;
+        if lane0 || lane1 {
+            if lane0 {
+                *covered.get_unchecked_mut(base) = 1;
+            }
+            if lane1 {
+                *covered.get_unchecked_mut(base + 1) = 1;
+            }
+            let vr = vld1q_f64(r.as_ptr().add(base));
+            let vg = vld1q_f64(g.as_ptr().add(base));
+            let vb = vld1q_f64(b.as_ptr().add(base));
+            let er = vld1q_f64(eff_r.as_ptr().add(base));
+            let eg = vld1q_f64(eff_g.as_ptr().add(base));
+            let eb = vld1q_f64(eff_b.as_ptr().add(base));
+
+            let out_r = vbslq_f64(
+                cov_vec,
+                vaddq_f64(vr, vmulq_f64(vsubq_f64(er, vr), share)),
+                vr,
+            );
+            let out_g = vbslq_f64(
+                cov_vec,
+                vaddq_f64(vg, vmulq_f64(vsubq_f64(eg, vg), share)),
+                vg,
+            );
+            let out_b = vbslq_f64(
+                cov_vec,
+                vaddq_f64(vb, vmulq_f64(vsubq_f64(eb, vb), share)),
+                vb,
+            );
+            vst1q_f64(r.as_mut_ptr().add(base), out_r);
+            vst1q_f64(g.as_mut_ptr().add(base), out_g);
+            vst1q_f64(b.as_mut_ptr().add(base), out_b);
+        }
+    }
+
+    let tail = chunks * 2;
+    if tail < n {
+        privacy_blend_span_f64_scalar(
+            &mut r[tail..],
+            &mut g[tail..],
+            &mut b[tail..],
+            &eff_r[tail..],
+            &eff_g[tail..],
+            &eff_b[tail..],
+            &mut covered[tail..],
+            x_start + tail,
+            y,
+            region,
+        );
+    }
+}
+
+/// Evaluate privacy region coverage and blend RGB channels across a horizontal
+/// span using the highest runtime-detected CPU vector ISA (AVX-512F, AVX2,
+/// SSE4.1/4.2, or Arm64 NEON) or deterministic scalar fallback.
+///
+/// Returns the exact vector backend identifier that executed.
+#[allow(clippy::too_many_arguments)]
+pub fn privacy_blend_span_f64(
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    eff_r: &[f64],
+    eff_g: &[f64],
+    eff_b: &[f64],
+    covered: &mut [u8],
+    x_start: usize,
+    y: usize,
+    region: &PrivacyRegionKernel,
+    allow_simd: bool,
+) -> &'static str {
+    let n = r.len();
+    assert_eq!(g.len(), n);
+    assert_eq!(b.len(), n);
+    assert_eq!(eff_r.len(), n);
+    assert_eq!(eff_g.len(), n);
+    assert_eq!(eff_b.len(), n);
+    assert_eq!(covered.len(), n);
+
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON detected at runtime; slice lengths verified above.
+                unsafe {
+                    privacy_blend_span_f64_neon(
+                        r, g, b, eff_r, eff_g, eff_b, covered, x_start, y, region,
+                    );
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; slice lengths verified above.
+                unsafe {
+                    privacy_blend_span_f64_avx512f(
+                        r, g, b, eff_r, eff_g, eff_b, covered, x_start, y, region,
+                    );
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; slice lengths verified above.
+                unsafe {
+                    privacy_blend_span_f64_avx2(
+                        r, g, b, eff_r, eff_g, eff_b, covered, x_start, y, region,
+                    );
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 detected at runtime; slice lengths verified above.
+                unsafe {
+                    privacy_blend_span_f64_sse41(
+                        r, g, b, eff_r, eff_g, eff_b, covered, x_start, y, region,
+                    );
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    privacy_blend_span_f64_scalar(r, g, b, eff_r, eff_g, eff_b, covered, x_start, y, region);
+    "cpu_scalar"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7529,6 +8235,105 @@ mod tests {
                     "box_blur mismatch at width {width} top_prev={}",
                     top_prev.is_some()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn privacy_blend_span_simd_matches_scalar_across_shapes_and_widths() {
+        let active = privacy_vector_backend(true);
+        assert_eq!(privacy_vector_backend(false), "cpu_scalar");
+        assert!(!active.is_empty());
+
+        for shape in [0u8, 1] {
+            for invert in [false, true] {
+                for feather in [0.0f64, 4.5] {
+                    for angle_deg in [0.0f64, 33.0] {
+                        let (sin_r, cos_r) = angle_deg.to_radians().sin_cos();
+                        let region = PrivacyRegionKernel {
+                            shape,
+                            cx: 13.25,
+                            cy: 7.5,
+                            half_width: 9.0,
+                            half_height: 6.5,
+                            cos_r,
+                            sin_r,
+                            feather,
+                            invert,
+                        };
+                        for width in [1usize, 2, 3, 5, 7, 8, 9, 17, 65] {
+                            let base_r: Vec<f64> =
+                                (0..width).map(|i| (i as f64 * 17.25) % 255.0).collect();
+                            let base_g: Vec<f64> =
+                                (0..width).map(|i| (i as f64 * 31.5 + 11.0) % 255.0).collect();
+                            let base_b: Vec<f64> =
+                                (0..width).map(|i| (i as f64 * 43.75 + 5.0) % 255.0).collect();
+                            let eff_r: Vec<f64> =
+                                (0..width).map(|i| ((width - i) as f64 * 13.0) % 255.0).collect();
+                            let eff_g: Vec<f64> =
+                                (0..width).map(|i| (i as f64 * 7.5 + 40.0) % 255.0).collect();
+                            let eff_b: Vec<f64> =
+                                (0..width).map(|i| (i as f64 * 29.0 + 120.0) % 255.0).collect();
+
+                            let mut r_simd = base_r.clone();
+                            let mut g_simd = base_g.clone();
+                            let mut b_simd = base_b.clone();
+                            let mut cov_simd = vec![0u8; width];
+                            let b_s = privacy_blend_span_f64(
+                                &mut r_simd,
+                                &mut g_simd,
+                                &mut b_simd,
+                                &eff_r,
+                                &eff_g,
+                                &eff_b,
+                                &mut cov_simd,
+                                3,
+                                8,
+                                &region,
+                                true,
+                            );
+
+                            let mut r_ref = base_r;
+                            let mut g_ref = base_g;
+                            let mut b_ref = base_b;
+                            let mut cov_ref = vec![0u8; width];
+                            let b_r = privacy_blend_span_f64(
+                                &mut r_ref,
+                                &mut g_ref,
+                                &mut b_ref,
+                                &eff_r,
+                                &eff_g,
+                                &eff_b,
+                                &mut cov_ref,
+                                3,
+                                8,
+                                &region,
+                                false,
+                            );
+
+                            assert_eq!(b_s, active);
+                            assert_eq!(b_r, "cpu_scalar");
+                            assert_eq!(
+                                cov_simd, cov_ref,
+                                "coverage mismatch shape={shape} inv={invert} feather={feather} angle={angle_deg} w={width}"
+                            );
+                            for i in 0..width {
+                                assert!(
+                                    (r_simd[i] - r_ref[i]).abs() <= 1e-12
+                                        && (g_simd[i] - g_ref[i]).abs() <= 1e-12
+                                        && (b_simd[i] - b_ref[i]).abs() <= 1e-12,
+                                    "channel mismatch at {i}: simd=({},{},{}) ref=({},{},{})",
+                                    r_simd[i],
+                                    g_simd[i],
+                                    b_simd[i],
+                                    r_ref[i],
+                                    g_ref[i],
+                                    b_ref[i],
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

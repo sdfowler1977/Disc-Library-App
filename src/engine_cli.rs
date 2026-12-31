@@ -2216,6 +2216,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "privacy_pixelation" => {
+            crate::privacy_pixelation::validate_request_keys(fields.keys().map(String::as_str))?;
+        }
         "studio_compositor" => {
             let action = fields
                 .get("action")
@@ -6765,18 +6768,33 @@ mod tests {
                     assert!(!fields.contains_key(key));
                     continue;
                 }
+                if operation == "radio_recorder" && key == "legacy_store" {
+                    // This selects the legacy numeric store for removals. The
+                    // panel shapes the `id` value from it and never sends it.
+                    assert_eq!(spec, "legacy_store:bool");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
                 let wire = match key {
                     "text_file" => "text",
                     "template_file" => "template",
                     "bindings_file" => "bindings",
                     other => other,
                 };
-                let nested = operation == "conversion_profiles"
+                let nested = (operation == "conversion_profiles"
                     && fields
                         .get("overrides")
                         .and_then(|value| value.get("properties"))
                         .and_then(Value::as_object)
-                        .is_some_and(|properties| properties.contains_key(wire));
+                        .is_some_and(|properties| properties.contains_key(wire)))
+                    || (operation == "privacy_pixelation"
+                        && wire == "keyframes"
+                        && fields
+                            .get("regions")
+                            .and_then(|value| value.get("items"))
+                            .and_then(|value| value.get("properties"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|properties| properties.contains_key("keyframes")));
                 assert!(
                     fields.contains_key(wire)
                         || grouped.is_some_and(|p| p.contains_key(wire))
@@ -9301,6 +9319,10 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "privacy_pixelation" {
+        let text = Value::Object(values.clone()).to_string();
+        crate::privacy_pixelation::validate_defaults_str(&text)?;
+    }
     if name == "oil_paint_effect" {
         crate::oil_paint::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -10300,6 +10322,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "privacy_pixelation"
             | "oil_paint_effect"
             | "posterize_effect"
             | "kaleidoscope"
@@ -11941,7 +11964,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "posterize_effect" | "motion_blur" | "oil_paint_effect" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "privacy_pixelation" | "posterize_effect" | "motion_blur" | "oil_paint_effect" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "emboss_effect" => emboss_effect::operation(&x),
@@ -12363,6 +12386,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Hide the regions of the first frame of a source for the live preview of the
+/// privacy operation panel.
+pub(crate) fn privacy_preview(input: &Value) -> R<crate::privacy_pixelation::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::privacy_pixelation::preview_str(&input.to_string())
 }
 
 /// Screen the first frame of a source for the live preview of the emboss
