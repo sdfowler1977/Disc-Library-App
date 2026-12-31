@@ -10162,9 +10162,9 @@ fn operation_tool_emboss_effect(entry: &mut V) {
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
                 props.insert("source".into(), json!({"type": "string", "minLength": 1}));
                 props.insert("output".into(), json!({"type": "string", "minLength": 1}));
-                props.insert("angle".into(), json!({"type": "number", "minimum": 0.0, "maximum": 360.0}));
+                props.insert("angle".into(), json!({"type": "number", "minimum": 0.0}));
                 for key in ["strength", "depth", "contrast", "blend"] {
-                    props.insert(key.into(), json!({"type": "number", "minimum": 0.0, "maximum": 100.0}));
+                    props.insert(key.into(), json!({"type": "number", "minimum": 0.0}));
                 }
                 props.insert("grayscale".into(), json!({"type": "boolean"}));
                 props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
@@ -10181,11 +10181,11 @@ fn operation_tool_emboss_effect(entry: &mut V) {
                             "required": ["time"],
                             "properties": {
                                 "time": {"type": "number", "minimum": 0.0},
-                                "angle": {"type": "number", "minimum": 0.0, "maximum": 360.0},
-                                "strength": {"type": "number", "minimum": 0.0, "maximum": 100.0},
-                                "depth": {"type": "number", "minimum": 0.0, "maximum": 100.0},
-                                "contrast": {"type": "number", "minimum": 0.0, "maximum": 100.0},
-                                "blend": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                                "angle": {"type": "number", "minimum": 0.0},
+                                "strength": {"type": "number", "minimum": 0.0},
+                                "depth": {"type": "number", "minimum": 0.0},
+                                "contrast": {"type": "number", "minimum": 0.0},
+                                "blend": {"type": "number", "minimum": 0.0},
                                 "grayscale": {"type": "boolean"}
                             }
                         }

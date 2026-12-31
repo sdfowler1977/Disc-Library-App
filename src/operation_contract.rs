@@ -356,9 +356,9 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_emboss_effect(_name: &str, props: &mut Value) {
-            props["angle"] = json!({"type":"number","minimum":0,"maximum":360});
+            props["angle"] = json!({"type":"number","minimum":0});
             for key in ["strength", "depth", "contrast", "blend"] {
-                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+                props[key] = json!({"type":"number","minimum":0});
             }
             props["grayscale"] = json!({"type":"boolean"});
             props["workers"] = json!({"type":"integer","minimum":0});
@@ -370,11 +370,11 @@ fn properties_emboss_effect(_name: &str, props: &mut Value) {
                 "required":["time"],
                 "properties":{
                     "time":{"type":"number","minimum":0},
-                    "angle":{"type":"number","minimum":0,"maximum":360},
-                    "strength":{"type":"number","minimum":0,"maximum":100},
-                    "depth":{"type":"number","minimum":0,"maximum":100},
-                    "contrast":{"type":"number","minimum":0,"maximum":100},
-                    "blend":{"type":"number","minimum":0,"maximum":100},
+                    "angle":{"type":"number","minimum":0},
+                    "strength":{"type":"number","minimum":0},
+                    "depth":{"type":"number","minimum":0},
+                    "contrast":{"type":"number","minimum":0},
+                    "blend":{"type":"number","minimum":0},
                     "grayscale":{"type":"boolean"}}}});
 }
 
@@ -1262,14 +1262,62 @@ mod tests {
             false,
         )
         .expect("contract accepts a worker count and a bitrate above any house number");
+        check(
+            "emboss_effect",
+            &json!({"source": "in.ppm", "output": "out.ppm", "angle": 361.0}),
+            false,
+        )
+        .expect("the contract no longer caps the angle at one turn");
+    }
+
+    #[test]
+    fn emboss_effect_contract_carries_no_ceiling_on_the_relief_controls() {
+        let entry = direct("emboss_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in ["angle", "strength", "depth", "contrast", "blend"] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "emboss_effect.{key} must not carry a ceiling: {}",
+                props[key]
+            );
+            let moment = &props["keyframes"]["items"]["properties"][key];
+            assert!(
+                moment.get("maximum").is_none(),
+                "an emboss_effect keyframe {key} must not carry a ceiling: {moment}"
+            );
+        }
+        check(
+            "emboss_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "angle": 900.0,
+                "strength": 250.0,
+                "depth": 250.0,
+                "contrast": 250.0,
+                "blend": 250.0
+            }),
+            false,
+        )
+        .expect("the contract accepts relief controls above their old ceilings");
+        check(
+            "emboss_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "keyframes": [{"time": 0.0, "angle": 900.0, "strength": 250.0}]
+            }),
+            false,
+        )
+        .expect("the contract accepts keyframes above the old ceilings");
         assert!(
             check(
                 "emboss_effect",
-                &json!({"source": "in.ppm", "output": "out.ppm", "angle": 361.0}),
+                &json!({"source": "in.ppm", "output": "out.ppm", "angle": -1.0}),
                 false,
             )
             .is_err(),
-            "contract must still refuse an angle outside its turn"
+            "the contract must still refuse an angle below its floor"
         );
     }
 

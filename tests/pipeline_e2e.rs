@@ -103,8 +103,14 @@ mod media_pipeline {
     #[allow(dead_code)]
     #[path = "../../src/media_pipeline/av1.rs"]
     pub mod av1;
+    #[path = "../../src/media_pipeline/av1_cpu.rs"]
+    pub mod av1_cpu;
+    #[path = "../../src/media_pipeline/av1_tables.rs"]
+    pub(crate) mod av1_tables;
     #[path = "../../src/media_pipeline/hardware_decode.rs"]
     pub mod hardware_decode;
+    #[path = "../../src/media_pipeline/hw_decode.rs"]
+    pub mod hw_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
@@ -148,6 +154,8 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/video_track.rs"]
+    pub mod video_track;
     #[path = "../../src/media_pipeline/vorbis.rs"]
     pub mod vorbis;
     #[path = "../../src/media_pipeline/vp8.rs"]
@@ -3822,6 +3830,12 @@ mod speech_boost;
 mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
+// The video track reaches the legacy HEVC syntax and decoder through the
+// library's hevc_root, so this harness carries the same root.
+#[path = "../src/legacy_footage"]
+mod hevc_root {
+    pub mod hevc;
+}
 #[path = "../src/crash_safe_mp4.rs"]
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]

@@ -609,11 +609,11 @@ fn the_operation_refuses_a_request_it_cannot_honour_and_writes_nothing() {
     write_ppm(&source, width, height, &pixels);
     let before = fs::read(&source).unwrap();
 
-    // An angle outside its bound is refused.
+    // An angle below the floor is refused.
     let output = work.join("raised.ppm");
     let error = refuse(
         &work,
-        json!({"source": source, "output": output, "angle": 400.0}),
+        json!({"source": source, "output": output, "angle": -1.0}),
     );
     assert!(error.contains("angle"), "the refusal named {error}");
     assert!(!output.exists(), "the refusal wrote the output anyway");
@@ -934,11 +934,13 @@ fn the_operation_answers_over_the_rpc_surface() {
     assert_eq!(properties["source"]["type"], "string");
     assert_eq!(properties["output"]["type"], "string");
     assert_eq!(properties["angle"]["minimum"], 0.0);
-    assert_eq!(properties["angle"]["maximum"], 360.0);
-    assert_eq!(properties["strength"]["maximum"], 100.0);
-    assert_eq!(properties["depth"]["maximum"], 100.0);
-    assert_eq!(properties["contrast"]["maximum"], 100.0);
-    assert_eq!(properties["blend"]["maximum"], 100.0);
+    for key in ["angle", "strength", "depth", "contrast", "blend"] {
+        assert!(
+            properties[key].get("maximum").is_none(),
+            "the emboss control {key} carries no artificial cap: {}",
+            properties[key]
+        );
+    }
     assert_eq!(properties["grayscale"]["type"], "boolean");
     assert!(
         properties["workers"].get("maximum").is_none(),
@@ -977,17 +979,43 @@ fn the_operation_answers_over_the_rpc_surface() {
     assert_eq!(receipt["settings"]["angle"], 30.0);
     assert!(output.exists(), "the operation wrote no picture");
 
-    // A request the operation cannot honour is refused over the wire, and
-    // nothing is written.
-    let refused = work.join("refused.ppm");
+    // A relief control above its old ceiling is honoured over the wire,
+    // because the served contract carries no ceiling.
+    let uncapped = work.join("uncapped.ppm");
     let answered = server.post(&json!({
         "jsonrpc":"2.0",
         "id":3,
         "method":"tools/call",
         "params":{"name":"emboss_effect","arguments":{
             "source": source,
-            "output": refused,
+            "output": uncapped,
             "angle": 900.0
+        }}
+    }));
+    assert_eq!(
+        answered["result"]["isError"], false,
+        "the operation refused a control it no longer caps: {answered}"
+    );
+    let receipt: Value = serde_json::from_str(
+        answered["result"]["content"][0]["text"]
+            .as_str()
+            .expect("the answer carries text"),
+    )
+    .expect("the receipt is JSON");
+    assert_eq!(receipt["settings"]["angle"], 900.0);
+    assert!(uncapped.exists(), "the uncapped request wrote no picture");
+
+    // A request the operation cannot honour is refused over the wire, and
+    // nothing is written.
+    let refused = work.join("refused.ppm");
+    let answered = server.post(&json!({
+        "jsonrpc":"2.0",
+        "id":"below-floor",
+        "method":"tools/call",
+        "params":{"name":"emboss_effect","arguments":{
+            "source": source,
+            "output": refused,
+            "angle": -1.0
         }}
     }));
     assert_eq!(

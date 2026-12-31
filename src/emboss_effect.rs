@@ -346,6 +346,15 @@ fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
     Ok(values)
 }
 
+/// The rows one worker band carries.
+///
+/// The split follows the cores the request names, so an explicit worker
+/// count above the number of cores the host offers is honoured rather than
+/// pulled back to them.
+fn band_row_count(height: usize, workers: usize) -> usize {
+    height.div_ceil(core_count(workers))
+}
+
 /// The caller accounts for the returned plane for as long as it is in use.
 /// The stencil reads the source directly, so workers need no private scanlines.
 fn emboss_plane<T>(
@@ -372,8 +381,7 @@ where
     let strength_gain = settings.strength / 100.0;
     let contrast_gain = 1.0 + settings.contrast / 100.0;
     let blend_gain = settings.blend / 100.0;
-    let cores = core_count(workers).min(core_count(0));
-    let band_rows = height.div_ceil(cores);
+    let band_rows = band_row_count(height, workers);
     let token = crate::net::operation_token();
     let run = |band: usize, chunk: &mut [T]| -> R<()> {
         let first = band * band_rows;
@@ -619,11 +627,11 @@ fn keyframes(value: &Value) -> R<Vec<Keyframe>> {
             grayscale: None,
         };
         for (name, low, high) in [
-            ("angle", 0.0, 360.0),
-            ("strength", 0.0, 100.0),
-            ("depth", 0.0, 100.0),
-            ("contrast", 0.0, 100.0),
-            ("blend", 0.0, 100.0),
+            ("angle", 0.0, f64::MAX),
+            ("strength", 0.0, f64::MAX),
+            ("depth", 0.0, f64::MAX),
+            ("contrast", 0.0, f64::MAX),
+            ("blend", 0.0, f64::MAX),
         ] {
             let held = number(entry, name, low, high)?;
             match name {
@@ -691,15 +699,15 @@ pub fn parse_options(x: &Value, require_paths: bool) -> R<Options> {
         }
     }
     let base = Settings {
-        angle: number(x, "angle", 0.0, 360.0)?.unwrap_or(DEFAULT_ANGLE),
-        strength: number(x, "strength", 0.0, 100.0)?.unwrap_or(DEFAULT_STRENGTH),
-        depth: number(x, "depth", 0.0, 100.0)?.unwrap_or(DEFAULT_DEPTH),
-        contrast: number(x, "contrast", 0.0, 100.0)?.unwrap_or(DEFAULT_CONTRAST),
-        blend: number(x, "blend", 0.0, 100.0)?.unwrap_or(DEFAULT_BLEND),
+        angle: number(x, "angle", 0.0, f64::MAX)?.unwrap_or(DEFAULT_ANGLE),
+        strength: number(x, "strength", 0.0, f64::MAX)?.unwrap_or(DEFAULT_STRENGTH),
+        depth: number(x, "depth", 0.0, f64::MAX)?.unwrap_or(DEFAULT_DEPTH),
+        contrast: number(x, "contrast", 0.0, f64::MAX)?.unwrap_or(DEFAULT_CONTRAST),
+        blend: number(x, "blend", 0.0, f64::MAX)?.unwrap_or(DEFAULT_BLEND),
         grayscale: truth(x, "grayscale")?.unwrap_or(false),
     };
-    // The worker request is an upper bound. The scheduler also accounts for
-    // the number of rows and the usable host cores.
+    // The worker count a request names is honoured as it stands; zero asks
+    // for every core the host offers.
     let workers = number(x, "workers", 0.0, f64::MAX)?.unwrap_or(0.0) as usize;
     let bitrate_kbps = number(x, "bitrate_kbps", 1.0, u32::MAX as f64)?.unwrap_or(6000.0) as u32;
     Ok(Options {
@@ -2005,10 +2013,43 @@ mod tests {
         let request = json!({
             "source": "/tmp/a.png",
             "output": "/tmp/b.png",
-            "angle": 400.0,
+            "angle": -1.0,
         });
         let error = parse_options(&request, true).unwrap_err();
         assert!(error.contains("angle"), "the error named {error}");
+    }
+
+    #[test]
+    fn a_request_carries_the_controls_above_the_old_ceilings() {
+        // The relief controls carry no ceiling, so a request may name any
+        // value above the floor and the operation reads it as it stands.
+        let request = json!({
+            "source": "/tmp/a.png",
+            "output": "/tmp/b.png",
+            "angle": 900.0,
+            "strength": 250.0,
+            "depth": 250.0,
+            "contrast": 250.0,
+            "blend": 250.0,
+        });
+        let options = parse_options(&request, true).unwrap();
+        assert_eq!(options.request.base.angle, 900.0);
+        assert_eq!(options.request.base.strength, 250.0);
+        assert_eq!(options.request.base.depth, 250.0);
+        assert_eq!(options.request.base.contrast, 250.0);
+        assert_eq!(options.request.base.blend, 250.0);
+        // The same holds for the moments and for a saved default.
+        let keyed = json!({
+            "source": "/tmp/a.png",
+            "output": "/tmp/b.png",
+            "keyframes": [{"time": 0.0, "angle": 900.0, "strength": 250.0}],
+        });
+        let options = parse_options(&keyed, true).unwrap();
+        assert_eq!(options.request.keyframes.len(), 1);
+        assert_eq!(options.request.keyframes[0].angle, Some(900.0));
+        assert_eq!(options.request.keyframes[0].strength, Some(250.0));
+        let saved = json!({"angle": 900.0, "strength": 250.0, "blend": 250.0});
+        assert!(validate_defaults(&saved).is_ok());
     }
 
     #[test]
@@ -2042,6 +2083,18 @@ mod tests {
         let host = std::thread::available_parallelism().map_or(1, |count| count.get());
         assert_eq!(core_count(host * 4), host * 4);
         assert_eq!(core_count(1), 1);
+        // The bands follow the count the request names, so a count above
+        // the host cores is not pulled back to the host cores.
+        let height = 64;
+        assert_eq!(band_row_count(height, host * 4), height.div_ceil(host * 4));
+        assert_eq!(band_row_count(height, 1), height);
+        assert_eq!(band_row_count(height, 0), height.div_ceil(host));
+        // The relief itself is cast over the picture at any such count.
+        let width = 17;
+        let luma: Vec<u8> = (0..width * height).map(|index| (index * 7) as u8).collect();
+        let many = emboss_plane(&luma, width, height, &settings(30.0), Window::FULL, host * 4)
+            .unwrap();
+        assert_eq!(many.len(), width * height);
     }
 
     #[test]
