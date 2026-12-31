@@ -498,24 +498,52 @@ fn owned_audio_file(dir: &Path, entry: &RadioSongEntry) -> Option<PathBuf> {
         .map(|name| audio_dir(dir).join(name))
 }
 
-fn remove_owned_audio(dir: &Path, entry: &RadioSongEntry) -> u64 {
-    match owned_audio_file(dir, entry) {
-        Some(path) => {
-            let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let _ = fs::remove_file(&path);
-            bytes
-        }
-        None => 0,
+/// The audio an entry owns could not be released. The entry keeps its audio
+/// so the file stays reachable from the history instead of being orphaned.
+struct AudioRemovalFailure {
+    entry_id: u64,
+    error: String,
+}
+
+/// Delete the audio the history owns for `entry` and return the bytes that
+/// were really unlinked. A file that is already gone counts as released with
+/// zero bytes; every other failure is reported, so no caller can claim a
+/// deletion that did not happen.
+fn remove_owned_audio(dir: &Path, entry: &RadioSongEntry) -> R<u64> {
+    let Some(path) = owned_audio_file(dir, entry) else {
+        return Ok(0);
+    };
+    let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 /// Delete the audio the history owns for a set of entries, spread over the
-/// requested workers, and return the bytes removed. Every entry owns a
-/// distinct file, so the deletions do not contend.
-fn remove_owned_audio_batch(dir: &Path, entries: &[RadioSongEntry], workers: usize) -> u64 {
-    parallel_map(entries, workers, |entry| remove_owned_audio(dir, entry))
-        .into_iter()
-        .sum()
+/// requested workers, and return the bytes really unlinked together with the
+/// entries whose audio could not be released. Every entry owns a distinct
+/// file, so the deletions do not contend.
+fn remove_owned_audio_batch(
+    dir: &Path,
+    entries: &[RadioSongEntry],
+    workers: usize,
+) -> (u64, Vec<AudioRemovalFailure>) {
+    let results: Vec<R<u64>> =
+        parallel_map(entries, workers, |entry| remove_owned_audio(dir, entry));
+    let mut bytes = 0u64;
+    let mut failures = Vec::new();
+    for (entry, result) in entries.iter().zip(results) {
+        match result {
+            Ok(removed) => bytes += removed,
+            Err(error) => failures.push(AudioRemovalFailure {
+                entry_id: entry.id,
+                error,
+            }),
+        }
+    }
+    (bytes, failures)
 }
 
 /// The extension a copied audio file keeps, or an empty string when the
@@ -643,15 +671,19 @@ fn insert_entry(
 /// Apply the user's retention window: entries that ended before
 /// `now - retention_seconds` are dropped together with any audio the history
 /// owns. `retention_seconds == 0` keeps everything; no entry cap is imposed.
+///
+/// An entry whose owned audio cannot be released stays in the store, so the
+/// file it points at is never orphaned; the failures are returned so the
+/// caller can report them.
 fn apply_retention(
     dir: &Path,
     store: &mut RadioSongHistoryStore,
     retention_seconds: u64,
     now: u64,
     workers: usize,
-) -> (u64, u64) {
+) -> (u64, u64, Vec<AudioRemovalFailure>) {
     if retention_seconds == 0 {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
     let cutoff = now.saturating_sub(retention_seconds);
     let before = store.entries.len();
@@ -661,12 +693,13 @@ fn apply_retention(
         .filter(|entry| entry.ended_epoch_secs < cutoff)
         .cloned()
         .collect();
-    let removed_audio_bytes = remove_owned_audio_batch(dir, &expired, workers);
+    let (removed_audio_bytes, failures) = remove_owned_audio_batch(dir, &expired, workers);
+    let kept: Vec<u64> = failures.iter().map(|failure| failure.entry_id).collect();
     store
         .entries
-        .retain(|entry| entry.ended_epoch_secs >= cutoff);
+        .retain(|entry| entry.ended_epoch_secs >= cutoff || kept.contains(&entry.id));
     let pruned = (before - store.entries.len()) as u64;
-    (pruned, removed_audio_bytes)
+    (pruned, removed_audio_bytes, failures)
 }
 
 fn retention_from_fields(fields: &Map<String, Value>) -> u64 {
@@ -784,7 +817,8 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let retention = retention_from_fields(fields);
     let workers = resolve_workers(workers_from_fields(fields));
     let now = now_epoch_secs();
-    let (pruned, removed_audio_bytes) = apply_retention(dir, &mut store, retention, now, workers);
+    let (pruned, removed_audio_bytes, failures) =
+        apply_retention(dir, &mut store, retention, now, workers);
     save_store(dir, &store)?;
     Ok(json!({
         "action": "record",
@@ -792,6 +826,8 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         "retention_seconds": retention,
         "pruned": pruned,
         "removed_audio_bytes": removed_audio_bytes,
+        "retained": failures.len(),
+        "audio_removal_failures": audio_removal_failures_json(&failures),
         "workers": workers,
     }))
 }
@@ -900,10 +936,7 @@ fn save_audio(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         ));
     }
     let (audio_name, audio_bytes) = retain_audio_copy(dir, &source_path, entry_id, &label)?;
-    if move_source {
-        fs::remove_file(&source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
-    }
-    let previous = store.entries[index].audio_path.take();
+    let previous = store.entries[index].audio_path.clone();
     let replaced = previous.is_some();
     if replace {
         // Only a file the history owns is removed; a recording reference
@@ -913,8 +946,28 @@ fn save_audio(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         // fresh copy.
         if let Some(previous_name) = &previous {
             if Path::new(previous_name).is_relative() && *previous_name != audio_name {
-                let _ = fs::remove_file(audio_dir(dir).join(previous_name));
+                let previous_path = audio_dir(dir).join(previous_name);
+                if let Err(e) = fs::remove_file(&previous_path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        // The fresh copy is dropped again so no file is left
+                        // without an entry, and the entry keeps the audio it
+                        // had. The source is untouched.
+                        let _ = fs::remove_file(audio_dir(dir).join(&audio_name));
+                        return Err(format!(
+                            "the audio of entry {entry_id} could not be replaced: {}: {e}",
+                            previous_path.display()
+                        ));
+                    }
+                }
             }
+        }
+    }
+    if move_source {
+        // The source is only consumed once the copy is in place and the
+        // previous audio is released, so a failure here loses nothing.
+        if let Err(e) = fs::remove_file(&source_path) {
+            let _ = fs::remove_file(audio_dir(dir).join(&audio_name));
+            return Err(format!("{}: {e}", source_path.display()));
         }
     }
     store.entries[index].audio_path = Some(audio_name.clone());
@@ -939,7 +992,8 @@ fn prune(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let now = u64_field(fields, "now_epoch_secs").unwrap_or_else(now_epoch_secs);
     let workers = resolve_workers(workers_from_fields(fields));
     let mut store = load_store(dir)?;
-    let (pruned, removed_audio_bytes) = apply_retention(dir, &mut store, retention, now, workers);
+    let (pruned, removed_audio_bytes, failures) =
+        apply_retention(dir, &mut store, retention, now, workers);
     if pruned > 0 {
         save_store(dir, &store)?;
     }
@@ -948,12 +1002,16 @@ fn prune(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         "retention_seconds": retention,
         "pruned": pruned,
         "removed_audio_bytes": removed_audio_bytes,
+        "retained": failures.len(),
+        "audio_removal_failures": audio_removal_failures_json(&failures),
         "entries": store.entries.len(),
         "workers": workers,
         "note": if retention == 0 {
             "retention is disabled; every entry is kept"
-        } else {
+        } else if failures.is_empty() {
             "entries older than the retention window were removed"
+        } else {
+            "entries whose audio could not be deleted were kept so their files stay reachable"
         },
     }))
 }
@@ -968,16 +1026,27 @@ fn remove(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         .iter()
         .position(|entry| entry.id == entry_id)
         .ok_or_else(|| format!("radio_song_history: no entry with id {entry_id}"))?;
-    let entry = store.entries.remove(index);
+    let entry = store.entries[index].clone();
+    // The audio is released before the entry is dropped. A file that cannot
+    // be deleted keeps its entry, so the file is never orphaned and the
+    // action never claims a deletion that did not happen.
+    let removed_audio_bytes = if remove_audio && owns_audio(&entry) {
+        remove_owned_audio(dir, &entry).map_err(|error| {
+            format!(
+                "radio_song_history: the audio of entry {entry_id} could not be deleted and the entry was kept: {error}"
+            )
+        })?
+    } else {
+        0
+    };
     let removed_audio = remove_audio && owns_audio(&entry);
-    if removed_audio {
-        remove_owned_audio(dir, &entry);
-    }
+    store.entries.remove(index);
     save_store(dir, &store)?;
     Ok(json!({
         "action": "remove",
         "entry": entry_json(&entry),
         "removed_audio": removed_audio,
+        "removed_audio_bytes": removed_audio_bytes,
         "workers": resolve_workers(workers_from_fields(fields)),
     }))
 }
@@ -986,20 +1055,40 @@ fn clear(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     let remove_audio = bool_field(fields, "remove_audio").unwrap_or(true);
     let workers = resolve_workers(workers_from_fields(fields));
     let mut store = load_store(dir)?;
-    let removed = store.entries.len() as u64;
-    let removed_audio_bytes = if remove_audio {
+    let (removed_audio_bytes, failures) = if remove_audio {
         remove_owned_audio_batch(dir, &store.entries, workers)
     } else {
-        0
+        (0, Vec::new())
     };
-    store.entries.clear();
+    // An entry whose owned audio could not be deleted keeps its entry so the
+    // file stays reachable from the history instead of being orphaned.
+    let kept: Vec<u64> = failures.iter().map(|failure| failure.entry_id).collect();
+    let before = store.entries.len();
+    store.entries.retain(|entry| kept.contains(&entry.id));
+    let removed = (before - store.entries.len()) as u64;
     save_store(dir, &store)?;
     Ok(json!({
         "action": "clear",
         "removed": removed,
         "removed_audio_bytes": removed_audio_bytes,
+        "retained": failures.len(),
+        "audio_removal_failures": audio_removal_failures_json(&failures),
         "workers": workers,
     }))
+}
+
+/// The entries whose audio could not be released, named so a caller can see
+/// which files are still on disk.
+fn audio_removal_failures_json(failures: &[AudioRemovalFailure]) -> Vec<Value> {
+    failures
+        .iter()
+        .map(|failure| {
+            json!({
+                "entry_id": failure.entry_id,
+                "error": failure.error,
+            })
+        })
+        .collect()
 }
 
 /// Run one `radio_song_history` request. The request is the merged operation
@@ -1220,6 +1309,8 @@ fn append_entries_gated(dir: &Path, entries: &[NewSongEntry], keep_audio: bool) 
         insert_entry(dir, &mut store, gated);
     }
     let retention = persisted_retention_seconds();
+    // A retention pass that cannot release an expired entry's audio keeps
+    // that entry, so the file stays reachable from the history.
     apply_retention(dir, &mut store, retention, now, workers);
     save_store(dir, &store)?;
     Ok(entries.len())
@@ -1710,6 +1801,145 @@ mod tests {
         assert_eq!(cleared["removed"], 1);
         let store = load_store(&dir).unwrap();
         assert!(store.entries.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Give the history an owned audio copy so the removal path has a file
+    /// to delete, and return the file name it owns.
+    fn owned_audio_copy(dir: &Path, entry_id: u64, bytes: usize) -> String {
+        let source = dir.join(format!("source-{entry_id}.wav"));
+        fs::write(&source, vec![3u8; bytes]).unwrap();
+        let saved = save_audio(
+            dir,
+            &json!({
+                "action": "save_audio",
+                "entry_id": entry_id,
+                "audio_path": source.display().to_string(),
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        saved["audio_path"].as_str().unwrap().to_owned()
+    }
+
+    /// Make the owned audio directory unwritable so deleting a copy fails.
+    fn lock_audio_dir(dir: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(audio_dir(dir), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }
+
+    fn unlock_audio_dir(dir: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(audio_dir(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn remove_reports_a_failed_audio_deletion_and_keeps_the_entry() {
+        let dir = temp_dir("remove-audio-failure");
+        append_entries_to(&dir, &[new_entry("Kept Song", 1000, 1060)]).unwrap();
+        let owned = owned_audio_copy(&dir, 0, 48);
+        let owned_path = audio_dir(&dir).join(&owned);
+        assert!(owned_path.is_file());
+
+        lock_audio_dir(&dir);
+        let outcome = remove(
+            &dir,
+            &json!({"action": "remove", "entry_id": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        unlock_audio_dir(&dir);
+
+        // The deletion failed, so the action reports the failure instead of
+        // claiming the audio is gone.
+        let error = outcome.unwrap_err();
+        assert!(error.contains("could not be deleted"), "{error}");
+        assert!(error.contains("the entry was kept"), "{error}");
+        // The entry is still in the history and its audio is still on disk,
+        // so the file is not orphaned.
+        let store = load_store(&dir).unwrap();
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].id, 0);
+        assert!(owned_path.is_file());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_and_clear_keep_entries_whose_audio_cannot_be_deleted() {
+        let dir = temp_dir("prune-clear-audio-failure");
+        append_entries_to(
+            &dir,
+            &[new_entry("Old", 1000, 1060), new_entry("Recent", 9000, 9060)],
+        )
+        .unwrap();
+        let old_owned = owned_audio_copy(&dir, 0, 48);
+        let recent_owned = owned_audio_copy(&dir, 1, 48);
+        let old_path = audio_dir(&dir).join(&old_owned);
+        let recent_path = audio_dir(&dir).join(&recent_owned);
+
+        lock_audio_dir(&dir);
+        let pruned = prune(
+            &dir,
+            &json!({"action": "prune", "retention_seconds": 5000, "now_epoch_secs": 10_000})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        let cleared = clear(
+            &dir,
+            &json!({"action": "clear"}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        unlock_audio_dir(&dir);
+
+        // Nothing was retired, because retiring it would orphan its audio.
+        assert_eq!(pruned["pruned"], 0);
+        assert_eq!(pruned["retained"], 1);
+        assert_eq!(pruned["entries"], 2);
+        assert_eq!(pruned["removed_audio_bytes"], 0);
+        assert_eq!(pruned["audio_removal_failures"][0]["entry_id"], 0);
+        assert_eq!(cleared["removed"], 0);
+        assert_eq!(cleared["retained"], 2);
+        assert_eq!(cleared["removed_audio_bytes"], 0);
+        assert_eq!(cleared["audio_removal_failures"].as_array().unwrap().len(), 2);
+
+        let store = load_store(&dir).unwrap();
+        assert_eq!(store.entries.len(), 2);
+        assert!(old_path.is_file());
+        assert!(recent_path.is_file());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removal_failures_are_reported_without_hiding_the_success_path() {
+        let dir = temp_dir("remove-audio-success");
+        append_entries_to(&dir, &[new_entry("Gone", 1000, 1060)]).unwrap();
+        let owned = owned_audio_copy(&dir, 0, 48);
+        let owned_path = audio_dir(&dir).join(&owned);
+        assert!(owned_path.is_file());
+
+        let removed = remove(
+            &dir,
+            &json!({"action": "remove", "entry_id": 0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(removed["removed_audio"], true);
+        assert_eq!(removed["removed_audio_bytes"], 48);
+        assert!(!owned_path.exists());
+        assert!(load_store(&dir).unwrap().entries.is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 

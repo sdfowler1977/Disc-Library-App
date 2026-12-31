@@ -43,6 +43,21 @@ impl Files {
     fn song_audio(&self) -> PathBuf {
         self.state().join("song-audio")
     }
+    /// Make the owned audio directory unwritable so deleting a copy fails.
+    fn lock_song_audio(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.song_audio(), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }
+    fn unlock_song_audio(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.song_audio(), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .args(args)
@@ -678,6 +693,7 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
         &json!({
             "action": "record",
             "store_path": f.file("radio_store.json").display().to_string(),
+            "station_id": "silent-jazz",
             "stream_url": url,
             "output_dir": recordings.display().to_string(),
             "output_format": "flac",
@@ -696,6 +712,9 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
     for entry in listed["entries"].as_array().unwrap() {
         assert_eq!(entry["source"], "radio_recorder");
         assert_eq!(entry["station_name"], "Silent Jazz FM");
+        // The station the recording was made from travels with the entry,
+        // so the history can be filtered by that station id.
+        assert_eq!(entry["station_id"], "silent-jazz");
         assert_eq!(entry["genre"], "Jazz");
         assert_eq!(entry["wishlist_matched"], false);
         let started = entry["started_epoch_secs"].as_u64().unwrap();
@@ -817,4 +836,93 @@ fn cli_list_and_filter_do_not_truncate_at_fifty_or_cap_at_thousand() {
     let high_limit = f.run(json!({"action": "list", "limit": 2000}));
     assert_eq!(high_limit["total"], 55);
     assert_eq!(high_limit["returned"], 55);
+}
+
+#[test]
+fn automatic_entries_keep_the_station_id_of_the_station_that_played_them() {
+    let f = Files::new();
+    let (url, server) = spawn_silent_icecast();
+
+    // The station the user knows by id.
+    let station = f.success(&[
+        "--radio-recorder",
+        "station_add",
+        &json!({
+            "name": "Silent Jazz FM",
+            "url": url,
+            "genre": "Jazz",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(station["station"]["id"], "silent-jazz-fm", "{station}");
+
+    let rec = f.success(&[
+        "--radio-recorder",
+        "record_station",
+        &json!({
+            "station_id": "silent-jazz-fm",
+            "output_dir": f.file("rec-station").display().to_string(),
+            "output_format": "source",
+            "duration_seconds": 5,
+            "split_on_metadata": true,
+            "write_tags": false,
+        })
+        .to_string(),
+    ]);
+    server.join().unwrap();
+    assert_eq!(rec["tracks_written"], 2, "{rec}");
+
+    // Every song the station played carries that station id.
+    let listed = f.run(json!({"action": "list"}));
+    assert_eq!(listed["total"], 2, "{listed}");
+    for entry in listed["entries"].as_array().unwrap() {
+        assert_eq!(entry["station_id"], "silent-jazz-fm");
+        assert_eq!(entry["station_name"], "Silent Jazz FM");
+        assert_eq!(entry["genre"], "Jazz");
+    }
+
+    // So the history can be filtered by the station id.
+    let matched = f.run(json!({"action": "filter", "station_id": "silent-jazz-fm"}));
+    assert_eq!(matched["total"], 2, "{matched}");
+    let other = f.run(json!({"action": "filter", "station_id": "other-station"}));
+    assert_eq!(other["total"], 0, "{other}");
+}
+
+#[test]
+fn a_failed_audio_deletion_is_reported_and_the_entry_is_kept() {
+    let f = Files::new();
+    let recording = f.silent_wav("kept-recording.wav", 24);
+    let recorded = f.record("So What", "Miles Davis", 1000);
+    let entry_id = recorded["entry"]["id"].as_u64().unwrap();
+
+    let saved = f.run(json!({
+        "action": "save_audio",
+        "entry_id": entry_id,
+        "audio_path": recording.display().to_string(),
+    }));
+    let owned = saved["audio_path"].as_str().unwrap().to_owned();
+    let owned_path = f.song_audio().join(&owned);
+    assert!(owned_path.is_file());
+
+    // The owned audio directory cannot be written to, so the copy the
+    // history owns cannot be deleted.
+    f.lock_song_audio();
+    let refused = f.failure(json!({"action": "remove", "entry_id": entry_id}));
+    f.unlock_song_audio();
+
+    // The removal is refused instead of reported as a success, and the
+    // entry keeps its audio so the file is not orphaned.
+    assert!(refused.contains("could not be deleted"), "{refused}");
+    assert!(refused.contains("the entry was kept"), "{refused}");
+    let listed = f.run(json!({"action": "list"}));
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["entries"][0]["id"], entry_id);
+    assert!(owned_path.is_file());
+
+    // Once the directory is writable again the entry goes away with its
+    // audio.
+    let removed = f.run(json!({"action": "remove", "entry_id": entry_id}));
+    assert_eq!(removed["removed_audio"], true, "{removed}");
+    assert!(!owned_path.exists());
+    assert_eq!(f.run(json!({"action": "list"}))["total"], 0);
 }

@@ -58,6 +58,10 @@ An unknown action or field is refused before anything is written. A record
 without a title, an export without an output path or a search without a
 query is refused with a message naming what is missing.
 
+`prune`, `remove` and `clear` also release the audio the history owns for
+the entries they retire; see *When an owned copy cannot be deleted* for what
+happens when such a file cannot be deleted.
+
 ## Workers
 
 The history spreads its independent work over the CPU cores by default. A
@@ -100,11 +104,48 @@ source into the history by default; `move` consumes the source afterwards,
 and `replace` swaps audio an entry already has. Only a file the history owns
 is ever replaced or deleted.
 
+### When an owned copy cannot be deleted
+
+The history never reports a deletion that did not happen, and it never drops
+an entry that would leave its audio behind unreferenced.
+
+- `remove` deletes the owned copy first. If the copy cannot be deleted, the
+  action fails with the reason, the entry stays in the history and the file
+  stays on disk. The `removed_audio` flag is only true when the file was
+  really unlinked, and `removed_audio_bytes` counts the bytes that were
+  really freed.
+- `prune` and `clear` release what they can. An entry whose owned copy
+  cannot be deleted keeps its entry, so the file stays reachable from the
+  history. Their answers name what happened: `pruned`/`removed` count the
+  entries really retired, `removed_audio_bytes` counts the bytes really
+  unlinked, `retained` counts the entries kept, and
+  `audio_removal_failures` lists the entry id and the reason for each
+  failure.
+- `save_audio` with `replace` deletes the previous owned copy before the
+  entry points at the new one. If that deletion fails, the fresh copy is
+  dropped again, the entry keeps the audio it had and the source is left
+  untouched.
+
+## Automatic entries
+
+Songs that arrive on their own — from a recording, a scheduled recording, a
+live capture or a station recording — carry the station they came from, so
+the history can be filtered by the same id the user knows the station by.
+The station id travels with the request that starts the recording: the
+`radio_recorder` `record`, `record_multi` and `schedule_add` actions accept
+`station_id`, the `radio_recorder record_station` route takes it from the
+station it resolves, and the live capture takes it from the catalog entry or
+the request. A station that is only known by its stream URL has no id and
+stores an empty one.
+
 Automatic appends from recordings and captures copy audio only when
 `keep_audio` is on; otherwise the song is recorded with its metadata and
 timing and can have its audio attached later with `save_audio`. Appends are
-best effort: a song whose audio cannot be copied still lands in the history,
-and parallel recording workers serialize their appends.
+best effort about audio: a song whose audio cannot be copied still lands in
+the history, and parallel recording workers serialize their appends. The
+store write itself is not best effort: when the history cannot be written,
+the recording or capture reports the failure instead of claiming history
+entries that were never stored.
 
 ## Timing
 
