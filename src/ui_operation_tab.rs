@@ -6599,7 +6599,9 @@ fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let endianness = response["endianness"].as_str().unwrap_or("unknown");
     let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
     let transfer = response["transfer"].as_str().unwrap_or("unknown");
-    let version = response["version"].as_str().unwrap_or("v2");
+    let version = response["version"]
+        .as_str()
+        .unwrap_or(disc_library::dpx_codec::DpxVersion::V2.label());
     let sample_format = response["sample_format"].as_str().unwrap_or("unknown");
     lines.push(format!(
         "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
@@ -40707,7 +40709,10 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         assert_eq!(response["endianness"], "big");
         assert_eq!(response["descriptor"], "rgb");
-        assert_eq!(response["version"], "v2");
+        assert_eq!(
+            response["version"],
+            disc_library::dpx_codec::DpxVersion::V2.label()
+        );
         assert_eq!(response["sample_bit_depth"], 32);
         assert_eq!(response["sample_format"], "float32");
         assert_eq!(response["transfer"], "pq");

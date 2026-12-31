@@ -7611,16 +7611,91 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    /// True when `text` is a standard three-part `full.lfe.height` surround
+    /// audio channel layout identifier rather than a version label:
+    /// - `5.1.2`, `5.1.4`, `5.1.6`, `7.1.2`, `7.1.4`, `7.1.6` (and LFE-free
+    ///   `5.0.2`, `5.0.4`, `5.0.6`, `7.0.2`, `7.0.4`, `7.0.6`) match the
+    ///   height-bearing surround layouts defined by `crate::surround_upmix::Layout`
+    ///   (WAVEFORMATEXTENSIBLE height speaker masks / ITU-R BS.2051-3).
+    /// - `9.1.2`, `9.1.4`, `9.1.6` (and `9.0.2`, `9.0.4`, `9.0.6`) match the
+    ///   standard nine-channel ear-level bed plus height layouts
+    ///   (ITU-R BS.2051-3 / SMPTE ST 2098).
+    fn is_audio_channel_layout(text: &str) -> bool {
+        matches!(
+            text,
+            "5.0.2"
+                | "5.0.4"
+                | "5.0.6"
+                | "5.1.2"
+                | "5.1.4"
+                | "5.1.6"
+                | "7.0.2"
+                | "7.0.4"
+                | "7.0.6"
+                | "7.1.2"
+                | "7.1.4"
+                | "7.1.6"
+                | "9.0.2"
+                | "9.0.4"
+                | "9.0.6"
+                | "9.1.2"
+                | "9.1.4"
+                | "9.1.6"
+        )
+    }
+
+    /// True when the characters immediately preceding a dotted numeric run
+    /// mark it as an explicit version label (e.g. `V5.1.2`, `v.5.1.2`,
+    /// `version 5.1.2`, `ver. 5.1.2`).
+    fn has_version_prefix(chars: &[char], run_start: usize) -> bool {
+        if run_start > 0
+            && chars[run_start - 1] == 'V'
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        if run_start > 0
+            && matches!(chars[run_start - 1], 'v' | 'V')
+            && chars.get(run_start) == Some(&'.')
+            && (run_start == 1 || !chars[run_start - 2].is_ascii_alphabetic())
+        {
+            return true;
+        }
+        let mut end = run_start;
+        let mut saw_sep = false;
+        while end > 0 && matches!(chars[end - 1], ' ' | '\t' | '\n' | '\r' | ':' | '.') {
+            saw_sep = true;
+            end -= 1;
+        }
+        if !saw_sep {
+            return false;
+        }
+        let mut word_start = end;
+        while word_start > 0 && chars[word_start - 1].is_ascii_alphabetic() {
+            word_start -= 1;
+        }
+        if word_start > 0 && chars[word_start - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        let word: String = chars[word_start..end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        matches!(word.as_str(), "version" | "ver")
+    }
+
     /// True when a maximal run of digits and dots is a version rather than an
-    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
-    fn dotted_run_is_version(run: &[char]) -> bool {
+    /// IPv4 dotted quad (an address), a bare two-part decimal (a measurement),
+    /// or a standard three-part audio channel layout (e.g. `5.1.2`, `7.1.4`).
+    fn dotted_run_is_version(run: &[char], version_prefixed: bool) -> bool {
         let dotted = run
             .windows(3)
             .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
         if !dotted {
             return false;
         }
-        let text: String = run.iter().collect();
+        let raw: String = run.iter().collect();
+        let text = raw.strip_suffix('.').unwrap_or(&raw);
         let parts: Vec<&str> = text.split('.').collect();
         let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
         if parts.len() == 4
@@ -7631,6 +7706,9 @@ mod ui_tests {
             return false;
         }
         if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        if !version_prefixed && parts.len() == 3 && is_audio_channel_layout(text) {
             return false;
         }
         true
@@ -7876,9 +7954,11 @@ mod ui_tests {
 
     /// True when s contains a version-like label: a lowercase `v<digit>`
     /// sequence label on an authored name (e.g. harness-v2.key), or a
-    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// multi-part dotted numeric run that is not an address, a measurement,
+    /// or a standard audio channel layout.
     /// A letter before the v makes it part of a standard technical name
-    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name and v210 is the
+    /// SMPTE 10-bit 4:2:2 Y'CbCr pixel format FourCC; uppercase V<digit>
     /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
@@ -7890,7 +7970,12 @@ mod ui_tests {
                 continue;
             }
             let tail: String = chars[i..].iter().collect();
-            if tail.starts_with("v4l2") {
+            if tail.starts_with("v4l2")
+                || (tail.starts_with("v210")
+                    && !chars
+                        .get(i + "v210".len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric()))
+            {
                 continue;
             }
             return true;
@@ -7905,13 +7990,13 @@ mod ui_tests {
                 continue;
             }
             if let Some(start) = run_start.take() {
-                if dotted_run_is_version(&chars[start..i]) {
+                if dotted_run_is_version(&chars[start..i], has_version_prefix(&chars, start)) {
                     return true;
                 }
             }
         }
         if let Some(start) = run_start {
-            return dotted_run_is_version(&chars[start..]);
+            return dotted_run_is_version(&chars[start..], has_version_prefix(&chars, start));
         }
         false
     }
@@ -7920,7 +8005,8 @@ mod ui_tests {
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
         // literal in the UI sources; IPv4 quads are addresses, bare decimals are
-        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        // measurements, three-part surround specs (e.g. 5.1.2, 7.1.4) are audio channel
+        // layouts, and IPv4/NV12/v4l2/v210 are standard technical names, not versions.
         let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
             ("bridge.rs", include_str!("bridge.rs")),
@@ -7989,9 +8075,92 @@ mod ui_tests {
         assert!(!has_version_like_number("IPv4"));
         assert!(!has_version_like_number("NV12"));
         assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("v210"));
+        assert!(!has_version_like_number("10-bit v210 SDI pixel format"));
+        assert!(has_version_like_number(&format!("v{}", 2)));
+        assert!(has_version_like_number(&format!("v{}0", 210)));
         assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
         assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("V4.5"));
         assert!(!has_version_like_number("codec h264, hevc or av1"));
+        assert!(!has_version_like_number("5.1.2"));
+        assert!(!has_version_like_number("7.1.4"));
+    }
+
+    #[test]
+    fn version_scan_detector_recognizes_channel_layouts_and_still_catches_versions() {
+        // Height-bearing audio channel layouts used in surround_upmix and
+        // standard immersive audio specs are channel layouts, not version labels.
+        let surround_upmix_height_layouts = ["5.1.2", "5.1.4", "5.1.6", "7.1.2", "7.1.4", "7.1.6"];
+        let bridge_src = include_str!("bridge.rs");
+        for layout in surround_upmix_height_layouts {
+            assert!(
+                crate::surround_upmix::Layout::parse(layout).is_ok(),
+                "{layout} must parse as a real surround_upmix layout"
+            );
+            assert!(
+                bridge_src.contains(&format!("\"{layout}\"")),
+                "bridge.rs must retain channel layout {layout:?} in UI/schema text"
+            );
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+            assert!(
+                !has_version_like_number(&format!("Upmix to {layout} surround")),
+                "UI sentence carrying channel layout {layout:?} must not be flagged"
+            );
+            assert!(
+                !has_version_like_number(&format!("It reads 5.1, 7.1 and {layout}.")),
+                "sentence-ending channel layout {layout:?} must not be flagged"
+            );
+        }
+        for layout in [
+            "5.0.2", "5.0.4", "5.0.6", "7.0.2", "7.0.4", "7.0.6", "9.0.2", "9.0.4", "9.0.6",
+            "9.1.2", "9.1.4", "9.1.6",
+        ] {
+            assert!(
+                !has_version_like_number(layout),
+                "channel layout {layout:?} must not be flagged as a version"
+            );
+        }
+
+        // Real version numbers — including those near channel-layout digits or
+        // explicitly prefixed as versions — must still be caught. Built at
+        // runtime so this file's own source scan stays clean of version literals.
+        for version in [
+            format!("{}.{}.{}", 0, 4, 10),
+            format!("{}.{}.{}", 0, 4, 41),
+            format!("{}.{}.{}", 1, 0, 0),
+            format!("{}.{}.{}", 1, 2, 3),
+            format!("{}.{}.{}", 2, 0, 0),
+            format!("{}.{}.{}", 2, 0, 2),
+            format!("{}.{}.{}", 2, 1, 0),
+            format!("{}.{}.{}", 3, 1, 2),
+            format!("{}.{}.{}", 4, 1, 2),
+            format!("{}.{}.{}", 5, 1, 0),
+            format!("{}.{}.{}", 5, 1, 1),
+            format!("{}.{}.{}", 5, 1, 3),
+            format!("{}.{}.{}", 5, 2, 4),
+            format!("{}.{}.{}", 7, 1, 0),
+            format!("{}.{}.{}", 7, 1, 3),
+            format!("{}.{}.{}", 7, 1, 8),
+            format!("{}.{}.{}", 8, 1, 2),
+            format!("0{}.{}.{}", 5, 1, 2),
+            format!("{}.{}.{}.{}.{}", 5, 1, 2, 0, 1),
+            format!("v{}.{}.{}", 5, 1, 2),
+            format!("V{}.{}.{}", 5, 1, 2),
+            format!("v.{}.{}.{}", 5, 1, 2),
+            format!("version {}.{}.{}", 5, 1, 2),
+            format!("Version: {}.{}.{}", 7, 1, 4),
+            format!("ver. {}.{}.{}", 5, 1, 2),
+            format!("studio {}.{}.{} settings", 1, 2, 3),
+        ] {
+            assert!(
+                has_version_like_number(&version),
+                "real version label {version:?} must still be caught"
+            );
+        }
     }
 
     #[test]
