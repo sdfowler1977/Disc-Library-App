@@ -12362,6 +12362,52 @@ fn operation_result_lines(
             }
             return Some((lines, "Library"));
         }
+        if kind == "library_tag_naming" {
+            let count = |key: &str| resp[key].as_u64().unwrap_or(0);
+            let mut lines = vec![match resp["action"].as_str()? {
+                "list" => format!("{} naming rules", count("count")),
+                "presets" => format!("{} saved presets", count("count")),
+                "preview" => format!(
+                    "{} files · {} to rename · {} unchanged",
+                    count("files"),
+                    count("renamed"),
+                    count("skipped")
+                ),
+                "apply" => format!(
+                    "{} renamed · {} skipped · {} failed",
+                    count("renamed"),
+                    count("skipped"),
+                    count("failed")
+                ),
+                _ => "Library naming rules".to_owned(),
+            }];
+            if let Some(root) = resp["root"].as_str().filter(|path| !path.is_empty()) {
+                push_wrapped(&mut lines, root.to_owned());
+            }
+            if let Some(workers) = resp["workers_used"].as_u64() {
+                push_wrapped(&mut lines, format!("{workers} workers"));
+            }
+            for plan in resp["plans"].as_array().into_iter().flatten() {
+                let mut description = format!(
+                    "{} · {}",
+                    plan["rule"].as_str().unwrap_or(""),
+                    plan["state"].as_str().unwrap_or("")
+                );
+                if let Some(note) = plan["note"].as_str().filter(|note| !note.is_empty()) {
+                    description.push_str(&format!(" · {note}"));
+                }
+                push_wrapped(&mut lines, description);
+                if let Some(destination) = plan["destination"].as_str() {
+                    push_wrapped(&mut lines, destination.to_owned());
+                }
+            }
+            for preset in resp["presets"].as_array().into_iter().flatten() {
+                if let Some(name) = preset["name"].as_str() {
+                    push_wrapped(&mut lines, format!("Preset · {name}"));
+                }
+            }
+            return Some((lines, "Naming"));
+        }
         if kind == "timecode_slate" {
             let lines = format_timecode_slate_lines(resp);
             if !lines.is_empty() {
@@ -12974,6 +13020,21 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     }
     lines
 }
+
+/// The fields the naming operation carries. They hold their own choices, so
+/// nothing another operation typed may stand in for them.
+const NAMING_FIELDS: [&str; 10] = [
+    "root",
+    "rules",
+    "folders",
+    "collision",
+    "case",
+    "separator",
+    "recursive",
+    "template",
+    "folder_template",
+    "preset",
+];
 
 fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
@@ -14392,6 +14453,16 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "library_tag_naming" {
+            // Every naming action carries its own field set, so the panel
+            // shows and sends exactly the fields the action honours.
+            if let Ok(allowed) = crate::library_tag_naming::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "iso_archive" {
             // Every archive action carries its own field set, so the panel
             // shows and sends exactly the fields the action honours.
@@ -14666,6 +14737,7 @@ impl OperationPanel {
                 | "clip_color_match"
                 | "library_export"
                 | "media_version_grouping"
+                | "library_tag_naming"
                 | "captions"
                 | "timecode_slate"
                 | "animated_gif"
@@ -16695,6 +16767,20 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.library_defaults = OperationValue::Null;
             }
+            if self.operation.kind == "library_tag_naming" && selected != "library_tag_naming" {
+                // A naming field must never become the next operation's value.
+                for field in NAMING_FIELDS {
+                    self.operation.fields.remove(field);
+                }
+            }
+            if selected == "library_tag_naming" {
+                // The naming fields carry their own choices, and the naming
+                // work takes every core unless a worker count is asked for.
+                for field in NAMING_FIELDS {
+                    self.operation.fields.remove(field);
+                }
+                self.operation.workers.clear();
+            }
             if self.operation.kind == "output_projector" && selected != "output_projector" {
                 // A projector source names a live target, not a path, and
                 // must not reach another operation's source field.
@@ -16759,6 +16845,8 @@ impl App {
                 "inspect"
             } else if matches!(value, "library_export" | "media_version_grouping") {
                 "scan"
+            } else if value == "library_tag_naming" {
+                "list"
             } else if value == "spectral_audio_editor" {
                 "analyze"
             } else if value == "recording_recovery_prompt" {
@@ -18112,6 +18200,13 @@ impl App {
                 if (self.operation.action == "embed_art") != (value == "embed_art") {
                     self.operation.output.clear();
                 }
+                if self.operation.action != value {
+                    self.operation.result.clear();
+                    self.operation.last_response = None;
+                }
+            }
+            if self.operation.kind == "library_tag_naming" {
+                crate::library_tag_naming::allowed_fields_for_action(value)?;
                 if self.operation.action != value {
                     self.operation.result.clear();
                     self.operation.last_response = None;
@@ -20560,6 +20655,15 @@ impl App {
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
+            ("library_tag_naming", "list") => "Show the naming rules the library can apply. Each rule names a file from the tags its name states.",
+            ("library_tag_naming", "configure") => "Choose the rules and the handling of folders, collisions and case. The saved set is the one the next request uses.",
+            ("library_tag_naming", "preview") => "Show what the rules would name. Nothing moves until Apply runs.",
+            ("library_tag_naming", "apply") => "Rename the files the rules name. A name that already exists is never overwritten.",
+            ("library_tag_naming", "presets") => "Show the saved rule sets.",
+            ("library_tag_naming", "save_preset") => "Save the rule set under a name. Leave the name blank to refuse.",
+            ("library_tag_naming", "load_preset") => "Make a saved rule set the one the next request uses.",
+            ("library_tag_naming", "delete_preset") => "Take a saved rule set away.",
+            ("library_tag_naming", "reset") => "Clear the saved rule set. The library keeps the layout it already has.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
             ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
@@ -20745,6 +20849,15 @@ impl App {
                 ("library_export", "export") => "Export",
                 ("library_export", "extract_art") => "Extract art",
                 ("library_export", "embed_art") => "Embed art",
+                ("library_tag_naming", "list") => "Rules",
+                ("library_tag_naming", "configure") => "Configure",
+                ("library_tag_naming", "preview") => "Preview",
+                ("library_tag_naming", "apply") => "Apply",
+                ("library_tag_naming", "presets") => "Presets",
+                ("library_tag_naming", "save_preset") => "Save preset",
+                ("library_tag_naming", "load_preset") => "Load preset",
+                ("library_tag_naming", "delete_preset") => "Delete preset",
+                ("library_tag_naming", "reset") => "Reset",
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
