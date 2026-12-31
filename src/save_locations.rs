@@ -1,9 +1,8 @@
 //! Separate save locations for audio-only and video conversion outputs.
 //!
-//! Audials Union Gap Report item 197 (separate save locations for audio and
-//! video, P4) and Disc Library parity build plan DL-164: the operator can
-//! direct audio-only conversion outputs and video conversion outputs to
-//! different folders while a job runs, without restarting the application.
+//! The operator can direct audio-only conversion outputs and video conversion
+//! outputs to different folders while a job runs, without restarting the
+//! application.
 //!
 //! The routing contract:
 //! - `save_locations.audio_dir` and `save_locations.video_dir` are
@@ -59,13 +58,18 @@ impl OutputKind {
     /// sidecars, which follow the audio save location like the engine's own
     /// `TargetFormat::is_audio_only` classification does.
     pub fn of_extension(extension: &str) -> Option<OutputKind> {
-        match extension.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
-            "wav" | "wave" | "flac" | "m4a" | "m4b" | "m4p" | "aac" | "ac3" | "eac3"
-            | "mp3" | "mp2" | "mpa" | "ogg" | "oga" | "opus" | "wma" | "aiff" | "aif"
-            | "aifc" | "mka" | "amr" | "caf" | "srt" | "ssa" | "ass" => Some(Self::Audio),
+        match extension
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wav" | "wave" | "flac" | "m4a" | "m4b" | "m4p" | "aac" | "ac3" | "eac3" | "mp3"
+            | "mp2" | "mpa" | "ogg" | "oga" | "opus" | "wma" | "aiff" | "aif" | "aifc" | "mka"
+            | "amr" | "caf" | "srt" | "ssa" | "ass" => Some(Self::Audio),
             "mp4" | "m4v" | "mov" | "mkv" | "mts" | "m2ts" | "ts" | "vob" | "evo" | "m2v"
-            | "m2p" | "mpg" | "mpeg" | "avi" | "wmv" | "flv" | "f4v" | "webm" | "ogv"
-            | "3gp" | "3g2" | "mxf" | "dv" | "divx" | "rm" | "rmvb" => Some(Self::Video),
+            | "m2p" | "mpg" | "mpeg" | "avi" | "wmv" | "flv" | "f4v" | "webm" | "ogv" | "3gp"
+            | "3g2" | "mxf" | "dv" | "divx" | "rm" | "rmvb" => Some(Self::Video),
             _ => None,
         }
     }
@@ -99,9 +103,7 @@ impl SaveLocations {
     /// Read both locations from the persisted settings registry. An empty or
     /// blank value is "not configured"; a relative value is kept exactly as
     /// the operator wrote it and resolved against the working directory.
-    pub fn from_settings(
-        settings: &crate::settings_registry::SettingsRegistry,
-    ) -> R<Self> {
+    pub fn from_settings(settings: &crate::settings_registry::SettingsRegistry) -> R<Self> {
         let read = |key: &str| -> R<Option<PathBuf>> {
             let value = settings.get(key).map_err(|e| e.to_string())?;
             let text = value
@@ -330,13 +332,13 @@ pub fn unique_destination(destination: &Path) -> (PathBuf, bool) {
         .extension()
         .map(|ext| format!(".{}", ext.to_string_lossy()))
         .unwrap_or_default();
-    for index in 2u32.. {
+    for index in 2u64.. {
         let candidate = destination.with_file_name(format!("{stem} ({index}){suffix}"));
         if !occupied(&candidate) {
             return (candidate, true);
         }
     }
-    unreachable!("a 32-bit collision counter cannot exhaust the file system")
+    unreachable!("a 64-bit collision counter cannot exhaust the file system")
 }
 
 /// Reserve the planned destination so a batch never routes two outputs onto
@@ -344,9 +346,8 @@ pub fn unique_destination(destination: &Path) -> (PathBuf, bool) {
 /// neither the file system nor an earlier reservation in this batch occupies
 /// it; otherwise the next `" (n)"` name is chosen.
 pub fn reserve_in_use(destination: &Path, in_use: &mut Vec<PathBuf>) -> PathBuf {
-    let free = |candidate: &Path| {
-        !occupied(candidate) && !in_use.iter().any(|used| used == candidate)
-    };
+    let free =
+        |candidate: &Path| !occupied(candidate) && !in_use.iter().any(|used| used == candidate);
     if free(destination) {
         in_use.push(destination.to_path_buf());
         return destination.to_path_buf();
@@ -359,14 +360,64 @@ pub fn reserve_in_use(destination: &Path, in_use: &mut Vec<PathBuf>) -> PathBuf 
         .extension()
         .map(|ext| format!(".{}", ext.to_string_lossy()))
         .unwrap_or_default();
-    for index in 2u32.. {
+    for index in 2u64.. {
         let candidate = destination.with_file_name(format!("{stem} ({index}){suffix}"));
         if free(&candidate) {
             in_use.push(candidate.clone());
             return candidate;
         }
     }
-    unreachable!("a 32-bit collision counter cannot exhaust the file system")
+    unreachable!("a 64-bit collision counter cannot exhaust the file system")
+}
+
+/// Format a human-readable receipt for a completed batch conversion using the
+/// actual destinations the completed outputs received, never an unrouted
+/// requested folder.
+pub fn format_batch_receipt(report: &crate::file_convert::BatchConvertReport) -> String {
+    if report.outputs.is_empty() {
+        return format!(
+            "Batch finished: {} converted, {} failed (no outputs written)",
+            report.converted, report.failed
+        );
+    }
+    let renamed_count = report
+        .routes
+        .iter()
+        .filter(|route| route["renamed"].as_bool() == Some(true))
+        .count();
+    let renamed_note = if renamed_count > 0 {
+        format!(" ({renamed_count} renamed)")
+    } else {
+        String::new()
+    };
+    if report.outputs.len() == 1 {
+        return format!(
+            "Batch finished: {} converted, {} failed -> {}{}",
+            report.converted,
+            report.failed,
+            report.outputs[0].display(),
+            renamed_note
+        );
+    }
+    let mut folders: Vec<String> = Vec::new();
+    for path in &report.outputs {
+        let folder = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(path.as_path())
+            .display()
+            .to_string();
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    format!(
+        "Batch finished: {} converted, {} failed -> {}{}",
+        report.converted,
+        report.failed,
+        folders.join(", "),
+        renamed_note
+    )
 }
 
 /// The fields one [`OPERATION`] action reads. Each action's list is closed so
@@ -375,14 +426,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
     match action {
         "status" => Ok(&["action"]),
         "configure" => Ok(&["action", "audio_dir", "video_dir"]),
-        "preview" => Ok(&[
-            "action",
-            "name",
-            "format",
-            "kind",
-            "output",
-            "output_dir",
-        ]),
+        "preview" => Ok(&["action", "name", "format", "kind", "output", "output_dir"]),
         other => Err(format!(
             "Unknown save_locations action {other:?}. Use status, configure, or preview"
         )),
@@ -391,13 +435,15 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
 
 /// Validate one directory value the way the registry's output-folder rule
 /// does: an empty value clears the location, and a non-empty value may not
-/// contain a parent-directory walk or a NUL byte.
+/// contain a parent-directory walk (with `/` or `\`) or a NUL byte.
 pub fn validate_directory(field: &str, value: &Value) -> R<String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("The {field} save location must be text"))?;
     if text.contains('\0') {
-        return Err(format!("The {field} save location may not contain a NUL byte"));
+        return Err(format!(
+            "The {field} save location may not contain a NUL byte"
+        ));
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -406,12 +452,20 @@ pub fn validate_directory(field: &str, value: &Value) -> R<String> {
     if Path::new(trimmed)
         .components()
         .any(|component| component == std::path::Component::ParentDir)
+        || trimmed.split(['/', '\\']).any(|segment| segment == "..")
     {
         return Err(format!(
             "The {field} save location may not contain a parent-directory walk"
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+fn indefinite_article(word: &str) -> &'static str {
+    match word.as_bytes().first().map(u8::to_ascii_lowercase) {
+        Some(b'a' | b'e' | b'i' | b'o' | b'u') => "an",
+        _ => "a",
+    }
 }
 
 /// The `status` report: the configured locations and the effective routing.
@@ -476,10 +530,12 @@ pub fn preview(request: &Value) -> R<Value> {
     if let Some(wanted) = request.get("kind").and_then(Value::as_str) {
         let wanted = wanted.trim().to_ascii_lowercase();
         if !wanted.is_empty() && wanted != kind.label() {
+            let actual = kind.label();
             return Err(format!(
-                "The preview names a {wanted} output, but {:?} is an {} output",
+                "The preview names {} {wanted} output, but {:?} is {} {actual} output",
+                indefinite_article(&wanted),
                 output,
-                kind.label()
+                indefinite_article(actual),
             ));
         }
     }
@@ -590,14 +646,95 @@ mod tests {
             validate_directory("audio_dir", &json!("  /music  ")).unwrap(),
             "/music"
         );
-        assert!(validate_directory("video_dir", &json!("/tv/../etc")).is_err());
-        assert!(validate_directory("video_dir", &json!("a\0b")).is_err());
+        for refused in [
+            "/tv/../etc",
+            "a/../b",
+            r"a\..\b",
+            r"..\x",
+            r"x\..",
+            "..",
+            "a\0b",
+        ] {
+            assert!(
+                validate_directory("video_dir", &json!(refused)).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        assert!(validate_directory("video_dir", &json!("a/..b/c")).is_ok());
+        assert!(validate_directory("video_dir", &json!(r"a\..b\c")).is_ok());
         assert!(validate_directory("video_dir", &json!(5)).is_err());
     }
 
     #[test]
+    fn kind_mismatch_uses_correct_articles_in_both_directions() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("save-locations-articles");
+        let audio_wanted = preview(&json!({
+            "name": "x.mp4",
+            "format": "mp4",
+            "kind": "audio",
+        }))
+        .unwrap_err();
+        assert_eq!(
+            audio_wanted,
+            "The preview names an audio output, but \"x.mp4\" is a video output"
+        );
+        let video_wanted = preview(&json!({
+            "name": "Track 01.flac",
+            "format": "flac",
+            "kind": "video",
+        }))
+        .unwrap_err();
+        assert_eq!(
+            video_wanted,
+            "The preview names a video output, but \"Track 01.flac\" is an audio output"
+        );
+    }
+
+    #[test]
+    fn batch_receipt_reports_routed_destinations_and_empty_runs() {
+        let mut report = crate::file_convert::BatchConvertReport {
+            converted: 2,
+            failed: 0,
+            outputs: vec![
+                PathBuf::from("/saved/audio/Music.wav"),
+                PathBuf::from("/saved/audio/Song.wav"),
+            ],
+            routes: vec![json!({"renamed": false}), json!({"renamed": true})],
+            ..Default::default()
+        };
+        let receipt = format_batch_receipt(&report);
+        assert!(
+            receipt.contains("/saved/audio") && receipt.contains("(1 renamed)"),
+            "unexpected multi-file receipt: {receipt}"
+        );
+
+        report.converted = 1;
+        report.failed = 2;
+        report.outputs = vec![PathBuf::from("/saved/video/Movie (2).mkv")];
+        report.routes = vec![json!({"renamed": true})];
+        let single = format_batch_receipt(&report);
+        assert!(
+            single.contains("/saved/video/Movie (2).mkv") && single.contains("(1 renamed)"),
+            "unexpected single-file receipt: {single}"
+        );
+
+        report.converted = 0;
+        report.failed = 2;
+        report.outputs.clear();
+        report.routes.clear();
+        let empty = format_batch_receipt(&report);
+        assert_eq!(
+            empty,
+            "Batch finished: 0 converted, 2 failed (no outputs written)"
+        );
+    }
+
+    #[test]
     fn per_action_field_lists_are_closed() {
-        assert!(allowed_fields_for_action("status").unwrap().contains(&"action"));
+        assert!(allowed_fields_for_action("status")
+            .unwrap()
+            .contains(&"action"));
         assert!(allowed_fields_for_action("preview")
             .unwrap()
             .contains(&"output_dir"));
@@ -605,10 +742,8 @@ mod tests {
             .unwrap()
             .contains(&"audio_dir"));
         assert!(allowed_fields_for_action("bogus").is_err());
-        assert!(
-            !allowed_fields_for_action("status")
-                .unwrap()
-                .contains(&"audio_dir")
-        );
+        assert!(!allowed_fields_for_action("status")
+            .unwrap()
+            .contains(&"audio_dir"));
     }
 }

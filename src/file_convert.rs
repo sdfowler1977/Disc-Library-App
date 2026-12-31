@@ -436,6 +436,7 @@ pub fn convert_batch(
         .as_ref()
         .map(|dir| dir.display().to_string());
     let mut reservations: Vec<PathBuf> = Vec::new();
+    let mut planned_routes: Vec<serde_json::Value> = Vec::with_capacity(total);
     for out in planned_outputs.iter_mut() {
         let requested = out.clone();
         let plan = crate::save_locations::route(out, false, &save_locations)?;
@@ -449,12 +450,26 @@ pub fn convert_batch(
             }
             _ => plan.destination.clone(),
         };
-        report.routes.push(serde_json::json!({
+        let renamed = destination.file_name() != requested.file_name();
+        let explanation = if destination != plan.destination {
+            format!(
+                "{} collides with another output in this batch in the {} save location, so the output is saved as {} instead of being silently overwritten",
+                requested
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                plan.kind.label(),
+                destination.display()
+            )
+        } else {
+            plan.explanation
+        };
+        planned_routes.push(serde_json::json!({
             "requested": requested.display().to_string(),
             "destination": destination.display().to_string(),
             "rule": plan.rule.label(),
-            "renamed": destination.file_name() != requested.file_name(),
-            "explanation": plan.explanation,
+            "renamed": renamed,
+            "explanation": explanation,
         }));
         *out = destination;
     }
@@ -555,6 +570,7 @@ pub fn convert_batch(
                 Ok(()) => {
                     report.converted += 1;
                     report.outputs.push(group[index].output.clone());
+                    report.routes.push(planned_routes[start + index].clone());
                 }
                 Err(err) => {
                     report.failed += 1;

@@ -4109,9 +4109,19 @@ fn save_locations_settings_are_folder_settings_with_closed_validation() {
             Origin::UserOverride
         );
 
-        // The OutputFolder rule refuses parent-directory walks and NUL
-        // bytes, while a dotted segment that is not ".." stays valid.
-        for refused in ["../x", "a/../../b", "a/../b", "x/..", "nul\0byte"] {
+        // The OutputFolder rule refuses parent-directory walks (with `/` or
+        // `\`) and NUL bytes, while a dotted segment that is not ".." stays
+        // valid.
+        for refused in [
+            "../x",
+            "a/../../b",
+            "a/../b",
+            "x/..",
+            r"..\x",
+            r"a\..\b",
+            r"x\..",
+            "nul\0byte",
+        ] {
             assert!(
                 registry
                     .set_user(key, SettingValue::Text(refused.to_owned()))
@@ -4122,6 +4132,9 @@ fn save_locations_settings_are_folder_settings_with_closed_validation() {
         registry
             .set_user(key, SettingValue::Text("a/..b/c".to_owned()))
             .expect("a dotted segment is not a parent-directory walk");
+        registry
+            .set_user(key, SettingValue::Text(r"a\..b\c".to_owned()))
+            .expect("a dotted backslash segment is not a parent-directory walk");
 
         // An empty value clears the location and restores the default
         // routing for that kind.

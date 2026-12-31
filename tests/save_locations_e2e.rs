@@ -61,7 +61,9 @@ fn write_mp4(dir: &Path, filename: &str) -> PathBuf {
         let y = vec![(64 + i * 20) as u8; 64 * 48];
         let c = vec![128u8; 64 * 48 / 4];
         let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
-        writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+        writer
+            .write_video_sample(&s.avcc_sample, s.keyframe)
+            .unwrap();
         if let Some(af) = ac3_main.get(i as usize) {
             writer.set_audio_frame_samples(aidx0, 1536);
             writer.write_audio_sample(aidx0, af).unwrap();
@@ -98,7 +100,10 @@ impl Library {
         let output = Command::new(BIN)
             .args(args)
             .env("DISC_LIBRARY_DATA", &self.0)
-            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/disc-test-bus")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/disc-test-bus",
+            )
             .current_dir(&self.0)
             .output()
             .unwrap();
@@ -110,7 +115,10 @@ impl Library {
                 "command {args:?} failed: {stdout}{stderr}"
             );
         } else {
-            assert!(!output.status.success(), "command {args:?} unexpectedly succeeded");
+            assert!(
+                !output.status.success(),
+                "command {args:?} unexpectedly succeeded"
+            );
         }
         (stdout, stderr)
     }
@@ -124,7 +132,8 @@ impl Library {
         // The report is the only thing on stdout; progress and resource
         // notices go to stderr and must not break the JSON parse.
         let (stdout, _) = self.cli_parts(args, true);
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("bad JSON from {args:?}: {e}: {stdout}"))
+        serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("bad JSON from {args:?}: {e}: {stdout}"))
     }
 
     fn op(&self, request: Value) -> Value {
@@ -208,7 +217,8 @@ fn save_locations_status_reports_defaults_and_configure_round_trip() {
     // A configure request patches only the locations it names: the audio
     // location keeps its folder while the emptied video field clears the
     // video location back to the default.
-    let configured = lib.op(json!({"action": "configure", "audio_dir": path(&audio), "video_dir": ""}));
+    let configured =
+        lib.op(json!({"action": "configure", "audio_dir": path(&audio), "video_dir": ""}));
     assert_eq!(configured["action"], "configure");
     assert_eq!(configured["audio_directory"], json!(path(&audio)));
     assert!(configured["video_directory"].is_null());
@@ -273,9 +283,16 @@ fn save_locations_configure_patches_one_location_and_refuses_scoped_fields() {
     // Scoped refusals never change the stored state.
     lib.refuse(
         json!({"action": "configure", "audio_dir": format!("{}/../b", path(&audio))}),
-        "parent-directory",
+        "The audio_dir save location may not contain a parent-directory walk",
     );
-    lib.refuse(json!({"action": "configure", "audio_dir": 5}), "invalid audio_dir");
+    lib.refuse(
+        json!({"action": "configure", "audio_dir": r"a\..\b"}),
+        "The audio_dir save location may not contain a parent-directory walk",
+    );
+    lib.refuse(
+        json!({"action": "configure", "audio_dir": 5}),
+        "invalid audio_dir",
+    );
     lib.refuse(
         json!({"action": "configure", "audio_dir": path(&audio), "extra": true}),
         "extra",
@@ -342,10 +359,7 @@ fn save_locations_preview_routes_outputs_and_refuses_inconsistent_requests() {
         "output_dir": path(&staged),
     }));
     assert_eq!(plan["rule"], "audio_save_location");
-    assert_eq!(
-        plan["destination"],
-        json!(path(&audio.join("album.flac")))
-    );
+    assert_eq!(plan["destination"], json!(path(&audio.join("album.flac"))));
     assert_eq!(plan["default_output_location"], json!(path(&staged)));
 
     // An explicit per-job output is preserved as the destination.
@@ -365,7 +379,11 @@ fn save_locations_preview_routes_outputs_and_refuses_inconsistent_requests() {
     // Scoped preview failures.
     lib.refuse(
         json!({"action": "preview", "name": "x.mp4", "format": "mp4", "kind": "audio"}),
-        "is an video output",
+        "The preview names an audio output, but \"x.mp4\" is a video output",
+    );
+    lib.refuse(
+        json!({"action": "preview", "name": "Track 01.flac", "format": "flac", "kind": "video"}),
+        "The preview names a video output, but \"Track 01.flac\" is an audio output",
     );
     lib.refuse(
         json!({"action": "preview", "name": "x.xyz", "format": "mp4"}),
@@ -386,7 +404,10 @@ fn save_locations_preview_routes_outputs_and_refuses_inconsistent_requests() {
         "format": "mp4",
     }));
     assert_eq!(plan["rule"], "default_output_location");
-    assert_eq!(plan["destination"], json!("./song.mp4"));
+    assert_eq!(
+        plan["destination"],
+        json!(path(Path::new(".").join("song.mp4")))
+    );
 
     fs::remove_dir_all(&lib.0).unwrap();
 }
@@ -440,22 +461,25 @@ fn convert_batch_routes_audio_outputs_to_the_audio_save_location() {
         true,
     );
 
-    let report = lib.json(&[
-        "--convert",
-        &path(&src),
-        &path(&dst),
-        "--format",
-        "wav",
-    ]);
+    let report = lib.json(&["--convert", &path(&src), &path(&dst), "--format", "wav"]);
     assert_eq!(report["converted"], json!(2));
-    assert_eq!(report["save_locations"]["audio_directory"], json!(path(&audio)));
+    assert_eq!(
+        report["save_locations"]["audio_directory"],
+        json!(path(&audio))
+    );
     assert!(report["save_locations"]["video_directory"].is_null());
     let routes = report["save_locations"]["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 2);
-    assert_eq!(routes[0]["destination"], json!(path(&audio.join("Music.wav"))));
+    assert_eq!(
+        routes[0]["destination"],
+        json!(path(&audio.join("Music.wav")))
+    );
     assert_eq!(routes[0]["rule"], "audio_save_location");
     assert_eq!(routes[0]["renamed"], false);
-    assert_eq!(routes[1]["destination"], json!(path(&audio.join("Song.wav"))));
+    assert_eq!(
+        routes[1]["destination"],
+        json!(path(&audio.join("Song.wav")))
+    );
     let outputs = report["outputs"].as_array().unwrap();
     assert!(outputs
         .iter()
@@ -470,13 +494,7 @@ fn convert_batch_routes_audio_outputs_to_the_audio_save_location() {
     assert!(fs::read_dir(&dst).unwrap().next().is_none());
 
     // A second run never overwrites: both outputs take free names.
-    let second = lib.json(&[
-        "--convert",
-        &path(&src),
-        &path(&dst),
-        "--format",
-        "wav",
-    ]);
+    let second = lib.json(&["--convert", &path(&src), &path(&dst), "--format", "wav"]);
     let routes = second["save_locations"]["routes"].as_array().unwrap();
     assert_eq!(routes[0]["renamed"], true);
     assert_eq!(
@@ -509,19 +527,19 @@ fn convert_batch_routes_video_outputs_to_the_video_save_location() {
         true,
     );
 
-    let report = lib.json(&[
-        "--convert",
-        &path(&src),
-        &path(&dst),
-        "--format",
-        "mkv",
-    ]);
+    let report = lib.json(&["--convert", &path(&src), &path(&dst), "--format", "mkv"]);
     assert_eq!(report["converted"], json!(1));
     assert!(report["save_locations"]["audio_directory"].is_null());
-    assert_eq!(report["save_locations"]["video_directory"], json!(path(&video)));
+    assert_eq!(
+        report["save_locations"]["video_directory"],
+        json!(path(&video))
+    );
     let routes = report["save_locations"]["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0]["destination"], json!(path(&video.join("Movie.mkv"))));
+    assert_eq!(
+        routes[0]["destination"],
+        json!(path(&video.join("Movie.mkv")))
+    );
     assert_eq!(routes[0]["rule"], "video_save_location");
 
     let saved = video.join("Movie.mkv");
@@ -532,16 +550,50 @@ fn convert_batch_routes_video_outputs_to_the_video_save_location() {
 
     // Without a configured video location the batch keeps the default folder.
     lib.cli(&["--settings-set", "save_locations.video_dir="], true);
-    let plain = lib.json(&[
-        "--convert",
-        &path(&src),
-        &path(&dst),
-        "--format",
-        "mkv",
-    ]);
+    let plain = lib.json(&["--convert", &path(&src), &path(&dst), "--format", "mkv"]);
     let routes = plain["save_locations"]["routes"].as_array().unwrap();
     assert_eq!(routes[0]["rule"], "default_output_location");
     assert!(dst.join("Movie.mkv").exists());
+
+    fs::remove_dir_all(&lib.0).unwrap();
+}
+
+#[test]
+fn convert_batch_routes_record_only_completed_outputs_on_partial_failure() {
+    let lib = Library::new("batch-partial-failure");
+    let src = lib.dir("src");
+    let dst = lib.dir("dst");
+    let video = lib.dir("video");
+    write_mp4(&src, "Movie.mp4");
+    write_flac(&src, "Song.flac");
+    write_flac(&src, "Track.flac");
+
+    lib.cli(
+        &[
+            "--settings-set",
+            &format!("save_locations.video_dir={}", path(&video)),
+        ],
+        true,
+    );
+
+    // Audio-only FLAC inputs cannot be converted to video MKV, so only
+    // Movie.mp4 completes; routes must match completed outputs 1-to-1.
+    let report = lib.json(&["--convert", &path(&src), &path(&dst), "--format", "mkv"]);
+    assert_eq!(report["converted"], json!(1));
+    assert_eq!(report["failed"], json!(2));
+    let outputs = report["outputs"].as_array().unwrap();
+    let routes = report["save_locations"]["routes"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(outputs[0], json!(path(&video.join("Movie.mkv"))));
+    assert_eq!(
+        routes[0]["destination"],
+        json!(path(&video.join("Movie.mkv")))
+    );
+    assert_eq!(routes[0]["rule"], "video_save_location");
+    assert!(video.join("Movie.mkv").exists());
+    assert!(!video.join("Song.mkv").exists());
+    assert!(!video.join("Track.mkv").exists());
 
     fs::remove_dir_all(&lib.0).unwrap();
 }
@@ -579,14 +631,13 @@ fn single_file_conversion_reports_its_explicit_output_override() {
     // Without a configured location the summary stays untouched.
     lib.cli(&["--settings-set", "save_locations.audio_dir="], true);
     let plain = lib.cli(
-        &[
-            "--convert",
-            &path(&source),
-            &path(&named.join("plain.wav")),
-        ],
+        &["--convert", &path(&source), &path(&named.join("plain.wav"))],
         true,
     );
-    assert!(!plain.contains("Saved to"), "unexpected routing report: {plain}");
+    assert!(
+        !plain.contains("Saved to"),
+        "unexpected routing report: {plain}"
+    );
     assert!(named.join("plain.wav").exists());
 
     fs::remove_dir_all(&lib.0).unwrap();
@@ -645,10 +696,7 @@ fn provided_rpc_exposes_and_executes_save_locations() {
         json!({"action": "preview", "name": "song.wav", "format": "wav", "kind": "audio"}),
     );
     assert_eq!(plan["rule"], "audio_save_location");
-    assert_eq!(
-        plan["destination"],
-        json!(path(&audio.join("song.wav")))
-    );
+    assert_eq!(plan["destination"], json!(path(&audio.join("song.wav"))));
 
     // The wrapped input form is accepted and equals the plain form.
     let wrapped = tool_call(
@@ -673,14 +721,20 @@ fn provided_rpc_exposes_and_executes_save_locations() {
         "tools/call",
         json!({"name": "save_locations", "arguments": {"action": "status", "extra": true}}),
     );
-    assert!(rpc_refused(&unknown), "unknown field refusal expected: {unknown}");
+    assert!(
+        rpc_refused(&unknown),
+        "unknown field refusal expected: {unknown}"
+    );
     let mismatch = rpc_reply(
         port,
         &key,
         "tools/call",
         json!({"name": "save_locations", "arguments": {"action": "preview", "name": "x.mp4", "format": "mp4", "kind": "audio"}}),
     );
-    assert!(rpc_refused(&mismatch), "kind mismatch refusal expected: {mismatch}");
+    assert!(
+        rpc_refused(&mismatch),
+        "kind mismatch refusal expected: {mismatch}"
+    );
 
     // The refusals never changed the stored state.
     let status = tool_call(port, &key, "save_locations", json!({"action": "status"}));
