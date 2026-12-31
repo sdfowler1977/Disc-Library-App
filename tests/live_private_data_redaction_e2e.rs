@@ -503,3 +503,97 @@ fn rgba_precision_and_opacity_survive_the_movie_path() {
         }
     }
 }
+
+#[test]
+fn cli_redacts_short_pans_and_international_email_in_coded_video() {
+    let dir = Folder::new("short-pans");
+    let source = dir.0.join("pans.mp4");
+    let output = dir.0.join("pans-redacted.mp4");
+    let mut topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    topology.default_workers = 2;
+    let mut cfg = H264EncoderConfig::new(W, H, 25, 0);
+    cfg.rate_control = RateControlMode::Lossless;
+    cfg.keyframe_interval = 1;
+    cfg.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let mut writer =
+        Mp4Writer::create(&source, W as u32, H as u32, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_picture_rate(1000, DURATIONS[0]).unwrap();
+    writer.set_color_info(1, 1, 1, false);
+    let audio = AacEncoder::new(48_000, 2, 128);
+    let track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"eng",
+        48000,
+        2,
+        audio.audio_specific_config(),
+    ));
+    writer
+        .set_aac_config(track, &[0x11, 0x90, 0x56, 0xe5, 0])
+        .unwrap();
+    let pcm: Vec<_> = (0..8192)
+        .flat_map(|i| {
+            let v = ((i as f32 * 0.0576).sin() * 8000.0) as i16;
+            [v, -v]
+        })
+        .collect();
+    for encoded in audio.encode_pcm(&pcm, 0) {
+        writer.write_audio_sample(track, &encoded.data).unwrap();
+    }
+    let chroma = vec![128; W * H / 4];
+    let mut time = 0;
+    for (i, &duration) in DURATIONS.iter().enumerate() {
+        let mut canvas = vec![0x00e0e0e0; W * H];
+        let offset = 10 + 6 * i as i32;
+        for (row, text) in [
+            "josé@büro.de",
+            "4111 1111 10",
+            "4111 1111 112",
+            "PROJECT 213",
+        ]
+        .iter()
+        .enumerate()
+        {
+            disc_library::ui_font::draw_text(
+                &mut canvas,
+                W as i32,
+                H as i32,
+                offset,
+                6 + row as i32 * 26,
+                W as i32 - offset,
+                18,
+                text,
+                18,
+                false,
+                0x00222222,
+                0,
+            );
+        }
+        let y: Vec<_> = canvas.iter().map(|p| *p as u8).collect();
+        let (pic, _) = encoder
+            .try_encode_yuv420p(&topology, &y, &chroma, &chroma, time, true)
+            .unwrap();
+        writer
+            .write_video_sample(&pic.avcc_sample, pic.keyframe)
+            .unwrap();
+        time += u64::from(duration) * 1000;
+    }
+    writer.set_video_durations(&DURATIONS).unwrap();
+    writer.finish().unwrap();
+
+    // Cards and emails enabled, phones explicitly disabled: both 10- and 11-digit
+    // ISO/IEC 7812-1 PANs and the internationalized UTF-8 email must be masked.
+    let report = dir
+        .cli(
+            "apply",
+            json!({"source":source,"output":output,"emails":true,"phones":false,"cards":true,"workers":2}),
+        )
+        .unwrap();
+    assert_eq!(report["emails"], 4, "{report}");
+    assert_eq!(report["phones"], 0, "{report}");
+    assert_eq!(report["cards"], 8, "{report}");
+    assert_eq!(report["frames"], 4, "{report}");
+    assert_eq!(report["frames_redacted"], 4, "{report}");
+    verify_movie(&source, &output, [true, true, true]);
+}
