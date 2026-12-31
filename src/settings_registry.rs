@@ -1013,6 +1013,23 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate `audio.voice_loudness_channel_positions` (empty leaves the live
+/// voice loudness stage on the published weights of the channel count;
+/// otherwise a JSON array of rendered speaker positions).
+pub fn validate_voice_loudness_channel_positions(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition> =
+        serde_json::from_str(trimmed).map_err(|e| {
+            format!("audio.voice_loudness_channel_positions must be a JSON array of speaker positions: {e}")
+        })?;
+    disc_library::audio_restoration::advanced_measurement_weights(&positions)
+        .map_err(|e| format!("audio.voice_loudness_channel_positions is invalid: {e}"))?;
+    Ok(())
+}
+
 /// Validate `audio.source_balance_sync_json` (empty disables per-source
 /// overrides; otherwise a JSON object mapping non-empty source keys such as
 /// `"desktop"`, `"mic"`, `"track:1"`, `"track:2"`, `"track:3"`, or a scene
@@ -1359,6 +1376,9 @@ pub enum Rule {
     EqBandsJson,
     /// Optional JSON object mapping source keys to per-source audio filter chains.
     SourceFiltersJson,
+    /// Optional JSON array of rendered speaker positions for the live voice
+    /// loudness stage, describing a layout no published channel order covers.
+    VoiceLoudnessChannelPositions,
     /// Optional JSON object mapping source keys to per-source balance, pan law,
     /// mono downmix, sync offset, and smoothing controls.
     SourceBalanceSyncJson,
@@ -1752,6 +1772,10 @@ impl Rule {
             Rule::SourceFiltersJson => match value.as_text() {
                 Some(text) => validate_source_filters_json(text),
                 None => Err("audio.source_filters_json must be JSON text".to_owned()),
+            },
+            Rule::VoiceLoudnessChannelPositions => match value.as_text() {
+                Some(text) => validate_voice_loudness_channel_positions(text),
+                None => Err("audio.voice_loudness_channel_positions must be JSON text".to_owned()),
             },
             Rule::SourceBalanceSyncJson => match value.as_text() {
                 Some(text) => validate_source_balance_sync_json(text),
@@ -3788,6 +3812,16 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             Rule::Positive,
             BOTH_MODES,
             1,
+        ),
+        DescriptorSpec::new(
+            "audio.voice_loudness_channel_positions",
+            "Rendered speaker positions for the live voice loudness stage (optional JSON array; empty uses the published weights of the channel count)",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::VoiceLoudnessChannelPositions,
+            BOTH_MODES,
+            2,
         ),
         // The extra speech-boost track: whether it is written, how far speech
         // is lifted, which band carries it, how far the rest is pulled down,
@@ -7406,7 +7440,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "live_voice_chain",
-        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
+        "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, voice_loudness_channel_positions, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
     ),
     (

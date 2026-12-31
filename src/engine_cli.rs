@@ -5273,6 +5273,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             ceiling_db: a.iter().position(|arg| arg == "--ceiling").map(number).transpose()?.unwrap_or(-1.0),
             dialogue: a.iter().any(|arg| arg == "--dialogue")
                 .then(crate::planner::CompressionSettings::legacy_dialogue),
+            channel_positions: Vec::new(),
         };
         let samples: Vec<_> = track.samples.iter().copied().map(f64::from).collect();
         let (adjusted, measured) = crate::planner::normalize_soundtrack(

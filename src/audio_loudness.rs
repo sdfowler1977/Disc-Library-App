@@ -206,6 +206,14 @@ fn measurement_weights(channels: usize) -> R<Vec<f64>> {
     }
 }
 
+/// The part one channel plays in a measurement of the given layout.
+fn measurement_weights_for(
+    channels: usize,
+    positions: Option<&[disc_library::audio_restoration::LoudnessChannelPosition]>,
+) -> R<Vec<f64>> {
+    disc_library::audio_restoration::measurement_weights_for(channels, positions)
+}
+
 /// The loudness a mean square reads, in loudness units.
 fn loudness_of(mean_square: f64) -> f64 {
     LOUDNESS_OFFSET + 10.0 * mean_square.log10()
@@ -258,6 +266,17 @@ pub fn measure_soundtrack(
     channels: usize,
     sample_rate: u32,
 ) -> R<LoudnessReport> {
+    measure_soundtrack_for(samples, channels, sample_rate, None)
+}
+
+/// Measure one soundtrack whose layout is described by explicit speaker
+/// positions, for a programme no standard channel order covers.
+pub fn measure_soundtrack_for(
+    samples: &[f64],
+    channels: usize,
+    sample_rate: u32,
+    positions: Option<&[disc_library::audio_restoration::LoudnessChannelPosition]>,
+) -> R<LoudnessReport> {
     if channels == 0 {
         return Err("a soundtrack needs at least one channel".to_string());
     }
@@ -275,7 +294,7 @@ pub fn measure_soundtrack(
             samples.len()
         ));
     }
-    let weights = measurement_weights(channels)?;
+    let weights = measurement_weights_for(channels, positions)?;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
     let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
@@ -1018,6 +1037,10 @@ pub struct NormalizationSettings {
     /// The dialogue compressor to apply, if any. Its make-up gain becomes the
     /// normalisation gain.
     pub dialogue: Option<CompressionSettings>,
+    /// The rendered position of every channel of the programme, for a layout
+    /// no standard channel order covers. Left empty, the published weights of
+    /// the channel count are used.
+    pub channel_positions: Vec<disc_library::audio_restoration::LoudnessChannelPosition>,
 }
 
 /// What a normalisation run reports.
@@ -1050,7 +1073,12 @@ pub fn normalize_soundtrack(
     sample_rate: u32,
     settings: &NormalizationSettings,
 ) -> R<(Vec<f64>, NormalizationReport)> {
-    let before = measure_soundtrack(samples, channels, sample_rate)?;
+    let positions = if settings.channel_positions.is_empty() {
+        None
+    } else {
+        Some(settings.channel_positions.as_slice())
+    };
+    let before = measure_soundtrack_for(samples, channels, sample_rate, positions)?;
     let gain_db = match before.integrated {
         Some(loudness) => settings.target_lufs - loudness,
         None => 0.0,
@@ -1064,12 +1092,13 @@ pub fn normalize_soundtrack(
             // programme; dynamic material loses crest factor to the
             // compressor, so re-measure and apply the residual to land on the
             // target instead of a few LU below it.
-            let residual_db = match measure_soundtrack(&compressed, channels, sample_rate)?
-                .integrated
-            {
-                Some(loudness) => settings.target_lufs - loudness,
-                None => 0.0,
-            };
+            let residual_db =
+                match measure_soundtrack_for(&compressed, channels, sample_rate, positions)
+                    .integrated
+                {
+                    Some(loudness) => settings.target_lufs - loudness,
+                    None => 0.0,
+                };
             let residual = 10f64.powf(residual_db / 20.0);
             (
                 compressed
@@ -1094,7 +1123,7 @@ pub fn normalize_soundtrack(
         settings.ceiling_db,
         &LimiterSettings::default(),
     )?;
-    let after = measure_soundtrack(&limited, channels, sample_rate)?;
+    let after = measure_soundtrack_for(&limited, channels, sample_rate, positions)?;
     let report = NormalizationReport {
         measured_lufs: before.integrated,
         target_lufs: settings.target_lufs,
@@ -1785,6 +1814,119 @@ mod audio_loudness_tests {
         assert!(advanced_measurement_weights(&invalid).is_err());
     }
 
+    /// Eleven equally spaced speakers, a layout no published channel order
+    /// covers and one the standard weights cannot describe.
+    fn eleven_speaker_positions() -> Vec<disc_library::audio_restoration::LoudnessChannelPosition> {
+        (0..11)
+            .map(|index| disc_library::audio_restoration::LoudnessChannelPosition {
+                azimuth_degrees: -180.0 + 36.0 * index as f64,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            })
+            .collect()
+    }
+
+    /// An interleaved eleven-channel tone at the given amplitude.
+    fn eleven_channel_tone(frames: usize, sample_rate: u32, amplitude: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(frames * 11);
+        for frame in 0..frames {
+            let value = amplitude
+                * (2.0 * PI * 997.0 * frame as f64 / sample_rate as f64).sin();
+            for _ in 0..11 {
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_advanced_layout_is_measured_on_the_positions_it_declares() {
+        use disc_library::audio_restoration::LoudnessChannelPosition;
+
+        let signal = eleven_channel_tone(48000 * 4, 48000, 0.4);
+        let positions = eleven_speaker_positions();
+        let measured = measure_soundtrack_for(&signal, 11, 48000, Some(&positions)).unwrap();
+        let loudness = measured.integrated.expect("the layout has loudness");
+        assert!(
+            measured.true_peak > -6.0,
+            "the true peak reads {}",
+            measured.true_peak
+        );
+
+        // Eleven speakers spread round the listener carry the same weight as
+        // eleven at the front, so both declarations read alike; what they
+        // cannot be is the eight-channel standard order, which the standard
+        // weights refuse to guess at.
+        let front = vec![
+            LoudnessChannelPosition {
+                azimuth_degrees: 0.0,
+                elevation_degrees: 0.0,
+                low_frequency_effect: false,
+            };
+            11
+        ];
+        let equal = measure_soundtrack_for(&signal, 11, 48000, Some(&front)).unwrap();
+        assert!(
+            (loudness - equal.integrated.unwrap()).abs() < 1e-9,
+            "the spread layout reads {loudness}, the front one {}",
+            equal.integrated.unwrap()
+        );
+        assert!(
+            measure_soundtrack(&signal, 11, 48000).is_err(),
+            "eleven channels have no published layout to fall back on"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_advanced_layout_is_refused_rather_than_weighted_equally() {
+        let signal = eleven_channel_tone(4800, 48000, 0.4);
+        let error = measure_soundtrack_for(&signal, 11, 48000, None)
+            .expect_err("eleven channels without positions have no weights");
+        assert!(
+            error.contains("Annex 3"),
+            "the refusal does not name the standard: {error}"
+        );
+        let positions = eleven_speaker_positions();
+        let error = measure_soundtrack_for(&signal, 11, 48000, Some(&positions[..10]))
+            .expect_err("a partial position map does not describe eleven channels");
+        assert!(
+            error.contains("got 10"),
+            "the refusal does not say how many positions arrived: {error}"
+        );
+    }
+
+    #[test]
+    fn normalising_an_advanced_layout_uses_the_declared_positions() {
+        let signal = eleven_channel_tone(48000 * 4, 48000, 0.4);
+        let positions = eleven_speaker_positions();
+        let settings = NormalizationSettings {
+            target_lufs: -23.0,
+            ceiling_db: -1.0,
+            dialogue: None,
+            channel_positions: positions.clone(),
+        };
+        let (output, report) = normalize_soundtrack(&signal, 11, 48000, &settings).unwrap();
+        assert!(!report.compressed);
+        let after = measure_soundtrack_for(&output, 11, 48000, Some(&positions)).unwrap();
+        let after_lufs = after.integrated.expect("the normalised output has loudness");
+        assert!(
+            (after_lufs - (-23.0)).abs() < 0.5,
+            "the normalised loudness reads {after_lufs}, target -23"
+        );
+        // A layout nobody described would be refused outright, so the positions
+        // are what let this programme be normalised at all.
+        let undeclared = NormalizationSettings {
+            target_lufs: -23.0,
+            ceiling_db: -1.0,
+            dialogue: None,
+            channel_positions: Vec::new(),
+        };
+        assert!(
+            normalize_soundtrack(&signal, 11, 48000, &undeclared).is_err(),
+            "an undeclared eleven-channel layout has no published weights"
+        );
+    }
+
     #[test]
     fn live_loudness_requires_positions_for_advanced_channels() {
         assert!(
@@ -2439,6 +2581,7 @@ mod audio_loudness_tests {
             target_lufs: -23.0,
             ceiling_db: -1.0,
             dialogue: None,
+            channel_positions: Vec::new(),
         };
         let (output, report) = normalize_soundtrack(&signal, 1, 48000, &settings).unwrap();
         let measured = report.measured_lufs.expect("the source has loudness");
@@ -2465,6 +2608,7 @@ mod audio_loudness_tests {
             target_lufs: -23.0,
             ceiling_db: -1.0,
             dialogue: None,
+            channel_positions: Vec::new(),
         };
         assert!(normalize_soundtrack(&[], 1, 48000, &settings).is_err());
     }
@@ -2476,6 +2620,7 @@ mod audio_loudness_tests {
             target_lufs: -23.0,
             ceiling_db: -1.0,
             dialogue: Some(CompressionSettings::legacy_dialogue()),
+            channel_positions: Vec::new(),
         };
         let (output, report) =
             normalize_soundtrack(&signal, 1, 48000, &settings).unwrap();

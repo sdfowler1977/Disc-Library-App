@@ -235,6 +235,40 @@ pub fn measurement_weights(channels: usize) -> Vec<f64> {
     weights
 }
 
+/// The measurement weights of one programme layout.
+///
+/// A standard layout takes the published weights of its channel order. Any
+/// other layout - an advanced one, or one a caller describes - takes the
+/// Annex 3 weights of the positions supplied for it. A layout that is neither
+/// standard nor described has no weights, because inventing them would move
+/// the measured loudness without anything having chosen it.
+pub fn measurement_weights_for(
+    channels: usize,
+    positions: Option<&[LoudnessChannelPosition]>,
+) -> R<Vec<f64>> {
+    match positions {
+        Some(positions) => {
+            if positions.len() != channels {
+                return Err(format!(
+                    "ITU-R BS.1770-6 Annex 3 needs one speaker position for each of the {channels} channels, got {}",
+                    positions.len()
+                ));
+            }
+            advanced_measurement_weights(positions)
+        }
+        None => {
+            let weights = measurement_weights(channels);
+            if weights.len() == channels {
+                Ok(weights)
+            } else {
+                Err(format!(
+                    "ITU-R BS.1770-6 Annex 3 needs one speaker position for each of the {channels} channels"
+                ))
+            }
+        }
+    }
+}
+
 /// A sound track held in memory: a sample rate and any number of channels.
 #[derive(Clone, Debug)]
 pub struct AudioProgram {

@@ -7895,6 +7895,37 @@ impl ContainerMediaSink {
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
 
+    /// Hold the last picture across the soundtrack the capture already wrote.
+    ///
+    /// A live capture stamps its final picture with the compositor time taken
+    /// at the start of that frame, while the capture device keeps delivering
+    /// sound until the stop is observed. Left alone, the finished recording's
+    /// picture track would end before its sound track. Only a capture whose
+    /// pictures came from the live clock can leave that gap: an offline mux
+    /// writes both tracks to completion before it is finished.
+    fn hold_picture_over_soundtrack(&mut self) -> R<()> {
+        if !self.options.cfr || self.capture_clock.submitted == 0 {
+            return Ok(());
+        }
+        if self.audio_samples_emitted == 0
+            || self.output_rate == 0
+            || matches!(self.video_coder, VideoCoder::AudioOnly)
+        {
+            return Ok(());
+        }
+        let rate = u128::from(self.output_rate) * u128::from(self.options.fps.1.max(1));
+        // The pictures the emitted soundtrack covers, rounded up so no part of
+        // a frame of sound is left without a picture to carry it.
+        let needed = (u128::from(self.audio_samples_emitted) * u128::from(self.options.fps.0.max(1))
+            + rate
+            - 1)
+            / rate;
+        while u128::from(self.segment_frames) < needed {
+            self.push_duplicate_frame()?;
+        }
+        Ok(())
+    }
+
     /// Encode and mux one top-down BGRA8888 frame with an explicit VFR
     /// presentation timestamp and on-screen duration in microseconds.
     pub fn push_bgra_vfr(&mut self, bgra: &[u8], pts_us: u64, duration_us: u64) -> R<()> {
@@ -9029,6 +9060,7 @@ impl ContainerMediaSink {
 
         self.execute_two_pass()?;
         let two_pass_report = self.pass_report.take();
+        self.hold_picture_over_soundtrack()?;
 
         let total_video_ms = if matches!(self.video_coder, VideoCoder::AudioOnly) {
             let primary_ms = if self.output_rate > 0 {

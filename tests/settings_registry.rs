@@ -2020,6 +2020,76 @@ fn source_filter_loudness_fields_validate_types_ranges_and_unknown_names() {
 }
 
 #[test]
+fn voice_loudness_channel_positions_validate_and_round_trip() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_text("audio.voice_loudness_channel_positions")
+            .unwrap(),
+        ""
+    );
+
+    // An empty value leaves the published weights of the channel count in
+    // charge, so it is not an error.
+    registry
+        .set_user(
+            "audio.voice_loudness_channel_positions",
+            SettingValue::Text("".into()),
+        )
+        .unwrap();
+
+    for good in [
+        r#"[{"azimuth_degrees":-90,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":true},{"azimuth_degrees":120,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":-180,"elevation_degrees":-90},{"azimuth_degrees":180,"elevation_degrees":90}]"#,
+    ] {
+        registry
+            .set_user(
+                "audio.voice_loudness_channel_positions",
+                SettingValue::Text(good.into()),
+            )
+            .unwrap_or_else(|e| {
+                panic!("audio.voice_loudness_channel_positions must accept {good:?}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_text("audio.voice_loudness_channel_positions")
+                .unwrap(),
+            good
+        );
+    }
+
+    for bad in [
+        "not-json",
+        r#"{"azimuth_degrees":0}"#,
+        r#"[{"azimuth_degrees":181,"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":91}]"#,
+        r#"[{"elevation_degrees":0}]"#,
+        r#"[{"azimuth_degrees":0,"elevation_degrees":0,"low_frequency_effect":"yes"}]"#,
+    ] {
+        assert!(
+            registry
+                .set_user(
+                    "audio.voice_loudness_channel_positions",
+                    SettingValue::Text(bad.into())
+                )
+                .is_err(),
+            "audio.voice_loudness_channel_positions must reject {bad:?}"
+        );
+    }
+
+    let descriptor = settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "audio.voice_loudness_channel_positions")
+        .expect("the rendered speaker positions setting is registered");
+    assert!(
+        descriptor.label.contains("live voice loudness"),
+        "the descriptor must say what the positions are for: {}",
+        descriptor.label
+    );
+}
+
+#[test]
 fn audio_balance_pan_law_mono_and_source_balance_sync_settings_validate_and_round_trip() {
     let mut reg = SettingsRegistry::new();
     assert_eq!(reg.get_float("audio.balance").unwrap(), 0.0);
