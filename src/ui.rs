@@ -35,11 +35,64 @@ struct Hit {
     action: String,
 }
 type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+
+/// Audio-only entries use the same bounded channel as video. The waveform
+/// clock, meter and system output all advance from the same decoded samples.
+fn playlist_audio(
+    path: &std::path::Path,
+    start_ms: u64,
+    stats: &media::PreviewAudio,
+    tx: &mpsc::SyncSender<R<(Vec<u32>, (u32, u32), i64)>>,
+) -> R<()> {
+    let program = crate::audio_io::read_media(path)?;
+    let track = program.audio.first().ok_or("No audio track")?;
+    let rate = track.sample_rate;
+    let channels = u16::try_from(track.channels).map_err(|_| "Invalid channel count")?;
+    if rate == 0 || channels == 0 || track.samples.is_empty() {
+        return Err("Empty audio track".into());
+    }
+    let mut sink = disc_os_ffi::audio_out::AudioOutputSink::open(rate, !cfg!(test));
+    let mut offset = (start_ms.saturating_mul(rate as u64) / 1000) as usize;
+    let first = offset.saturating_mul(track.channels).min(track.samples.len());
+    let frames = (rate as usize / 30).max(1);
+    for block in track.samples[first..].chunks(frames * track.channels) {
+        let pcm: Vec<i16> = block.iter().map(|s| (s * 32768.0).round() as i16).collect();
+        let peak = pcm.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0);
+        let mut pixels = vec![0x00142130; 640 * 180];
+        for x in 0..640 {
+            let sample = pcm[(x * (block.len() / track.channels) / 640) * track.channels];
+            let y = (90 + i32::from(sample) * 89 / 32768) as usize;
+            for row in y.min(90)..=y.max(90) {
+                pixels[row * 640 + x] = 0x00c7b16a;
+            }
+        }
+        let ms = (offset as u64 * 1000 / u64::from(rate)) as i64;
+        if tx.send(Ok((pixels, (640, 180), ms))).is_err() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        sink.write_pcm_i16(&pcm, rate, channels);
+        stats.samples.fetch_add(pcm.len() as u64, Ordering::Relaxed);
+        stats.peak.fetch_max(peak, Ordering::Relaxed);
+        stats.recent_peak.store(peak, Ordering::Relaxed);
+        let count = pcm.len() / track.channels;
+        offset += count;
+        let duration = Duration::from_secs_f64(count as f64 / f64::from(rate));
+        thread::sleep(duration.saturating_sub(started.elapsed()));
+    }
+    stats.done.store(true, Ordering::Release);
+    Ok(())
+}
 /// How often the shared `studio.json` document is checked for a write made
 /// outside this process. The check reads one small file, so a one second
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the shared playlist store is checked for a session started
+/// outside this process. The check reads one small file, so the player picks
+/// up a playlist begun from the CLI, RPC, or the operations panel within a
+/// second.
+const PLAYLIST_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cooperative handle for an active GUI MIDI learn listener thread.
 struct MidiListenSession {
     stop: Arc<AtomicBool>,
@@ -94,6 +147,9 @@ struct App {
     preview_source: Option<PathBuf>,
     viewing: Option<Viewing>,
     preview_seek: bool,
+    /// Intro, recap, preview, and end-credits markers of `preview_source`, read
+    /// from its sidecar so the player can show and skip them.
+    preview_markers: Option<crate::intro_credits_markers::store::MarkerStore>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
     /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
@@ -103,6 +159,20 @@ struct App {
     paused: bool,
     ms: i64,
     prev_error: String,
+    /// Whether a local anonymous playlist is walking the built-in player.
+    playlist_active: bool,
+    /// Name of the playlist the built-in player is walking.
+    playlist_name: String,
+    /// Order the running playlist is walked in.
+    playlist_mode: crate::library_playlists::Mode,
+    /// Scoped errors reported while walking the playlist, oldest first.
+    playlist_missing: Vec<String>,
+    /// One-line playlist status drawn with the player transport.
+    playlist_status: String,
+    /// When the shared playlist store was last checked for an outside session.
+    playlist_checked: Option<Instant>,
+    playlist_item: Option<usize>,
+    playlist_failures: std::collections::HashSet<PathBuf>,
     /// Levels of the audio decoded for the current preview.
     preview_audio: std::sync::Arc<media::PreviewAudio>,
     watch_live: Arc<AtomicBool>,
@@ -488,12 +558,21 @@ impl App {
             preview_source: None,
             viewing: None,
             preview_seek: false,
+            preview_markers: None,
             preview_dragging: None,
             spectral_dragging: false,
             crop: None,
             paused: false,
             ms: 0,
             prev_error: String::new(),
+            playlist_active: false,
+            playlist_name: String::new(),
+            playlist_mode: crate::library_playlists::Mode::Sequential,
+            playlist_missing: Vec::new(),
+            playlist_status: String::new(),
+            playlist_checked: None,
+            playlist_item: None,
+            playlist_failures: Default::default(),
             preview_audio: Default::default(),
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
@@ -1565,6 +1644,19 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // A playlist started from the CLI, RPC, or the operations panel lives
+        // in the shared store, so the player adopts that session and walks the
+        // same items. The check stays gated to the player because adopting a
+        // session opens its current item in the built-in player.
+        if self
+            .playlist_checked
+            .is_none_or(|checked| checked.elapsed() >= PLAYLIST_CHECK_INTERVAL)
+        {
+            self.playlist_checked = Some(Instant::now());
+            if matches!(self.page, Page::Preview | Page::Library) || self.playlist_active {
+                change |= self.refresh_playlist_from_store();
+            }
+        }
         // Reconcile a capture worker that exited mid-flight so the GUI never
         // stays stuck showing a recording in progress after a worker stops.
         if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
@@ -1709,72 +1801,104 @@ impl App {
             if let Some(rx) = &self.stream {
                 match rx.try_recv() {
                     Ok(Ok((buf, size, ms))) => {
-                        let mut xrgb_buf = loop {
-                            let unreserved = self
-                                .preview_frames
-                                .unreserved_bytes()
-                                .saturating_add(
-                                    self.preview_current
-                                        .as_ref()
-                                        .map_or(0, |cur| cur.unreserved_bytes()),
-                                );
-                            match disc_library::preview_media_io::reserve_u32_capacity(
-                                buf.len(),
-                                unreserved,
-                            ) {
-                                Ok(reserved) => break Some(reserved),
-                                Err(_) if self.preview_current.is_some() => {
-                                    self.preview_current = None;
-                                }
-                                Err(_) if self.preview_frames.pop_oldest().is_some() => {}
-                                Err(_) => break None,
-                            }
-                        };
-                        if let Some(ref mut reserved) = xrgb_buf {
-                            for &p in &buf {
-                                reserved.data.push(
-                                    ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff),
-                                );
-                            }
-                        }
-                        self.viewport.publish_program(
-                            buf,
-                            crate::preview_viewport::Size::new(size.0, size.1),
-                            ms,
-                        );
-                        let frame_size = crate::preview_viewport::Size::new(size.0, size.1);
-                        if self.preview_view.viewport.size.is_empty() {
-                            self.preview_view.viewport.size = frame_size;
-                        }
+                        self.playlist_failures.clear();
                         let ms_u64 = ms.max(0) as u64;
-                        if ms_u64 > self.preview_view.transport.duration_ms {
-                            self.preview_view.transport.duration_ms = ms_u64;
-                        }
-                        if let Some(xrgb) = xrgb_buf {
-                            self.push_preview_frame(
-                                crate::preview_viewport::CachedPreviewFrame::from_leased(
-                                    None,
-                                    ms,
-                                    frame_size,
-                                    false,
-                                    xrgb,
-                                    None,
-                                ),
+                        // The optional intro skip: while a frame lands inside an
+                        // intro marker, the picture is not shown and the
+                        // playhead is held at the end of the intro. The decode
+                        // thread keeps pacing in real time, so the post-skip
+                        // position stays in step with the audio level meter.
+                        if let Some(target) = self.intro_skip_target(ms_u64) {
+                            if !self.preview_view.transport.scrubbing {
+                                self.preview_view.transport.seek_ms(target);
+                                self.ms = target as i64;
+                            }
+                            change = true;
+                        } else {
+                            let mut xrgb_buf = loop {
+                                let unreserved = self
+                                    .preview_frames
+                                    .unreserved_bytes()
+                                    .saturating_add(
+                                        self.preview_current
+                                            .as_ref()
+                                            .map_or(0, |cur| cur.unreserved_bytes()),
+                                    );
+                                match disc_library::preview_media_io::reserve_u32_capacity(
+                                    buf.len(),
+                                    unreserved,
+                                ) {
+                                    Ok(reserved) => break Some(reserved),
+                                    Err(_) if self.preview_current.is_some() => {
+                                        self.preview_current = None;
+                                    }
+                                    Err(_) if self.preview_frames.pop_oldest().is_some() => {}
+                                    Err(_) => break None,
+                                }
+                            };
+                            if let Some(ref mut reserved) = xrgb_buf {
+                                for &p in &buf {
+                                    reserved.data.push(
+                                        ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff),
+                                    );
+                                }
+                            }
+                            self.viewport.publish_program(
+                                buf,
+                                crate::preview_viewport::Size::new(size.0, size.1),
+                                ms,
                             );
+                            let frame_size = crate::preview_viewport::Size::new(size.0, size.1);
+                            if self.preview_view.viewport.size.is_empty() {
+                                self.preview_view.viewport.size = frame_size;
+                            }
+                            if ms_u64 > self.preview_view.transport.duration_ms {
+                                self.preview_view.transport.duration_ms = ms_u64;
+                            }
+                            if let Some(xrgb) = xrgb_buf {
+                                self.push_preview_frame(
+                                    crate::preview_viewport::CachedPreviewFrame::from_leased(
+                                        None,
+                                        ms,
+                                        frame_size,
+                                        false,
+                                        xrgb,
+                                        None,
+                                    ),
+                                );
+                            }
+                            if !self.preview_view.transport.scrubbing {
+                                self.preview_view.transport.seek_ms(ms_u64);
+                                self.ms = ms;
+                                self.watch_frame(false);
+                            }
+                            change = true
                         }
-                        if !self.preview_view.transport.scrubbing {
-                            self.preview_view.transport.seek_ms(ms_u64);
-                            self.ms = ms;
-                            self.watch_frame(false);
-                        }
-                        change = true
                     }
                     Ok(Err(e)) => {
                         self.flush_watch();
+                        if self.playlist_active {
+                            if let Some(path) = &self.preview_source {
+                                self.playlist_failures.insert(path.clone());
+                            }
+                            let source = self
+                                .preview_source
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            let note = format!("{source}: {e}");
+                            if !self.playlist_missing.contains(&note) {
+                                self.playlist_missing.push(note);
+                            }
+                        }
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
-                        change = true
+                        change = true;
+                        if self.playlist_active {
+                            self.playlist_step(true);
+                            change = true;
+                        }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
@@ -1787,7 +1911,11 @@ impl App {
                             }
                         }
                         self.flush_watch();
-                        change = true
+                        change = true;
+                        if self.playlist_active {
+                            self.playlist_step(true);
+                            change = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1823,6 +1951,12 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
+        if self.playlist_active && self.page == Page::Preview {
+            if let Some(path) = self.preview_source.clone() {
+                self.preview_path(path, Some(0));
+            }
+            return;
+        }
         let replay = self.page == Page::Preview;
         self.preview_for(replay.then_some(0));
     }
@@ -1835,6 +1969,11 @@ impl App {
             let Some(i) = self.index() else {return};
             self.jobs[i].playable()
         };
+        self.preview_path(path, start);
+    }
+
+    /// Explicit starts (including playlist replay) take precedence over resume.
+    fn preview_path(&mut self, path: PathBuf, start: Option<u64>) {
         self.flush_watch();
         self.viewing = None;
         self.preview_seek = false;
@@ -1843,6 +1982,9 @@ impl App {
         self.preview_frames.clear();
         self.preview_current = None;
         self.preview_source = Some(path.clone());
+        // The sidecar markers of this file, when one was written by a scan or
+        // by hand, so the player can show them and honour the skip policy.
+        self.preview_markers = crate::intro_credits_markers::markers_for(&path);
         self.preview_dragging = None;
         self.paused = false;
         self.ms = 0;
@@ -1887,6 +2029,23 @@ impl App {
         self.preview_view.message = "Opening video…".into();
         self.preview_view.transport.play();
         self.preview_view.transport.seek_ms(start_ms);
+        if let Some(store) = self.preview_markers.as_ref() {
+            if !store.markers.is_empty() {
+                let labels: Vec<String> = store
+                    .sorted()
+                    .iter()
+                    .map(|marker| {
+                        format!(
+                            "{} {}",
+                            crate::intro_credits_markers::kind_label(&marker.kind),
+                            crate::intro_credits_markers::store::timecode(marker.start_ms)
+                        )
+                    })
+                    .collect();
+                self.preview_view
+                    .message = format!("Markers: {}", labels.join(", "));
+            }
+        }
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
@@ -1896,7 +2055,11 @@ impl App {
 
     fn preview_stream(&mut self, path: PathBuf, start_ms: u64) {
         self.preview_seek = false;
-        let (tx, rx) = mpsc::sync_channel(1);
+        let audio_only = self.playlist_active
+            && disc_library::audio_codecs::AudioFormat::from_path(&path)
+                .is_some_and(|format| !format.supports_video()
+                    || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mka")));
+        let (tx, rx) = mpsc::sync_channel(if audio_only { 0 } else { 1 });
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
         // there with no peer configured at all. A peer may tighten it, and
@@ -1907,6 +2070,15 @@ impl App {
         self.page = Page::Preview;
         let stats = std::sync::Arc::new(media::PreviewAudio::default());
         self.preview_audio = stats.clone();
+        if audio_only {
+            self.preview_view.message = "Opening audio…".into();
+            thread::spawn(move || {
+                if let Err(e) = playlist_audio(&path, start_ms, &stats, &tx) {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            return;
+        }
         let audio_path = path.clone();
         thread::spawn(move || {
             if let Err(e) = media::preview_audio(&audio_path, &stats) {
@@ -1948,10 +2120,188 @@ impl App {
         });
     }
 
+    /// Handles one playlist transport key drawn under the player.
+    fn playlist_action(&mut self, action: &str) -> R<()> {
+        match action {
+            "next" => self.playlist_step(true),
+            "previous" => self.playlist_step(false),
+            "stop" => {
+                crate::library_playlists::operation(&serde_json::json!({"action": "stop"}))?;
+                self.playlist_end();
+            }
+            other => return Err(format!("Unknown playlist control {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn playlist_end(&mut self) {
+        self.flush_watch();
+        self.stream = None;
+        self.preview_view.transport.pause();
+        self.playlist_active = false;
+        self.playlist_item = None;
+        self.playlist_name.clear();
+        self.playlist_missing.clear();
+        self.playlist_failures.clear();
+        self.playlist_status.clear();
+    }
+
+    /// Walks the running playlist one item in the given direction.
+    fn playlist_step(&mut self, forward: bool) {
+        let action = if forward { "next" } else { "previous" };
+        match crate::library_playlists::operation(&serde_json::json!({"action": action})) {
+            Ok(value) => self.playlist_follow(&value),
+            Err(e) => {
+                self.playlist_status = e.clone();
+                self.prev_error = e;
+            }
+        }
+    }
+
+    /// Opens the item a playlist operation reported and keeps the player
+    /// status, including the scoped errors of missing items, current.
+    fn playlist_follow(&mut self, value: &serde_json::Value) {
+        self.playlist_active = true;
+        self.playlist_item = value["item"]["index"].as_u64().map(|i| i as usize);
+        if value["action"] == "play" {
+            self.playlist_failures.clear();
+        }
+        for entry in value
+            .get("skipped")
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or(&Vec::new())
+        {
+            let path = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let reason = entry
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            let note = format!("{path}: {reason}");
+            if !self.playlist_missing.contains(&note) {
+                self.playlist_missing.push(note);
+            }
+        }
+        self.playlist_name = value
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(mode) = value.get("mode").and_then(serde_json::Value::as_str) {
+            if let Ok(mode) = crate::library_playlists::Mode::parse(mode) {
+                self.playlist_mode = mode;
+            }
+        }
+        let item = value.get("item").filter(|item| !item.is_null());
+        let path = item
+            .and_then(|item| item.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+        match path {
+            Some(path) => {
+                let position = item
+                    .and_then(|item| item.get("position"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let total = item
+                    .and_then(|item| item.get("total"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                self.playlist_status = format!(
+                    "{}  ·  item {position} of {total}  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                if self.playlist_failures.contains(&path) {
+                    self.stream = None;
+                    self.preview_view.transport.pause();
+                    self.playlist_status = format!("{}  ·  No decodable item", self.playlist_name);
+                } else {
+                    self.preview_path(path, Some(0));
+                }
+            }
+            None => {
+                self.flush_watch();
+                self.stream = None;
+                self.page = Page::Preview;
+                self.playlist_status = format!(
+                    "{}  ·  no further item  ·  {}",
+                    self.playlist_name,
+                    self.playlist_mode.as_str()
+                );
+                self.preview_view.message = "Playlist finished".into();
+                self.preview_view.transport.pause();
+            }
+        }
+    }
+
+    /// Adopts the session the shared playlist store holds current so a
+    /// playlist started from another surface plays in the built-in player.
+    /// Returns whether the player state changed.
+    fn refresh_playlist_from_store(&mut self) -> bool {
+        let Ok(value) =
+            crate::library_playlists::operation(&serde_json::json!({"action": "status"}))
+        else {
+            return false;
+        };
+        let Some(active) = value.get("active").filter(|active| !active.is_null()) else {
+            if self.playlist_active {
+                self.playlist_end();
+                return true;
+            }
+            return false;
+        };
+        let stored = active
+            .get("playlist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if self.playlist_active && self.playlist_name == stored
+            && active["mode"] == self.playlist_mode.as_str()
+            && active["item"]["index"].as_u64().map(|i| i as usize) == self.playlist_item
+            && (self.playlist_item.is_none()
+                || active["item"]["path"].as_str().map(PathBuf::from) == self.preview_source)
+        {
+            return false;
+        }
+        if !self.playlist_active && active["exhausted"] == true {
+            return false;
+        }
+        self.playlist_active = true;
+        self.playlist_missing.clear();
+        if active["item"].is_null() && active["exhausted"] == false {
+            // The current path disappeared between the last step and adoption.
+            self.playlist_step(true);
+            return true;
+        }
+        let mut adopted = active.clone();
+        adopted["skipped"] = adopted
+            .get("missing")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        self.playlist_follow(&adopted);
+        true
+    }
+
     fn preview_checkerboard_alpha(&self) -> bool {
         self.studio_settings
             .get_bool("preview_viewport.checkerboard_alpha")
             .unwrap_or(false)
+    }
+
+    /// The position the enabled intro skip holds the playhead at when a frame
+    /// lands at `position_ms`: the end of the intro marker that contains it.
+    /// `None` when the skip policy is off or the file carries no markers.
+    fn intro_skip_target(&self, position_ms: u64) -> Option<u64> {
+        let store = self.preview_markers.as_ref()?;
+        crate::intro_credits_markers::auto_skip_target(
+            store,
+            position_ms,
+            self.studio_settings
+                .get_bool("intro_credits_markers.auto_skip")
+                .unwrap_or(false),
+        )
     }
 
     fn preview_cache_max_frames(&self) -> usize {
@@ -2657,6 +3007,33 @@ impl App {
                 }
                 true
             }
+            "pv:skip_intro" => {
+                if on_ops {
+                    return false;
+                }
+                // Jump past the intro the playhead sits in, or to the next
+                // marker ahead of it, using the sidecar of the open file.
+                let Some(store) = self.preview_markers.clone() else {
+                    return false;
+                };
+                let position = self.preview_view.transport.position.ms;
+                let target = crate::intro_credits_markers::store::skip_intro_target(
+                    &store,
+                    position,
+                )
+                .or_else(|| {
+                    crate::intro_credits_markers::store::next_marker_target(&store, position)
+                });
+                let Some(target) = target else {
+                    return false;
+                };
+                self.paused = true;
+                self.preview_view.transport.pause();
+                self.preview_view.transport.seek_ms(target);
+                self.ms = target as i64;
+                self.sync_preview_frame_to_transport();
+                true
+            }
             _ => false,
         }
     }
@@ -2690,6 +3067,7 @@ impl App {
     }
     fn locked(&self, key: &str) -> bool {
         let allow_library_catalog = key == "lib:library"
+            || key == "lib:playlists"
             || key == "lib:watch"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
@@ -3352,11 +3730,23 @@ impl App {
         } else {
             "Recover".to_string()
         };
+        let has_clearable = self
+            .jobs
+            .iter()
+            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        // Lay out the queue actions from the tabs back toward the title.
+        let tabs_x = left + wide - 318;
+        let gap = 10;
+        let clear_w = disc_library::ui_font::measure_width("Clear finished", 13, true) + 20;
+        let notifications_w = 168;
+        let recover_w = 130;
+        let clear_x = tabs_x - gap - clear_w;
+        let notifications_x = if has_clearable { clear_x } else { tabs_x } - gap - notifications_w;
         self.btn(
             c,
-            left + wide - 580,
+            notifications_x - gap - recover_w,
             yy + 9,
-            130,
+            recover_w,
             30,
             "mm:open",
             &mm_label,
@@ -3372,16 +3762,22 @@ impl App {
             .iter()
             .filter(|j| !(self.hide_saved_in_all && j.phase == "Saved"))
             .count();
-        let has_clearable = self
-            .jobs
-            .iter()
-            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        self.btn(
+            c,
+            notifications_x,
+            yy + 9,
+            notifications_w,
+            30,
+            if self.operation.running { "" } else { "op:notifications" },
+            "Notifications",
+            0,
+        );
         if has_clearable {
             self.btn(
                 c,
-                left + wide - 442,
+                clear_x,
                 yy + 9,
-                114,
+                clear_w,
                 30,
                 "clear_finished",
                 "Clear finished",
@@ -3393,7 +3789,7 @@ impl App {
         let l2 = format!("Saved  {saved}");
         self.seg_row(
             c,
-            left + wide - 318,
+            tabs_x,
             yy + 9,
             302,
             30,
@@ -6013,6 +6409,69 @@ mod ui_tests {
             QUIT.swap(false, Ordering::Relaxed),
             "MENU_QUIT must signal the product event loop to quit cleanly"
         );
+    }
+
+    #[test]
+    fn capture_performance_gui_reports_live_warnings_and_keeps_recording() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-performance-gui");
+        let mut settings = crate::engine_cli::runtime_settings().unwrap();
+        for key in ["audio.mic_device_1", "audio.desktop_device_1"] {
+            settings.set_user(key, crate::settings_registry::SettingValue::Text("Disabled".into())).unwrap();
+        }
+        crate::engine_cli::save_runtime_settings(&settings).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().name == "Color" { break; }
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(app.has_active_capture(), "{}", app.status);
+        let operation = |input: &str| crate::engine_cli::gui_operation("capture_performance", input);
+        operation(r#"{"action":"thresholds","window_frames":1,"render_ms_warn":0}"#).unwrap();
+        assert!(operation(r#"{"action":"thresholds","window_frames":0}"#).is_err());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll();
+            if let Some(view) = crate::capture_performance::live_status() {
+                if view["warnings"]["active"].as_array().unwrap().iter()
+                    .any(|warning| warning["metric"] == "render_ms") {
+                    assert!(view["latest"]["memory_load_percent"].is_number());
+                    assert_eq!(view["audio_underruns"], 0, "video-only scene");
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "{}", app.status);
+            thread::sleep(Duration::from_millis(30));
+        }
+        for mode in ["standard", "professional"] {
+            app.action(&format!("capmode:{mode}")).unwrap();
+            let mut canvas = Canvas::new(1920, 1080);
+            app.draw(&mut canvas);
+            if mode == "standard" {
+                let mut bottom = 0;
+                for action in ["capautorec", "auto", "eject", "cap_src_mgr_open"] {
+                    let hit = app.hits.iter().find(|hit| hit.action == action).unwrap();
+                    assert!(hit.y >= bottom, "{action} overlaps the previous row during capture");
+                    bottom = hit.y + hit.h;
+                }
+            }
+            if let Ok(dir) = std::env::var("DISC_TEST_CAPTURE_PERFORMANCE_IMAGES") {
+                canvas.save_snapshot(&format!("{dir}/capture-{mode}.png"), "Capture performance");
+            }
+            assert!(app.has_active_capture());
+        }
+        app.action("cs_record").unwrap();
+        assert!(!app.has_active_capture());
+        let status = operation(r#"{"action":"status"}"#).unwrap();
+        assert_eq!(status["active"], false);
+        assert!(status["frames"].as_u64().unwrap() > 0);
     }
 
     #[test]
@@ -10259,6 +10718,256 @@ audio_mute track=3 mute=true
         }
     }
 
+    /// A real movie the built-in player can open: two frames of one flat
+    /// colour, written by the product's own encoder.
+    fn write_test_movie(path: &std::path::Path) {
+        use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        use crate::media_pipeline::types::MediaTags;
+        let mut writer =
+            Mp4Writer::create(path, 32, 24, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..2u16 {
+            let level = ((40 + frame * 40) * 257).to_be_bytes();
+            let sample: Vec<u8> = (0..32 * 24)
+                .flat_map(|_| {
+                    let mut pixel = vec![0xffu8, 0xff];
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel.extend_from_slice(&level);
+                    pixel
+                })
+                .collect();
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn library_playlist_panel_plays_audio_skips_a_missing_item_and_presents_video() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("playlist-panel");
+        let mut app = App::try_new(start(true)).unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        let audio = data.path.join("intro.wav");
+        let samples = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        write_wave(&audio, &Soundtrack::new(48_000, 1, samples), WaveFormat::Pcm16).unwrap();
+        let video = crate::guided::tests::playback(&data.path, true);
+        let missing = data.path.join("missing.wav");
+        let capture = |name: &str, canvas: &mut Canvas| {
+            if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                let png = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+                fs::write(PathBuf::from(dir).join(name), png).unwrap();
+            }
+        };
+        let execute = |app: &mut App, canvas: &mut Canvas| {
+            app.action("op:execute").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while app.operation.running {
+                assert!(Instant::now() < deadline, "{}", app.operation.result);
+                thread::sleep(Duration::from_millis(5));
+                app.draw(canvas);
+            }
+            assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        };
+        app.action("lib:playlists").unwrap();
+        assert_eq!(app.operation.action, "status");
+        assert!(app.settings_category_keys(4).iter().any(|v| v.key == "library_playlists.mode"));
+        for action in crate::library_playlists::ACTIONS {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(value["action"], action);
+        }
+        app.action("op:action:create").unwrap();
+        app.action("op:field:name").unwrap();
+        app.input("Matinee");
+        execute(&mut app, &mut canvas);
+        app.action("op:action:add_item").unwrap();
+        app.action("op:list:items").unwrap();
+        for path in [&audio, &missing, &video] {
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["item_count"], 3);
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let lines = operation_result_lines("library_playlists", app.operation.last_response.as_ref(), "").unwrap().0;
+        assert!(lines[0].contains("Matinee"));
+        assert!(lines.iter().any(|line| line.contains("missing.wav")));
+        app.action("op:action:play").unwrap();
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1200, 750, "playlist panel");
+        capture("playlist-panel.png", &mut canvas);
+        execute(&mut app, &mut canvas);
+        assert!(app.page == Page::Preview);
+        assert_eq!(app.preview_source.as_ref(), Some(&audio));
+        let stats = app.preview_audio.clone();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.preview_source.as_ref() != Some(&video) || app.ms == 0 {
+            assert!(Instant::now() < deadline && app.stream.is_some(),
+                "{} {:?} {}", app.playlist_status, app.playlist_missing, app.prev_error);
+            app.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stats.samples.load(Ordering::Relaxed), 4800);
+        assert!(stats.peak.load(Ordering::Relaxed) > 0);
+        assert!(stats.done.load(Ordering::Acquire));
+        assert_eq!(app.playlist_missing.len(), 1);
+        assert!(app.playlist_missing[0].contains("missing.wav"));
+        assert!(app.viewing.as_ref().unwrap().presented);
+        app.draw(&mut canvas);
+        capture("playlist-player.png", &mut canvas);
+        app.action("preview").unwrap();
+        assert_eq!(app.preview_view.transport.position.ms, 0);
+        app.action("close").unwrap();
+        assert!(!app.playlist_active && app.stream.is_none());
+        assert!(app.page == Page::Operations);
+    }
+
+    #[test]
+    fn the_player_follows_a_playlist_and_offers_its_transport() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("playlist-transport");
+        let mut app = App::try_new(start(true)).unwrap();
+
+        let one = home().join("playlist-one.mp4");
+        let two = home().join("playlist-two.mp4");
+        write_test_movie(&one);
+        write_test_movie(&two);
+
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "GUI reel"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "GUI reel", "path": two.display().to_string()
+        }))
+        .unwrap();
+
+        let play = || crate::library_playlists::operation(&serde_json::json!({
+            "action": "play", "name": "GUI reel"
+        })).unwrap();
+        app.playlist_follow(&play());
+        assert!(app.playlist_active, "the started list is live");
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the player opens the first item: {}",
+            app.playlist_status
+        );
+
+        // The transport row is drawn under the player and its hits stay clean
+        // at every supported window size.
+        for (label, cw, ch) in [
+            ("1280x720", 1280, 720),
+            ("1200x750", 1200, 750),
+            ("920x610", 920, 610),
+        ] {
+            let mut canvas = Canvas::new(cw, ch);
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, &format!("playlist-{label}"));
+            for key in ["pl:previous", "pl:next", "pl:stop"] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == key),
+                    "{label}: the {key} control is offered"
+                );
+            }
+        }
+
+        // The transport walks the list and ends the session.
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("item 2 of 2"),
+            "Next opens the second item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+        assert!(!app.playlist_active, "Stop ends the session");
+        assert!(app.stream.is_none());
+        assert!(app.playlist_status.is_empty());
+
+        app.playlist_follow(&play());
+        crate::library_playlists::operation(&serde_json::json!({"action":"next"})).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert_eq!(app.preview_source.as_ref(), Some(&two));
+        crate::library_playlists::operation(&serde_json::json!({"action":"stop"})).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert!(app.stream.is_none());
+
+        // A list started from another surface is adopted by the player.
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "create", "name": "Outside"
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "add_item", "name": "Outside", "path": one.display().to_string()
+        }))
+        .unwrap();
+        crate::library_playlists::operation(&serde_json::json!({
+            "action": "play", "name": "Outside"
+        }))
+        .unwrap();
+        app.page = Page::Library;
+        app.playlist_checked = None;
+        app.poll();
+        assert!(app.page == Page::Preview);
+        assert!(app.playlist_active);
+        assert_eq!(app.playlist_name, "Outside");
+        assert!(
+            app.playlist_status.contains("item 1 of 1"),
+            "the adopted list opens its item: {}",
+            app.playlist_status
+        );
+        app.action("pl:stop").unwrap();
+
+        let _ = play();
+        fs::remove_file(&one).unwrap();
+        assert!(app.refresh_playlist_from_store());
+        assert_eq!(app.preview_source.as_ref(), Some(&two));
+        app.action("pl:stop").unwrap();
+        write_test_movie(&one);
+
+        // A vanished item is a scoped error the player survives: the session
+        // reports the missing item and finishes instead of failing.
+        fs::remove_file(&two).unwrap();
+        app.playlist_follow(&play());
+        assert!(
+            app.playlist_status.contains("item 1 of 2"),
+            "the surviving item opens: {}",
+            app.playlist_status
+        );
+        app.action("pl:next").unwrap();
+        assert!(
+            app.playlist_status.contains("no further item"),
+            "the session ends after the missing item: {}",
+            app.playlist_status
+        );
+        assert_eq!(
+            app.preview_view.message, "Playlist finished",
+            "the player says the list finished"
+        );
+        assert!(
+            !app.playlist_missing.is_empty(),
+            "the vanished item is reported as a scoped error"
+        );
+        assert!(
+            app.playlist_missing
+                .iter()
+                .any(|note| note.contains("the file is missing")),
+            "the scoped error names its reason: {:?}",
+            app.playlist_missing
+        );
+    }
+
     #[test]
     fn moved_media_gui_relinks_donor_folder_with_folder_picker() {
         use disc_library::media_pipeline::mpeg2::{
@@ -10672,6 +11381,89 @@ audio_mute track=3 mute=true
             skipped.record(&record_id).unwrap().state,
             crate::moved_media::RecoveryState::Skipped
         );
+    }
+
+    #[test]
+    fn settings_ui_reflects_flv_speech_boost_default_and_explicit_toggle() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("flv-speech-boost-ui");
+        let mut app = App::try_new(start(true)).expect("load fresh app");
+        let mut canvas = Canvas::new(1440, 900);
+        app.page = Page::Settings;
+        app.settings_tab = 5; // studio.json / all settings
+
+        // Under default MP4, speech_boost.enabled is BuiltInDefault=true with no FLV notice.
+        let mp4_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            mp4_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(mp4_view.notice.is_none());
+
+        // Switch recording container to FLV via the settings UI action.
+        app.action("cfg:set:output.container:flv").unwrap();
+        let flv_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            flv_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.default,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            flv_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+        assert!(flv_view.notice.is_some_and(|n| n.contains("FLV")));
+
+        // Filter to speech_boost.enabled in the native Settings UI and verify clean layout.
+        app.action("cfg:search").unwrap();
+        app.input("speech_boost.enabled");
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-default-1440x900");
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "cfg:toggle:speech_boost.enabled"),
+            "speech_boost.enabled toggle must be present in Settings UI"
+        );
+
+        // Clicking toggle explicitly opts into Enhanced FLV multitrack (UserOverride=true).
+        app.action("cfg:toggle:speech_boost.enabled").unwrap();
+        let toggled_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            toggled_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert_eq!(
+            toggled_view.origin,
+            crate::settings_registry::Origin::UserOverride
+        );
+        assert!(toggled_view.notice.is_some_and(|n| n.contains("multitrack")));
+        app.draw(&mut canvas);
+        assert_clean_hit_geometry(&app, 1440, 900, "flv-speech-boost-override-1440x900");
+
+        // Resetting restores the truthful FLV built-in default (false).
+        app.action("cfg:clear:speech_boost.enabled").unwrap();
+        let cleared_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            cleared_view.value,
+            crate::settings_registry::SettingValue::Bool(false)
+        );
+        assert_eq!(
+            cleared_view.origin,
+            crate::settings_registry::Origin::BuiltInDefault
+        );
+
+        // Switching back to MP4 restores speech_boost.enabled=true with no FLV notice.
+        app.action("cfg:set:output.container:mp4").unwrap();
+        let restored_view = app.studio_settings.view("speech_boost.enabled").unwrap();
+        assert_eq!(
+            restored_view.value,
+            crate::settings_registry::SettingValue::Bool(true)
+        );
+        assert!(restored_view.notice.is_none());
     }
 }
 

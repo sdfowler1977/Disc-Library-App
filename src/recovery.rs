@@ -1165,7 +1165,7 @@ mod tests {
         let dir = home().join(id());
         fs::create_dir_all(&dir).unwrap();
         let sample = PathBuf::from(std::env::var_os("DISC_DAMAGED_SAMPLE").unwrap());
-        let ff = PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
+
         let mut j = Job::new(dir.clone(), None);
         j.name = "Demo & test".into();
         fs::create_dir_all(j.local()).unwrap();
@@ -1228,7 +1228,7 @@ mod tests {
         );
         j.phase = "Attention".into();
         let review = j.recovery_preview().unwrap();
-        assert!(ff_cmd(&ff, &review));
+        assert!(decodes_picture_and_sound(&review));
         assert!(!j.local().join("complete").exists());
         assert!(j.saved.as_os_str().is_empty());
         let cfg = Config {
@@ -1268,19 +1268,47 @@ mod tests {
         .unwrap();
         crate::planner::render(&result).unwrap();
         crate::planner::verify(&result, "Recovered sample").unwrap();
-        assert!(ff_cmd(&ff, &result.join("verified.mp4")));
+        assert!(decodes_picture_and_sound(&result.join("verified.mp4")));
         fs::write(result.join("feature.mpg"), vec![0; bytes.len()]).unwrap();
         assert!(verify_sector_bytes(&result).is_err());
     }
-    fn ff_cmd(ff: &Path, p: &Path) -> bool {
-        Command::new(ff)
-            .args(["-v", "error", "-xerror", "-i"])
-            .arg(p)
-            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
-            .output()
-            .unwrap()
-            .status
-            .success()
+    fn decodes_picture_and_sound(path: &Path) -> bool {
+        use crate::media_pipeline::{aac_lc, ac3, h264, mp4};
+        let tracks = mp4::read_tracks(path).unwrap();
+        let mut file = fs::File::open(path).unwrap();
+        let mut pictures = 0;
+        let mut samples = 0;
+        for track in tracks {
+            let packets = (0..track.sizes.len())
+                .map(|i| mp4::read_sample(&mut file, &track, i).unwrap())
+                .collect::<Vec<_>>();
+            if track.is_video() {
+                let mut decoder = h264::BaselineH264Decoder::from_avcc(&track.avcc_record).unwrap();
+                for packet in packets {
+                    let frame = decoder.decode_avcc_sample(&packet).unwrap();
+                    assert_eq!(frame.y.len(), frame.width * frame.height);
+                    pictures += 1;
+                }
+            } else if track.is_audio() {
+                let pcm = match track.codec.as_str() {
+                    "mp4a" => aac_lc::decode_audio_with_rate(
+                        &packets, usize::from(track.channels), track.sample_rate,
+                    ).unwrap(),
+                    "ac-3" => {
+                        let mut decoder = ac3::Ac3StreamDecoder::new();
+                        let mut pcm = Vec::new();
+                        for packet in packets {
+                            decoder.decode_chunk(&packet, &mut pcm).unwrap();
+                        }
+                        pcm
+                    }
+                    other => panic!("unexpected recovery audio {other}"),
+                };
+                assert!(pcm.iter().all(|s| s.is_finite()));
+                samples += pcm.len();
+            }
+        }
+        pictures > 0 && samples > 0
     }
 }
 

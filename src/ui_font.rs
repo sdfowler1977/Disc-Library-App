@@ -7,7 +7,7 @@
 
 /// Base bitmap glyph cell: 6 columns x 9 rows (bit 5 = leftmost column, bit 0 = rightmost).
 /// Row 0 is top ascender, row 6 is baseline, rows 7..=8 are descenders.
-fn glyph_6x9(ch: char) -> (&'static [u8; 9], u8) {
+const fn base_glyph(ch: char) -> (&'static [u8; 9], u8) {
     match ch {
         ' ' => (&[0, 0, 0, 0, 0, 0, 0, 0, 0], 4),
         '!' => (&[0x10, 0x10, 0x10, 0x10, 0x10, 0x00, 0x10, 0, 0], 3),
@@ -116,6 +116,53 @@ fn glyph_6x9(ch: char) -> (&'static [u8; 9], u8) {
         '°' => (&[0x18, 0x24, 0x18, 0, 0, 0, 0, 0, 0], 5),
         '±' => (&[0x08, 0x3E, 0x08, 0, 0x3E, 0, 0, 0, 0], 6),
         _ => (&[0x1E, 0x22, 0x22, 0x22, 0x22, 0x22, 0x1E, 0, 0], 6),
+    }
+}
+
+pub fn glyph_6x9(ch: char) -> (&'static [u8; 9], u8) {
+    // Lowercase letters leave the first two rows free for national accents.
+    macro_rules! accented {
+        ($base:literal, $first:expr, $second:expr) => {{
+            const BITMAP: [u8; 9] = {
+                let mut rows = *base_glyph($base).0;
+                rows[0] = $first;
+                rows[1] = $second;
+                rows
+            };
+            (&BITMAP, 6)
+        }};
+    }
+    match ch {
+        'ä' => accented!('a', 0x14, 0),
+        'ë' => accented!('e', 0x14, 0),
+        'ö' => accented!('o', 0x14, 0),
+        'ü' => accented!('u', 0x14, 0),
+        'á' => accented!('a', 0x04, 0x08),
+        'é' => accented!('e', 0x04, 0x08),
+        'ó' => accented!('o', 0x04, 0x08),
+        'ú' => accented!('u', 0x04, 0x08),
+        'à' => accented!('a', 0x10, 0x08),
+        'è' => accented!('e', 0x10, 0x08),
+        'ò' => accented!('o', 0x10, 0x08),
+        'ù' => accented!('u', 0x10, 0x08),
+        'â' => accented!('a', 0x08, 0x14),
+        'ê' => accented!('e', 0x08, 0x14),
+        'ô' => accented!('o', 0x08, 0x14),
+        'û' => accented!('u', 0x08, 0x14),
+        'ñ' => accented!('n', 0x12, 0x2c),
+        'š' => accented!('s', 0x14, 0x08),
+        'č' => accented!('c', 0x14, 0x08),
+        'ž' => accented!('z', 0x14, 0x08),
+        'Ä' => (&[0x14, 0, 0x1c, 0x22, 0x3e, 0x22, 0x22, 0, 0], 6),
+        'Ö' => (&[0x14, 0, 0x1c, 0x22, 0x22, 0x22, 0x1c, 0, 0], 6),
+        'Ü' => (&[0x14, 0, 0x22, 0x22, 0x22, 0x22, 0x1c, 0, 0], 6),
+        'ß' => (&[0x1c, 0x22, 0x24, 0x28, 0x24, 0x22, 0x2c, 0x20, 0], 6),
+        'ç' => (&[0, 0, 0x1e, 0x20, 0x20, 0x20, 0x1e, 0x04, 0x18], 6),
+        'ï' => (&[0x28, 0, 0x10, 0x10, 0x10, 0x10, 0x10, 0, 0], 5),
+        'í' => (&[0x08, 0x10, 0, 0x10, 0x10, 0x10, 0x10, 0, 0], 4),
+        'ì' => (&[0x20, 0x10, 0, 0x10, 0x10, 0x10, 0x10, 0, 0], 4),
+        'î' => (&[0x10, 0x28, 0, 0x10, 0x10, 0x10, 0x10, 0, 0], 5),
+        _ => base_glyph(ch),
     }
 }
 
@@ -280,6 +327,15 @@ pub fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teletext_subtitles_national_letters_have_distinct_glyphs() {
+        for ch in "ÄÖÜäöüßéçèêóáúíñ".chars() {
+            assert_ne!(glyph_6x9(ch), glyph_6x9('�'), "{ch}");
+        }
+        assert_ne!(glyph_6x9('u'), glyph_6x9('ü'));
+        assert_ne!(glyph_6x9('è'), glyph_6x9('é'));
+    }
 
     #[test]
     fn renders_visible_antialiased_pixels_and_respects_alignment_and_truncation() {

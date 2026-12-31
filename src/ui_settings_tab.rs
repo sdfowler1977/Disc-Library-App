@@ -1483,14 +1483,32 @@ impl App {
             let peer_setting = view.key == "autopilot" && !is_json_tab;
             let label = if peer_setting { "Autopilot peer access" } else { view.label };
             c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
+            let origin_text = if self.scene_options().is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                "Global"
+            } else {
+                view.origin.label()
+            };
+            let sub_text = match view.notice {
+                Some(notice) => format!("{}  ·  {}  ·  {}", view.key, origin_text, notice),
+                None => format!("{}  ·  {}", view.key, origin_text),
+            };
+            let sub_col = if view.notice.is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                AMBER
+            } else {
+                origin_col
+            };
             c.txt(
                 ix + 8,
                 ry + 17,
                 label_w,
-                &format!("{}  ·  {}", view.key, if self.scene_options().is_some() && view.origin == crate::settings_registry::Origin::BuiltInDefault { "Global" } else { view.origin.label() }),
+                &sub_text,
                 10,
                 false,
-                origin_col,
+                sub_col,
             );
 
             let ctrl_x = ix + iw - 324;
@@ -1542,6 +1560,10 @@ impl App {
                             if on { "Enabled" } else { "Disabled" },
                             if on { 2 } else { 0 },
                         );
+                        if view.notice.is_some() {
+                            let badge = if on { "FLV multitrack" } else { "FLV single-track" };
+                            c.txt(ctrl_x + 118, ry + 9, 132, badge, 10, true, AMBER);
+                        }
                     }
                     crate::settings_registry::Rule::Choice(_) if view.key == "memory_budget.mode" => {
                         let cur_mode = view.value.as_text().unwrap_or("standard");
@@ -1620,6 +1642,7 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::PositiveFraction
                     | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
@@ -1692,13 +1715,16 @@ impl App {
                     | crate::settings_registry::Rule::SourceFiltersJson
                     | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::ScrollSourcesJson
+                    | crate::settings_registry::Rule::ScrollBoundsJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits
-                    | crate::settings_registry::Rule::TiffChannelSampleFormats => {
+                    | crate::settings_registry::Rule::TiffChannelSampleFormats
+                    | crate::settings_registry::Rule::PositiveIntList => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -2289,7 +2315,8 @@ impl App {
                         0.25
                     } else {
                         match rule {
-                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::Fraction
+                            | crate::settings_registry::Rule::PositiveFraction => 0.05,
                             crate::settings_registry::Rule::SignedUnit => 0.1,
                             crate::settings_registry::Rule::DisplayDpi => 24.0,
                             _ => 1.0,
@@ -2304,6 +2331,8 @@ impl App {
                         next = next.clamp(0.0, 1.0);
                     } else if rule == crate::settings_registry::Rule::SignedUnit {
                         next = ((next * 100.0).round() / 100.0).clamp(-1.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::PositiveFraction {
+                        next = next.clamp(0.05, 1.0);
                     } else if rule == crate::settings_registry::Rule::Percentage {
                         next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {

@@ -1454,6 +1454,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
                     height: sub.height,
                     palette_yuv: sub.palette_yuv,
                     enabled: sub.default_enabled,
+                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                     samples: sub
                         .samples
                         .into_iter()

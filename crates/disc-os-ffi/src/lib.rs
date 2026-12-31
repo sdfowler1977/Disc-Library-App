@@ -5,6 +5,7 @@ pub mod accel;
 pub mod capture_devices;
 pub mod cdda;
 pub mod compute;
+pub mod cpu_load;
 pub mod video_decode;
 pub mod drives;
 pub mod encode_settings;
@@ -40,6 +41,7 @@ pub mod audio_linux;
 pub mod audio_out;
 pub mod h264_annexb;
 pub mod midi;
+pub mod notifications;
 pub mod vcam_com;
 pub mod vcam_win;
 #[cfg(target_os = "linux")]

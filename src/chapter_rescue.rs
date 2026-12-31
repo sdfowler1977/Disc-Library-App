@@ -1249,6 +1249,7 @@ impl Job {
                                     height: tr.height,
                                     palette_yuv: tr.palette_yuv,
                                     enabled: tr.default_enabled,
+                                    format: crate::media_pipeline::mux::SubtitleFormat::VobSub,
                                     samples: Vec::new(),
                                 }
                             });
@@ -1502,6 +1503,8 @@ pub fn resume_chapters(id: &str) -> R<String> {
     let _ = printer.join();
     job.persist()?;
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result.map(|p| p.display().to_string())
 }
 #[test]

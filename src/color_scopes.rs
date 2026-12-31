@@ -3689,7 +3689,7 @@ pub(crate) fn decode_still_picture(
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return Ok((media::decode_jpeg(path, bytes)?, "jpeg"));
     }
-    if let Some(decoded) = media::decode_still_bytes(path, bytes)? {
+    if let Some(decoded) = media::decode_still_bytes_with_alpha(path, bytes, preserve)? {
         return Ok(decoded);
     }
     Err(format!(
@@ -3894,7 +3894,7 @@ impl Staged {
 }
 
 // The fixed-code compressor holds a dictionary of 8192 sample positions.
-const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
+pub(crate) const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
 
 fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
     let ext = validate_picture_output_path(path)?;
@@ -3928,6 +3928,18 @@ pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
 /// standards-compliant 8-bit RGBA PNG (`color_type = 6`) with zero metadata.
 pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8>> {
     media::encode_rgba8_png_direct(width, height, rgba)
+}
+
+/// Encode straight-alpha 8-bit RGBA pixels as an 8-bit RGBA PNG preserving
+/// optional `cICP` primaries/transfer metadata needed for playback.
+pub(crate) fn encode_rgba8_png_with_cicp(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
+    media::encode_rgba8_png_cicp_direct(width, height, rgba, primaries, transfer)
 }
 
 /// Encode 16-bit RGB or straight-alpha RGBA samples (`width * height` pixels)
