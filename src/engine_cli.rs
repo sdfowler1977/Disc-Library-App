@@ -2384,6 +2384,9 @@ fn validate_strict_operation_fields(
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
+        "emboss_effect" => {
+            crate::emboss_effect::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -7776,6 +7779,7 @@ mod tests {
             target: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -9124,6 +9128,9 @@ fn operation_defaults_inner(
     if name == "auto_reframe" {
         crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "emboss_effect" {
+        crate::emboss_effect::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -10172,6 +10179,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "tilt_shift"
             | "motion_blur"
             | "watercolor_effect"
+            | "emboss_effect"
             | "psd_sequence"
             | "library_playlists"
             | "farbfeld_sequence"
@@ -11803,6 +11811,7 @@ fn run_operation_inner(
         | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "emboss_effect" => emboss_effect::operation(&x),
         "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
@@ -12209,6 +12218,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Screen the first frame of a source for the live preview of the emboss
+/// operation panel. The preview carries the picture before the relief and
+/// the picture the relief is cast over.
+pub(crate) fn emboss_preview(input: &Value) -> R<crate::emboss_effect::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::emboss_effect::preview(input)
 }
 
 /// Render the first frame of a source for the live preview of the kaleidoscope

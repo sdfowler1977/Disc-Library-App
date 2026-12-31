@@ -7236,6 +7236,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "emboss_effect",
+        "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range_start, time_range_end, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "kaleidoscope",
         "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",

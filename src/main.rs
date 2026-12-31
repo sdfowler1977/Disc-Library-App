@@ -43,6 +43,7 @@ mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
 mod halftone_print;
+mod emboss_effect;
 mod kaleidoscope;
 mod tilt_shift;
 mod motion_blur;

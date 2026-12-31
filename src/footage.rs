@@ -1054,13 +1054,23 @@ fn probe_mp4_png(
     path: &Path,
     video: &mp4::Mp4Track,
 ) -> (u8, bool, Option<disc_library::time_remap::ColorMetadata>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let (Some(&offset), Some(&size)) = (video.offsets.first(), video.sizes.first()) else {
+        return (8, true, None);
+    };
     let Ok(mut file) = std::fs::File::open(path) else {
         return (8, true, None);
     };
-    let Ok(sample) = mp4::read_sample(&mut file, video, 0) else {
-        return (8, true, None);
-    };
-    if sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+    // Read the sample header window in place instead of inflating the whole
+    // sample: a pixel body larger than the conversion memory budget must
+    // still report its true bit depth and alpha, and the ancillary chunks
+    // that carry embedded colour live right behind IHDR.
+    const PNG_HEADER_PROBE_WINDOW: u32 = 1 << 20;
+    let window = size.min(PNG_HEADER_PROBE_WINDOW) as usize;
+    let mut sample = vec![0u8; window];
+    let header_read = file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut sample).is_ok();
+    if !header_read || sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return (8, true, None);
     }
     let depth = if sample[24] > 8 { 16 } else { 8 };
@@ -2404,6 +2414,13 @@ fn is_mp4_like_extension(path: &Path) -> bool {
 
 fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     let tracks = mp4::read_tracks(path)?;
+    mp4_precision_header(path, &tracks)
+}
+
+pub(crate) fn mp4_precision_header(
+    path: &Path,
+    tracks: &[mp4::Mp4Track],
+) -> Result<PrecisionHeader, String> {
     let video = tracks
         .iter()
         .find(|t| t.is_video())
@@ -2412,6 +2429,7 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         video.codec.as_str(),
         "avc1"
             | "avc3"
+            | "av01"
             | "hvc1"
             | "hev1"
             | "png "
@@ -2490,6 +2508,22 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             fallback_color,
             container_color.is_some(),
             false,
+        )
+    } else if video.codec == "av01" {
+        use disc_library::time_remap::ChromaSubsampling;
+        let cfg = crate::hevc_av1::parse_av1c(&video.avcc_record)?;
+        let chroma = match (cfg.chroma_subsampling_x, cfg.chroma_subsampling_y) {
+            (true, true) => ChromaSubsampling::Yuv420,
+            (true, false) => ChromaSubsampling::Yuv422,
+            _ => ChromaSubsampling::Yuv444,
+        };
+        (
+            cfg.bit_depth,
+            chroma,
+            false,
+            fallback_color,
+            container_color.is_some(),
+            true,
         )
     } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
         let cfg = crate::hevc_av1::parse_hvcc(&video.avcc_record)?;
@@ -3183,6 +3217,46 @@ impl PrecisionVideoReader {
                 let w = video.width as usize;
                 let h = video.height as usize;
                 let col = *color;
+                if video.codec == "av01" {
+                    use disc_library::time_remap::YuvPicture;
+                    let mut picture = None;
+                    crate::media_pipeline::video_track::stream_ordered_av1_frames_from(
+                        file,
+                        video,
+                        display_index,
+                        |_, frame| {
+                            let depth = frame.bit_depth();
+                            if depth != self.header.bit_depth {
+                                return Err("AV1 picture depth differs from its track".into());
+                            }
+                            let planes = if depth > 8 {
+                                YuvPicture::new(
+                                    frame.width as u32,
+                                    frame.height as u32,
+                                    depth,
+                                    self.header.chroma,
+                                    col,
+                                    frame.y16,
+                                    frame.u16_plane,
+                                    frame.v16_plane,
+                                    None,
+                                )
+                            } else {
+                                YuvPicture::from_yuv420p8(
+                                    frame.width,
+                                    frame.height,
+                                    col,
+                                    &frame.y,
+                                    &frame.u,
+                                    &frame.v,
+                                )
+                            };
+                            picture = Some(PrecisionFrame::Yuv(planes.map_err(|e| e.to_string())?));
+                            Ok(false)
+                        },
+                    )?;
+                    return picture.ok_or_else(|| "AV1 decoder returned no picture".into());
+                }
                 if video.codec == "v210" {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Yuv(unpack_v210(&sample, w, h, col)?));

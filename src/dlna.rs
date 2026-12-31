@@ -4305,6 +4305,7 @@ pub fn transcode_for_renderer(source: &Path, config: &DlnaConfig) -> R<PathBuf> 
         audio_out: None,
         neural: None,
         reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     crate::media_pipeline::transcode(&mut request)?;

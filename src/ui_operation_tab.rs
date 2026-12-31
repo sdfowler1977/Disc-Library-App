@@ -77,6 +77,9 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+/// The pictures of the emboss preview: the source before the relief, and the
+/// picture the relief is cast over.
+type EmbossFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type KaleidoscopeFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type MotionBlurFrame = MenuFrame<crate::memory_budget::DispatchLease>;
@@ -116,6 +119,28 @@ fn paint_frame_for_canvas(
         rgba,
         _preview_lease: Some(lease),
     })
+}
+/// Carry the preview of the emboss panel onto the canvas as the picture
+/// before the relief and the picture the relief is cast over.
+fn emboss_frames_for_canvas(
+    preview: crate::emboss_effect::Preview,
+) -> Result<(EmbossFrame, EmbossFrame), String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.before.len() != bytes || preview.after.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    let before = MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.before,
+        _preview_lease: None,
+    };
+    let after = paint_frame_for_canvas(preview.width, preview.height, preview.after, preview._lease)?;
+    Ok((before, after))
 }
 fn kaleidoscope_frame_for_canvas(
     preview: crate::kaleidoscope::Preview,
@@ -12833,6 +12858,7 @@ fn operation_result_lines(
                 | "motion_blur"
                 | "bloom_effect"
                 | "watercolor_effect"
+                | "emboss_effect"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -13392,6 +13418,12 @@ struct OperationPanel {
     paint_preview_key: String,
     paint_preview_pending: String,
     paint_preview_error: String,
+    emboss_frames: Option<(EmbossFrame, EmbossFrame)>,
+    emboss_view: bool,
+    emboss_preview_rx: Option<Receiver<Result<(EmbossFrame, EmbossFrame), String>>>,
+    emboss_preview_key: String,
+    emboss_preview_pending: String,
+    emboss_preview_error: String,
     kaleidoscope_frame: Option<KaleidoscopeFrame>,
     kaleidoscope_view: bool,
     kaleidoscope_preview_rx: Option<Receiver<Result<KaleidoscopeFrame, String>>>,
@@ -13556,6 +13588,12 @@ impl Default for OperationPanel {
             paint_preview_key: String::new(),
             paint_preview_pending: String::new(),
             paint_preview_error: String::new(),
+            emboss_frames: None,
+            emboss_view: false,
+            emboss_preview_rx: None,
+            emboss_preview_key: String::new(),
+            emboss_preview_pending: String::new(),
+            emboss_preview_error: String::new(),
             kaleidoscope_frame: None,
             kaleidoscope_view: false,
             kaleidoscope_preview_rx: None,
@@ -16618,6 +16656,11 @@ impl App {
         if key == "op:paint-close" || key == "op:paint-view" {
             self.operation.paint_view =
                 key == "op:paint-view" && self.operation.paint_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:emboss-close" || key == "op:emboss-view" {
+            self.operation.emboss_view =
+                key == "op:emboss-view" && self.operation.emboss_frames.is_some();
             return Ok(());
         }
         if key == "op:kaleidoscope-close" || key == "op:kaleidoscope-view" {
@@ -19994,6 +20037,72 @@ impl App {
             self.operation.paint_frame = None;
             self.operation.paint_view = false;
         }
+        if let Some(rx) = &self.operation.emboss_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.emboss_preview_rx = None;
+                if self.operation.emboss_preview_key == self.operation.emboss_preview_pending {
+                    match result {
+                        Ok(frames) => {
+                            self.operation.emboss_frames = Some(frames);
+                            self.operation.emboss_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.emboss_frames = None;
+                            self.operation.emboss_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.emboss_preview_key.clear();
+                }
+            }
+        }
+        // The relief is previewed as the panel changes, so the picture before
+        // the relief and the picture the relief is cast over are on show
+        // before the operation runs.
+        let request = (self.operation.kind == "emboss_effect")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.emboss_preview_pending {
+                self.operation.emboss_frames = None;
+                self.operation.emboss_view = false;
+                self.operation.emboss_preview_error.clear();
+                self.operation.emboss_preview_pending = key.clone();
+            }
+            if self.operation.emboss_preview_rx.is_none()
+                && key != self.operation.emboss_preview_key
+            {
+                self.operation.emboss_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::emboss_preview(&value)
+                        .and_then(emboss_frames_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.emboss_preview_rx = Some(rx),
+                    Err(e) => self.operation.emboss_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.emboss_preview_pending.clear();
+            self.operation.emboss_preview_key.clear();
+            self.operation.emboss_preview_error.clear();
+            self.operation.emboss_frames = None;
+            self.operation.emboss_view = false;
+        }
         if let Some(rx) = &self.operation.kaleidoscope_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -20668,6 +20777,18 @@ impl App {
                 c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:paint-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.emboss_view && self.operation.kind == "emboss_effect" {
+            if let Some((before, after)) = &self.operation.emboss_frames {
+                c.txt(x + 24, 107, width - 200, "Emboss relief · before and after", 22, true, WHITE);
+                let half = (width - 72) / 2;
+                c.txt(x + 24, 150, half, "Source", 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, "Embossed", 14, true, SOFT);
+                draw_color_frame(c, before, x + 24, 174, half, h - 236);
+                draw_color_frame(c, after, x + 48 + half, 174, half, h - 236);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:emboss-close", "Back", 0);
                 return;
             }
         }
@@ -22784,6 +22905,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "emboss_effect" {
+            let label = if self.operation.emboss_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.emboss_frames.is_some() { "View before and after" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.emboss_frames.is_some() { "op:emboss-view" } else { "" }, label, 0);
         } else if self.operation.kind == "kaleidoscope" {
             let label = if self.operation.kaleidoscope_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.kaleidoscope_frame.is_some() { "View kaleidoscope" }
@@ -23096,6 +23223,9 @@ impl App {
                 && !self.operation.paint_preview_error.is_empty()
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "emboss_effect" && !self.operation.emboss_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.emboss_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "kaleidoscope" && !self.operation.kaleidoscope_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.kaleidoscope_preview_error), 13, false, AMBER);
@@ -37159,6 +37289,70 @@ mod operation_tests {
             err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{err_lines:?}"
         );
+    }
+
+    #[test]
+    fn emboss_preview_and_export_share_the_sixteen_bit_relief() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("emboss-panel");
+        let source = data.path.join("rings.ppm");
+        let output = data.path.join("relief.ppm");
+        let header = b"P6\n128 96\n65535\n";
+        let mut ppm = header.to_vec();
+        for y in 0..96 {
+            for x in 0..128 {
+                let radius = (f64::from(x) - 63.5).hypot(f64::from(y) - 47.5);
+                let level = (32000.0 + 26000.0 * (radius * 0.42).cos()) as u16;
+                ppm.extend_from_slice(&level.to_be_bytes().repeat(3));
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:emboss_effect").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.emboss_frames.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (before, after) = app
+            .operation
+            .emboss_frames
+            .as_ref()
+            .unwrap_or_else(|| panic!("{}", app.operation.emboss_preview_error));
+        assert_ne!(before.rgba, after.rgba);
+        assert_eq!(
+            after._preview_lease.as_ref().unwrap().host_bytes(),
+            128 * 96 * 8
+        );
+        let displayed = after.rgba.clone();
+        assert!(app.hits.iter().any(|h| h.action == "op:emboss-view"));
+        app.action("op:emboss-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:emboss-close"));
+        if let Some(path) = std::env::var_os("DISC_EMBOSS_PREVIEW_SNAPSHOT") {
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+        app.action("op:emboss-close").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let written = fs::read(output).unwrap();
+        let samples = written.strip_prefix(header).unwrap();
+        assert_eq!(samples.len(), 128 * 96 * 6);
+        for (pixel, samples) in displayed.chunks_exact(4).zip(samples.chunks_exact(6)) {
+            let value = u16::from_be_bytes([samples[0], samples[1]]);
+            assert_eq!(pixel[0], ((u32::from(value) + 128) / 257) as u8);
+        }
     }
 
     #[test]

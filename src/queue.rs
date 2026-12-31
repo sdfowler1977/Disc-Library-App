@@ -1132,6 +1132,7 @@ impl Job {
                 audio_out: None,
                 neural: None,
                 reframe: None,
+                picture_hook: None,
                 progress: &mut mkv_progress,
             };
             crate::media_pipeline::remux(&mut remux_req)?;
