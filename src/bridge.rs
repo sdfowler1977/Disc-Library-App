@@ -9467,6 +9467,70 @@ fn operation_tool_radio_recorder(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_radio_song_history(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input": {"type": ["object", "string"]},
+        "action": {"type": "string", "enum": crate::radio_song_history::RADIO_SONG_HISTORY_ACTIONS,
+            "description": "status, record, list, search, filter, export, save_audio, prune, remove or clear"},
+        "entry_id": {"type": "integer", "minimum": 0,
+            "description": "History entry number to save, remove or replace audio for"},
+        "station_id": {"type": "string",
+            "description": "Station id to record the song for or to filter by"},
+        "station_name": {"type": "string",
+            "description": "Station name to record the song for or to filter by"},
+        "url": {"type": "string",
+            "description": "Stream url to record the song for or to filter by"},
+        "title": {"type": "string", "description": "Song title"},
+        "artist": {"type": "string", "description": "Performing artist"},
+        "album": {"type": "string", "description": "Album name"},
+        "genre": {"type": "string", "description": "Station or song genre to record or filter by"},
+        "source": {"type": "string",
+            "description": "Where the entry came from, for example a recording or a live capture"},
+        "wishlist_matched": {"type": "boolean",
+            "description": "Set or restrict by the wishlist match of the song"},
+        "query": {"type": "string",
+            "description": "Text matched against title, artist, album, station and genre"},
+        "started_epoch_secs": {"type": "integer", "minimum": 0,
+            "description": "Playback start time in Unix seconds"},
+        "ended_epoch_secs": {"type": "integer", "minimum": 0,
+            "description": "Playback end time in Unix seconds"},
+        "duration_seconds": {"type": "integer", "minimum": 0,
+            "description": "Playback length in seconds"},
+        "from_epoch_secs": {"type": "integer", "minimum": 0,
+            "description": "Lower time bound of a filter in Unix seconds"},
+        "to_epoch_secs": {"type": "integer", "minimum": 0,
+            "description": "Upper time bound of a filter in Unix seconds"},
+        "now_epoch_secs": {"type": "integer", "minimum": 0,
+            "description": "Reference time in Unix seconds for pruning"},
+        "audio_path": {"type": "string",
+            "description": "Recording or buffer file to attach to the entry"},
+        "output": {"type": "string", "description": "Export file path"},
+        "offset": {"type": "integer", "minimum": 0,
+            "description": "Number of entries to skip"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1000,
+            "description": "Largest number of entries to return"},
+        "has_audio": {"type": "boolean",
+            "description": "Restrict to entries that carry audio"},
+        "audio_saved": {"type": "boolean",
+            "description": "Restrict to entries whose audio is saved"},
+        "keep_audio": {"type": "boolean",
+            "description": "Keep a copy of the song audio with the history"},
+        "retention_seconds": {"type": "integer", "minimum": 0,
+            "description": "Keep entries for this many seconds; 0 keeps every entry"},
+        "overwrite": {"type": "boolean", "description": "Replace an existing export file"},
+        "remove_audio": {"type": "boolean",
+            "description": "Delete the saved audio along with the entry"},
+        "move": {"type": "boolean",
+            "description": "Move the audio file into the history folder"},
+        "replace": {"type": "boolean",
+            "description": "Replace audio already attached to the entry"},
+        "workers": {"type": "integer", "minimum": 0,
+            "description": "Parallel workers for the history scans, audio copies and pruning; 0 uses the automatic multicore count"}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_podcast_manager(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -12518,6 +12582,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("crash_safe_recover", operation_tool_crash_safe_recover),
     ("recording_recovery_prompt", operation_tool_recording_recovery_prompt),
     ("radio_recorder", operation_tool_radio_recorder),
+    ("radio_song_history", operation_tool_radio_song_history),
     ("podcast_manager", operation_tool_podcast_manager),
     ("per_app_audio", operation_tool_per_app_audio),
     ("game_capture", operation_tool_game_capture),

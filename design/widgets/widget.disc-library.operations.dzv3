@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:5082c1693c4c1e2ee97ecc953c4e1a695b7ca62123d84a2e5b43a5268b0edca9",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3607,6 +3607,53 @@
         "path:path",
         "root:path",
         "fields:text",
+        "workers:uint"
+      ]
+    },
+    "radio_song_history": {
+      "label": "Radio song history",
+      "actions": [
+        "status",
+        "record",
+        "list",
+        "search",
+        "filter",
+        "export",
+        "save_audio",
+        "prune",
+        "remove",
+        "clear"
+      ],
+      "fields": [
+        "entry_id:uint",
+        "station_id:text",
+        "station_name:text",
+        "url:text",
+        "title:text",
+        "artist:text",
+        "album:text",
+        "genre:text",
+        "source:text",
+        "wishlist_matched:bool",
+        "query:text",
+        "started_epoch_secs:uint",
+        "ended_epoch_secs:uint",
+        "duration_seconds:uint",
+        "from_epoch_secs:uint",
+        "to_epoch_secs:uint",
+        "now_epoch_secs:uint",
+        "audio_path:path",
+        "output:path",
+        "offset:uint",
+        "limit:uint",
+        "has_audio:bool",
+        "audio_saved:bool",
+        "keep_audio:bool",
+        "retention_seconds:uint",
+        "overwrite:bool",
+        "remove_audio:bool",
+        "move:bool",
+        "replace:bool",
         "workers:uint"
       ]
     },

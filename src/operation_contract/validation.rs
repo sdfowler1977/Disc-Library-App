@@ -38,6 +38,7 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                 }
                 "recording_recovery_prompt.action"
                 | "radio_recorder.action"
+                | "radio_song_history.action"
                 | "podcast_manager.action" => {
                     let op = path.split_once('.').map_or(path, |(op, _)| op);
                     return Err(format!("{op}: unknown action {value}"));

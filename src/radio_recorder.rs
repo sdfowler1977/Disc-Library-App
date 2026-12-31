@@ -460,6 +460,11 @@ pub struct SavedRadioTrack {
     pub format: String,
     pub bytes: usize,
     pub wishlist_matched: bool,
+    /// Wall-clock playback window of the recorded song.
+    #[serde(default)]
+    pub started_epoch_secs: u64,
+    #[serde(default)]
+    pub ended_epoch_secs: u64,
 }
 
 /// Full receipt for a completed radio recording run.
@@ -815,6 +820,7 @@ pub fn record_station_with_cancel(
 
     let mut reader = BufferedReader::new(transport, initial);
     let started = Instant::now();
+    let record_started = crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64;
     let deadline = Duration::from_secs(opts.duration_secs.max(1));
     let metaint = station.icy_metaint;
     let mut until_meta = metaint.unwrap_or(0);
@@ -829,6 +835,7 @@ pub fn record_station_with_cancel(
         artist: String::new(),
         title: station.name.clone(),
     };
+    let mut track_started = record_started;
     let mut has_seen_title = false;
     let mut current_audio: Vec<u8> = Vec::new();
     let mut track_seq: u16 = 0;
@@ -837,7 +844,8 @@ pub fn record_station_with_cancel(
                            title_info: &ParsedTrackTitle,
                            seq: &mut u16,
                            saved: &mut Vec<SavedRadioTrack>,
-                           skipped: &mut usize|
+                           skipped: &mut usize,
+                           track_started: u64|
      -> R<()> {
         if audio_buf.len() < 128 {
             audio_buf.clear();
@@ -887,6 +895,8 @@ pub fn record_station_with_cancel(
             format: fmt_label.to_owned(),
             bytes: final_bytes.len(),
             wishlist_matched: matched,
+            started_epoch_secs: track_started,
+            ended_epoch_secs: crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64,
         });
         audio_buf.clear();
         Ok(())
@@ -949,9 +959,11 @@ pub fn record_station_with_cancel(
                                     &mut track_seq,
                                     &mut files,
                                     &mut tracks_skipped_wishlist,
+                                    track_started,
                                 )?;
                             }
                             current_title = parsed;
+                            track_started = crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64;
                         }
                     }
                 }
@@ -996,8 +1008,28 @@ pub fn record_station_with_cancel(
             &mut track_seq,
             &mut files,
             &mut tracks_skipped_wishlist,
+            track_started,
         )?;
     }
+
+    let song_entries: Vec<crate::radio_song_history::NewSongEntry> = files
+        .iter()
+        .map(|track| crate::radio_song_history::NewSongEntry {
+            station_id: String::new(),
+            station_name: station.name.clone(),
+            stream_url: station.url.clone(),
+            artist: track.artist.clone(),
+            title: track.title.clone(),
+            album: String::new(),
+            genre: track.genre.clone(),
+            started_epoch_secs: track.started_epoch_secs,
+            ended_epoch_secs: track.ended_epoch_secs,
+            audio_path: Some(track.path.clone()),
+            source: "radio_recorder".to_owned(),
+            wishlist_matched: track.wishlist_matched,
+        })
+        .collect();
+    let _ = crate::radio_song_history::append_entries(&song_entries);
 
     Ok(RadioRecordReceipt {
         station,

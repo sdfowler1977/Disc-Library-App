@@ -142,7 +142,7 @@ static PODCAST_SCHED_MUTEX: Mutex<()> = Mutex::new(());
 // Data directory, resource-mode I/O budgets & atomic persistence
 // ---------------------------------------------------------------------------
 
-fn data_home() -> PathBuf {
+pub(crate) fn data_home() -> PathBuf {
     if let Ok(path) = std::env::var("DISC_LIBRARY_DATA") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
@@ -167,7 +167,7 @@ fn state_dir_for(base: &Path) -> PathBuf {
     base.join(STATE_DIR)
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     state_dir_for(&data_home())
 }
 
@@ -303,7 +303,7 @@ fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> R<()> {
     Ok(())
 }
 
-fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> R<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> R<()> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -320,7 +320,10 @@ fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> R<()> {
     Ok(())
 }
 
-fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(dir: &Path, name: &str) -> R<T> {
+pub(crate) fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(
+    dir: &Path,
+    name: &str,
+) -> R<T> {
     let path = dir.join(name);
     if !path.exists() {
         return Ok(T::default());
@@ -343,7 +346,7 @@ fn validate_safe_dir(raw: &str) -> R<PathBuf> {
     Ok(p)
 }
 
-fn sanitize_filename(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_filename(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
@@ -361,7 +364,7 @@ fn sanitize_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn slug_id(raw: &str) -> String {
+pub(crate) fn slug_id(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in raw.chars() {
@@ -393,7 +396,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 // Exact UTC Civil Calendar & RFC 3339 Timestamp Arithmetic (pure Rust)
 // ---------------------------------------------------------------------------
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -549,6 +552,8 @@ struct IcyStreamCapture {
     icy_metaint: Option<usize>,
     segments: Vec<IcyTrackSegment>,
     total_audio_bytes: usize,
+    started_epoch_secs: u64,
+    ended_epoch_secs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -557,6 +562,10 @@ pub struct IcyTrackSegment {
     pub artist: Option<String>,
     pub title: Option<String>,
     pub audio_bytes: Vec<u8>,
+    /// Wall-clock playback window of this segment, when it could be derived
+    /// from the stream bitrate or the capture window.
+    pub started_epoch_secs: Option<u64>,
+    pub ended_epoch_secs: Option<u64>,
 }
 
 /// Parse an ICY metadata block (`StreamTitle='Artist - Title';...`) into `(raw_title, artist, title)`.
@@ -871,6 +880,7 @@ fn capture_radio_over_stream<S: RadioStreamTransport>(
     )?;
 
     let capture_start = Instant::now();
+    let capture_epoch_start = now_unix_secs().max(0) as u64;
     let mut last_data = Instant::now();
     loop {
         if is_cancelled(cancel) {
@@ -948,7 +958,9 @@ fn capture_radio_over_stream<S: RadioStreamTransport>(
     } else {
         payload
     };
-    let segments = demux_icy_payload_checked(&body, icy_metaint)?;
+    let capture_epoch_end = now_unix_secs().max(0) as u64;
+    let mut segments = demux_icy_payload_checked(&body, icy_metaint)?;
+    assign_segment_timing(&mut segments, capture_epoch_start, capture_epoch_end, icy_br);
     let total_audio_bytes: usize = segments.iter().map(|s| s.audio_bytes.len()).sum();
     if total_audio_bytes == 0 {
         return Err("Radio stream delivered zero audio bytes".into());
@@ -962,7 +974,46 @@ fn capture_radio_over_stream<S: RadioStreamTransport>(
         icy_metaint,
         segments,
         total_audio_bytes,
+        started_epoch_secs: capture_epoch_start,
+        ended_epoch_secs: capture_epoch_end,
     }))
+}
+
+/// Give every captured segment a playback window: absolute timings derived
+/// from the stream's announced bitrate when it has one, proportional shares
+/// of the capture window otherwise. Windows stay inside the capture window.
+fn assign_segment_timing(
+    segments: &mut [IcyTrackSegment],
+    window_start: u64,
+    window_end: u64,
+    bitrate_kbps: Option<u32>,
+) {
+    let total: u64 = segments.iter().map(|s| s.audio_bytes.len() as u64).sum();
+    if total == 0 {
+        return;
+    }
+    let window = window_end.saturating_sub(window_start);
+    let mut cumulative = 0u64;
+    for segment in segments.iter_mut() {
+        let len = segment.audio_bytes.len() as u64;
+        let (start, end) = match bitrate_kbps.filter(|br| *br > 0) {
+            Some(br) => {
+                let bytes_per_sec = br as u64 * 125;
+                let start = (window_start + cumulative / bytes_per_sec).min(window_end);
+                cumulative += len;
+                let end = (window_start + cumulative / bytes_per_sec).min(window_end);
+                (start, end.max(start))
+            }
+            None => {
+                let start = (window_start + window * cumulative / total).min(window_end);
+                cumulative += len;
+                let end = (window_start + window * cumulative / total).min(window_end);
+                (start, end.max(start))
+            }
+        };
+        segment.started_epoch_secs = Some(start);
+        segment.ended_epoch_secs = Some(end);
+    }
 }
 
 /// Capture live audio + interleaved ICY metadata from an HTTP(S) radio stream
@@ -1043,6 +1094,8 @@ fn demux_icy_payload_checked(
             artist: None,
             title: None,
             audio_bytes,
+            started_epoch_secs: None,
+            ended_epoch_secs: None,
         }]);
     };
 
@@ -1052,6 +1105,8 @@ fn demux_icy_payload_checked(
         artist: None,
         title: None,
         audio_bytes: Vec::new(),
+        started_epoch_secs: None,
+        ended_epoch_secs: None,
     };
     let mut pos = 0usize;
     while pos < payload.len() {
@@ -1088,6 +1143,8 @@ fn demux_icy_payload_checked(
                     artist,
                     title: Some(title),
                     audio_bytes: Vec::new(),
+                    started_epoch_secs: None,
+                    ended_epoch_secs: None,
                 };
             }
         }
@@ -1398,8 +1455,8 @@ pub struct RadioStation {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct RadioStationStore {
-    stations: Vec<RadioStation>,
+pub(crate) struct RadioStationStore {
+    pub(crate) stations: Vec<RadioStation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1875,9 +1932,12 @@ fn record_single_station_impl(
             artist: capture.segments.iter().find_map(|s| s.artist.clone()),
             title: first_title,
             audio_bytes: combined,
+            started_epoch_secs: Some(capture.started_epoch_secs),
+            ended_epoch_secs: Some(capture.ended_epoch_secs),
         }]
     };
 
+    let mut song_entries: Vec<crate::radio_song_history::NewSongEntry> = Vec::new();
     for (idx, seg) in segments_to_write.iter().enumerate() {
         if seg.audio_bytes.is_empty() {
             continue;
@@ -1949,6 +2009,23 @@ fn record_single_station_impl(
             wishlist_matched: !matched_ids.is_empty(),
         });
 
+        song_entries.push(crate::radio_song_history::NewSongEntry {
+            station_id: String::new(),
+            station_name: resolved_name.clone(),
+            stream_url: capture.final_url.clone(),
+            artist: seg.artist.clone().unwrap_or_default(),
+            title: track_title.clone(),
+            album: String::new(),
+            genre: resolved_genre.clone(),
+            started_epoch_secs: seg
+                .started_epoch_secs
+                .unwrap_or(capture.started_epoch_secs),
+            ended_epoch_secs: seg.ended_epoch_secs.unwrap_or(capture.ended_epoch_secs),
+            audio_path: Some(path.display().to_string()),
+            source: "radio_recorder".to_owned(),
+            wishlist_matched: !matched_ids.is_empty(),
+        });
+
         written_tracks.push(json!({
             "index": idx + 1,
             "stream_title": seg.stream_title,
@@ -1970,6 +2047,9 @@ fn record_single_station_impl(
     }
     write_json_atomic(state_root, WISHLIST_FILE, &wishlist)?;
     write_json_atomic(state_root, HISTORY_FILE, &history)?;
+    // The song history is a convenience on top of the recording; a failure
+    // there must not fail a recording that already landed on disk.
+    let _ = crate::radio_song_history::append_entries(&song_entries);
 
     Ok(json!({
         "action": "record_station",
@@ -9660,6 +9740,9 @@ pub struct CapturedRadioTrack {
     pub format: String,
     pub bytes: u64,
     pub matched_wishlist_ids: Vec<String>,
+    /// Wall-clock playback window of the captured song.
+    pub started_epoch_secs: u64,
+    pub ended_epoch_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -9682,6 +9765,7 @@ struct ActiveTrackWriter {
     title: String,
     bytes: u64,
     matched_wishlist_ids: Vec<String>,
+    started_epoch_secs: u64,
 }
 
 /// Capture an Icecast / Shoutcast ICY radio stream, cleanly de-interleaving
@@ -9783,6 +9867,7 @@ pub fn capture_radio_station(
             title: if title.is_empty() { stem } else { title.to_owned() },
             bytes: written,
             matched_wishlist_ids: matched,
+            started_epoch_secs: super::recorder_manager::now_unix_secs().max(0) as u64,
         }))
     };
 
@@ -9797,6 +9882,7 @@ pub fn capture_radio_station(
             title,
             bytes,
             matched_wishlist_ids,
+            started_epoch_secs,
         } = writer;
         file.flush()
             .map_err(|e| format!("flush {}: {e}", path.display()))?;
@@ -9821,6 +9907,8 @@ pub fn capture_radio_station(
             format: ext.to_owned(),
             bytes,
             matched_wishlist_ids,
+            started_epoch_secs,
+            ended_epoch_secs: super::recorder_manager::now_unix_secs().max(0) as u64,
         });
         Ok(())
     };
@@ -9942,6 +10030,28 @@ pub fn capture_radio_station(
     if total_audio_bytes == 0 {
         return Err(format!("Radio stream {0} delivered zero audio bytes", cfg.url));
     }
+
+    // Feed the song history so live captures are browsable, searchable and
+    // exportable; whether the history keeps its own audio copy is the user's
+    // `radio_song_history.keep_audio` setting.
+    let song_entries: Vec<crate::radio_song_history::NewSongEntry> = tracks
+        .iter()
+        .map(|track| crate::radio_song_history::NewSongEntry {
+            station_id: String::new(),
+            station_name: track.station.clone(),
+            stream_url: cfg.url.clone(),
+            artist: track.artist.clone(),
+            title: track.title.clone(),
+            album: String::new(),
+            genre: track.genre.clone(),
+            started_epoch_secs: track.started_epoch_secs,
+            ended_epoch_secs: track.ended_epoch_secs,
+            audio_path: Some(track.path.clone()),
+            source: "live_capture".to_owned(),
+            wishlist_matched: !track.matched_wishlist_ids.is_empty(),
+        })
+        .collect();
+    let _ = crate::radio_song_history::append_entries(&song_entries);
 
     Ok(RadioCaptureReport {
         url: cfg.url.clone(),

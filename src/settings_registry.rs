@@ -7757,6 +7757,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "radio_song_history",
+        "Persistent history of recently played radio songs: record each played song with its station, title, artist and start/end times, browse, search, filter and export the history, save songs that already finished playing later when retained recordings or buffer data are available, and prune entries with a user-chosen retention window (status, record, list, search, filter, export, save_audio, prune, remove, clear; workers)",
+        "{}",
+    ),
+    (
         "podcast_manager",
         "Podcast feed subscriptions, RSS/Atom episode discovery, episode download/transcoding, and scheduled polling (status, list_subscriptions, subscribe, unsubscribe, refresh, episodes, download_episode, schedule_set, schedule_run_due)",
         "{}",
@@ -12539,6 +12544,36 @@ static STUDIO_SPECS_14: &[DescriptorSpec] = &[
         BOTH_MODES,
         2,
     ),
+    DescriptorSpec::new(
+        "radio_song_history.retention_seconds",
+        "Keep recently played radio song entries for this many seconds (0 keeps every entry)",
+        ValueType::Int,
+        Unit::Seconds,
+        DefaultSpec::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "radio_song_history.keep_audio",
+        "Keep a copy of the audio of songs added to the radio song history",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "radio_song_history.workers",
+        "Parallel workers for radio song history scans, audio copies and pruning (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
 // Podcast subscription, polling, and episode download defaults.
         DescriptorSpec::new(
         "podcast.output_dir",
@@ -15393,6 +15428,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
+        || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
         || key == MODE_KEY
