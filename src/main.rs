@@ -81,6 +81,7 @@ pub use disc_library::ui_font;
 mod library;
 mod library_catalog;
 mod library_search;
+mod actor_director_tag_search;
 mod media_metadata;
 mod media_version_grouping;
 pub use disc_library::library_export;

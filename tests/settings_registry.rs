@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_ducking;
+pub use disc_library::actor_director_search_core;
 pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
 pub use disc_library::intro_credits_markers;
@@ -4078,4 +4079,104 @@ fn speech_boost_enabled_reflects_flv_single_track_default_and_explicit_override(
     assert_eq!(mkv_view.default, SettingValue::Bool(true));
     assert_eq!(mkv_view.origin, Origin::BuiltInDefault);
     assert!(mkv_view.notice.is_none());
+}
+
+#[test]
+fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defaults() {
+    let mut reg = SettingsRegistry::new();
+
+    // Built-in defaults keep local catalog search as default and preserve user edits.
+    assert!(!reg.get_bool("library.credits.online_enabled").unwrap());
+    assert_eq!(reg.get_text("library.credits.metadata_source").unwrap(), "");
+    assert_eq!(reg.get_text("library.credits.sources_json").unwrap(), "");
+    assert_eq!(reg.get_u64("library.credits.timeout_ms").unwrap(), 15_000);
+    assert_eq!(
+        reg.get_text("library.credits.conflict_policy").unwrap(),
+        "preserve_user_edits"
+    );
+    assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+
+    // Operation key defaults round-trip and reject unknown or unsafe keys.
+    let op_defaults: Value =
+        serde_json::from_str(&reg.get_text("actor_director_tag_search").unwrap()).unwrap();
+    assert_eq!(op_defaults["online"], false);
+    assert_eq!(op_defaults["conflict_policy"], "preserve_user_edits");
+    assert_eq!(op_defaults["workers"], 0);
+
+    // Valid configured sources JSON and conflict policy choices round-trip cleanly.
+    let sources = json!([{
+        "name": "catalog_feed",
+        "url_template": "https://metadata.example/search?actor={actor}&director={director}",
+        "format": "json",
+        "timeout_ms": 8000,
+        "enabled": true
+    }]);
+    reg.set_user(
+        "library.credits.sources_json",
+        SettingValue::Text(sources.to_string()),
+    )
+    .unwrap();
+    reg.set_user(
+        "library.credits.metadata_source",
+        SettingValue::Text("catalog_feed".into()),
+    )
+    .unwrap();
+    for policy in ["preserve_user_edits", "merge_missing", "overwrite_confirmed"] {
+        reg.set_user(
+            "library.credits.conflict_policy",
+            SettingValue::Text(policy.into()),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.get_text("library.credits.conflict_policy").unwrap(),
+            policy
+        );
+    }
+    reg.set_user("library.credits.workers", SettingValue::Int(12))
+        .unwrap();
+    reg.set_user("library.credits.timeout_ms", SettingValue::Int(2500))
+        .unwrap();
+
+    // Invalid values are refused at the settings boundary.
+    assert!(reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(r#"[{"name":"bad","url_template":"javascript:alert(1)"}]"#.into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "library.credits.conflict_policy",
+            SettingValue::Text("silent_overwrite".into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user("library.credits.timeout_ms", SettingValue::Int(0))
+        .is_err());
+    assert!(reg
+        .set_user("library.credits.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(r#"{"root":"/should/not/persist"}"#.into()),
+        )
+        .is_err());
+
+    // Round-trip serialization preserves user settings intact.
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded.get_text("library.credits.metadata_source").unwrap(),
+        "catalog_feed"
+    );
+    assert_eq!(reloaded.get_u64("library.credits.workers").unwrap(), 12);
+    assert_eq!(
+        reloaded.get_u64("library.credits.timeout_ms").unwrap(),
+        2500
+    );
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == "actor_director_tag_search"));
 }

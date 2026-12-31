@@ -3107,6 +3107,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "library_export" => {
             crate::library_export::validate_request_fields(fields)?;
         }
+        "actor_director_tag_search" => {
+            crate::actor_director_tag_search::validate_request_fields(fields)?;
+        }
         "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
         "captions" => {
             let action = match fields.get("action") {
@@ -7644,6 +7647,7 @@ pub fn help() -> String {
              [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --media-version-grouping [scan|list|group|ungroup|prefer|restore] JSON    Library versions by root and members\n\
+         --actor-director-tag-search [search|online_search|apply_credits|edit_credits|list_edits|clear_edits|sources|index|reindex] JSON    Search media by actor and director (local default, optional online lookup)\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
@@ -7936,6 +7940,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "library_export"
             | "media_version_grouping"
             | "library_search"
+            | "actor_director_tag_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8541,6 +8546,9 @@ fn operation_defaults_inner(
     }
     if name == "media_version_grouping" {
         crate::media_version_grouping::validate(&values, true)?;
+    }
+    if name == "actor_director_tag_search" {
+        disc_library::actor_director_search_core::validate_defaults(&values)?;
     }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
@@ -9155,6 +9163,15 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::media_version_grouping::operation(&x, Some(cancel))
         }
+        "actor_director_tag_search" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::actor_director_tag_search::operation_cancellable(
+                &x,
+                &library_catalog_config(),
+                cancel,
+            )
+        }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
@@ -9285,7 +9302,9 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         | "recording_pause"
         | "ab_compare"
         | "library_export" => validate_strict_operation_fields(name, fields),
-        "library_search" | "media_metadata" => validate_strict_operation_fields(name, fields),
+        "library_search" | "media_metadata" | "actor_director_tag_search" => {
+            validate_strict_operation_fields(name, fields)
+        }
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -9533,6 +9552,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "library_export"
             | "media_version_grouping"
             | "library_search"
+            | "actor_director_tag_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -9697,6 +9717,35 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else if name == "actor_director_tag_search" {
+        for (field, key) in [
+            ("online", "library.credits.online_enabled"),
+            ("metadata_source", "library.credits.metadata_source"),
+            ("timeout_ms", "library.credits.timeout_ms"),
+            ("conflict_policy", "library.credits.conflict_policy"),
+            ("workers", "library.credits.workers"),
+            ("include_nfo", "library.credits.include_nfo"),
+            ("write_nfo", "library.credits.write_nfo"),
+        ] {
+            if explicit.contains_key(field) {
+                continue;
+            }
+            if let Ok((saved, origin)) = settings.get_with_origin(key) {
+                if origin != Origin::BuiltInDefault {
+                    fields.insert(field.into(), saved.to_json());
+                }
+            }
+        }
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "search".to_owned());
+        let allowed = crate::actor_director_tag_search::allowed_fields_for_action(&action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
     } else {
         None
     };
@@ -9851,7 +9900,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
+            "library_export" | "library_search" | "actor_director_tag_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "media_version_grouping"
                 | "bloom_effect"
@@ -11202,6 +11251,9 @@ fn run_operation_inner(
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
+        "actor_director_tag_search" => {
+            crate::actor_director_tag_search::operation(&x, &library_catalog_config())
+        }
         "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
