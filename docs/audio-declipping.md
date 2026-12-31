@@ -51,15 +51,21 @@ neighboring samples is the baseline. When its parabolic lower envelope
 dominates the run — more than half of the interpolated samples fall below
 the observed plateau — the curve is replaced by a discrete minimum-
 curvature smoothing spline anchored to the real shoulder samples. The
-spline minimizes the summed squared second differences, solved as a banded
-system, and an active-set projection then refines it against the clipping
-measurement model: samples below the plateau or above the documented lift
-bound are pinned and the system re-solved until the run is consistent, so
-every repaired sample stays inside that measurement box. The excess is
-compressed smoothly toward the requested lift limit. File edges use a
-mirrored shoulder. An entirely saturated channel supplies no shoulder and
-is reported as unresolved. Long or severely damaged peaks are estimates
-and listening remains important.
+spline minimizes the summed squared second differences subject to the
+clipping measurement box `[peak, peak + bound]`: pass 1 solves the
+unconstrained pentadiagonal normal equations `H x = b` (`H = D_2^T D_2 +
+sqrt(eps) I`) via banded LDL^T factorization in O(n) time, and if any sample
+falls outside the box, Mehrotra's primal-dual predictor-corrector
+interior-point method refines the exact convex box-constrained quadratic
+program using one O(n) banded LDL^T factorization per Newton step and
+reusable per-worker workspace arrays. Refinement carries no artificial
+iteration cap and stops when both the complementarity gap and dual
+stationarity residual reach `sqrt(eps)`, keeping every repaired sample
+inside the measurement box in subquadratic time. The excess is compressed
+smoothly toward the requested lift limit. File edges use a mirrored
+shoulder. An entirely saturated channel supplies no shoulder and is
+reported as unresolved. Long or severely damaged peaks are estimates and
+listening remains important.
 
 The Hermite, curvature and mapping kernels are dispatched at runtime among
 scalar, SSE2, AVX2+FMA, AVX-512 and NEON variants, detected once per
@@ -68,9 +74,17 @@ kernel that is unavailable, incompatible or disabled falls back to
 deterministic scalar arithmetic, and the per-track report records which
 engine executed the work. Result assembly is deterministic as well: every
 partition's changes merge in partition order, so one worker and many
-workers produce the same file.
+workers produce the same file. The per-track `workers_used` field reports
+actual thread participation from the shared scheduler or scoped pool —
+including `1` when the scheduler falls back to serial execution or runs
+nested — rather than echoing the requested count. Before processing a
+track, the operation reserves the exact peak workspace upper bound
+(`peak_workspace_bytes`: edit list capacity plus the 8 exact-reserved
+per-run solver/curve `f64` arrays = 96 bytes/sample on 64-bit platforms)
+alongside the sample buffer under the active R16 memory budget.
 
-The gain for a changed track is the smaller of unity and
+The gain for a changed track is the smaller of unity (`1.0`, 0 dB, so
+headroom only attenuates and never amplifies) and
 `10^(-headroom_db / 20) / reconstructed_peak`. This preserves the relative
 levels of all channels and avoids clipping the reconstructed waveform at
 the old ceiling. A track with no repair receives unity gain. The measurement
@@ -97,7 +111,7 @@ need repacking, and segmented AVI files are outside the supported layouts.
 Render stages a new file beside the destination. A cancelled render or a
 format or timing error discards that file before publication.
 
-## Default values
+## Default values and numeric bounds
 
 The four numeric defaults come from in-house measurements, not from the cited
 literature. The unit test `audio_declipping_documented_defaults_measure_as_intended`
@@ -110,6 +124,24 @@ with the shipped defaults:
 | min_run | 2 | Isolated single-sample exceedances are excluded, while the same spikes are included at `min_run` 1 and true plateau runs are unaffected. |
 | max_lift_db | 12 | The reconstruction stays inside the observed plateau times 10^(12/20), and its error meets the shipped cubic-Hermite baseline on the same material. |
 | headroom_db | 1 | The delivered peak is held at 10^(-1/20), one decibel below full scale, whenever reconstruction exceeds it. |
+
+Every fixed numeric bound, clamp, and truncation in the implementation cites
+its exact standard or published source:
+
+| Constant / Bound | Value | Reference |
+| --- | --- | --- |
+| Curvature ridge & KKT tolerance (`SQRT_EPSILON`) | `2^-26` (`1.4901161193847656e-8`) | IEEE 754-2019 binary64 `sqrt(f64::EPSILON)` (`eps = 2^-52`); bounds Hessian condition number below `16 / sqrt(eps)` and sets Schur-complement pivot lower bound and KKT residual tolerance. |
+| Interior-point boundary factor (`MEHROTRA_TAU`) | `0.995` | Nocedal & Wright, *Numerical Optimization*, 2nd ed. (2006), §14.2 p. 409 & §16.6 Algorithm 16.4 (citing Mehrotra 1992); centering ratio `sigma = (mu_aff / mu)^3` clamped to `[0, 1]` per §14.2 p. 411. |
+| Attenuation ceiling | `1.0` (0 dB) | Unity gain so headroom attenuation never amplifies a track whose reconstructed peak already fits below target headroom. |
+| Sensitivity range | `[0.0, 1.0]` | Normalized plateau fraction from exact local maximum (`0`) to full above-threshold excursion (`1`). |
+| Signed integer PCM quantization clamp | `[-2^(b-1), 2^(b-1) - 1]` | Two's-complement signed integer PCM range for `valid = b` bits (RIFF WAVE / ITU-T PCM). |
+| Lossless 24-bit round-trip verification tolerance | `2 / 8388608` (`2 × 2^-23`) | 2 LSBs of signed 24-bit integer PCM (`1 LSB = 2^-23 = 1 / 8388608`) for ALAC / lossless audio verification. |
+| Wave format header read limit | `40` bytes | `WAVEFORMATEXTENSIBLE` struct size (`16 + 2 + 22 = 40` bytes, RFC 2361 / Microsoft Multimedia specification). |
+| MP4 `AudioSampleEntry` sample-rate ceiling | `65535` (`u16::MAX`) | ISO/IEC 14496-12 §12.2.3 16.16 unsigned fixed-point `samplerate`; higher rates are stored verbatim in the `alac` cookie. |
+| MP4 decoded sample truncation | `round(duration_ticks × rate / timescale) × channels` | ISO/IEC 14496-12 `mdhd`/`stts` presentation duration; removes encoder priming/padding beyond the declared timeline. |
+| Matroska fixed codec frame sizes | AC-3 `1536`, MPEG-1 L1 `384`, L2/L3 `1152`, MPEG-2 L3 (`<= 24 kHz`) `576` | ATSC A/52 (AC-3), ISO/IEC 11172-3 (MPEG-1), ISO/IEC 13818-3 (MPEG-2). |
+| Matroska EBML finite element size limit | `< 2^56 - 1` | RFC 8794 (EBML): 8-octet VINT all-ones (`2^56 - 1`) is reserved for unknown size. |
+| Matroska unlaced block header length | `1..=11` bytes | RFC 9559 (Matroska): TrackNumber VINT (`1..=8` B) + relative timestamp (`2` B) + flags (`1` B). |
 
 Two further unit tests measure the reconstruction itself:
 `audio_declipping_curvature_reconstruction_meets_the_hermite_baseline`
@@ -144,8 +176,13 @@ measures box containment on a long damaged run.
 - [Learning to Reconstruct from Saturated Data: Audio Declipping and
   High-Dynamic-Range Imaging](https://arxiv.org/abs/2602.22279) fits a
   reconstruction to the clipped measurements themselves. The minimum-
-  curvature spline and its active-set projection apply the same principle
-  deterministically: a smoothness prior fitted to the measurement model,
-  with no trained parameters. Equivalence with the reference is not
-  established or claimed; the measurements above cover this operation's own
-  baseline only.
+  curvature spline and its box-constrained interior-point refinement apply
+  the same principle deterministically: a smoothness prior fitted to the
+  measurement model, with no trained parameters. Equivalence with the
+  reference is not established or claimed; the measurements above cover this
+  operation's own baseline only.
+- S. Mehrotra (1992), "On the Implementation of a Primal-Dual Interior Point
+  Method", *SIAM Journal on Optimization* 2(4):575–601; J. Nocedal & S. J.
+  Wright (2006), *Numerical Optimization*, 2nd ed., Springer, §14.2 & §16.6
+  (Algorithm 16.4): primal-dual predictor-corrector interior-point method
+  applied to the banded pentadiagonal box-constrained curvature QP.

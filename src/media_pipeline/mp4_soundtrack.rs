@@ -20,7 +20,10 @@ fn encoded_table(
     entry[7] = 1;
     entry[16..18].copy_from_slice(&(pcm.channels as u16).to_be_bytes());
     entry[18..20].copy_from_slice(&u16::from(cookie[5]).to_be_bytes());
-    entry[24..28].copy_from_slice(&(pcm.sample_rate.min(65535) << 16).to_be_bytes());
+    // ISO/IEC 14496-12 §12.2.3 AudioSampleEntry samplerate is 16.16 unsigned
+    // fixed-point (integer ceiling u16::MAX = 65535); higher sample rates are
+    // carried verbatim in the `alac` magic cookie appended below.
+    entry[24..28].copy_from_slice(&(pcm.sample_rate.min(u32::from(u16::MAX)) << 16).to_be_bytes());
     entry.extend(full_box(b"alac", 0, 0, &cookie));
     let mut description = 1u32.to_be_bytes().to_vec();
     description.extend(box_wrap(b"alac", &entry));

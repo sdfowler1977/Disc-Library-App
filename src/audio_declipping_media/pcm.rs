@@ -76,6 +76,7 @@ impl Track {
                 bytes.copy_from_slice(&(sample as f32).to_le_bytes());
             }
         } else {
+            // Two's-complement signed integer PCM range [-2^(valid-1), 2^(valid-1)-1].
             let scale = 1i64 << (self.valid - 1);
             let code = ((sample * scale as f64).round() as i64).clamp(-scale, scale - 1)
                 << (self.bits - self.valid);
@@ -143,7 +144,11 @@ impl Track {
                 )
                 .ok_or("PCM sample count overflow")?;
         }
-        let _lease = BudgetLease::reserve("PCM samples", (count as u64).saturating_mul(8), false)?;
+        let _lease = BudgetLease::reserve(
+            "PCM samples",
+            (count as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
+            false,
+        )?;
         let mut samples = Vec::new();
         samples
             .try_reserve_exact(count)
@@ -201,6 +206,8 @@ fn chunk(file: &mut File, pos: u64) -> R<([u8; 4], u64)> {
 }
 
 fn format(file: &mut File, len: u64) -> R<Track> {
+    // WAVEFORMATEXTENSIBLE is 40 bytes (16-byte WAVEFORMATEX + 2-byte cbSize
+    // + 22-byte extension per RFC 2361 / Microsoft Multimedia specification).
     let mut bytes = [0; 40];
     let n = len.min(40) as usize;
     file.read_exact(&mut bytes[..n]).msg()?;

@@ -26,6 +26,9 @@ fn packets(
     if starts.is_empty() {
         let rate = u64::from(track.sample_rate);
         let channels = usize::from(track.channels);
+        // Exact codec frame lengths per ATSC A/52 (AC-3: 6*256 = 1536),
+        // ISO/IEC 11172-3 (MPEG-1 Layer I: 384; Layer II/III: 1152), and
+        // ISO/IEC 13818-3 (MPEG-2 Layer III at <= 24 kHz: 576).
         let fixed = match track.codec_id.as_str() {
             "A_AC3" => Some(1536),
             "A_MPEG/L1" => Some(384),
@@ -126,7 +129,14 @@ pub(super) fn process(job: &mut Job<'_>) -> R<()> {
         if sound.channels != track.channels as usize || sound.sample_rate != track.sample_rate {
             return Err("Decoded sound does not match its Matroska track".into());
         }
-        let lease = BudgetLease::reserve("Matroska audio", sound.samples.len() as u64 * 12, false)?;
+        // Reserve decoded f32 samples (4 B) plus f64 working buffer (8 B);
+        // `job.repair` separately reserves `audio_declipping::peak_workspace_bytes`.
+        let lease = BudgetLease::reserve(
+            "Matroska audio",
+            (sound.samples.len() as u64)
+                .saturating_mul((std::mem::size_of::<f32>() + std::mem::size_of::<f64>()) as u64),
+            false,
+        )?;
         let mut pcm = sound
             .samples
             .iter()
@@ -360,6 +370,8 @@ impl Remux<'_, '_> {
     }
 
     fn size(&mut self, size: u64) -> R<()> {
+        // RFC 8794 (EBML): an 8-octet VINT reserves all-ones (2^56 - 1) for
+        // unknown size, so the maximum finite element data size is 2^56 - 2.
         if size >= (1u64 << 56) - 1 {
             return Err("Matroska element too large".into());
         }
@@ -378,6 +390,8 @@ impl Remux<'_, '_> {
         };
         let range = change.blocks.next().ok_or("Extra Matroska audio packet")?;
         let header = block.payload_offset - data;
+        // RFC 9559 (Matroska): unlaced Block/SimpleBlock header is TrackNumber
+        // VINT (1-8 B) + 2-byte relative timestamp + 1-byte flags = at most 11 B.
         if header == 0 || header > 11 || header > end - data {
             return Err("Invalid Matroska block header".into());
         }

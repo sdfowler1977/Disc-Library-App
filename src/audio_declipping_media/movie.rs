@@ -77,9 +77,14 @@ pub(super) fn iso(job: &mut Job<'_>) -> R<()> {
             / u128::from(tr.timescale);
         let samples = usize::try_from(frames * u128::from(tr.channels))
             .map_err(|_| "Movie audio too long")?;
+        // Reserve decoded f32 samples (4 B), f64 working buffer (8 B), and
+        // lossless ALAC replacement/encode buffer (12 B) = 24 bytes/sample;
+        // `job.repair` separately reserves `audio_declipping::peak_workspace_bytes`.
         leases.push(BudgetLease::reserve(
             "Movie audio",
-            (samples as u64).saturating_mul(24),
+            (samples as u64).saturating_mul(
+                (std::mem::size_of::<f32>() + std::mem::size_of::<f64>() + 12) as u64,
+            ),
             false,
         )?);
         let mut decoded = audio_io::decode_movie_audio(job.source, &mut src, vec![tr])?
@@ -93,7 +98,8 @@ pub(super) fn iso(job: &mut Job<'_>) -> R<()> {
         {
             return Err("Decoded audio does not cover the declared movie timeline".into());
         }
-        // Codec padding beyond the final stts entry is not presentation time.
+        // Trim codec encoder padding beyond the ISO/IEC 14496-12 stts
+        // presentation timeline (`duration_ticks * sample_rate / timescale`).
         decoded.samples.truncate(samples);
         let mut pcm: Vec<_> = decoded.samples.iter().map(|&v| f64::from(v)).collect();
         let changed = job.repair(index, &mut pcm, decoded.channels, decoded.sample_rate, None)?;
@@ -152,6 +158,7 @@ pub(super) fn iso(job: &mut Job<'_>) -> R<()> {
                         .samples
                         .iter()
                         .zip(&sound.samples)
+                        // 2 LSBs of 24-bit signed integer ALAC PCM (1 LSB = 2^-23 = 1/8388608).
                         .any(|(a, b)| !a.is_finite() || (a - b).abs() > 2.0 / 8388608.)
                 {
                     return Err("Lossless movie audio did not round trip".into());

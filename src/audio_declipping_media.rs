@@ -236,7 +236,7 @@ impl Job<'_> {
         }
         let _edits = BudgetLease::reserve(
             "Peak interpolation",
-            (pcm.len() as u64).saturating_mul(32),
+            audio_declipping::peak_workspace_bytes(pcm.len()),
             false,
         )?;
         let stats = audio_declipping::repair(pcm, channels, settings, self.workers, self.stop)?;
@@ -325,8 +325,11 @@ impl Job<'_> {
             if !self.selected(index) {
                 continue;
             }
-            let _samples =
-                BudgetLease::reserve("Audio samples", tr.samples.len() as u64 * 8, false)?;
+            let _samples = BudgetLease::reserve(
+                "Audio samples",
+                (tr.samples.len() as u64).saturating_mul(std::mem::size_of::<f64>() as u64),
+                false,
+            )?;
             let mut pcm = tr
                 .source_f64_samples
                 .take()
@@ -374,6 +377,7 @@ impl Job<'_> {
                     || a.samples
                         .iter()
                         .zip(&b.samples)
+                        // 2 LSBs of signed 24-bit integer PCM (1 LSB = 2^-23 = 1/8388608).
                         .any(|(x, y)| !x.is_finite() || (x - y).abs() > 2.0 / 8388608.0)
             })
         {
@@ -466,4 +470,74 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
         stage.publish(output, overwrite, stop)?;
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{BudgetConfig, Ceiling};
+
+    /// `Job::repair` must reserve the solver's true peak workspace
+    /// (`audio_declipping::peak_workspace_bytes`) under the active R16 memory
+    /// budget rather than an underestimated per-sample figure.
+    #[test]
+    fn audio_declipping_media_enforces_true_peak_workspace_budget() {
+        let frames = 4096usize;
+        let mut pcm: Vec<f64> = (0..frames)
+            .map(|i| (1.25 * (i as f64 * std::f64::consts::TAU / 48.0).sin()).clamp(-1.0, 1.0))
+            .collect();
+        let stop = AtomicBool::new(false);
+        let source = Path::new("synthetic.wav");
+
+        // A ceiling matching the old underestimated 32 B/sample (+ 8 B/sample
+        // input buffer) must be rejected now that the true peak is reserved.
+        let underestimated_budget = (frames as u64) * 40;
+        {
+            let _guard = memory_budget::enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(underestimated_budget),
+                reserve: Some(0),
+            });
+            let mut job = Job {
+                source,
+                stage: None,
+                track: None,
+                settings: Settings::default(),
+                workers: 1,
+                stop: &stop,
+                reports: Vec::new(),
+                video: false,
+                audio_tracks: 1,
+            };
+            let err = job
+                .repair(0, &mut pcm, 1, 48_000, None)
+                .expect_err("underestimated 40 B/sample budget must fail");
+            assert!(
+                err.to_lowercase().contains("budget") || err.to_lowercase().contains("memory"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // A ceiling covering `peak_workspace_bytes` succeeds cleanly.
+        let sufficient_budget = audio_declipping::peak_workspace_bytes(frames) + 65_536;
+        {
+            let _guard = memory_budget::enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(sufficient_budget),
+                reserve: Some(0),
+            });
+            let mut job = Job {
+                source,
+                stage: None,
+                track: None,
+                settings: Settings::default(),
+                workers: 1,
+                stop: &stop,
+                reports: Vec::new(),
+                video: false,
+                audio_tracks: 1,
+            };
+            assert!(job.repair(0, &mut pcm, 1, 48_000, None).unwrap());
+        }
+    }
 }
