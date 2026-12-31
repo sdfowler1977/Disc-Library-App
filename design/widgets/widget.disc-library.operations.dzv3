@@ -5,7 +5,6 @@
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
   "content_digest": "sha256:0ee2a172e05fc2e8e715bc93b58b45c0b7599972a289f1e5e313dc152abdcdff",
-  "content_digest": "sha256:1ec4120c3102a2b4c6e909a697df3d9d2a446cd38ee38458eae5d6997543fae7",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",

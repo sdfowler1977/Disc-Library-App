@@ -17,6 +17,18 @@
 //! against real product capabilities first and refuses incompatible
 //! combinations with scoped errors without mutating existing profiles or
 //! runtime settings.
+//!
+//! Quality, B-frame, and profile-name limits follow the codec standards
+//! rather than artificial ceilings: `video.quality` is validated against each
+//! codec's own quantizer range (ITU-T H.264 clause 7.4.1 and ITU-T H.265
+//! clause 8.6 define Qp as 0..51 for 8-bit and extend it by QpBdOffset =
+//! 6 * (BitDepth - 8) above 8-bit; AV1 uses the spec's 8-bit `base_q_idx`
+//! quantization index 0..255; the VP8 path consumes H.264-style QP 0..51
+//! mapped to the 7-bit VP8 q-index 0..127; MJPEG derives ITU-T T.81 tables
+//! from QP 0..51; ProRes, DNxHR, and FFV1 are variant-based mezzanine codecs
+//! with no QP quantizer, so no ceiling applies to them). No codec standard in
+//! this set defines a B-frame count limit, so `bframes` is bounded only by
+//! its u8 storage type, and profile names carry no length cap.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -658,9 +670,11 @@ impl CaptureProfile {
                 ));
             }
         }
-        if self.video.quality > 51 {
+        let (quality_min, quality_max, quality_citation) = video_quality_limits(video_codec);
+        if self.video.quality > quality_max {
             return Err(format!(
-                "Video quality (QP/CRF) must be between 0 and 51, got {}",
+                "Video quality (QP/CRF) for {} must be between {quality_min} and {quality_max} ({quality_citation}), got {}",
+                video_codec.key(),
                 self.video.quality
             ));
         }
@@ -678,12 +692,8 @@ impl CaptureProfile {
                 BITSTREAM_PROFILES.join(", ")
             ));
         }
-        if self.video.bframes > 8 {
-            return Err(format!(
-                "Video bframes must be between 0 and 8, got {}",
-                self.video.bframes
-            ));
-        }
+        // No codec standard in this codec set defines a B-frame count limit,
+        // so bframes is bounded only by its u8 storage type (see module docs).
         if (self.video.width == 0) != (self.video.height == 0) {
             return Err(
                 "Specify both width and height together, or set both to 0 to preserve source resolution"
@@ -1293,6 +1303,79 @@ pub fn parse_audio_channels_text(raw: &str) -> Option<(u32, &'static str)> {
     }
 }
 
+/// Quantizer limits for `video.quality`, cited per codec standard.
+///
+/// Returns `(min, max, citation)` describing the codec's own quantizer range:
+///
+/// - H.264 family (`h264`, `h264_intra`, `avc_intra`): ITU-T H.264 clause
+///   7.4.1 defines the luma quantization parameter Qp in 0..=51 for 8-bit
+///   video and extends the range by `QpBdOffsetY = 6 * (BitDepthY - 8)` for
+///   higher bit depths. This product's H.264 custom-capture path is 8-bit
+///   only (`media_pipeline/h264.rs` writes `bit_depth_luma_minus8 = 0` and
+///   the H.264 decoder rejects other depths), so the enforced range is
+///   0..=51.
+/// - HEVC: ITU-T H.265 clause 8.6 derives the luma quantization parameter
+///   (cf. `legacy_footage/hevc/tables.rs`, Clause 8.6.1 for the qPi -> Qp_C
+///   mapping) with Qp in 0..=51 for 8-bit, extended by
+///   `QpBdOffset = 6 * (BitDepth - 8)`; `legacy_footage/hevc.rs`
+///   `hevc_qp_for_comp` implements exactly that extension. Custom-capture
+///   HEVC here is 8-bit, so the enforced range is 0..=51.
+/// - AV1: the AV1 bitstream carries `base_q_idx` as an 8-bit quantization
+///   index 0..=255 (`RealAv1Encoder` writes one byte and clamps to 1..=255),
+///   so no 51 ceiling applies.
+/// - VP8: the product VP8 encoder consumes an H.264-style QP in 0..=51 and
+///   maps it onto the 7-bit VP8 q-index 0..=127 (`media_pipeline/vp8.rs`,
+///   `qp_to_vp8_q_index`), so the enforced range is 0..=51.
+/// - MJPEG: `MjpegIntraEncoder` derives its JPEG quantization tables from
+///   QP-scaled ITU-T T.81 tables bounded at QP 51.
+/// - ProRes / DNxHR / FFV1: variant-based mezzanine codecs (SMPTE RDD 36,
+///   SMPTE ST 2019 VC-3, RFC 9043) with no QP quantizer at all, so no
+///   ceiling applies and the full u8 range is accepted.
+fn video_quality_limits(codec: RecordingVideoCodec) -> (u8, u8, &'static str) {
+    match codec {
+        RecordingVideoCodec::H264
+        | RecordingVideoCodec::H264Intra
+        | RecordingVideoCodec::AvcIntra => (
+            0,
+            51,
+            "ITU-T H.264 clause 7.4.1: Qp 0..51 at 8-bit, extended by QpBdOffsetY = 6 * (BitDepthY - 8) above 8-bit; this product's H.264 path is 8-bit",
+        ),
+        RecordingVideoCodec::Hevc => (
+            0,
+            51,
+            "ITU-T H.265 clause 8.6: Qp 0..51 at 8-bit, extended by QpBdOffset = 6 * (BitDepth - 8) above 8-bit; custom-capture HEVC here is 8-bit",
+        ),
+        RecordingVideoCodec::Av1 => (
+            0,
+            255,
+            "AV1 spec: base_q_idx is an 8-bit quantization index 0..255",
+        ),
+        RecordingVideoCodec::Vp8 => (
+            0,
+            51,
+            "product VP8 encoder maps H.264-style QP 0..51 onto the 7-bit VP8 q-index 0..127 (media_pipeline/vp8.rs)",
+        ),
+        RecordingVideoCodec::Mjpeg => (
+            0,
+            51,
+            "MjpegIntraEncoder derives ITU-T T.81 quantization tables scaled from QP 0..51",
+        ),
+        RecordingVideoCodec::ProResProxy
+        | RecordingVideoCodec::ProResLt
+        | RecordingVideoCodec::ProRes422
+        | RecordingVideoCodec::ProRes422Hq
+        | RecordingVideoCodec::ProRes4444
+        | RecordingVideoCodec::ProRes4444Xq
+        | RecordingVideoCodec::DnxHrHq
+        | RecordingVideoCodec::Dnx(_)
+        | RecordingVideoCodec::Ffv1 => (
+            0,
+            255,
+            "variant-based mezzanine codec (SMPTE RDD 36 / SMPTE ST 2019 / RFC 9043) with no QP quantizer",
+        ),
+    }
+}
+
 fn validate_video_codec_container(
     codec: RecordingVideoCodec,
     container: RecordingContainer,
@@ -1425,9 +1508,6 @@ pub fn validate_profile_name(name: &str) -> R<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("A capture profile name is required".to_owned());
-    }
-    if trimmed.len() > 80 {
-        return Err("Capture profile name must be at most 80 characters".to_owned());
     }
     if trimmed.chars().any(char::is_control) {
         return Err(format!(
@@ -4087,7 +4167,9 @@ impl LiveStreamVideoEncoder {
                 Ok(Self::Hevc(enc))
             }
             RecordingVideoCodec::Av1 => {
-                let q = ((u16::from(profile.video.quality.min(51)) * 5) as u8).clamp(16, 220);
+                // AV1 consumes quality directly as its 8-bit base_q_idx
+                // quantization index (RealAv1Encoder clamps to 1..=255).
+                let q = profile.video.quality;
                 Ok(Self::Av1(RealAv1Encoder::new(
                     width as usize,
                     height as usize,
@@ -5500,8 +5582,13 @@ pub fn apply_field_overrides(profile: &mut CaptureProfile, map: &Map<String, Val
         profile.video.max_bitrate_kbps = (mbr > 0).then_some(mbr);
     }
     if let Some(q) = u32_opt(map, "quality")? {
-        if q > 51 {
-            return Err(format!("Field 'quality' must be between 0 and 51, got {q}"));
+        let codec = RecordingVideoCodec::parse(&profile.video.codec)?;
+        let (quality_min, quality_max, quality_citation) = video_quality_limits(codec);
+        if q > u32::from(quality_max) {
+            return Err(format!(
+                "Field 'quality' must be between {quality_min} and {quality_max} for {} ({quality_citation}), got {q}",
+                codec.key()
+            ));
         }
         profile.video.quality = q as u8;
     }
@@ -5515,8 +5602,11 @@ pub fn apply_field_overrides(profile: &mut CaptureProfile, map: &Map<String, Val
         profile.video.keyframe_interval_sec = kf;
     }
     if let Some(bf) = u32_opt(map, "bframes")? {
-        if bf > 8 {
-            return Err(format!("Field 'bframes' must be between 0 and 8, got {bf}"));
+        if bf > u8::MAX as u32 {
+            return Err(format!(
+                "Field 'bframes' must be at most {} (u8 storage), got {bf}",
+                u8::MAX
+            ));
         }
         profile.video.bframes = bf as u8;
     }
@@ -6300,6 +6390,9 @@ mod tests {
 
     #[test]
     fn overwrite_malformed_source_preserves_preexisting_output_and_cleans_staging() {
+        // Hold the shared budget lock while the pipeline runs so concurrent
+        // ledger-exactness tests see an uncontended R16 headroom.
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let root = temp_store("atomic-overwrite");
         let corrupt_src = root.join("corrupt.mp4");
         let existing_out = root.join("existing.mp4");
@@ -6661,6 +6754,10 @@ mod tests {
 
     #[test]
     fn standard_memory_policy_enforces_resident_ceiling_and_yolo_lifts_cap() {
+        // Asserts exact shared residency-ledger headroom under default parallel
+        // execution, so serialize against other pipeline tests that occupy the
+        // shared R16 ledger (see memory_budget::shared_budget_test_lock docs).
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let root = temp_store("r16-memory-policy");
         let src = root.join("src.mp4");
         let out_std_fail = root.join("std-fail.mp4");
@@ -6763,6 +6860,9 @@ mod tests {
 
     #[test]
     fn mkv_real_media_reader_preserves_video_and_audio_across_codecs() {
+        // Hold the shared budget lock while the pipeline runs so concurrent
+        // ledger-exactness tests see an uncontended R16 headroom.
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let root = temp_store("mkv-audio-preservation");
         let src_mp4 = root.join("seed.mp4");
         let mkv_ffv1_flac = root.join("ffv1-flac.mkv");
@@ -6865,6 +6965,9 @@ mod tests {
 
     #[test]
     fn streaming_target_requires_endpoint_and_rejects_unreachable_peer() {
+        // Hold the shared budget lock while the pipeline runs so concurrent
+        // ledger-exactness tests see an uncontended R16 headroom.
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let root = temp_store("streaming-transport-check");
         let src = root.join("src.mp4");
         let sentinel_out = root.join("sentinel.flv");
@@ -7013,6 +7116,10 @@ mod tests {
         // 3. Real-media execution on a 36-frame clip (>32) proves uncapped batch_frames,
         // runtime-configurable audio_packet_batch, and runtime-configurable digest_buffer_bytes.
         let _lock = crate::overrides::test_env_lock();
+        // Shared budget lock acquired after the env lock per the documented
+        // lock hierarchy; held while the pipeline runs so concurrent
+        // ledger-exactness tests see an uncontended R16 headroom.
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("custom-capture-profiles-runtime-opts");
         let root = data.path.join("media");
         fs::create_dir_all(&root).unwrap();
@@ -7203,5 +7310,209 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "expected ~150ms configured timeout rather than hardcoded 5s, elapsed={elapsed:?}, err={timeout_err}"
         );
+    }
+
+    #[test]
+    fn profile_names_have_no_artificial_length_cap() {
+        // Regression: the 80-character profile name ceiling was removed; a
+        // name is bounded only by the empty and control-character rules.
+        let long_name = format!("Uncapped-{}", "L".repeat(120));
+        let validated = validate_profile_name(&long_name).expect("long name must validate");
+        assert_eq!(validated, long_name);
+
+        let root = temp_store("name-length");
+        let store = root.join("profiles");
+        let profile = CaptureProfile::new(&long_name);
+        create_profile(&store, &profile, false).expect("create profile with >80-char name");
+        let listed = list_profiles(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, long_name);
+
+        // Export and re-import round-trip the long name intact.
+        let external = root.join("exports").join("long-name.json");
+        let receipt = export_profile(&profile, &external, &store, false).unwrap();
+        assert!(receipt.bytes > 0);
+        let (imported, _) =
+            import_profile(&store, &external, Some("Imported-Long-Name"), false).unwrap();
+        assert_eq!(imported.name, "Imported-Long-Name");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quality_limits_cite_the_per_codec_standard_range() {
+        // ITU-T H.264 clause 7.4.1: Qp 0..51 at 8-bit; QpBdOffsetY =
+        // 6 * (BitDepthY - 8) extends the range above 8-bit (this product's
+        // H.264 path is 8-bit only).
+        for codec in [
+            RecordingVideoCodec::H264,
+            RecordingVideoCodec::H264Intra,
+            RecordingVideoCodec::AvcIntra,
+        ] {
+            let (min, max, citation) = video_quality_limits(codec);
+            assert_eq!((min, max), (0, 51), "{}", codec.key());
+            assert!(
+                citation.contains("ITU-T H.264 clause 7.4.1"),
+                "{}: {citation}",
+                codec.key()
+            );
+        }
+        // ITU-T H.265 clause 8.6: Qp 0..51 at 8-bit; QpBdOffset =
+        // 6 * (BitDepth - 8) extends the range above 8-bit.
+        let (min, max, citation) = video_quality_limits(RecordingVideoCodec::Hevc);
+        assert_eq!((min, max), (0, 51));
+        assert!(citation.contains("ITU-T H.265 clause 8.6"), "{citation}");
+        // AV1: 8-bit base_q_idx quantization index 0..255, no 51 ceiling.
+        let (min, max, citation) = video_quality_limits(RecordingVideoCodec::Av1);
+        assert_eq!((min, max), (0, 255));
+        assert!(citation.contains("base_q_idx"), "{citation}");
+        // VP8: H.264-style QP 0..51 mapped onto the 7-bit q-index 0..127.
+        let (min, max, citation) = video_quality_limits(RecordingVideoCodec::Vp8);
+        assert_eq!((min, max), (0, 51));
+        assert!(citation.contains("vp8"), "{citation}");
+        // MJPEG: ITU-T T.81 tables scaled from QP 0..51.
+        let (min, max, citation) = video_quality_limits(RecordingVideoCodec::Mjpeg);
+        assert_eq!((min, max), (0, 51));
+        assert!(citation.contains("T.81"), "{citation}");
+        // Mezzanine: no QP quantizer, full u8 range.
+        for codec in [
+            RecordingVideoCodec::ProResProxy,
+            RecordingVideoCodec::ProResLt,
+            RecordingVideoCodec::ProRes422,
+            RecordingVideoCodec::ProRes422Hq,
+            RecordingVideoCodec::ProRes4444,
+            RecordingVideoCodec::ProRes4444Xq,
+            RecordingVideoCodec::DnxHrHq,
+            RecordingVideoCodec::Ffv1,
+        ] {
+            let (min, max, citation) = video_quality_limits(codec);
+            assert_eq!((min, max), (0, 255), "{}", codec.key());
+            assert!(
+                citation.contains("no QP quantizer"),
+                "{}: {citation}",
+                codec.key()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_enforces_quality_against_per_codec_ranges() {
+        // H.264 family: 51 accepted, 52 rejected citing ITU-T H.264.
+        for codec in ["h264", "h264_intra", "avc_intra"] {
+            let mut profile = CaptureProfile::new(&format!("QP-{codec}"));
+            profile.video.codec = codec.to_owned();
+            profile.video.quality = 51;
+            profile
+                .validate()
+                .unwrap_or_else(|e| panic!("{codec} quality 51 must be accepted: {e}"));
+            profile.video.quality = 52;
+            let err = profile
+                .validate()
+                .expect_err("quality 52 must be rejected for the H.264 family");
+            assert!(err.contains("ITU-T H.264 clause 7.4.1"), "{err}");
+            assert!(err.contains("got 52"), "{err}");
+        }
+        // HEVC: 51 accepted, 52 rejected citing ITU-T H.265.
+        let mut profile = CaptureProfile::new("QP-hevc");
+        profile.video.codec = "hevc".to_owned();
+        profile.video.quality = 51;
+        profile.validate().unwrap();
+        profile.video.quality = 52;
+        let err = profile
+            .validate()
+            .expect_err("hevc quality 52 must be rejected");
+        assert!(err.contains("ITU-T H.265 clause 8.6"), "{err}");
+
+        // AV1: 8-bit base_q_idx 0..255, no 51 ceiling.
+        let mut profile = CaptureProfile::new("QP-av1");
+        profile.video.codec = "av1".to_owned();
+        profile.container = "mkv".to_owned();
+        for quality in [18u8, 52, 200, 255] {
+            profile.video.quality = quality;
+            profile
+                .validate()
+                .unwrap_or_else(|e| panic!("av1 quality {quality} must be accepted: {e}"));
+        }
+
+        // VP8: QP 0..51 mapped onto the 7-bit q-index.
+        let mut profile = CaptureProfile::new("QP-vp8");
+        profile.video.codec = "vp8".to_owned();
+        profile.container = "mkv".to_owned();
+        profile.video.quality = 51;
+        profile.validate().unwrap();
+        profile.video.quality = 52;
+        assert!(profile.validate().is_err());
+
+        // MJPEG: ITU-T T.81 tables scaled from QP 0..51.
+        let mut profile = CaptureProfile::new("QP-mjpeg");
+        profile.video.codec = "mjpeg".to_owned();
+        profile.container = "mov".to_owned();
+        profile.video.quality = 51;
+        profile.validate().unwrap();
+        profile.video.quality = 52;
+        let err = profile
+            .validate()
+            .expect_err("mjpeg quality 52 must be rejected");
+        assert!(err.contains("T.81"), "{err}");
+
+        // Mezzanine: no QP quantizer, full u8 range accepted.
+        let mut profile = CaptureProfile::new("QP-prores");
+        profile.video.codec = "prores".to_owned();
+        profile.container = "mov".to_owned();
+        profile.video.quality = 255;
+        profile.validate().unwrap();
+        let mut profile = CaptureProfile::new("QP-ffv1");
+        profile.video.codec = "ffv1".to_owned();
+        profile.container = "mkv".to_owned();
+        profile.video.quality = 255;
+        profile.validate().unwrap();
+    }
+
+    #[test]
+    fn bframes_have_no_artificial_ceiling() {
+        // No codec standard in this set defines a B-frame count limit; the
+        // only bound is the u8 storage type.
+        let mut profile = CaptureProfile::new("BF-uncapped");
+        for bframes in [9u8, 16, 64, 255] {
+            profile.video.bframes = bframes;
+            profile
+                .validate()
+                .unwrap_or_else(|e| panic!("bframes {bframes} must be accepted: {e}"));
+        }
+        // The parse path accepts bframes above 8 and bounds them by u8 storage.
+        let mut profile = CaptureProfile::new("BF-parse");
+        let mut map = Map::new();
+        map.insert("bframes".into(), json!(16));
+        apply_field_overrides(&mut profile, &map).unwrap();
+        assert_eq!(profile.video.bframes, 16);
+        map.insert("bframes".into(), json!(300));
+        let err =
+            apply_field_overrides(&mut profile, &map).expect_err("bframes 300 exceeds u8 storage");
+        assert!(err.contains("u8 storage"), "{err}");
+    }
+
+    #[test]
+    fn quality_field_overrides_enforce_per_codec_ranges() {
+        let mut profile = CaptureProfile::new("Q-override");
+        let mut map = Map::new();
+        map.insert("quality".into(), json!(51));
+        apply_field_overrides(&mut profile, &map).unwrap();
+        assert_eq!(profile.video.quality, 51);
+        map.insert("quality".into(), json!(52));
+        let err = apply_field_overrides(&mut profile, &map)
+            .expect_err("h264 quality 52 must be rejected");
+        assert!(err.contains("ITU-T H.264 clause 7.4.1"), "{err}");
+
+        // AV1 accepts quality above the removed 51 ceiling.
+        let mut profile = CaptureProfile::new("Q-override-av1");
+        profile.video.codec = "av1".to_owned();
+        let mut map = Map::new();
+        map.insert("quality".into(), json!(200));
+        apply_field_overrides(&mut profile, &map).unwrap();
+        assert_eq!(profile.video.quality, 200);
+        map.insert("quality".into(), json!(256));
+        let err = apply_field_overrides(&mut profile, &map)
+            .expect_err("quality 256 exceeds the AV1 8-bit range");
+        assert!(err.contains("255"), "{err}");
     }
 }

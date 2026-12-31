@@ -1724,11 +1724,15 @@ fn cli_and_rpc_runtime_queue_io_network_options_uncapped_and_scoped_failure() {
         .find(|t| t["name"] == "custom_capture_profiles")
         .expect("custom_capture_profiles tool registered");
     let props = &ccp_tool["inputSchema"]["properties"];
+    // quality and bframes carry no schema ceiling either: the per-codec
+    // quantizer range is enforced at runtime with a standard citation.
     for key in [
         "batch_frames",
         "audio_packet_batch",
         "stream_connect_timeout_ms",
         "digest_buffer_bytes",
+        "quality",
+        "bframes",
     ] {
         assert!(props[key].is_object(), "RPC schema missing property {key}");
         assert!(
@@ -1822,4 +1826,81 @@ fn cli_and_rpc_runtime_queue_io_network_options_uncapped_and_scoped_failure() {
     assert_eq!(rpc_body["compute"]["audio_packet_batch"], 64);
     assert_eq!(rpc_body["compute"]["digest_buffer_bytes"], 16384);
     assert!(rpc_ok_out.is_file());
+}
+
+#[test]
+fn uncapped_profile_names_and_per_codec_quality_scoped_failures() {
+    let s = Scratch::new("uncapped-limits");
+
+    // 1. Profile names longer than the removed 80-character ceiling create,
+    //    list, and update intact.
+    let long_name = format!("Uncapped-{}", "L".repeat(120));
+    let created = profile_op(
+        &s.dir,
+        json!({ "action": "create", "name": long_name, "container": "mkv" }),
+    );
+    assert_eq!(created["action"], "create");
+    assert_eq!(created["name"], long_name);
+    let listed = profile_op(&s.dir, json!({ "action": "list" }));
+    assert!(
+        listed["profiles"]
+            .as_array()
+            .expect("profiles array")
+            .iter()
+            .any(|p| p["name"] == long_name),
+        "long-named profile must be listed: {listed}"
+    );
+
+    // 2. H.264 quality 52 is a scoped failure citing ITU-T H.264 clause 7.4.1.
+    let err = profile_op_err(
+        &s.dir,
+        json!({ "action": "update", "profile": long_name, "quality": 52 }),
+    );
+    assert!(err.contains("ITU-T H.264 clause 7.4.1"), "{err}");
+    assert!(err.contains("got 52"), "{err}");
+
+    // 3. The standard maximum (51) is accepted.
+    let ok = profile_op(
+        &s.dir,
+        json!({ "action": "update", "profile": long_name, "quality": 51 }),
+    );
+    assert_eq!(ok["action"], "update");
+    assert_eq!(ok["profile"]["video"]["quality"], 51);
+
+    // 4. HEVC quality 52 is a scoped failure citing ITU-T H.265.
+    let hevc = profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "Uncapped-HEVC-Quality",
+            "container": "mkv",
+            "video_codec": "hevc"
+        }),
+    );
+    assert_eq!(hevc["profile"]["video"]["codec"], "hevc");
+    let err = profile_op_err(
+        &s.dir,
+        json!({ "action": "update", "profile": "Uncapped-HEVC-Quality", "quality": 52 }),
+    );
+    assert!(err.contains("ITU-T H.265 clause 8.6"), "{err}");
+
+    // 5. AV1 accepts quality above the removed 51 ceiling (8-bit base_q_idx).
+    let av1 = profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "Uncapped-AV1-Quality",
+            "container": "mkv",
+            "video_codec": "av1",
+            "quality": 200
+        }),
+    );
+    assert_eq!(av1["profile"]["video"]["quality"], 200);
+
+    // 6. B-frames above the removed cap of 8 are accepted.
+    let bf = profile_op(
+        &s.dir,
+        json!({ "action": "update", "profile": long_name, "bframes": 16 }),
+    );
+    assert_eq!(bf["profile"]["video"]["bframes"], 16);
 }

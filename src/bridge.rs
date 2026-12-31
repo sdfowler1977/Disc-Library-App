@@ -10035,8 +10035,10 @@ fn operation_tool_custom_capture_profiles(entry: &mut V) {
         "digest_buffer_bytes".into(),
         json!({"type": "integer", "minimum": 1}),
     );
-    props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
-    props.insert("bframes".into(), json!({"type": "integer", "minimum": 0, "maximum": 8}));
+    // No schema ceiling on quality/bframes: the per-codec quantizer range is
+    // enforced at runtime (custom_capture_profiles::video_quality_limits).
+    props.insert("quality".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert("bframes".into(), json!({"type": "integer", "minimum": 0}));
     props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1}));
     props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1}));
     props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 8000}));
