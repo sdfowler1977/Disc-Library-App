@@ -2222,6 +2222,9 @@ fn validate_strict_operation_fields(
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
         }
+        "motion_blur" => {
+            crate::motion_blur::validate_request_object(fields)?;
+        }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
@@ -2400,6 +2403,20 @@ fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown psd_sequence field {key:?}"));
+                }
+            }
+        }
+        "library_playlists" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The library playlist action must be text")?,
+            };
+            let allowed = crate::library_playlists::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown library_playlists field {key:?}"));
                 }
             }
         }
@@ -3090,6 +3107,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "library_export" => {
             crate::library_export::validate_request_fields(fields)?;
         }
+        "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -3181,6 +3199,29 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .and_then(Value::as_str)
                 .ok_or("The stream_health action must be text")?;
             crate::stream_health::validate_request(action, fields)?;
+        }
+        "capture_performance" => {
+            // The capture performance operation carries its own per-action
+            // field set, so the command line and the served tool refuse the
+            // same request for the same reason. When no action is given,
+            // still reject unknown keys before reporting the missing action.
+            if !fields.contains_key("action") {
+                crate::operation_contract::check(
+                    "capture_performance",
+                    &Value::Object(fields.clone()),
+                    false,
+                )?;
+            }
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The capture_performance action must be text")?;
+            crate::capture_performance::validate_request(action, fields)?;
+            if action == "thresholds" {
+                // The levels answer with the operation's own scoped refusal
+                // instead of the contract's generic out-of-range message.
+                crate::capture_performance::validate_threshold_levels(fields)?;
+            }
         }
         "jpeg2000" => {
             crate::operation_contract::check(
@@ -7586,6 +7627,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --library-playlists JSON                     Local playlists, playback order and M3U8 import/export\n\
          --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
          --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
@@ -7598,7 +7640,11 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
+         --audio-vibrato SOURCE OUTPUT [--waveform sine|triangle|smoothed_square] [--rate-hz HZ] [--depth-cents CENTS]\n\
+             [--phase-deg DEGREES] [--stereo-offset-deg DEGREES] [--fade-in-ms MS] [--mix WET] [--square-smoothing FRACTION]\n\
+             [--track NUMBER] [--format FORMAT] [--bitrate-kbps RATE] [--buffer-frames N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --media-version-grouping [scan|list|group|ungroup|prefer|restore] JSON    Library versions by root and members\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
@@ -7627,6 +7673,10 @@ pub fn help() -> String {
 --ad-breaks auto     '{"source":"recording.mp4"}'
 --combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
 --combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
+--silence-splitting analyze  '{"source":"recording.wav","threshold_db":-48,"min_silence_ms":500}'
+--silence-splitting split    '{"source":"concert.mp4","output":"tracks","keep_silence_ms":80,"min_segment_ms":1000,"audio_track":1,"workers":0}'
+--silence-splitting trim     '{"source":"recording.wav","output":"trimmed.wav","overwrite":false}'
+--silence-splitting chapters '{"source":"concert.mp4","output":"chapters.xml"}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7726,6 +7776,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if name == "audio_phaser" {
         return crate::audio_phaser::arguments(args);
+    }
+    if name == "audio_vibrato" {
+        return crate::vibrato::arguments(args);
     }
     if name == "photo_slideshow" {
         return match args {
@@ -7864,6 +7917,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audio_track_splitter"
             | "music_video_rip"
             | "audio_ducking"
+            | "audio_stereo_widening"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -7876,10 +7930,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_recovery_prompt"
             | "podcast_manager"
             | "color_scopes"
+            | "teletext_subtitles"
             | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -7887,6 +7943,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "source_scroll"
             | "streaming_outputs"
             | "ad_breaks"
+            | "silence_splitting"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -7895,6 +7952,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_cut"
             | "combing_detection"
             | "target_quality_encoding"
+            | "generation_loss_detection"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -8238,6 +8296,15 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("capture_container") {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if let Some(container) = crate::container_recording::RecordingContainer::parse(&normalized) {
+            let _ = reg.set_session(
+                "output.container",
+                SettingValue::Text(container.key().to_owned()),
+            );
+        }
+    }
     if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
@@ -8364,6 +8431,9 @@ fn operation_defaults_inner(
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
     }
+    if name == "silence_splitting" && values.contains_key("overwrite") {
+        return Err("Set overwrite for each export".into());
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -8439,8 +8509,14 @@ fn operation_defaults_inner(
             }
         }
     }
+    if name == "audio_vibrato" {
+        crate::settings_registry::vibrato_config(&values, true)?;
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "audio_stereo_widening" {
+        crate::stereo_media::validate_defaults(&values)?;
     }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
@@ -8463,6 +8539,9 @@ fn operation_defaults_inner(
     }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
+    }
+    if name == "media_version_grouping" {
+        crate::media_version_grouping::validate(&values, true)?;
     }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
@@ -8632,6 +8711,9 @@ fn operation_defaults_inner(
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "teletext_subtitles" {
+        teletext_config(&Value::Object(values.clone()))?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8659,6 +8741,9 @@ fn operation_defaults_inner(
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
+    if name == "generation_loss_detection" && values.contains_key("overwrite") {
+        return Err("Supply overwrite only with this analysis".into());
+    }
     if name == "beat_analysis" {
         crate::beat_analysis::validate_defaults(&values)?;
     }
@@ -8676,6 +8761,12 @@ fn operation_defaults_inner(
     }
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "motion_blur" {
+        crate::motion_blur::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "bloom_effect" {
+        bloom_media::settings(&Value::Object(values.clone()))?;
     }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
@@ -8944,6 +9035,112 @@ fn remote_recording_pause(
     }
 }
 
+fn teletext_config(x: &Value) -> R<disc_library::teletext_subtitles::Config> {
+    let mut cfg = disc_library::teletext_subtitles::Config::default();
+    for (name, value) in [
+        ("page", &mut cfg.page),
+        ("pid", &mut cfg.pid),
+        ("output_pid", &mut cfg.output_pid),
+    ] {
+        if let Some(n) = operation_uint(x, name)? {
+            *value = n.try_into().map_err(|_| format!("Invalid {name}"))?;
+        }
+    }
+    for (name, value) in [
+        ("language", &mut cfg.language),
+        ("charset", &mut cfg.charset),
+        ("boxes", &mut cfg.boxes),
+        ("format", &mut cfg.format),
+        ("timeline", &mut cfg.timeline),
+        ("resource_mode", &mut cfg.resource_mode),
+    ] {
+        if let Some(text) = operation_text(x, name)? {
+            *value = text.to_ascii_lowercase();
+        }
+    }
+    cfg.workers = operation_uint(x, "workers")?.unwrap_or(0)
+        .try_into().map_err(|_| "Invalid worker count")?;
+    cfg.final_hold_ms = operation_uint(x, "final_hold_ms")?.unwrap_or(cfg.final_hold_ms);
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub(crate) fn teletext_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    use disc_library::teletext_subtitles::{process, Action};
+    sync_memory_budget_settings()?;
+    let cfg = teletext_config(x)?;
+    let source = operation_path(x, "source")?.ok_or("A transport recording is required")?;
+    let output = operation_path(x, "output")?;
+    let action = x["action"].as_str().unwrap_or(if output.is_some() { "extract" } else { "inspect" });
+    let mode = match action {
+        "inspect" => Action::Inspect,
+        "extract" => Action::Extract,
+        "embed" => Action::Embed,
+        _ => return Err("Invalid teletext action".into()),
+    };
+    let report = process(&source, output.as_deref(), mode, &cfg, cancel)?;
+    let services: Vec<_> = report.services.iter().map(|s| json!({
+        "page":s.page, "pid":s.pid, "language":s.language, "hearing_impaired":s.hearing_impaired,
+        "headers":s.headers, "untimed_headers":s.untimed, "clock_error":s.clock_error,
+        "cue_count":s.cues, "designation":s.designation,
+    })).collect();
+    let selected = report.selected.map(|i| &services[i]);
+    let sample = report.cues.first().map(|cue| {
+        let lines: Vec<_> = cue
+            .lines
+            .iter()
+            .map(|line| {
+                let spans: Vec<_> = line
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        json!({
+                            "text": span.text,
+                            "color": span.style.foreground.to_ttml(),
+                            "background": span.style.background.to_ttml(),
+                            "size": span.style.size.key(),
+                            "underline": span.style.underline,
+                            "bold": span.style.bold,
+                            "italic": span.style.italic,
+                            "proportional": span.style.proportional,
+                            "flash": span.style.flash.key(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "row": line.row,
+                    "column": line.column,
+                    "width": line.width,
+                    "height": line.height,
+                    "row_background": line.row_background.to_ttml(),
+                    "rtl": line.rtl,
+                    "spans": spans,
+                })
+            })
+            .collect();
+        json!({
+            "start_ticks": cue.start,
+            "end_ticks": cue.end,
+            "text": cue.text,
+            "screen_background": cue.screen_background.to_ttml(),
+            "lines": lines,
+        })
+    });
+    Ok(json!({
+        "operation":"teletext_subtitles", "action":action, "source":source, "output":output,
+        "format":if mode == Action::Embed { "dvb_ttml" } else { &cfg.format },
+        "page":selected.map(|s|&s["page"]), "pid":selected.map(|s|&s["pid"]),
+        "language":selected.map(|s|&s["language"]), "services":services, "sample":sample,
+        "output_pid":report.output_pid, "cue_count":report.cues.len(),
+        "clock_hz":90000, "origin_pts":report.origin_pts,
+        "end_ticks":report.cues.last().map(|cue|cue.end),
+        "packets":report.packets, "packet_bytes":report.packet_bytes, "bytes":report.bytes,
+        "damaged_symbols":report.damaged, "discontinuities":report.losses,
+        "pcr_fallbacks":report.pcr_fallbacks, "workers":report.workers,
+        "active_workers":report.active_workers, "resource_mode":report.resource_mode,
+    }))
+}
+
 pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false, None)
 }
@@ -8954,6 +9151,24 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "media_version_grouping" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::media_version_grouping::operation(&x, Some(cancel))
+        }
+        "teletext_subtitles" => {
+            let x = operation_input(name, input, false)?;
+            teletext_operation(&x, cancel)
+        }
+        "generation_loss_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::generation_loss_operation::operation(&x, cancel, &Default::default())
+        }
+        "audio_stereo_widening" => {
+            let x = operation_input(name, input, false)?;
+            crate::stereo_media::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8967,6 +9182,19 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::audio_phaser::operation(&x, cancel)
+        }
+        "bloom_effect" => {
+            let x = operation_input(name, input, false)?;
+            bloom_operation(&x, cancel)
+        }
+        "silence_splitting" => {
+            let x = operation_input(name, input, false)?;
+            crate::silence_splitting::operation(&x, Some(cancel))
+        }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::vibrato::operation(&x, Some(cancel))
         }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
@@ -9052,8 +9280,12 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
-            validate_strict_operation_fields(name, fields),
+        "capture_performance"
+        | "captions"
+        | "streaming_outputs"
+        | "recording_pause"
+        | "ab_compare"
+        | "library_export" => validate_strict_operation_fields(name, fields),
         "library_search" | "media_metadata" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
@@ -9136,6 +9368,23 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
 }
 
+pub(crate) fn version_panel_defaults() -> R<Value> {
+    merged_operation_fields("media_version_grouping", &json!({}), true, true)
+}
+
+pub(crate) fn generation_panel_defaults() -> R<Value> {
+    merged_operation_fields("generation_loss_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_generation_loss(input: &str, progress: &crate::generation_loss_operation::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("generation_loss_detection", input, true)?;
+    crate::generation_loss_operation::operation(&fields, &progress.cancel, &progress.frames)
+}
+pub(crate) fn stereo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
+}
+
 pub(crate) fn combing_panel_defaults() -> R<Value> {
     merged_operation_fields("combing_detection", &json!({}), true, true)
 }
@@ -9152,6 +9401,32 @@ pub(crate) fn tremolo_panel_defaults() -> R<Value> {
 
 pub(crate) fn phaser_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_phaser", &json!({}), true, true)
+}
+
+#[path = "bloom_media.rs"]
+mod bloom_media;
+
+pub(crate) fn bloom_operation(input: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    bloom_media::operation(input, Some(cancel))
+}
+
+pub(crate) fn bloom_panel_defaults() -> R<Value> {
+    merged_operation_fields("bloom_effect", &json!({}), true, true)
+}
+
+pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
+    sync_memory_budget_settings()?;
+    let request = merged_operation_fields("bloom_effect", input, true, true)?;
+    bloom_media::preview(&request)
+}
+
+pub(crate) fn silence_panel_defaults() -> R<Value> {
+    merged_operation_fields("silence_splitting", &json!({}), true, true)
+}
+
+pub(crate) fn vibrato_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_vibrato", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9257,6 +9532,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -9274,6 +9550,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "radio_podcast"
             | "chroma_key"
             | "broadcast_capture"
+            | "capture_performance"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -9295,8 +9572,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "halftone_print"
             | "kaleidoscope"
             | "tilt_shift"
+            | "motion_blur"
             | "watercolor_effect"
             | "psd_sequence"
+            | "library_playlists"
             | "farbfeld_sequence"
             | "dds_sequence"
             | "sgi_rgb_sequence"
@@ -9469,6 +9748,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         (None, false)
     };
+    // The library playlist reads a different set of fields for each action,
+    // so a saved setting the action does not read is left out rather than
+    // carried into a request the action would refuse.
+    let library_playlists_allowed = if name == "library_playlists" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed = crate::library_playlists::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // A Targa sequence reads one picture source or one timeline edit, so a
     // saved path of the kind the request does not name is dropped rather than
     // carried into a request that would refuse both at once.
@@ -9559,14 +9852,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
                 | "audio_tremolo"
+                | "media_version_grouping"
+                | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "teletext_subtitles"
                 | "combing_detection"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9587,6 +9884,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "autopilot"
                 | "chroma_key"
                 | "kaleidoscope"
+                | "motion_blur"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9607,6 +9905,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "conversion_profiles"
                 | "scene_cut"
                 | "target_quality_encoding"
+                | "generation_loss_detection"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
@@ -9779,6 +10078,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(ref allowed) = psd_sequence_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(ref allowed) = library_playlists_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "sgi_rgb_sequence" {
             let action = explicit
                 .get("action")
@@ -9838,6 +10140,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
+        "silence_splitting" => Some("silence_splitting."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "audio_visualization" => Some("audio_visualization."),
@@ -9845,6 +10148,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "motion_blur" => Some("motion_blur."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
@@ -9859,6 +10163,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "psd_sequence" => Some("psd_sequence."),
+        "library_playlists" => Some("library_playlists."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
@@ -9891,6 +10196,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "scene_cut" => Some("scene_cut."),
         "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
+        "generation_loss_detection" => Some("generation_loss_detection."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -10091,6 +10397,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(allowed) = &library_playlists_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if let Some(excluded) = &tga_sequence_excluded {
                 if excluded.iter().any(|key| key == field) {
                     continue;
@@ -10124,7 +10435,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if matches!(name, "premiere_ingest" | "png_sequence")
+                None if name == "speech_boost"
+                    && field == "enabled"
+                    && origin == Origin::BuiltInDefault =>
+                {
+                    // Standalone `--speech-boost` targets multitrack audio/video
+                    // containers (MKA/MKV/MP4/MOV), so a recording-container
+                    // default such as FLV must not disable offline speech boost
+                    // unless the caller explicitly saved `speech_boost.enabled`.
+                    continue
+                }
+                None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
@@ -10146,6 +10467,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // import let built-in codec/bitrate defaults stay implicit
                     // so explicit bitrate_kbps selects H.264 while default
                     // imports preserve the lossless b64a path.
+                    continue
+                }
+                None if name == "library_playlists"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // The built-in order is where the player starts, not a
+                    // choice the caller made, so it does not ride into a
+                    // request: a bare play resumes the session's own order and
+                    // a bare set_mode still names the order it wants. Only an
+                    // order the user saved drives a request that repeats none.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -10829,9 +11160,10 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
@@ -10853,6 +11185,7 @@ fn run_operation_inner(
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "psd_sequence" => crate::psd_sequence::operation(&x),
+        "library_playlists" => crate::library_playlists::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
@@ -10868,6 +11201,7 @@ fn run_operation_inner(
         }
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),
@@ -10880,7 +11214,9 @@ fn run_operation_inner(
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
+        "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
+        "generation_loss_detection" => crate::generation_loss_operation::operation(&x, &Default::default(), &Default::default()),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
@@ -10922,10 +11258,17 @@ fn run_operation_inner(
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::audio_phaser::operation(&x, &stop)
         }
+        "audio_vibrato" => {
+            sync_memory_budget_settings()?;
+            crate::vibrato::operation(&x, None)
+        }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
         }
+        "audio_stereo_widening" => crate::stereo_media::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)
@@ -11051,6 +11394,7 @@ fn run_operation_inner(
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "stream_health" => stream_health_operation(&x),
+        "capture_performance" => capture_performance_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
@@ -11079,6 +11423,10 @@ fn run_operation_inner(
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
+        }
+        "teletext_subtitles" => {
+            let token = crate::net::operation_token().unwrap_or_default();
+            teletext_operation(&x, &token)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;
@@ -11230,6 +11578,14 @@ pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview>
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::tilt_shift::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the motion blur
+/// operation panel.
+pub(crate) fn motion_blur_preview(input: &Value) -> R<crate::motion_blur::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::motion_blur::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour
@@ -12113,6 +12469,131 @@ fn stream_health_operation(input: &Value) -> R<Value> {
         persist_stream_health_state_unlocked(&output.state)?;
     }
     Ok(output.response)
+}
+
+/// Run one capture performance operation.
+///
+/// The enabled switch, the record-summary switch and every warning level
+/// live in the shared settings registry, so the command line, the served
+/// RPC surface, the settings panel and the native interface all change the
+/// same numbers under one `studio.lock`. A capture running in this process
+/// is watched through the live monitor; a capture in another process is
+/// observed through the persisted live record. A warning never stops or
+/// discards a recording; it is reported.
+fn capture_performance_operation(input: &Value) -> R<Value> {
+    use crate::capture_performance::{
+        live, persist_state, reported_view, CapturePerformanceMonitor, PerformanceThresholds,
+        KEY_ENABLED,
+    };
+    use crate::settings_registry::SettingValue;
+
+    let object = input
+        .as_object()
+        .ok_or("The capture_performance request must be a JSON object")?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("The capture_performance operation must name an action")?;
+    match action {
+        "status" | "summary" => reported_view(action).ok_or_else(|| {
+            format!(
+                "the capture_performance operation has no recorded {action} yet: run a capture, or turn on capture_performance.record_summary to record one alongside the media"
+            )
+        }),
+        "thresholds" => {
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            let mut thresholds = PerformanceThresholds::from_registry(&settings);
+            // The threshold levels travel either as the nested thresholds
+            // object or as the flat fields the settings panel binds; the
+            // flat spellings win when a request carries both.
+            let patch = crate::capture_performance::threshold_patch(object);
+            if !patch.is_empty() {
+                crate::capture_performance::apply_threshold_patch(&mut thresholds, &patch)?;
+            }
+            thresholds.validate()?;
+            thresholds.set_registry(&mut settings)?;
+            save_runtime_settings_holding_lock(&settings)?;
+            if let Some(monitor) = live() {
+                if let Ok(mut guard) = monitor.lock() {
+                    guard.set_thresholds(thresholds);
+                    let payload = guard.persist_payload();
+                    let _ = persist_state(&payload);
+                }
+            }
+            let mut view = crate::capture_performance::idle_thresholds_view();
+            view["action"] = json!("thresholds");
+            view["thresholds"] = thresholds.to_json();
+            view["active"] = json!(live().is_some());
+            Ok(view)
+        }
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            settings
+                .set_user(KEY_ENABLED, SettingValue::Bool(enabled))
+                .map_err(|e| e.to_string())?;
+            save_runtime_settings_holding_lock(&settings)?;
+            if let Some(monitor) = live() {
+                if let Ok(mut guard) = monitor.lock() {
+                    guard.set_enabled(enabled);
+                    let payload = guard.persist_payload();
+                    let _ = persist_state(&payload);
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "operation": "capture_performance",
+                "action": action,
+                "enabled": enabled,
+                "live": live().is_some(),
+            }))
+        }
+        "reset" => {
+            let _lock = lock_studio_settings()?;
+            let payload = if let Some(monitor) = live() {
+                let mut guard = monitor.lock().map_err(|e| e.to_string())?;
+                guard.reset();
+                guard.persist_payload()
+            } else {
+                // No capture in this process: clear the persisted record so
+                // the next status and summary read starts clean.
+                let settings = runtime_settings()?;
+                let monitor = CapturePerformanceMonitor::from_registry(&settings);
+                let mut payload = monitor.persist_payload();
+                payload["active"] = json!(false);
+                payload
+            };
+            persist_state(&payload)?;
+            Ok(json!({
+                "ok": true,
+                "operation": "capture_performance",
+                "action": "reset",
+                "reset": true,
+            }))
+        }
+        other => Err(format!(
+            "The capture_performance operation has no {other} action: {}",
+            crate::capture_performance::ACTIONS.join(", ")
+        )),
+    }
+}
+
+/// Persist the runtime registry while `studio.lock` is already held: the
+/// public `save_runtime_settings` opens and flocks the same lock file a
+/// second time, and a second flock on a different open file description
+/// blocks forever behind the first one.
+fn save_runtime_settings_holding_lock(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> R<()> {
+    if let Some(first) = settings.audit().first() {
+        return Err(format!(
+            "studio.json validation failed for {}: {}",
+            first.key, first.reason
+        ));
+    }
+    save_settings_store(settings, &crate::queue::home())
 }
 
 /// Load runtime-configured JPEG 2000 operational settings from `studio.json`
@@ -13826,6 +14307,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 }
                 "ui.window_backend" => {
                     crate::overrides::remove_cli_override("window_backend");
+                }
+                "output.container" => {
+                    crate::overrides::remove_cli_override("capture_container");
                 }
                 _ => {}
             }

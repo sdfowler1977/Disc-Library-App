@@ -1713,6 +1713,11 @@ pub fn start_outputs(
     let settings = settings.clone();
     let name = name.to_string();
     let (ready, startup) = std::sync::mpsc::sync_channel::<()>(1);
+    // Startup can return while the worker is still opening sources. Publish
+    // its monitor first so status and threshold changes address this capture
+    // immediately. The worker owns cleanup even if initialization fails.
+    let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
+    let perf = crate::capture_performance::PerformanceSession::from_registry(&registry, budget_ms);
     let worker = thread::spawn(move || {
         run(
             &settings,
@@ -1727,6 +1732,7 @@ pub fn start_outputs(
             ready,
             registry,
             inputs,
+            perf,
         )
     });
     // Guided live launches start asynchronously ("state": "starting") so
@@ -1831,6 +1837,7 @@ fn run(
     ready: std::sync::mpsc::SyncSender<()>,
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
+    mut perf: Option<crate::capture_performance::PerformanceSession>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -2693,6 +2700,9 @@ fn run(
         let _ = fresh.read_inputs();
         audio = Some(fresh);
     }
+    // The input container also exists for a video-only scene. Only an
+    // open device or application feed is expected to supply live samples.
+    let live_audio_input = applications.is_some() || audio.as_ref().is_some_and(AudioSource::has_input);
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
@@ -3010,6 +3020,30 @@ fn run(
             control.as_ref(),
             disc_library::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
         );
+        // Performance monitoring: the studio session measures its own
+        // segments, so each frame reports honest render, encoder and write
+        // times. A picture packet that reached no sink was dropped, and a
+        // step that scheduled no audio while the mixer expects channels and
+        // an audio source is open is an underrun. Warnings never stop or
+        // discard the recording; they are reported.
+        if let Some(session) = perf.as_mut() {
+            let dropped = u64::from(
+                frame.video_kind != super::encoder::PacketKind::Config && frame.packets_sent == 0,
+            );
+            let underruns = u64::from(
+                live_audio_input
+                    && audio_dsp.channel_count > 0
+                    && !frame.audio_scheduled
+                    && stems.is_empty(),
+            );
+            session.frame(crate::capture_performance::FrameMetrics {
+                render_ms: Some(frame.render_ms),
+                encoder_ms: (frame.encoder_ms > 0.0).then_some(frame.encoder_ms),
+                write_ms: Some(frame.write_ms),
+                dropped_frames: dropped,
+                audio_underruns: underruns,
+            });
+        }
         // Feed all enabled isolated auxiliary audio tracks into the shared
         // ReplayBuffer after session.step so Track 0 (Program Mix) and every
         // isolated track stay frame-accurate in one replay clip. Replay follows
@@ -3433,6 +3467,26 @@ fn run(
     }
     let mut chapters_sidecar = None;
     let mut warnings = Vec::new();
+    // Close the performance record: the diagnostic summary rides next to
+    // the media when the operator asked for one, and a monitoring error
+    // never reaches back into the recording. Its warnings join the
+    // recording's warnings so they surface where the capture reports them.
+    if let Some(session) = perf.as_mut() {
+        let summary = session.finish((role != Output::Stream).then_some(output.as_path()));
+        if let Some(history) = summary
+            .get("warnings")
+            .and_then(|warnings| warnings.get("history"))
+            .and_then(|history| history.as_array())
+        {
+            for item in history {
+                if let Some(text) = item.get("message").and_then(|message| message.as_str()) {
+                    if !text.is_empty() {
+                        warnings.push(text.to_owned());
+                    }
+                }
+            }
+        }
+    }
     if role != Output::Stream && auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
@@ -8571,6 +8625,7 @@ impl PacketSink for EncodedStreamSink {
                         force_key = true;
                     }
                 }
+                let encode_start = Instant::now();
                 let res = if self.encoder.is_hardware() {
                     if self.encoder.is_p010() {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
@@ -8634,7 +8689,10 @@ impl PacketSink for EncodedStreamSink {
                         LiveVideoEncoder::SoftwareCabac(_) => unreachable!(),
                     };
                     match hw_out {
-                        Ok(frames) => self.emit_hw_frames(frames, packet.pts_ms),
+                        Ok(frames) => {
+                            super::add_video_encode_time(encode_start.elapsed());
+                            self.emit_hw_frames(frames, packet.pts_ms)
+                        }
                         Err(hw_err) => {
                             if active_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
                                 // Never silently stuff H.264 AVCC bytes into an Enhanced RTMP HEVC/AV1 stream.
@@ -8666,6 +8724,7 @@ impl PacketSink for EncodedStreamSink {
                                 packet.pts_ms.saturating_mul(1000),
                                 force_key,
                             )?;
+                            super::add_video_encode_time(encode_start.elapsed());
                             if compressed.keyframe {
                                 self.inner.write_packet(&Packet {
                                     kind: super::encoder::PacketKind::Config,
@@ -8706,6 +8765,7 @@ impl PacketSink for EncodedStreamSink {
                         packet.pts_ms.saturating_mul(1000),
                         force_key,
                     )?;
+                    super::add_video_encode_time(encode_start.elapsed());
                     if compressed.keyframe {
                         self.inner.write_packet(&Packet {
                             kind: super::encoder::PacketKind::Config,
@@ -9350,6 +9410,14 @@ struct AudioSource {
 }
 
 impl AudioSource {
+    fn has_input(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.linux_fallback_loopback.is_some() {
+            return true;
+        }
+        self.has_mic() || !self.loopback_sources.is_empty()
+    }
+
     fn has_mic(&self) -> bool {
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -9718,6 +9786,7 @@ impl PacketSink for Mp4Sink {
                         self.height
                     ));
                 }
+                let encode_start = Instant::now();
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
                 // The picture is handed over in the format the profile
                 // names, so a ten bit encoder is fed ten bit samples.
@@ -9744,6 +9813,7 @@ impl PacketSink for Mp4Sink {
                     )
                 };
                 self.frame_index += 1;
+                super::add_video_encode_time(encode_start.elapsed());
                 self.writer.write_video(&self.picture, v_ts, v_dur)
             }
             PacketKind::Audio => {
@@ -10269,10 +10339,15 @@ impl PacketSink for OwnedContainerSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
         match packet.kind {
             super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
-                self.sink
-                    .as_mut()
-                    .ok_or("Recording already finished")?
-                    .push_capture_picture(&packet.bytes, packet.pts_ms)?;
+                let sink = self.sink.as_mut().ok_or("Recording already finished")?;
+                let before = sink.video_write_time();
+                let started = Instant::now();
+                // The studio's picture carries the compositor timestamp that
+                // shares the audio clock, so it goes through the capture clock
+                // rather than straight to the encoder.
+                sink.push_capture_picture(&packet.bytes, packet.pts_ms)?;
+                let write = sink.video_write_time().saturating_sub(before);
+                super::add_video_encode_time(started.elapsed().saturating_sub(write));
             }
             super::encoder::PacketKind::Audio => {
                 let bytes_per_frame = self.audio_channels.max(1) * 2;
