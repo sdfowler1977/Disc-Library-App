@@ -94,6 +94,7 @@ mod media_pipeline;
 mod moved_media;
 mod scene_chapters;
 mod ad_breaks;
+mod post_save_verification;
 #[cfg(test)]
 #[path = "../tests/support/recorded_break.rs"]
 mod recorded_break;

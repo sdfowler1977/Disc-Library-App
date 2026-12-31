@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bbe4ed48a4fe8c84e291d33f5bfa7234f51c4bd36b64655899a4f1f3a22e2b2a",
+  "content_digest": "sha256:679cbe1b46bc35007acfd8a10e393d7bdae37446a06850e6135fcec1b538d079",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4335,6 +4335,46 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "post_save_verification": {
+      "label": "Post-save verification",
+      "actions": [
+        "verify",
+        "list",
+        "review",
+        "reverify"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "id:text",
+        "job:text",
+        "expected_chapters:uint",
+        "expected_runtime_ms:uint",
+        "audio_languages:text",
+        "subtitle_languages:text",
+        "expected_audio_tracks:uint",
+        "expected_subtitle_tracks:uint",
+        "status:choice:reviewed|open",
+        "note:text",
+        "check_chapters:bool",
+        "check_runtime:bool",
+        "check_tracks:bool",
+        "check_timing:bool",
+        "check_languages:bool",
+        "check_quality:bool",
+        "runtime_tolerance_ms:uint",
+        "chapter_tolerance:uint",
+        "timing_tolerance_ms:uint",
+        "quality_samples:uint",
+        "psnr_floor_db:float",
+        "ssim_floor:float",
+        "identify_languages:bool",
+        "measure_quality:bool",
+        "auto_verify:bool",
+        "workers:uint",
+        "queue_dir:path"
       ]
     }
   }
