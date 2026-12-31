@@ -80,9 +80,16 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type PrivacyFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 /// The pictures of the emboss preview: the source before the relief, and the
 /// picture the relief is cast over.
 type EmbossFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+/// The pair the posterize preview carries: the source as it was, and the
+/// source as the effect leaves it.
+struct PosterizeFrames {
+    before: MenuFrame<crate::memory_budget::DispatchLease>,
+    after: MenuFrame<crate::memory_budget::DispatchLease>,
+}
 type KaleidoscopeFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type MotionBlurFrame = MenuFrame<crate::memory_budget::DispatchLease>;
@@ -164,6 +171,55 @@ fn emboss_frames_for_canvas(
     let after = paint_frame_for_canvas(preview.width, preview.height, preview.after, preview._lease)?;
     Ok((before, after))
 }
+fn posterize_frame_for_canvas(
+    preview: crate::posterize_effect::Preview,
+) -> Result<PosterizeFrames, String> {
+    let crate::posterize_effect::Preview {
+        width,
+        height,
+        before,
+        after,
+        _lease,
+    } = preview;
+    let count = width.checked_mul(height).ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if before.len() != bytes || after.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(PosterizeFrames {
+        before: MenuFrame {
+            width,
+            height,
+            rgba: before,
+            _preview_lease: Some(_lease),
+        },
+        after: MenuFrame {
+            width,
+            height,
+            rgba: after,
+            _preview_lease: None,
+        },
+    })
+}
+fn privacy_frame_for_canvas(
+    preview: crate::privacy_pixelation::Preview,
+) -> Result<PrivacyFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
+
 fn kaleidoscope_frame_for_canvas(
     preview: crate::kaleidoscope::Preview,
 ) -> Result<KaleidoscopeFrame, String> {
@@ -6325,6 +6381,59 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the flanger panel shows after a run.
+fn format_flanger_effect_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("render");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Flanger: {processed} file(s)  ·  {action}  ·  mode {mode}"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  {backend}  ·  {}  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let shortest = report["min_delay_ms"].as_f64().unwrap_or(0.0);
+            let longest = report["max_delay_ms"].as_f64().unwrap_or(0.0);
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let video = report["video_preserved"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  delay {shortest:.1}–{longest:.1} ms  ·  output {output_peak:.1} dBFS  ·  trim {trim:.2} dB"
+                ),
+            );
+            if video {
+                push_wrapped(
+                    &mut lines,
+                    "Video carried through with its timing".to_owned(),
+                );
+            }
+        }
+    }
+    lines
+}
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -8404,6 +8513,78 @@ fn format_oil_paint_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a posterize receipt is read as.
+fn format_posterize_effect_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("posterize") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let levels = report["levels"].as_u64().unwrap_or(0);
+    let level_word = if levels == 1 { "level" } else { "levels" };
+    let dither = report["dither"].as_str().unwrap_or("none");
+    let strength = report["strength"].as_f64().unwrap_or(1.0);
+    push_wrapped(
+        &mut lines,
+        format!("Posterize  ·  {levels} {level_word}  ·  {dither}  ·  strength {strength:.2}"),
+    );
+    let frames = report["frames"].as_u64().unwrap_or(0);
+    let active = report["active_frames"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Timeline  ·  {active} of {frames} frames reduced"),
+    );
+    if let Some(keyframes) = report["keyframes"].as_array() {
+        if !keyframes.is_empty() {
+            push_wrapped(
+                &mut lines,
+                format!("Keyframes  ·  {} on the timeline", keyframes.len()),
+            );
+        }
+    }
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let changed = report["changed_pixels"].as_u64().unwrap_or(0);
+    let share = if pixels == 0 {
+        0.0
+    } else {
+        changed as f64 / pixels as f64
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Reduced  ·  {changed} of {pixels} pixels  ·  {:.1}%",
+            share * 100.0
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let requested = exec["requested"].as_str().unwrap_or("auto");
+        let memory_mode = exec["memory_mode"].as_str().unwrap_or("standard");
+        let precision = exec["precision"].as_str().unwrap_or("rgba8_f64");
+        let resident = exec["resident_bytes"].as_u64().unwrap_or(0);
+        let transfer = exec["transfer_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Compute  ·  {selected} (req {requested})  ·  {precision}  ·  {memory_mode}  ·  resident {resident} B  ·  transfer {transfer} B"
+            ),
+        );
+        if let Some(fb) = exec.get("fallback").filter(|v| v.is_object()) {
+            let from = fb["from"].as_str().unwrap_or("accelerator");
+            let reason = fb["reason"].as_str().unwrap_or("CPU fallback");
+            push_wrapped(&mut lines, format!("Fallback  ·  from {from}: {reason}"));
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
 
 /// Format a kaleidoscope operation receipt as readable summary lines.
 fn format_kaleidoscope_lines(response: &OperationValue) -> Vec<String> {
@@ -8530,6 +8711,57 @@ fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
 }
 
 /// Format a `motion_blur` operation response as human-readable summary lines.
+/// The lines a privacy receipt is read as.
+fn format_privacy_pixelation_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("privacy") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let regions = report["regions"].as_u64().unwrap_or(0);
+    let active = report["active_regions"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Privacy masks  ·  {regions} regions  ·  {active} on the frames"),
+    );
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let masked = report["masked_pixels"].as_u64().unwrap_or(0);
+    let share = if pixels == 0 {
+        0.0
+    } else {
+        masked as f64 / pixels as f64 * 100.0
+    };
+    push_wrapped(
+        &mut lines,
+        format!("Hidden  ·  {masked} of {pixels} pixels  ·  {share:.1}%"),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    let backend = report["backend"].as_str().unwrap_or("cpu");
+    let requested_accel = report["accelerator"].as_str().unwrap_or("auto");
+    push_wrapped(
+        &mut lines,
+        format!("Compute  ·  {backend} ({requested_accel})  ·  {workers} workers  ·  {elapsed} ms"),
+    );
+    if let Some(reason) = report
+        .get("execution")
+        .and_then(|e| e.get("fallback"))
+        .and_then(|f| f.get("reason"))
+        .and_then(|r| r.as_str())
+    {
+        push_wrapped(&mut lines, format!("Fallback  ·  {reason}"));
+    }
+    if let Some(bit_depth) = response["bit_depth"]
+        .as_u64()
+        .or_else(|| report["bit_depth"].as_u64())
+    {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_blur_lines(response: &OperationValue) -> Vec<String> {
     let Some(report) = response.get("motion_blur") else {
         return Vec::new();
@@ -13396,6 +13628,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "flanger_effect" {
+            let lines = format_flanger_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -13498,10 +13736,22 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "privacy_pixelation" {
+            let lines = format_privacy_pixelation_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Privacy"));
+            }
+        }
         if kind == "oil_paint_effect" {
             let lines = format_oil_paint_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Paint"));
+            }
+        }
+        if kind == "posterize_effect" {
+            let lines = format_posterize_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Posterize"));
             }
         }
         if kind == "kaleidoscope" {
@@ -13935,6 +14185,7 @@ fn operation_result_lines(
                 | "audio_tremolo"
                 | "audio_vibrato"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -13946,6 +14197,7 @@ fn operation_result_lines(
                 | "playback_loops"
                 | "halftone_print"
                 | "oil_paint_effect"
+                | "posterize_effect"
                 | "kaleidoscope"
                 | "tilt_shift"
                 | "motion_blur"
@@ -14556,12 +14808,24 @@ struct OperationPanel {
     paint_preview_key: String,
     paint_preview_pending: String,
     paint_preview_error: String,
+    privacy_frame: Option<PrivacyFrame>,
+    privacy_view: bool,
+    privacy_preview_rx: Option<Receiver<Result<PrivacyFrame, String>>>,
+    privacy_preview_key: String,
+    privacy_preview_pending: String,
+    privacy_preview_error: String,
     emboss_frames: Option<(EmbossFrame, EmbossFrame)>,
     emboss_view: bool,
     emboss_preview_rx: Option<Receiver<Result<(EmbossFrame, EmbossFrame), String>>>,
     emboss_preview_key: String,
     emboss_preview_pending: String,
     emboss_preview_error: String,
+    posterize_frames: Option<PosterizeFrames>,
+    posterize_view: bool,
+    posterize_preview_rx: Option<Receiver<Result<PosterizeFrames, String>>>,
+    posterize_preview_key: String,
+    posterize_preview_pending: String,
+    posterize_preview_error: String,
     kaleidoscope_frame: Option<KaleidoscopeFrame>,
     kaleidoscope_view: bool,
     kaleidoscope_preview_rx: Option<Receiver<Result<KaleidoscopeFrame, String>>>,
@@ -14741,12 +15005,24 @@ impl Default for OperationPanel {
             paint_preview_key: String::new(),
             paint_preview_pending: String::new(),
             paint_preview_error: String::new(),
+            privacy_frame: None,
+            privacy_view: false,
+            privacy_preview_rx: None,
+            privacy_preview_key: String::new(),
+            privacy_preview_pending: String::new(),
+            privacy_preview_error: String::new(),
             emboss_frames: None,
             emboss_view: false,
             emboss_preview_rx: None,
             emboss_preview_key: String::new(),
             emboss_preview_pending: String::new(),
             emboss_preview_error: String::new(),
+            posterize_frames: None,
+            posterize_view: false,
+            posterize_preview_rx: None,
+            posterize_preview_key: String::new(),
+            posterize_preview_pending: String::new(),
+            posterize_preview_error: String::new(),
             kaleidoscope_frame: None,
             kaleidoscope_view: false,
             kaleidoscope_preview_rx: None,
@@ -14885,6 +15161,19 @@ impl OperationPanel {
         }
         if self.kind == "silence_splitting" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "overwrite:bool"));
+        }
+        if self.kind == "posterize_effect"
+            && crate::color_scopes::is_still_source(std::path::Path::new(&self.source))
+        {
+            // The time range names frames on a clip timeline. A still
+            // source carries none, so the range fields belong to timed
+            // clips only; a still is always reduced in full.
+            fields.retain(|f| {
+                !matches!(
+                    f.split(':').next().unwrap_or_default(),
+                    "start_seconds" | "end_seconds"
+                )
+            });
         }
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
@@ -16228,6 +16517,7 @@ impl OperationPanel {
     }
     fn field(&self, key: &str) -> &str {
         match key {
+            "action" if self.kind == "flanger_effect" => self.action,
             "source" => &self.source,
             "output" => &self.output,
             "bind" => &self.bind,
@@ -17317,6 +17607,12 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "flanger_effect" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -17342,6 +17638,40 @@ impl OperationPanel {
                     values.insert(key.clone(), OperationValue::Array(colours));
                 } else {
                     values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                }
+            }
+        }
+        if self.kind == "privacy_pixelation" {
+            if let Some(OperationValue::Array(keyframes)) = values.remove("keyframes") {
+                let regions = values
+                    .get_mut("regions")
+                    .and_then(OperationValue::as_array_mut)
+                    .ok_or("Add a region before adding keyframes")?;
+                for entry in keyframes {
+                    let mut obj = entry
+                        .as_object()
+                        .cloned()
+                        .ok_or("Keyframe row must be a JSON object")?;
+                    let region_index =
+                        obj.remove("region").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if !obj.contains_key("frame") {
+                        return Err("Enter a frame number for every keyframe".into());
+                    }
+                    let region_count = regions.len();
+                    let target = regions.get_mut(region_index).ok_or_else(|| {
+                        format!(
+                            "Keyframe targets region {region_index}, but only {region_count} region(s) exist"
+                        )
+                    })?;
+                    let target_obj = target
+                        .as_object_mut()
+                        .ok_or("Region entry must be a JSON object")?;
+                    let list = target_obj
+                        .entry("keyframes".to_owned())
+                        .or_insert_with(|| OperationValue::Array(Vec::new()));
+                    if let Some(arr) = list.as_array_mut() {
+                        arr.push(OperationValue::Object(obj));
+                    }
                 }
             }
         }
@@ -18237,9 +18567,19 @@ impl App {
                 key == "op:paint-view" && self.operation.paint_frame.is_some();
             return Ok(());
         }
+        if key == "op:privacy-close" || key == "op:privacy-view" {
+            self.operation.privacy_view =
+                key == "op:privacy-view" && self.operation.privacy_frame.is_some();
+            return Ok(());
+        }
         if key == "op:emboss-close" || key == "op:emboss-view" {
             self.operation.emboss_view =
                 key == "op:emboss-view" && self.operation.emboss_frames.is_some();
+            return Ok(());
+        }
+        if key == "op:posterize-close" || key == "op:posterize-view" {
+            self.operation.posterize_view =
+                key == "op:posterize-view" && self.operation.posterize_frames.is_some();
             return Ok(());
         }
         if key == "op:kaleidoscope-close" || key == "op:kaleidoscope-view" {
@@ -18837,6 +19177,13 @@ impl App {
                 }
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
+                }
+                if self.operation.kind == "privacy_pixelation" && field == "keyframes" {
+                    if !row.contains_key("frame") {
+                        return Err("Enter a frame number before adding a keyframe".into());
+                    }
+                    row.entry("region".to_owned())
+                        .or_insert_with(|| 0u64.into());
                 }
                 if self.operation.kind == "time_remap"
                     && matches!(field.as_str(), "speed_points" | "segments")
@@ -19684,6 +20031,29 @@ impl App {
                         .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
+            if value == "flanger_effect" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", false),
+                    ("link_channels", false),
+                    ("hardware", true),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
             if value == "chroma_key" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -20468,6 +20838,10 @@ impl App {
                 .any(|v| v == choice)
             {
                 return Err("Unknown choice".into());
+            }
+            if self.operation.kind == "flanger_effect" && field == "action" {
+                // Both sets of render/monitor buttons must send the same action.
+                return self.operation_action_inner(&format!("op:action:{choice}"));
             }
             self.operation
                 .fields
@@ -22316,6 +22690,134 @@ impl App {
             self.operation.emboss_frames = None;
             self.operation.emboss_view = false;
         }
+        if let Some(rx) = &self.operation.posterize_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.posterize_preview_rx = None;
+                if self.operation.posterize_preview_key == self.operation.posterize_preview_pending {
+                    match result {
+                        Ok(frames) => {
+                            self.operation.posterize_frames = Some(frames);
+                            self.operation.posterize_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.posterize_frames = None;
+                            self.operation.posterize_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.posterize_preview_key.clear();
+                }
+            }
+        }
+        // The reduction is previewed as the panel changes, so the picture
+        // before and the picture after are on show before the operation runs.
+        let request = (self.operation.kind == "posterize_effect")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.posterize_preview_pending {
+                self.operation.posterize_frames = None;
+                self.operation.posterize_view = false;
+                self.operation.posterize_preview_error.clear();
+                self.operation.posterize_preview_pending = key.clone();
+            }
+            if self.operation.posterize_preview_rx.is_none()
+                && key != self.operation.posterize_preview_key
+            {
+                self.operation.posterize_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::posterize_preview(&value)
+                        .and_then(|preview| posterize_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.posterize_preview_rx = Some(rx),
+                    Err(e) => self.operation.posterize_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.posterize_preview_pending.clear();
+            self.operation.posterize_preview_key.clear();
+            self.operation.posterize_preview_error.clear();
+            self.operation.posterize_frames = None;
+            self.operation.posterize_view = false;
+        }
+        if let Some(rx) = &self.operation.privacy_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.privacy_preview_rx = None;
+                if self.operation.privacy_preview_key == self.operation.privacy_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.privacy_frame = Some(frame);
+                            self.operation.privacy_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.privacy_frame = None;
+                            self.operation.privacy_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.privacy_preview_key.clear();
+                }
+            }
+        }
+        let request = (self.operation.kind == "privacy_pixelation")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.privacy_preview_pending {
+                self.operation.privacy_frame = None;
+                self.operation.privacy_view = false;
+                self.operation.privacy_preview_error.clear();
+                self.operation.privacy_preview_pending = key.clone();
+            }
+            if self.operation.privacy_preview_rx.is_none()
+                && key != self.operation.privacy_preview_key
+            {
+                self.operation.privacy_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::privacy_preview(&value)
+                        .and_then(privacy_frame_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.privacy_preview_rx = Some(rx),
+                    Err(error) => self.operation.privacy_preview_error = error.to_string(),
+                }
+            }
+        } else {
+            self.operation.privacy_preview_pending.clear();
+            self.operation.privacy_preview_key.clear();
+            self.operation.privacy_preview_error.clear();
+            self.operation.privacy_frame = None;
+            self.operation.privacy_view = false;
+        }
         if let Some(rx) = &self.operation.kaleidoscope_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -23098,6 +23600,18 @@ impl App {
                 return;
             }
         }
+        if self.operation.posterize_view && self.operation.kind == "posterize_effect" {
+            if let Some(frames) = &self.operation.posterize_frames {
+                c.txt(x + 24, 107, width - 200, "Posterize effect", 22, true, WHITE);
+                let half = (width - 72) / 2;
+                c.txt(x + 24, 150, half, "Before", 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, "After", 14, true, SOFT);
+                draw_color_frame(c, &frames.before, x + 24, 174, half, h - 236);
+                draw_color_frame(c, &frames.after, x + 48 + half, 174, half, h - 236);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:posterize-close", "Back", 0);
+                return;
+            }
+        }
         if self.operation.kaleidoscope_view && self.operation.kind == "kaleidoscope" {
             if let Some(frame) = &self.operation.kaleidoscope_frame {
                 c.txt(x + 24, 107, width - 200, "Kaleidoscope", 22, true, WHITE);
@@ -23175,6 +23689,23 @@ impl App {
                     116,
                     38,
                     "op:motion-blur-close",
+                    "Back",
+                    0,
+                );
+                return;
+            }
+        }
+        if self.operation.privacy_view && self.operation.kind == "privacy_pixelation" {
+            if let Some(frame) = &self.operation.privacy_frame {
+                c.txt(x + 24, 107, width - 200, "Privacy masks", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:privacy-close",
                     "Back",
                     0,
                 );
@@ -24647,6 +25178,19 @@ impl App {
                         }
                         ("surround_upmix", "limiter_release_ms") => "Limiter release (ms)".into(),
                         ("surround_upmix", "resource_mode") => "Resource mode".into(),
+                        ("flanger_effect", "rate_hz") => "Modulation rate (Hz)".into(),
+                        ("flanger_effect", "depth_ms") => "Modulation depth (ms)".into(),
+                        ("flanger_effect", "base_delay_ms") => "Base delay (ms)".into(),
+                        ("flanger_effect", "feedback") => "Comb feedback".into(),
+                        ("flanger_effect", "mix") => "Dry / wet balance".into(),
+                        ("flanger_effect", "waveform") => "Sweep waveform".into(),
+                        ("flanger_effect", "phase") => "Starting phase".into(),
+                        ("flanger_effect", "link_channels") => "Link channels".into(),
+                        ("flanger_effect", "stereo_spread") => "Stereo spread".into(),
+                        ("flanger_effect", "output_gain_db") => "Output level (dB)".into(),
+                        ("flanger_effect", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
+                        ("flanger_effect", "smoothing_ms") => "Figure smoothing (ms)".into(),
+                        ("flanger_effect", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -24730,7 +25274,8 @@ impl App {
                     || (self.operation.kind == "live_voice_chain"
                         && key == "voice_preset"
                         && col >= 320)
-                    || (self.operation.kind == "preview_viewport" && key == "fit");
+                    || (self.operation.kind == "preview_viewport" && key == "fit")
+                    || (self.operation.kind == "posterize_effect" && key == "accelerator");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -24993,6 +25538,70 @@ impl App {
                             "png" => "PNG",
                             other => other,
                         }
+                    } else if self.operation.kind == "posterize_effect" {
+                        let posterize_labels: Vec<&str> = choices
+                            .iter()
+                            .map(|c| match (key, *c) {
+                                ("dither", "none") => "None",
+                                ("dither", "ordered") => "Ordered",
+                                ("dither", "floyd_steinberg") => "Floyd-Steinberg",
+                                ("accelerator", "auto") => "Auto",
+                                ("accelerator", "gpu") => "GPU",
+                                ("accelerator", "npu") => "NPU",
+                                ("accelerator", "simd") => "SIMD",
+                                ("accelerator", "cpu") => "CPU",
+                                (_, other) => other,
+                            })
+                            .collect();
+                        let gap = 4;
+                        let count = choices.len() as i32;
+                        let total_w = col - 4;
+                        let min_widths: Vec<i32> = posterize_labels
+                            .iter()
+                            .map(|lbl| crate::ui_font::measure_width(lbl, 13, true) + 12)
+                            .collect();
+                        let sum_min: i32 = min_widths.iter().sum();
+                        let usable = total_w - gap * (count - 1);
+                        let mut widths = Vec::with_capacity(choices.len());
+                        if sum_min <= usable {
+                            let slack = usable - sum_min;
+                            let extra_each = slack / count;
+                            let rem = slack % count;
+                            for (i, &mw) in min_widths.iter().enumerate() {
+                                widths.push(mw + extra_each + i32::from((i as i32) < rem));
+                            }
+                        } else {
+                            // Positive >= 1 px divisor and button-width guard for narrow layouts.
+                            let denom = sum_min.max(1);
+                            let mut used = 0;
+                            for (i, &mw) in min_widths.iter().enumerate() {
+                                let w = if i + 1 == choices.len() {
+                                    (usable - used).max(1)
+                                } else {
+                                    (mw * usable / denom).max(1)
+                                };
+                                used += w;
+                                widths.push(w);
+                            }
+                        }
+                        let mut cx = fx;
+                        for ((choice, label), bw) in
+                            choices.iter().zip(posterize_labels.iter()).zip(widths.iter())
+                        {
+                            let selected = self.operation.display_choice(key) == *choice;
+                            self.btn(
+                                c,
+                                cx,
+                                fy + 22,
+                                *bw,
+                                35,
+                                &format!("op:choice:{key}:{choice}"),
+                                label,
+                                if selected { 2 } else { 0 },
+                            );
+                            cx += *bw + gap;
+                        }
+                        break;
                     } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
@@ -25892,6 +26501,34 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.emboss_frames.is_some() { "op:emboss-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "posterize_effect" {
+            let label = if self.operation.posterize_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.posterize_frames.is_some() { "View before + after" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 216, 40,
+                if self.operation.posterize_frames.is_some() { "op:posterize-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "privacy_pixelation" {
+            let label = if self.operation.privacy_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.privacy_frame.is_some() {
+                "View masks"
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.privacy_frame.is_some() {
+                    "op:privacy-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
         } else if self.operation.kind == "kaleidoscope" {
             let label = if self.operation.kaleidoscope_preview_rx.is_some() {
                 "Updating preview…"
@@ -26326,6 +26963,19 @@ impl App {
                     AMBER,
                 );
             }
+            if self.operation.kind == "posterize_effect"
+                && !self.operation.posterize_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.posterize_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
+            }
             if matches!(
                 self.operation.kind,
                 "halftone_print" | "watercolor_effect" | "bloom_effect"
@@ -26336,6 +26986,19 @@ impl App {
                     result_y,
                     width - 320,
                     &format!("Preview: {}", self.operation.paint_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
+            }
+            if self.operation.kind == "privacy_pixelation"
+                && !self.operation.privacy_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.privacy_preview_error),
                     13,
                     false,
                     AMBER,
@@ -40545,6 +41208,144 @@ mod operation_tests {
     }
 
     #[test]
+    fn flanger_panel_shows_the_delivered_peak_and_runs_headless_monitoring() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel");
+        let source = data.path.join("input.wav");
+        let output = data.path.join("delivery.wav");
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 2, vec![0.5; 9_600]);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        ).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        assert!(
+            !app.operation.effective_bool("strip_metadata"),
+            "strip_metadata toggle must default to false to match backend default"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(
+            app.operation.effective_bool("strip_metadata"),
+            "a single toggle click must enable strip_metadata"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
+        app.draw(&mut canvas);
+        for action in ["op:choice:action:monitor", "op:action:monitor"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:choice:action:monitor").unwrap();
+        assert_eq!(app.operation.action, "monitor");
+        app.action("op:choice:action:render").unwrap();
+        assert_eq!(app.operation.action, "render");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:peak_ceiling_db").unwrap();
+        app.input("-12");
+        let visible_fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("rate_hz", "24"),
+            ("feedback", "4"),
+            ("smoothing_ms", "1500"),
+        ] {
+            let page = visible_fields
+                .iter()
+                .position(|spec| spec.split(':').next() == Some(field))
+                .expect("the flanger control is declared")
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| hit.action == format!("op:field:{field}")),
+                "{field} is visible on its operation page"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+            assert_eq!(app.operation.field(field), value);
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, &format!("flanger-{field}-control"));
+        }
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-high-parameters");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert!(output.is_file());
+        assert!(response["files"][0]["report"]["ceiling_trim_db"].as_f64().unwrap() < 0.0);
+        let (lines, _) = operation_result_lines(
+            "flanger_effect",
+            Some(response),
+            &app.operation.result,
+        ).unwrap();
+        assert!(lines.join(" ").contains("output -12.0 dBFS"), "{lines:?}");
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-delivery");
+
+        app.action("op:action:monitor").unwrap();
+        assert_eq!(app.operation.display_choice("action"), "monitor");
+        app.action("op:toggle:hardware").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = &response["files"][0]["report"];
+        assert_eq!(report["hardware_active"], false);
+        assert_eq!(report["frames_in"], 4_800);
+        assert_eq!(report["workers"], 2);
+        assert_eq!(response["workers"], report["workers"]);
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-monitor");
+    }
+
+    #[test]
+    fn flanger_panel_strip_metadata_toggle_matches_backend_delivery() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel-meta");
+        let source = data.path.join("input.mkv");
+        let kept_output = data.path.join("kept.mkv");
+        let stripped_output = data.path.join("stripped.mkv");
+        let mut track = crate::audio_mastering::Soundtrack::new(48_000, 1, vec![0.25; 4_800]);
+        track.name = "Dialogue".into();
+        track.language = *b"eng";
+        let media = crate::audio_io::MediaProgram::audio_only(vec![track]);
+        crate::audio_io::write_media(&source, &media, Some("mkv"), 192).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(kept_output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let kept = crate::audio_io::read_media(&kept_output).unwrap();
+        assert_eq!(kept.audio[0].name, "Dialogue");
+        assert_eq!(kept.audio[0].language, *b"eng");
+
+        // A single click on strip_metadata enables stripping in the backend delivery.
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(app.operation.effective_bool("strip_metadata"));
+        app.operation.output = stripped_output.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let stripped = crate::audio_io::read_media(&stripped_output).unwrap();
+        assert!(stripped.audio[0].name.is_empty(), "got {:?}", stripped.audio[0].name);
+        assert_eq!(stripped.audio[0].language, *b"und");
+    }
+
+    #[test]
     fn live_voice_chain_panel_renders_and_processes_real_flac() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("voice-panel");
@@ -43739,6 +44540,331 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
         assert_eq!(fs::read(dst).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_privacy_panel_previews_the_masks_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("privacy-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("masked.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            let level = if index % 2 == 0 { 40 } else { 210 };
+            ppm.extend_from_slice(&[level, level, level]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:privacy_pixelation").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the masks.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:list:regions",
+            "op:list:keyframes",
+            "op:toggle:invert",
+            "op:field:feather",
+            "op:field:workers",
+            "op:choice:accelerator:auto",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+
+        // The table of the masks holds the place and the effect of a region.
+        app.action("op:list:regions").unwrap();
+        for (name, value) in [
+            ("shape", "rectangle"),
+            ("x", "0.5"),
+            ("y", "0.5"),
+            ("width", "0.5"),
+            ("height", "0.5"),
+            ("effect", "fill"),
+            ("color", "#ff0000"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["regions"][0]["shape"], "rectangle");
+        assert_eq!(payload["regions"][0]["width"], 0.5);
+        assert_eq!(payload["regions"][0]["effect"], "fill");
+        assert_eq!(payload["regions"][0]["color"], "#ff0000");
+
+        // A source puts the live preview of the masks on show before the
+        // operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.privacy_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app.operation.privacy_frame.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "the preview failed: {}",
+                    app.operation.privacy_preview_error
+                )
+            });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        // The middle of the picture carries the fill of the region and the
+        // corner keeps the picture it had.
+        let middle = &frame_rgba[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4];
+        assert_eq!(&middle[..3], &[255, 0, 0], "the preview carries no mask");
+        let corner = &frame_rgba[0..4];
+        assert_ne!(
+            &corner[..3],
+            &[255, 0, 0],
+            "the preview masks the whole picture"
+        );
+        assert_eq!(corner[3], 255, "the preview is not opaque");
+
+        // The mask view opens over the panel and closes again.
+        app.action("op:privacy-view").unwrap();
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_PRIVACY_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Privacy masks");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:privacy-close"),
+            "the mask view does not close"
+        );
+        app.action("op:privacy-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.privacy_view);
+
+        // The operation writes the picture the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.running, "the masks did not finish");
+        assert!(output.is_file(), "the masks wrote no picture");
+        let written = fs::read(&output).unwrap();
+        assert!(written.starts_with(b"P6\n"), "the masks wrote no PPM");
+        let body = written.splitn(4, |byte| *byte == b'\n').nth(3).unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(body.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "privacy_pixelation",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the privacy receipt formats readable lines");
+        assert!(lines[0].starts_with("Privacy"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Hidden")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // A source that is not there leaves the panel with the failure of the
+        // preview rather than with a stale mask.
+        app.action("op:field:source").unwrap();
+        app.input(data.path.join("missing.ppm").to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.privacy_preview_error.is_empty() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            !app.operation.privacy_preview_error.is_empty(),
+            "the panel hides the failure of the preview"
+        );
+        assert!(
+            app.operation.privacy_frame.is_none(),
+            "the panel keeps a mask of a source that is not there"
+        );
+    }
+
+    #[test]
+    fn the_privacy_panel_configures_seconds_and_keyframes_through_gui_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("privacy-panel-seconds-keyframes");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("masked.ppm");
+        let mut ppm = b"P6\n16 16\n255\n".to_vec();
+        for _ in 0..(16 * 16) {
+            ppm.extend_from_slice(&[50, 80, 110]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:privacy_pixelation").unwrap();
+        app.draw(&mut canvas);
+
+        // Open the regions editor and verify start_seconds and end_seconds
+        // controls are rendered across the paginated column view.
+        app.action("op:list:regions").unwrap();
+        let mut region_controls: Vec<String> = Vec::new();
+        for page in 0..4 {
+            let _ = app.action(&format!("op:list-page:{page}"));
+            app.draw(&mut canvas);
+            region_controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for needed in [
+            "op:cell:start_frame",
+            "op:cell:end_frame",
+            "op:cell:start_seconds",
+            "op:cell:end_seconds",
+        ] {
+            assert!(
+                region_controls.iter().any(|hit| hit == needed),
+                "regions list popup is missing {needed}: {region_controls:?}"
+            );
+        }
+
+        // Configure a time-ranged region using start_seconds and end_seconds.
+        for (name, value) in [
+            ("shape", "rectangle"),
+            ("x", "0.25"),
+            ("y", "0.5"),
+            ("width", "0.25"),
+            ("height", "0.5"),
+            ("effect", "fill"),
+            ("color", "#00ff00"),
+            ("start_seconds", "0.0"),
+            ("end_seconds", "2.5"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        // Open the keyframes editor and verify every nested keyframe control
+        // is exposed across pages.
+        app.action("op:list:keyframes").unwrap();
+        let mut keyframe_controls: Vec<String> = Vec::new();
+        for page in 0..4 {
+            let _ = app.action(&format!("op:list-page:{page}"));
+            app.draw(&mut canvas);
+            keyframe_controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for needed in [
+            "op:cell:region",
+            "op:cell:frame",
+            "op:cell:x",
+            "op:cell:y",
+            "op:cell:width",
+            "op:cell:height",
+            "op:cell:rotation",
+            "op:cell:feather",
+            "op:cell:block_size",
+            "op:cell:blur_radius",
+            "op:cell:color",
+            "op:cell:effect",
+        ] {
+            assert!(
+                keyframe_controls.iter().any(|hit| hit == needed),
+                "keyframes list popup is missing {needed}: {keyframe_controls:?}"
+            );
+        }
+
+        // Adding a keyframe without a frame number is refused cleanly.
+        app.action("op:cell:x").unwrap();
+        app.input("0.5");
+        assert!(
+            app.action("op:row").is_err(),
+            "keyframe without frame number must be refused"
+        );
+        // Close and reopen the list popup so unsaved cell text is cleared.
+        app.action("op:row-close").unwrap();
+        app.action("op:list:keyframes").unwrap();
+
+        // Add two valid keyframes targeting region 0.
+        for (name, value) in [
+            ("region", "0"),
+            ("frame", "0"),
+            ("x", "0.75"),
+            ("y", "0.5"),
+            ("effect", "fill"),
+            ("color", "#0000ff"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        for (name, value) in [
+            ("region", "0"),
+            ("frame", "10"),
+            ("x", "0.25"),
+            ("width", "0.5"),
+            ("blur_radius", "600"),
+            ("feather", "600"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(
+            payload.get("keyframes").is_none(),
+            "keyframes must be nested inside regions, not emitted top-level: {payload}"
+        );
+        assert_eq!(payload["regions"][0]["start_seconds"], 0.0);
+        assert_eq!(payload["regions"][0]["end_seconds"], 2.5);
+        let keyframes = payload["regions"][0]["keyframes"]
+            .as_array()
+            .expect("nested keyframes array");
+        assert_eq!(keyframes.len(), 2);
+        assert_eq!(keyframes[0]["frame"], 0);
+        assert_eq!(keyframes[0]["x"], 0.75);
+        assert_eq!(keyframes[0]["color"], "#0000ff");
+        assert!(keyframes[0].get("region").is_none());
+        assert_eq!(keyframes[1]["frame"], 10);
+        assert_eq!(keyframes[1]["blur_radius"], 600.0);
+        assert_eq!(keyframes[1]["feather"], 600.0);
+
+        // Execute through the GUI on a real still: frame 0 picks up keyframe 0
+        // (blue fill at x = 0.75).
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.running);
+        assert!(output.is_file(), "keyframed GUI execution wrote no output");
+        let written = fs::read(&output).unwrap();
+        let body = written.splitn(4, |b| *b == b'\n').nth(3).unwrap();
+        let right_pixel = &body[(8 * 16 + 12) * 3..(8 * 16 + 12) * 3 + 3];
+        assert_eq!(
+            right_pixel,
+            &[0, 0, 255],
+            "keyframe 0 color/position did not apply on frame 0"
+        );
+        let left_pixel = &body[(8 * 16 + 2) * 3..(8 * 16 + 2) * 3 + 3];
+        assert_eq!(left_pixel, &[50, 80, 110], "unmasked side changed");
     }
 
     #[test]
@@ -51467,6 +52593,299 @@ mod operation_tests {
             assert_eq!(missing["removed"], false);
             assert!(
                 format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found"))
+            );
+        }
+    }
+
+    /// The operations audit found the posterize panel previewing the first
+    /// frame of a clip its time range had not reached, while the clip run
+    /// leaves that frame untouched. The panel preview must show exactly
+    /// what the run writes, and the time range fields belong to timed
+    /// clips only: a still carries no timeline to scope.
+    #[test]
+    fn the_posterize_preview_and_time_range_follow_the_source_type() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-range");
+        // A still whose gradient a two-level ladder cannot leave whole.
+        let still = data.path.join("still.ppm");
+        let mut ppm = b"P6\n64 16\n255\n".to_vec();
+        for y in 0..16u8 {
+            for x in 0..64u8 {
+                ppm.extend_from_slice(&[x * 4, y * 16, 128]);
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+        // A short clip whose frames vary, so any preview change is the
+        // effect and not the source.
+        let clip = data.path.join("clip.mp4");
+        let footage = crate::footage::Clip {
+            width: 64,
+            height: 16,
+            fps: (25, 1),
+            audio: Vec::new(),
+            frames: (0..4)
+                .map(|t| {
+                    (0..64 * 16 * 3)
+                        .map(|i| ((i / 3 + t * 29) % 256) as u8)
+                        .collect()
+                })
+                .collect(),
+        };
+        crate::footage::write(&clip, &footage, 500).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let wait_preview = |app: &mut App, canvas: &mut Canvas| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while app.operation.posterize_frames.is_none()
+                && app.operation.posterize_preview_error.is_empty()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the posterize preview never completed: {}",
+                    app.operation.posterize_preview_error
+                );
+                thread::sleep(Duration::from_millis(5));
+                app.draw(canvas);
+            }
+            assert!(
+                app.operation.posterize_preview_error.is_empty(),
+                "{}",
+                app.operation.posterize_preview_error
+            );
+        };
+        let has_range = |app: &App| {
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("start_seconds") || f.starts_with("end_seconds"))
+        };
+
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        // The still carries no timeline: the range fields stay hidden and
+        // the request carries no range, yet the still is reduced in full.
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.draw(&mut canvas);
+        assert!(
+            !has_range(&app),
+            "a still source must not offer the clip time range"
+        );
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(payload.get("start_seconds").is_none(), "{payload}");
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(
+            frames.before.rgba, frames.after.rgba,
+            "the still is reduced in full even though it carries no timeline"
+        );
+
+        // The clip carries a timeline: the range fields appear, and a range
+        // starting after the first frame previews that frame exactly as the
+        // clip run leaves it - untouched.
+        app.action("op:field:source").unwrap();
+        for _ in 0..still.to_str().unwrap().chars().count() {
+            app.input("\u{8}");
+        }
+        app.input(clip.to_str().unwrap());
+        app.draw(&mut canvas);
+        assert!(has_range(&app), "a timed clip must offer the time range");
+        app.action("op:field:start_seconds").unwrap();
+        app.input("0.08");
+        app.draw(&mut canvas);
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["start_seconds"], json!(0.08), "{payload}");
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_eq!(
+            frames.before.rgba, frames.after.rgba,
+            "a clip starting after the first frame previews it unchanged"
+        );
+
+        // With the range covering the first frame, the preview reduces it
+        // exactly as the clip run does.
+        app.action("op:field:start_seconds").unwrap();
+        for _ in 0..4 {
+            app.input("\u{8}");
+        }
+        app.input("0");
+        app.draw(&mut canvas);
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(
+            frames.before.rgba, frames.after.rgba,
+            "a clip whose range covers the first frame previews the reduction"
+        );
+    }
+
+    /// Regression: `levels=1` is a valid published setting and must produce a
+    /// live before/after preview in the operations panel rather than an error.
+    #[test]
+    fn the_posterize_panel_previews_single_level_reduction() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-level-one");
+        let still = data.path.join("still.ppm");
+        let mut ppm = b"P6\n16 8\n255\n".to_vec();
+        for y in 0..8u8 {
+            for x in 0..16u8 {
+                ppm.extend_from_slice(&[x * 16, y * 32, 200]);
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.action("op:field:levels").unwrap();
+        app.input("1");
+        app.draw(&mut canvas);
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["levels"], json!(1), "{payload}");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.posterize_frames.is_none()
+            && app.operation.posterize_preview_error.is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the posterize levels=1 preview never completed"
+            );
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            app.operation.posterize_preview_error.is_empty(),
+            "levels=1 must preview without error: {}",
+            app.operation.posterize_preview_error
+        );
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(frames.before.rgba, frames.after.rgba);
+        for pixel in frames.after.rgba.chunks_exact(4) {
+            assert_eq!(&pixel[..3], &[128, 128, 128], "levels=1 collapses RGB to midpoint");
+            assert_eq!(pixel[3], 255, "alpha is preserved");
+        }
+    }
+
+    /// Regression: a 16-bit P6 PPM (`maxval = 65535`) previews cleanly in the
+    /// operations panel and renders cleanly through the operation backend.
+    #[test]
+    fn the_posterize_panel_previews_and_renders_sixteen_bit_ppm() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-ppm16");
+        let still = data.path.join("still16.ppm");
+        let out = data.path.join("out16.ppm");
+        let mut ppm = b"P6\n8 4\n65535\n".to_vec();
+        for y in 0..4u16 {
+            for x in 0..8u16 {
+                let r = x * 8191 + 77;
+                let g = y * 16383 + 511;
+                let b = 32768u16;
+                ppm.extend_from_slice(&r.to_be_bytes());
+                ppm.extend_from_slice(&g.to_be_bytes());
+                ppm.extend_from_slice(&b.to_be_bytes());
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:field:levels").unwrap();
+        app.input("4");
+        app.draw(&mut canvas);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.posterize_frames.is_none()
+            && app.operation.posterize_preview_error.is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the 16-bit PPM posterize preview never completed"
+            );
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            app.operation.posterize_preview_error.is_empty(),
+            "16-bit PPM must preview without error: {}",
+            app.operation.posterize_preview_error
+        );
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(frames.before.rgba, frames.after.rgba);
+
+        let payload = app.operation.payload().unwrap();
+        let req: OperationValue = serde_json::from_str(&payload).unwrap();
+        let resp = crate::picture::operation("posterize_effect", &req)
+            .expect("16-bit PPM render must succeed after previewing");
+        assert_eq!(resp["bit_depth"], json!(16));
+        assert!(out.is_file(), "16-bit PPM output was not written");
+    }
+
+    /// Regression (R6 Finding 5): at the standard 1200x750 layout, every
+    /// posterize dither choice label (including `Floyd-Steinberg`), every
+    /// accelerator choice label, and every preview button state label must fit
+    /// inside its rendered button without ellipsis truncation.
+    #[test]
+    fn the_posterize_panel_renders_untruncated_dither_and_preview_labels_at_standard_layout() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("posterize-panel-labels");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        for (action, label) in [
+            ("op:choice:dither:none", "None"),
+            ("op:choice:dither:ordered", "Ordered"),
+            ("op:choice:dither:floyd_steinberg", "Floyd-Steinberg"),
+            ("op:choice:accelerator:auto", "Auto"),
+            ("op:choice:accelerator:gpu", "GPU"),
+            ("op:choice:accelerator:npu", "NPU"),
+            ("op:choice:accelerator:simd", "SIMD"),
+            ("op:choice:accelerator:cpu", "CPU"),
+        ] {
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("missing posterize choice hit {action}"));
+            let inner_w = hit.w - 8;
+            let fitted = crate::ui_font::fit_text(label, inner_w, 13, true);
+            assert_eq!(
+                fitted, label,
+                "posterize choice {action} ({label}) truncated to {fitted:?} inside width {}",
+                hit.w
+            );
+        }
+
+        // Verify the preview status button (width 216, h 40 -> 14px bold, inner 208px)
+        // fits all three states without ellipsis truncation.
+        let preview_inner_w = 216 - 8;
+        for label in ["Preview unavailable", "Updating preview…", "View before + after"] {
+            let fitted = crate::ui_font::fit_text(label, preview_inner_w, 14, true);
+            assert_eq!(
+                fitted, label,
+                "posterize preview button label {label:?} truncated to {fitted:?}"
             );
         }
     }

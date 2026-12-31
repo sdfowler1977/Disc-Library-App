@@ -425,6 +425,99 @@ fn properties_oil_paint_effect(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_posterize_effect(_name: &str, props: &mut Value) {
+    // Published GIMP Posterize defines 2..=256 levels per channel;
+    // MIN_LEVELS (1) is a product-defined single-level midpoint extension
+    // with no artificial upper ceiling beyond u32::MAX.
+    props["levels"] = json!({"type":"integer","minimum":crate::posterize_effect::MIN_LEVELS});
+    props["dither"] = json!({"type":"string","enum":["none","ordered","floyd_steinberg"]});
+    // Linear dry/wet blend factor on the closed unit interval [0, 1].
+    props["strength"] = json!({"type":"number","minimum":0,"maximum":1});
+    // Source timeline timestamps start at 0 s (frame 0) with no upper cap.
+    props["start_seconds"] = json!({"type":"number","minimum":0});
+    props["end_seconds"] = json!({"type":"number","minimum":0});
+    // 0 selects automatic resource-policy scheduling; positive values pick explicit workers.
+    props["workers"] = json!({"type":"integer","minimum":0});
+    // Compute accelerator preference (R20).
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+    // Positive 32-bit unsigned bitrate in kbps (1..=u32::MAX, matching chroma_key::parse_bitrate_kbps).
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["keyframes"] = json!({
+        "type":"array",
+        "items":{
+            "type":"object",
+            "required":["time_ms"],
+            "additionalProperties":false,
+            "properties":{
+                // Timeline moment in whole milliseconds from frame 0 (>= 0).
+                "time_ms":{"type":"integer","minimum":0},
+                "levels":{"type":"integer","minimum":crate::posterize_effect::MIN_LEVELS},
+                "strength":{"type":"number","minimum":0,"maximum":1},
+                "dither":{"type":"string","enum":["none","ordered","floyd_steinberg"]},
+                "easing":{"type":"string","enum":[
+                    "ease_in_out","linear","ease_in","ease_out","hold"
+                ]}
+            }
+        }
+    });
+}
+
+/// Schema bounds for `privacy_pixelation`:
+/// - `x`, `y` in `[0, 1]` and `width`, `height` in `(0, 1]`: normalized frame
+///   coordinates relative to picture width and height.
+/// - `feather`, `blur_radius`, `workers`, `frame`, `start_frame`, `end_frame`,
+///   `start_seconds`, `end_seconds` >= `0`: non-negative domains with no upper cap.
+/// - `block_size` >= `1`: at least 1 pixel per mosaic block, with no upper cap.
+/// - `rotation`: finite degrees with no artificial lower or upper cap.
+/// - `bitrate_kbps` in `[0, u32::MAX]`: natural `u32` range of `parse_bitrate_kbps`.
+/// - `color` length `0..=7`: W3C CSS Color Level 4 6-digit `#RRGGBB` hex string
+///   (7 ASCII characters, or empty string when unset in form state).
+#[inline(never)]
+fn properties_privacy_pixelation(_name: &str, props: &mut Value) {
+    props["invert"] = json!({"type":"boolean"});
+    props["feather"] = json!({"type":"number","minimum":0});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    let keyframe_properties = json!({
+        "frame":{"type":"integer","minimum":0},
+        "x":{"type":"number","minimum":0,"maximum":1},
+        "y":{"type":"number","minimum":0,"maximum":1},
+        "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
+        "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
+        "rotation":{"type":"number"},
+        "feather":{"type":"number","minimum":0},
+        "block_size":{"type":"integer","minimum":1},
+        "blur_radius":{"type":"number","minimum":0},
+        "color":{"type":"string","minLength":0,"maxLength":7},
+        "effect":{"type":"string","enum":["pixelate","blur","fill"]}
+    });
+    let region_properties = json!({
+        "shape":{"type":"string","enum":["rectangle","ellipse"]},
+        "x":{"type":"number","minimum":0,"maximum":1},
+        "y":{"type":"number","minimum":0,"maximum":1},
+        "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
+        "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
+        "rotation":{"type":"number"},
+        "feather":{"type":"number","minimum":0},
+        "effect":{"type":"string","enum":["pixelate","blur","fill"]},
+        "block_size":{"type":"integer","minimum":1},
+        "blur_radius":{"type":"number","minimum":0},
+        "color":{"type":"string","minLength":0,"maxLength":7},
+        "invert":{"type":"boolean"},
+        "start_frame":{"type":"integer","minimum":0},
+        "end_frame":{"type":"integer","minimum":0},
+        "start_seconds":{"type":"number","minimum":0},
+        "end_seconds":{"type":"number","minimum":0},
+        "keyframes":{"type":"array","items":{"type":"object","properties":keyframe_properties,"required":["frame"]}}
+    });
+    props["regions"] = json!({
+        "type":"array",
+        "items":{"type":"object","properties":region_properties}
+    });
+}
+
+#[inline(never)]
 fn properties_kaleidoscope(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     props["segments"] = json!({"type":"integer","minimum":1});
@@ -992,8 +1085,10 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("bmp_sequence", properties_bmp_sequence),
     ("jpeg_xl_sequence_export", properties_jpeg_xl_sequence_export),
     ("halftone_print", properties_halftone_print),
+    ("privacy_pixelation", properties_privacy_pixelation),
     ("emboss_effect", properties_emboss_effect),
     ("oil_paint_effect", properties_oil_paint_effect),
+    ("posterize_effect", properties_posterize_effect),
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
     ("motion_blur", properties_motion_blur),
@@ -1868,5 +1963,49 @@ mod tests {
             }
             block.clear();
         }
+    }
+
+    #[test]
+    fn privacy_pixelation_contract_exposes_rotation_without_an_artificial_cap() {
+        let entry = direct("privacy_pixelation", "", "{}");
+        let regions = &entry["inputSchema"]["properties"]["regions"]["items"]["properties"];
+        for (label, rotation) in [
+            ("region", &regions["rotation"]),
+            (
+                "keyframe",
+                &regions["keyframes"]["items"]["properties"]["rotation"],
+            ),
+        ] {
+            assert!(
+                rotation.get("minimum").is_none(),
+                "privacy_pixelation.{label} rotation must not carry a lower bound: {rotation}"
+            );
+            assert!(
+                rotation.get("maximum").is_none(),
+                "privacy_pixelation.{label} rotation must not carry an upper bound: {rotation}"
+            );
+        }
+        check(
+            "privacy_pixelation",
+            &json!({
+                "source": "in.mp4",
+                "output": "out.mp4",
+                "regions": [{
+                    "shape": "rectangle",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 0.4,
+                    "height": 0.4,
+                    "rotation": 720.0,
+                    "effect": "fill",
+                    "keyframes": [
+                        {"frame": 0, "rotation": 0.0},
+                        {"frame": 10, "rotation": 1080.0}
+                    ]
+                }]
+            }),
+            false,
+        )
+        .expect("contract accepts a region and its keyframes turning more than once round");
     }
 }

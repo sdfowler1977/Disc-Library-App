@@ -1043,6 +1043,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_vibrato"
                 | "audio_stereo_widening"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
                 | "library_search"
@@ -1067,6 +1068,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             let kind = parts.next().unwrap_or_default();
             match key {
                 "controls" if name == "photo_slideshow" => continue,
+                "keyframes" if name == "privacy_pixelation" => continue,
                 "images" if name == "photo_slideshow" => {
                     props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
                         {"type":"string","minLength":1},

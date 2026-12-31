@@ -7236,6 +7236,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "privacy_pixelation",
+        "Privacy pixelation masks (source, output, regions with shape, place, size, rotation, feather, effect, block_size, blur_radius, color, invert, time ranges and keyframes, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "emboss_effect",
         "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range_start, time_range_end, workers, bitrate_kbps)",
         "{}",
@@ -7244,6 +7249,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "oil_paint_effect",
         "Oil painting with multi-scale directional brush strokes, perceptual palette recolorization, impasto relief, and configurable JPEG quality and chroma sampling (source, output, brush_size, stroke_length, brush_layers, palette_colors, palette_strength, paint_relief, light_angle, detail, canvas_texture, canvas_grain, blend, directions, anisotropy, temporal_smoothing, spacing, seed, workers, accelerator, accelerator_min_edge, jpeg_quality, jpeg_subsampling, bitrate_kbps)",
         r#"{"jpeg_quality":92,"jpeg_subsampling":"444"}"#,
+    ),
+    (
+        "posterize_effect",
+        "Reduce every colour channel to a number of levels (source, output, levels, dither, strength, keyframes, start_seconds, end_seconds, workers, accelerator, bitrate_kbps)",
+        "{}",
     ),
     (
         "kaleidoscope",
@@ -7563,6 +7573,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "surround_upmix",
         "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
         r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
+    ),
+    (
+        "flanger_effect",
+        "A flanger effect for audio and media: the programme is mixed with a copy of itself that has been delayed by a short, continuously swept delay, with a base delay, a modulation depth, a modulation rate, a sine or triangle waveform, a starting phase, comb feedback and a dry/wet balance, linked or independent stereo channels, figures that arrive smoothly when they change, a peak ceiling and a live preview through the sound card, written to a delivery that keeps the source's video, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, rate_hz, depth_ms, base_delay_ms, feedback, mix, waveform, phase, link_channels, stereo_spread, output_gain_db, peak_ceiling_db, smoothing_ms, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
+        r#"{"rate_hz":0.5,"depth_ms":3.0,"base_delay_ms":1.0,"feedback":0.5,"mix":0.5,"waveform":"sine","phase":0.0,"link_channels":false,"stereo_spread":0.5,"output_gain_db":0.0,"peak_ceiling_db":-1.0,"smoothing_ms":25.0,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "audio_mastering",

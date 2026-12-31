@@ -2216,6 +2216,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "privacy_pixelation" => {
+            crate::privacy_pixelation::validate_request_keys(fields.keys().map(String::as_str))?;
+        }
         "studio_compositor" => {
             let action = fields
                 .get("action")
@@ -2374,6 +2377,9 @@ fn validate_strict_operation_fields(
         }
         "oil_paint_effect" => {
             crate::oil_paint::validate_request_object(fields)?;
+        }
+        "posterize_effect" => {
+            crate::posterize_effect::validate_request_fields(fields.keys().map(String::as_str))?;
         }
         "kaleidoscope" => {
             crate::kaleidoscope::validate_request_object(fields)?;
@@ -3690,6 +3696,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown surround_upmix field {key:?}"));
+                }
+            }
+        }
+        "flanger_effect" => {
+            let allowed = crate::flanger_effect::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown flanger_effect action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown flanger_effect field {key:?}"));
                 }
             }
         }
@@ -6751,18 +6768,33 @@ mod tests {
                     assert!(!fields.contains_key(key));
                     continue;
                 }
+                if operation == "radio_recorder" && key == "legacy_store" {
+                    // This selects the legacy numeric store for removals. The
+                    // panel shapes the `id` value from it and never sends it.
+                    assert_eq!(spec, "legacy_store:bool");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
                 let wire = match key {
                     "text_file" => "text",
                     "template_file" => "template",
                     "bindings_file" => "bindings",
                     other => other,
                 };
-                let nested = operation == "conversion_profiles"
+                let nested = (operation == "conversion_profiles"
                     && fields
                         .get("overrides")
                         .and_then(|value| value.get("properties"))
                         .and_then(Value::as_object)
-                        .is_some_and(|properties| properties.contains_key(wire));
+                        .is_some_and(|properties| properties.contains_key(wire)))
+                    || (operation == "privacy_pixelation"
+                        && wire == "keyframes"
+                        && fields
+                            .get("regions")
+                            .and_then(|value| value.get("items"))
+                            .and_then(|value| value.get("properties"))
+                            .and_then(Value::as_object)
+                            .is_some_and(|properties| properties.contains_key("keyframes")));
                 assert!(
                     fields.contains_key(wire)
                         || grouped.is_some_and(|p| p.contains_key(wire))
@@ -7843,6 +7875,83 @@ mod tests {
         failure(
             recipe_history(&[text(&clip), text(&history), text(&history)]),
             "--recipe-history",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The operations audit found the first-frame preview ignoring the time
+    /// range: a clip whose range starts after its first frame previewed a
+    /// reduced frame while the clip run left that frame untouched. The
+    /// preview entry the operations panel drives must show exactly what the
+    /// run writes, and a still - which carries no timeline - must stay
+    /// reduced in full.
+    #[test]
+    fn the_posterize_preview_honors_the_clip_range() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = scratch("posterize-preview-range");
+        let still = dir.join("still.ppm");
+        let mut data = b"P6\n64 16\n255\n".to_vec();
+        for y in 0..16u8 {
+            for x in 0..64u8 {
+                data.extend_from_slice(&[x * 4, y * 16, 128]);
+            }
+        }
+        std::fs::write(&still, data).unwrap();
+        let clip = dir.join("clip.mp4");
+        let footage = crate::footage::Clip {
+            width: 64,
+            height: 16,
+            fps: (25, 1),
+            audio: Vec::new(),
+            frames: (0..4)
+                .map(|t| {
+                    (0..64 * 16 * 3)
+                        .map(|i| ((i / 3 + t * 29) % 256) as u8)
+                        .collect()
+                })
+                .collect(),
+        };
+        crate::footage::write(&clip, &footage, 500).unwrap();
+
+        // A clip whose range starts after its first frame previews that
+        // frame exactly as the clip run leaves it: untouched.
+        let preview = posterize_preview(&json!({
+            "source": clip,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 0.08
+        }))
+        .expect("the preview reads the clip");
+        assert_eq!(
+            preview.before, preview.after,
+            "a clip starting after the first frame previews it unchanged"
+        );
+
+        // The same clip with the range covering the first frame previews
+        // the reduction the run applies.
+        let preview = posterize_preview(&json!({
+            "source": clip,
+            "levels": 2,
+            "dither": "none"
+        }))
+        .expect("the preview reads the clip");
+        assert_ne!(
+            preview.before, preview.after,
+            "a clip whose range covers the first frame previews the reduction"
+        );
+
+        // A still carries no timeline: it is reduced in full even when a
+        // range that belongs to clips is present.
+        let preview = posterize_preview(&json!({
+            "source": still,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 1.0
+        }))
+        .expect("the preview reads the still");
+        assert_ne!(
+            preview.before, preview.after,
+            "a still is reduced in full regardless of any range"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8970,6 +9079,9 @@ fn operation_defaults_inner(
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
+    if name == "flanger_effect" {
+        crate::flanger_effect::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -9207,8 +9319,15 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "privacy_pixelation" {
+        let text = Value::Object(values.clone()).to_string();
+        crate::privacy_pixelation::validate_defaults_str(&text)?;
+    }
     if name == "oil_paint_effect" {
         crate::oil_paint::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "posterize_effect" {
+        crate::posterize_effect::validate_defaults_str(&Value::Object(values.clone()).to_string())?;
     }
     if name == "kaleidoscope" {
         crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
@@ -10203,7 +10322,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "privacy_pixelation"
             | "oil_paint_effect"
+            | "posterize_effect"
             | "kaleidoscope"
             | "tilt_shift"
             | "motion_blur"
@@ -10614,6 +10735,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "cd_rip"
@@ -10643,6 +10765,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
@@ -10675,6 +10798,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "flanger_effect" {
+                crate::flanger_effect::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -11838,7 +11964,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "motion_blur" | "oil_paint_effect" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "privacy_pixelation" | "posterize_effect" | "motion_blur" | "oil_paint_effect" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "emboss_effect" => emboss_effect::operation(&x),
@@ -11964,6 +12090,10 @@ fn run_operation_inner(
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
+        }
+        "flanger_effect" => {
+            sync_memory_budget_settings()?;
+            crate::flanger_effect::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;
@@ -12258,6 +12388,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     crate::halftone_print::preview(input)
 }
 
+/// Hide the regions of the first frame of a source for the live preview of the
+/// privacy operation panel.
+pub(crate) fn privacy_preview(input: &Value) -> R<crate::privacy_pixelation::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::privacy_pixelation::preview_str(&input.to_string())
+}
+
 /// Screen the first frame of a source for the live preview of the emboss
 /// operation panel. The preview carries the picture before the relief and
 /// the picture the relief is cast over.
@@ -12265,6 +12403,14 @@ pub(crate) fn emboss_preview(input: &Value) -> R<crate::emboss_effect::Preview> 
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::emboss_effect::preview(input)
+}
+
+/// Read the first frame of a source and reduce it, for the live before and
+/// after preview of the posterize operation panel.
+pub(crate) fn posterize_preview(input: &Value) -> R<crate::posterize_effect::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::posterize_effect::preview_str(&input.to_string())
 }
 
 /// Render the first frame of a source for the live preview of the kaleidoscope
