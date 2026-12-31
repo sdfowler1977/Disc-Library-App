@@ -134,6 +134,8 @@ impl Clock {
             drop: drop.unwrap_or(can_drop),
         })
     }
+    /// Convert a frame count into `xmeml` version 5 32-bit integer edit units
+    /// (`0..=4_294_967_295`, i.e., `u32::MAX`). Applies only to XML sidecars.
     pub fn xml_units(self, frame: u64) -> R<u64> {
         let units = frame
             .checked_mul(u64::from(self.unit_scale))
@@ -152,9 +154,14 @@ impl Clock {
             .try_into()
             .map_err(|_| "Frame position overflow".into())
     }
+    /// Exact millisecond position rounded to the nearest millisecond without
+    /// truncating large 64-bit frame positions.
+    pub(super) fn ms_u128(self, frame: u64) -> u128 {
+        (u128::from(frame) * 1000 * u128::from(self.fps.1) + u128::from(self.fps.0 / 2))
+            / u128::from(self.fps.0)
+    }
     pub fn ms(self, frame: u64) -> u64 {
-        ((u128::from(frame) * 1000 * u128::from(self.fps.1) + u128::from(self.fps.0 / 2))
-            / u128::from(self.fps.0)) as u64
+        self.ms_u128(frame) as u64
     }
     /// Whether the clock on this rate skips numbers.
     pub(super) fn drop_frame(self) -> bool {
@@ -424,21 +431,77 @@ impl Sequence {
             writeln!(doc,"<marker><name>{}</name><comment>{comment}</comment><in>{xml_in}</in><out>{out}</out></marker>",xml(&m.label)).unwrap();
         }
         doc.push_str("</sequence></xmeml>\n");
-        let manifest = if audio_only {
-            json!({"media":media,"media_kind":"audio","rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
-                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
-                "start_edit_unit":xml_start,"start_timecode":clock.tc(self.start),"duration_frames":frames,
-                "duration_edit_units":xml_frames,"size":Value::Null,"markers":entries,"stems":self.tracks,"delivery":receipt})
-        } else {
-            json!({"media":media,"rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
-                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
-                "start_edit_unit":xml_start,"start_timecode":clock.tc(self.start),"duration_frames":frames,
-                "duration_edit_units":xml_frames,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt})
-        };
+        let manifest = self.build_manifest(
+            media,
+            receipt,
+            u128::from(xml_start),
+            u128::from(xml_frames),
+            entries,
+        );
         Ok((
             doc,
             serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
         ))
+    }
+
+    /// Render the `.ingest.json` manifest alone without imposing the
+    /// `xmeml` version 5 32-bit XML edit-unit cap.
+    pub fn render_manifest(&self, media: &Path, receipt: &Value) -> R<String> {
+        let clock = self.clock;
+        let name = media
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Missing media filename")?;
+        check_text(name)?;
+        let edit_units = |frame: u64| u128::from(frame) * u128::from(clock.unit_scale);
+        let mut entries = Vec::with_capacity(self.markers.len());
+        for m in &self.markers {
+            let abs = self
+                .start
+                .checked_add(m.frame)
+                .ok_or("Marker position overflows the timeline")?;
+            let mut entry = json!(m);
+            entry["timecode"] = json!(clock.tc(abs));
+            if clock.unit_scale > 1 {
+                entry["edit_unit_in"] = json!(edit_units(m.frame));
+                if let Some(end) = m.end_frame {
+                    entry["edit_unit_out"] = json!(edit_units(end));
+                }
+            }
+            entries.push(entry);
+        }
+        let manifest = self.build_manifest(
+            media,
+            receipt,
+            edit_units(self.start),
+            edit_units(self.frames),
+            entries,
+        );
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())
+    }
+
+    fn build_manifest(
+        &self,
+        media: &Path,
+        receipt: &Value,
+        start_edit_unit: u128,
+        duration_edit_units: u128,
+        entries: Vec<Value>,
+    ) -> Value {
+        let clock = self.clock;
+        let display = if clock.drop { "DF" } else { "NDF" };
+        let audio_only = self.width == 0 || self.height == 0;
+        if audio_only {
+            json!({"media":media,"media_kind":"audio","rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
+                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
+                "start_edit_unit":start_edit_unit,"start_timecode":clock.tc(self.start),"duration_frames":self.frames,
+                "duration_edit_units":duration_edit_units,"size":Value::Null,"markers":entries,"stems":self.tracks,"delivery":receipt})
+        } else {
+            json!({"media":media,"rate":clock.fps,"timebase":clock.timebase,"ntsc":clock.ntsc,
+                "edit_units_per_frame":clock.unit_scale,"display_format":display,"start_frame":self.start,
+                "start_edit_unit":start_edit_unit,"start_timecode":clock.tc(self.start),"duration_frames":self.frames,
+                "duration_edit_units":duration_edit_units,"size":[self.width,self.height],"markers":entries,"stems":self.tracks,"delivery":receipt})
+        }
     }
 }
 

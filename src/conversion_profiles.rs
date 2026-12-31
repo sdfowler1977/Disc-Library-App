@@ -2,10 +2,10 @@
 //! output intent only. Resource policy is resolved by the shared sink.
 //!
 //! Conversion chapters and timeline markers leave the operation as sidecars
-//! in one of four formats: the long-standing FCP XML timeline plus JSON
-//! manifest pair, the JSON manifest alone, a streamed CSV marker table, or a
-//! CMX 3600 edit decision list built on the shared [`timeline_edl`] marker
-//! model. The [`Request::export_format`] field picks the format,
+//! in one of four formats: the standard XML timeline plus JSON manifest pair,
+//! the JSON manifest alone, a streamed CSV marker table, or an edit decision
+//! list built on the shared [`timeline_edl`] marker model. The
+//! [`Request::export_format`] field picks the format,
 //! [`Request::csv_delimiter`] the CSV delimiter and
 //! [`Request::export_frame_rate`] the clock an EDL is written on.
 use crate::container_recording::{
@@ -24,11 +24,11 @@ type R<T> = Result<T, String>;
 
 /// The sidecar format a conversion job publishes its markers in.
 ///
-/// [`ExportFormat::Xml`] keeps the long-standing FCP XML timeline plus JSON
+/// [`ExportFormat::Xml`] keeps the standard XML interchange timeline plus JSON
 /// manifest pair; [`ExportFormat::Json`] publishes the manifest alone;
 /// [`ExportFormat::Csv`] streams every marker as one row of a flat table;
-/// [`ExportFormat::Edl`] writes a CMX 3600 edit decision list on top of the
-/// shared [`crate::timeline_edl`] marker model.
+/// [`ExportFormat::Edl`] writes an edit decision list on top of the shared
+/// [`crate::timeline_edl`] marker model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportFormat {
     Xml,
@@ -80,9 +80,10 @@ impl ExportFormat {
     /// it rather than gaining the name twice.
     pub(crate) fn sidecar_path(self, out: &Path) -> PathBuf {
         let name = self.published_name();
+        let suffix = format!(".{name}");
         if out
             .file_name()
-            .is_some_and(|file| file.to_string_lossy().ends_with(name))
+            .is_some_and(|file| file.to_string_lossy().ends_with(&suffix))
         {
             return out.to_owned();
         }
@@ -96,10 +97,10 @@ impl ExportFormat {
         Self::Json.sidecar_path(out)
     }
 
-    /// Whether this format publishes an FCP XML timeline whose edit units
-    /// must fit the 32-bit XML range.
+    /// Whether this format publishes an `xmeml` version 5 XML timeline whose
+    /// edit units must fit the 32-bit XML integer range (`0..=4_294_967_295`).
     pub(crate) fn uses_xml_units(self) -> bool {
-        matches!(self, Self::Xml | Self::Json)
+        matches!(self, Self::Xml)
     }
 }
 
@@ -150,6 +151,9 @@ impl<'de> Deserialize<'de> for FrameRate {
                     .next_element::<u32>()?
                     .and_then(positive)
                     .ok_or_else(|| <A::Error as serde::de::Error>::invalid_value(zero(), &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(<A::Error as serde::de::Error>::invalid_length(3, &self));
+                }
                 Ok(FrameRate((num, den)))
             }
         }
@@ -502,8 +506,8 @@ pub fn properties() -> Value {
         "markers":{"type":"array","items":marker},
         "start_frame":{"type":"integer","minimum":0},
         "workers":{"type":["integer","null"],"minimum":0},
-        "export_format":{"type":["string","null"],"enum":["xml","json","csv","edl",null],"description":"The sidecar format the export publishes: the FCP XML timeline plus JSON manifest pair, the JSON manifest alone, a streamed CSV table or a CMX 3600 edit decision list."},
-        "csv_delimiter":{"type":["string","null"],"description":"The CSV field separator: comma, semicolon, tab or pipe, or any single character used as-is."},
+        "export_format":{"type":["string","null"],"enum":["xml","json","csv","edl",null],"description":"The sidecar format the export publishes: the standard XML timeline plus JSON manifest pair, the JSON manifest alone, a streamed CSV table or an edit decision list."},
+        "csv_delimiter":{"type":["string","null"],"description":"The CSV field separator: comma, semicolon, tab or pipe, or any single character other than double quote or control characters."},
         "export_frame_rate":{"type":["integer","array","null"],"minimum":1,"minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1}},
         "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
     });
@@ -590,12 +594,13 @@ struct Request {
     markers: Vec<ingest::Marker>,
     start_frame: u64,
     workers: Option<usize>,
-    /// The marker sidecar format: `xml` (the default, the FCP XML timeline
-    /// plus JSON manifest pair), `json` (the manifest alone), `csv` (a
-    /// streamed marker table) or `edl` (a CMX 3600 edit decision list).
+    /// The marker sidecar format: `xml` (the default, the standard XML
+    /// timeline plus JSON manifest pair), `json` (the manifest alone), `csv`
+    /// (a streamed marker table) or `edl` (an edit decision list).
     export_format: Option<String>,
     /// The CSV delimiter: `comma`, `semicolon`, `tab` or `pipe`, or any
-    /// single character used as-is. Only read when the format is `csv`.
+    /// single character other than double quote or control characters. Only
+    /// read when the format is `csv`.
     csv_delimiter: Option<String>,
     /// The clock an EDL is written on, as an integer or a
     /// `[numerator, denominator]` pair. Defaults to the conversion clock.
@@ -726,6 +731,14 @@ pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) 
             Ok(json!({"name":name,"profile":p}))
         }
         "apply" | "export" => {
+            if action == "export"
+                && req.overrides.get("sidecars").and_then(Value::as_bool) == Some(false)
+            {
+                return Err(
+                    "Export publishes marker sidecars; omit sidecars=false or use apply to convert without sidecars"
+                        .into(),
+                );
+            }
             let src = req
                 .source
                 .as_deref()
@@ -1107,7 +1120,7 @@ mod tests {
         assert_eq!(ExportFormat::Edl.published_name(), "edl");
         assert_eq!(ExportFormat::Json.planned_extension(), "json");
         assert!(ExportFormat::Xml.uses_xml_units());
-        assert!(ExportFormat::Json.uses_xml_units());
+        assert!(!ExportFormat::Json.uses_xml_units());
         assert!(!ExportFormat::Csv.uses_xml_units());
         assert!(!ExportFormat::Edl.uses_xml_units());
         let fault = ExportFormat::parse("yaml").unwrap_err();
@@ -1124,9 +1137,10 @@ mod tests {
         assert!(serde_json::from_str::<FrameRate>("0").is_err());
         assert!(serde_json::from_str::<FrameRate>("[30000, 0]").is_err());
         assert!(serde_json::from_str::<FrameRate>("[0, 1001]").is_err());
-        // A rate that does not fit a 32-bit pair is refused, never truncated.
+        // A rate that does not fit a 32-bit pair or carries extra items is refused, never truncated.
         assert!(serde_json::from_str::<FrameRate>("5000000000").is_err());
         assert!(serde_json::from_str::<FrameRate>("[5000000000, 1]").is_err());
+        assert!(serde_json::from_str::<FrameRate>("[30000, 1001, 1]").is_err());
     }
 
     #[test]
@@ -1153,6 +1167,11 @@ mod tests {
                 "{format:?}"
             );
         }
+        // A stem ending with the format name still receives its extension.
+        assert_eq!(
+            ExportFormat::Csv.sidecar_path(Path::new("my_csv")),
+            Path::new("my_csv.csv")
+        );
         // The manifest keeps its long-standing name beside the media.
         assert_eq!(
             ExportFormat::manifest_path(Path::new("movie.mp4")),
@@ -1175,6 +1194,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(fault.contains("comma, semicolon, tab or pipe"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"csv_delimiter":"\""}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("double quote"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"overrides":{"sidecars":false}}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("sidecars=false"), "{fault}");
+        let fault = operation(
+            &json!({"action":"export","source":src,"sidecars":false}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(fault.contains("sidecars=false"), "{fault}");
         let fault = operation(
             &json!({"action":"export","source":src,"export_frame_rate":[25,0]}),
             |_, _| Ok(()),

@@ -2213,10 +2213,10 @@ fn reject_case_insensitive_existing_output(path: &Path) -> R<()> {
 
 /// Write the marker sidecars one conversion publishes, in the format the
 /// request names, and record what was published in the receipt. The XML
-/// format keeps the long-standing FCP XML timeline plus JSON manifest pair;
-/// the JSON format publishes the manifest alone; the CSV format streams
-/// every marker as one row of a flat table; the EDL format writes a CMX 3600
-/// edit decision list on the shared [`crate::timeline_edl`] marker model.
+/// format keeps the standard XML interchange timeline plus JSON manifest
+/// pair; the JSON format publishes the manifest alone; the CSV format streams
+/// every marker as one row of a flat table; the EDL format writes an edit
+/// decision list on the shared [`crate::timeline_edl`] marker model.
 fn write_sidecars(
     publication: &mut Publication,
     out: &Path,
@@ -2224,6 +2224,7 @@ fn write_sidecars(
     media: &Path,
     receipt: &mut Value,
     format: ExportFormat,
+    p: &Profile,
     req: &Request,
 ) -> R<()> {
     let manifest = ExportFormat::manifest_path(out);
@@ -2237,7 +2238,7 @@ fn write_sidecars(
             receipt["manifest"] = json!(manifest);
         }
         ExportFormat::Json => {
-            let (_, json) = seq.render(media, receipt)?;
+            let json = seq.render_manifest(media, receipt)?;
             publication.write(&manifest, &json)?;
             receipt["manifest"] = json!(manifest);
         }
@@ -2264,7 +2265,8 @@ fn write_sidecars(
             });
         }
         ExportFormat::Edl => {
-            let (frame_rate, drop) = marker_export::edl_clock(req.export_frame_rate, seq.clock)?;
+            let (frame_rate, drop) =
+                marker_export::edl_clock(req.export_frame_rate, seq.clock, p.drop_frame)?;
             let text = marker_export::edl_document(
                 media,
                 &seq.markers,
@@ -2272,6 +2274,7 @@ fn write_sidecars(
                 seq.start,
                 seq.frames,
                 req.export_frame_rate,
+                p.drop_frame,
             )?;
             publication.write(&sidecar, &text)?;
             receipt["marker_export"] = json!({
@@ -2354,17 +2357,12 @@ fn transcode(
     let frames = clock
         .frame(*source.ends.last().unwrap(), source.scale)?
         .max(1);
-    if frames > u64::from(u32::MAX)
-        || req.start_frame.checked_add(frames).is_none()
-        || req.start_frame > u64::from(u32::MAX)
-    {
-        return Err("Timeline exceeds XML frame range".into());
-    }
+    let end = req
+        .start_frame
+        .checked_add(frames)
+        .ok_or("Timeline frame range overflows 64-bit counter")?;
     if sidecars && format.uses_xml_units() {
-        let end = req
-            .start_frame
-            .checked_add(frames)
-            .ok_or("Timeline exceeds XML frame range")?;
+        // `xmeml` version 5 integer frame/duration fields are 32-bit (0..=u32::MAX).
         clock.xml_units(frames)?;
         clock.xml_units(req.start_frame)?;
         clock.xml_units(end)?;
@@ -2521,7 +2519,7 @@ fn transcode(
         receipt["achieved_kbps"] = json!(measured.achieved_bitrate_kbps);
     }
     if sidecars {
-        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, req)?;
+        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, p, req)?;
     }
     progress(1.)?;
     publication.created.clear();
@@ -2592,17 +2590,12 @@ fn run_audio_only(
     }
     let timeline_ms = (timeline_secs * 1000.0).round().max(1.0) as u64;
     let frames = clock.frame(timeline_ms, 1000)?.max(1);
-    if frames > u64::from(u32::MAX)
-        || req.start_frame.checked_add(frames).is_none()
-        || req.start_frame > u64::from(u32::MAX)
-    {
-        return Err("Timeline exceeds XML frame range".into());
-    }
+    let end = req
+        .start_frame
+        .checked_add(frames)
+        .ok_or("Timeline frame range overflows 64-bit counter")?;
     if sidecars && format.uses_xml_units() {
-        let end = req
-            .start_frame
-            .checked_add(frames)
-            .ok_or("Timeline exceeds XML frame range")?;
+        // `xmeml` version 5 integer frame/duration fields are 32-bit (0..=u32::MAX).
         clock.xml_units(frames)?;
         clock.xml_units(req.start_frame)?;
         clock.xml_units(end)?;
@@ -2718,7 +2711,7 @@ fn run_audio_only(
         receipt["achieved_kbps"] = json!(measured.achieved_bitrate_kbps);
     }
     if sidecars {
-        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, req)?;
+        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, p, req)?;
     }
     progress(1.)?;
     publication.created.clear();

@@ -1471,7 +1471,7 @@ fn conversion_profiles_edl_export_writes_chapter_events_and_marker_lines() {
     assert_eq!(r["marker_export"]["format"], "edl", "{r}");
     assert_eq!(r["marker_export"]["file"], json!(out), "{r}");
     assert_eq!(r["marker_export"]["markers"], 4, "{r}");
-    // The conversion clock is 29.97, which the CMX clock lays out drop frame.
+    // The conversion clock is 29.97, which defaults to drop-frame EDL timecode.
     assert_eq!(r["marker_export"]["frame_rate"], json!([30000, 1001]), "{r}");
     assert_eq!(r["marker_export"]["drop_frame"], true, "{r}");
     let edl = fs::read_to_string(&out).unwrap();
@@ -1793,4 +1793,199 @@ fn conversion_profiles_served_bridge_publishes_the_marker_export_controls() {
     let text = fs::read_to_string(&sidecar).expect("the served export writes the sidecar");
     assert!(text.starts_with("kind,label,start_frame,end_frame,"), "{text}");
     assert!(text.contains("chapter,Opening,"), "{text}");
+    // Verify the served tool description uses neutral standard terminology.
+    let desc = tool["description"].as_str().unwrap_or("");
+    assert!(desc.contains("standard XML"), "{desc}");
+    let format_desc = properties["export_format"]["description"].as_str().unwrap_or("");
+    assert!(format_desc.contains("standard XML"), "{format_desc}");
+}
+
+#[test]
+fn conversion_profiles_edl_honors_drop_frame_false_and_non_xml_allows_64bit_start_frame() {
+    let d = Scratch::new("audit-regressions-clock-range");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+
+    // 1. EDL export honors overrides.drop_frame = false on a 30000/1001 source.
+    let ndf_edl = d.0.join("ndf.edl");
+    let r_ndf = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": ndf_edl,
+        "export_format": "edl",
+        "overrides": {"drop_frame": false, "detect_scenes": false},
+        "markers": export_markers()
+    }));
+    assert_eq!(r_ndf["marker_export"]["format"], "edl", "{r_ndf}");
+    assert_eq!(r_ndf["marker_export"]["frame_rate"], json!([30000, 1001]), "{r_ndf}");
+    assert_eq!(r_ndf["marker_export"]["drop_frame"], false, "{r_ndf}");
+    let edl_text = fs::read_to_string(&ndf_edl).unwrap();
+    assert!(edl_text.starts_with("TITLE: movie\nFCM: NON-DROP FRAME\n\n"), "{edl_text}");
+    assert!(
+        edl_text.contains("01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01"),
+        "{edl_text}"
+    );
+    assert!(edl_text.contains("* MARKER: Opening @ 00:00:00:00 yellow\n"), "{edl_text}");
+    assert!(!edl_text.contains(';'), "non-drop EDL must not use drop-frame semicolons: {edl_text}");
+
+    // 2. Non-XML formats (CSV, EDL, JSON) accept start_frame above u32::MAX (4_294_967_296).
+    let high_start = u64::from(u32::MAX) + 1;
+    let high_csv = d.0.join("high_start.csv");
+    let r_csv = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_csv,
+        "start_frame": high_start,
+        "export_format": "csv",
+        "overrides": {"detect_scenes": false},
+        "markers": [{"kind": "scene", "frame": 2, "end_frame": 5, "label": "HighStart"}]
+    }));
+    assert_eq!(r_csv["marker_export"]["format"], "csv", "{r_csv}");
+    let csv_text = fs::read_to_string(&high_csv).unwrap();
+    assert!(csv_text.contains("chapter,Opening,4294967296,,"), "{csv_text}");
+    assert!(csv_text.contains("scene,HighStart,4294967298,4294967301,"), "{csv_text}");
+
+    let high_edl = d.0.join("high_start.edl");
+    let r_edl = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_edl,
+        "start_frame": high_start,
+        "export_format": "edl",
+        "overrides": {"drop_frame": false, "detect_scenes": false}
+    }));
+    assert_eq!(r_edl["marker_export"]["format"], "edl", "{r_edl}");
+    assert_eq!(r_edl["marker_export"]["drop_frame"], false, "{r_edl}");
+    let high_edl_text = fs::read_to_string(&high_edl).unwrap();
+    assert!(high_edl_text.starts_with("TITLE: movie\nFCM: NON-DROP FRAME\n\n"), "{high_edl_text}");
+    assert!(high_edl_text.contains("00:00:00:00 00:00:00:09"), "{high_edl_text}");
+
+    let high_json_out = d.0.join("high_start");
+    let r_json = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_json_out,
+        "start_frame": high_start,
+        "export_format": "json",
+        "overrides": {"detect_scenes": false}
+    }));
+    let high_manifest_path = d.0.join("high_start.ingest.json");
+    assert_eq!(r_json["manifest"], json!(high_manifest_path), "{r_json}");
+    let manifest: Value = serde_json::from_slice(&fs::read(&high_manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["start_frame"], json!(high_start), "{manifest}");
+
+    // Audio-only CSV export also accepts start_frame above u32::MAX.
+    let wav = d.0.join("voice.wav");
+    write_test_wav(&wav, 48_000, 2, 440.0, 440.0, 48_000);
+    let wav_csv = d.0.join("voice_high.csv");
+    let r_wav = d.action(json!({
+        "action": "export",
+        "source": wav,
+        "output": wav_csv,
+        "start_frame": high_start,
+        "export_format": "csv",
+        "markers": [{"kind": "chapter", "frame": 1, "label": "Verse"}]
+    }));
+    assert_eq!(r_wav["media_kind"], "audio", "{r_wav}");
+    let wav_csv_text = fs::read_to_string(&wav_csv).unwrap();
+    assert!(wav_csv_text.contains("chapter,Verse,4294967297,,"), "{wav_csv_text}");
+
+    // XML export still refuses start_frame exceeding the xmeml v5 32-bit range.
+    let high_xml = d.0.join("high_start_xml.xml");
+    let xml_fail = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": high_xml,
+                "start_frame": high_start,
+                "export_format": "xml",
+                "overrides": {"detect_scenes": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!xml_fail.status.success());
+    let xml_stderr = String::from_utf8_lossy(&xml_fail.stderr);
+    assert!(
+        xml_stderr.contains("Timeline exceeds XML frame range"),
+        "{xml_stderr}"
+    );
+    assert!(!high_xml.exists());
+}
+
+#[test]
+fn conversion_profiles_export_rejects_quote_delimiter_and_sidecars_false_with_scoped_isolation() {
+    let d = Scratch::new("audit-regressions-delim-sidecars");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+
+    // 1. Quote-character CSV delimiter is rejected before creating any file.
+    let quote_csv = d.0.join("quote_delim.csv");
+    let quote_out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": quote_csv,
+                "export_format": "csv",
+                "csv_delimiter": "\"",
+                "overrides": {"detect_scenes": false},
+                "markers": [{"kind": "scene", "frame": 1, "label": "a\"b"}]
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!quote_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&quote_out.stderr).contains("double quote"),
+        "{}",
+        String::from_utf8_lossy(&quote_out.stderr)
+    );
+    assert!(!quote_csv.exists());
+
+    // 2. Explicit overrides.sidecars=false on export is rejected before creating any file.
+    let no_sidecar_csv = d.0.join("no_sidecars.csv");
+    let sidecar_out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": no_sidecar_csv,
+                "export_format": "csv",
+                "overrides": {"sidecars": false, "detect_scenes": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sidecar_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sidecar_out.stderr).contains("sidecars=false"),
+        "{}",
+        String::from_utf8_lossy(&sidecar_out.stderr)
+    );
+    assert!(!no_sidecar_csv.exists());
+
+    // 3. Scoped-failure isolation: subsequent list and valid CSV export succeed cleanly.
+    let listed = d.action(json!({"action": "list"}));
+    assert!(listed["goals"].is_array(), "{listed}");
+    let ok_csv = d.0.join("valid.csv");
+    let ok = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": ok_csv,
+        "export_format": "csv",
+        "overrides": {"detect_scenes": false}
+    }));
+    assert_eq!(ok["marker_export"]["format"], "csv", "{ok}");
+    assert!(ok_csv.exists());
 }

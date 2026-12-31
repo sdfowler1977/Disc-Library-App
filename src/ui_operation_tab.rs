@@ -12221,8 +12221,17 @@ fn operation_result_lines(
                     push_wrapped(&mut lines,format!("{} · {}",err["source"].as_str()?,err["error"].as_str()?));
                 }
             }
+            if let Some(count) = resp.get("exported") {
+                lines.push(format!("{count} exported · {} failed", resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(&mut lines, format!("{} · {}", err["source"].as_str()?, err["error"].as_str()?));
+                }
+            }
             for key in ["media","xml","manifest"] {
                 if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines,path.to_owned()); }
+            }
+            if let Some(path) = resp["marker_export"]["file"].as_str() {
+                push_wrapped(&mut lines, path.to_owned());
             }
             return Some((lines, "Conversion profiles"));
         }
@@ -13922,7 +13931,6 @@ impl OperationPanel {
                             | "workers"
                             | "markers"
                             | "drop_frame"
-                            | "sidecars"
                             | "detect_scenes"
                             | "scene_threshold"
                             | "export_format"
@@ -25800,6 +25808,49 @@ mod operation_tests {
         let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+M"]["kind"], "run_macro");
         assert_eq!(payload["macros"][0]["steps"][0]["operation"]["scene"], "Main");
+    }
+    #[test]
+    fn conversion_profiles_export_action_exposes_only_wired_sidecar_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("conversion-export-controls");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:conversion_profiles").unwrap();
+        app.action("op:action:apply").unwrap();
+        let apply_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(apply_keys.contains(&"sidecars"), "{apply_keys:?}");
+        assert!(apply_keys.contains(&"export_format"), "{apply_keys:?}");
+
+        app.action("op:action:export").unwrap();
+        let export_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!export_keys.contains(&"sidecars"), "{export_keys:?}");
+        assert!(export_keys.contains(&"drop_frame"), "{export_keys:?}");
+        assert!(export_keys.contains(&"export_format"), "{export_keys:?}");
+        assert!(export_keys.contains(&"csv_delimiter"), "{export_keys:?}");
+        assert!(export_keys.contains(&"export_frame_rate"), "{export_keys:?}");
+
+        app.action("op:field:source").unwrap();
+        app.input("/media/show.mp4");
+        app.action("op:choice:export_format:edl").unwrap();
+        app.action("op:choice:drop_frame:false").unwrap();
+        app.action("op:field:export_frame_rate").unwrap();
+        app.input("30000/1001");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "export");
+        assert_eq!(payload["export_format"], "edl");
+        assert_eq!(payload["export_frame_rate"], serde_json::json!([30000, 1001]));
+        assert_eq!(payload["overrides"]["drop_frame"], false);
+        assert!(payload["overrides"].get("sidecars").is_none(), "{payload}");
     }
     #[test]
     fn the_nested_sequences_control_builds_its_placement_payload() {
