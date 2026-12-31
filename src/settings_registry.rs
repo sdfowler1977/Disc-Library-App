@@ -6685,6 +6685,43 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// A saved effect cannot select media, start playback or authorize replacement.
+pub fn validate_bitcrusher_defaults(fields: &Map<String, Value>) -> Result<(), String> {
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            // Binary quantization minimum is 1 bit (2 levels); no artificial upper cap.
+            "bit_depth" => value.as_f64().is_some_and(|x| x.is_finite() && x >= 1.0),
+            // Decimation holds at least 1 source frame per capture.
+            "rate_divisor" => value.as_f64().is_some_and(|x| x.is_finite() && x >= 1.0),
+            // 0 uses rate_divisor; positive Hz specifies target decimation rate.
+            "downsample_hz" | "hp_cutoff_hz" | "lp_cutoff_hz" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0)
+            }
+            // Normalized unit-interval controls [0, 1].
+            "mix" | "smooth" | "scale" | "jitter" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x))
+            }
+            // Decibel gain ratio 10^(dB / 20) must be finite; no arbitrary dB clamp.
+            "in_gain_db" | "out_gain_db" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && 10.0_f64.powf(x / 20.0).is_finite())
+            }
+            "dither" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::Dither::parse(x).is_ok()),
+            "low_bit_mode" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::LowBitMode::parse(x).is_ok()),
+            "bit_op" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::BitOp::parse(x).is_ok()),
+            "bit_mask" | "seed" => value.is_u64(),
+            "bit_copy_source" | "bitrate_kbps" => value.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+            "hardware" => value.is_boolean(),
+            "workers" | "buffer_frames" => value.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+            "resource_mode" => value.as_str().is_some_and(|x| x == "auto" || crate::memory_budget::ResourceMode::parse_strict(x).is_some()),
+            _ => return Err(format!("Cannot save audio_bitcrusher field {key:?}")),
+        };
+        if !valid {
+            return Err(format!("Invalid audio_bitcrusher field {key:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the same pitch controls for a partial saved preset or a render.
 /// Paths and permission to replace an existing file apply only to one run.
 pub fn vibrato_config(
@@ -6744,6 +6781,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_bitcrusher" {
+        let values = serde_json::from_str::<Map<String, Value>>(value.as_text().unwrap_or_default())
+            .map_err(|e| format!("Invalid bitcrusher settings: {e}"))?;
+        validate_bitcrusher_defaults(&values)?;
+    }
     if descriptor.key == "audio_vibrato" {
         let fields = serde_json::from_str(value.as_text().ok_or("Expected vibrato settings")?)
             .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
@@ -7466,6 +7508,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_bitcrusher",
+        "Bitcrusher for audio files and video soundtracks. Supports continuous fractional bit_depth (>= 1, unbounded), rate_divisor or downsample_hz decimation, low_bit_mode (truncate/preserve/noise), bit_op (none/invert/zero/copy) with bit_mask and bit_copy_source, in_gain_db/out_gain_db, smooth interpolation (0-1), ITU-T G.711 mu-law low-level scale (0-1), clock jitter (0-1), post-crush Butterworth hp_cutoff_hz/lp_cutoff_hz filters, dither, seed, and dry/wet mix (0-1). Render to the output extension or preview. Track is zero-based; zero workers and buffer_frames select automatic sizing.",
+        r#"{"bit_depth":8,"rate_divisor":4,"downsample_hz":0,"dither":"off","low_bit_mode":"truncate","bit_op":"none","bit_mask":0,"bit_copy_source":0,"in_gain_db":0,"out_gain_db":0,"smooth":0,"scale":0,"jitter":0,"hp_cutoff_hz":0,"lp_cutoff_hz":0,"seed":0,"mix":1,"workers":0,"buffer_frames":0,"resource_mode":"auto","hardware":true,"bitrate_kbps":0}"#,
     ),
     (
         "audio_stereo_widening",

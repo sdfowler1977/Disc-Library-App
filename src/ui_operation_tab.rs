@@ -11578,7 +11578,40 @@ fn operation_result_lines(
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
+    if kind == "audio_bitcrusher" && response.is_none() && raw_result.is_empty() {
+        return Some((vec![
+            "Adjust continuous bit depth (>= 1), rate divisor or downsample Hz, and wet mix (0–1).".into(),
+            "Low-bit mode handles sub-resolution detail: Truncate, Preserve, or Noise.".into(),
+            "Page 2 adds input/output gain, smoothing, mu-law scale, clock jitter, HP/LP filters, and bit ops.".into(),
+            "Leave track blank to render all tracks or preview the first.".into(),
+        ], "Audio bitcrusher"));
+    }
     if let Some(resp) = response {
+        if kind == "audio_bitcrusher" {
+            let rate_label = match resp["downsample_hz"].as_f64() {
+                Some(hz) if hz > 0.0 => format!("{} Hz target", resp["downsample_hz"]),
+                _ => format!("{}× hold", resp["rate_divisor"]),
+            };
+            let mut lines = vec![format!("{} bits  ·  {rate_label}  ·  {:.1}% wet  ·  Mode {}  ·  Dither {}",
+                resp["bit_depth"], resp["mix"].as_f64().unwrap_or_default() * 100.0,
+                resp["low_bit_mode"].as_str().unwrap_or("truncate"),
+                resp["dither"].as_str().unwrap_or_default())];
+            if let Some(path) = resp["output"].as_str() {
+                let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                push_wrapped(&mut lines, format!("Saved   {name}"));
+            } else if resp["monitor"]["hardware_active"] == true {
+                lines.push(format!("Preview   {} frames played",resp["monitor"]["frames"]));
+            } else {
+                lines.push("Preview processed without a playback device".into());
+            }
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                lines.push(format!("Track {}  ·  {} ch  ·  {} frames  ·  {} Hz  ·  {:.2} Hz capture",
+                    track["track"],track["channels"],track["frames"],track["sample_rate"],
+                    track["effective_rate_hz"].as_f64().unwrap_or_default()));
+            }
+            lines.push(format!("CPU workers used   {} of {}",resp["workers_used"],resp["workers"]));
+            return Some((lines, "Mix"));
+        }
         if kind == "silence_splitting" {
             let mut lines = vec![format!(
                 "{} quiet intervals   ·   {} segments   ·   {} Hz   ·   {} workers",
@@ -12778,6 +12811,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_bitcrusher"
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_stereo_widening"
@@ -13390,6 +13424,7 @@ struct OperationPanel {
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    bitcrusher_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
@@ -13401,6 +13436,9 @@ struct OperationPanel {
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.bitcrusher_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(cancel) = &self.vibrato_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -13555,8 +13593,9 @@ impl Default for OperationPanel {
             combing: None,
             tremolo_stop: None,
             silence_stop: None,
-            watch_folder_stop: None,
+            bitcrusher_stop: None,
             vibrato_cancel: None,
+            watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -13586,6 +13625,14 @@ impl OperationPanel {
 
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_bitcrusher" {
+            fields.retain(|field| match field.split(':').next().unwrap_or("") {
+                "hardware" => self.action == "preview",
+                "output" | "overwrite" | "bitrate_kbps" => self.action == "render",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "media_version_grouping" {
             fields.retain(|spec| match self.action {
                 "scan" => *spec != "members:array",
@@ -14843,7 +14890,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
-        if raw.is_empty() && self.kind == "live_voice_chain" {
+        if raw.is_empty() && self.kind == "audio_bitcrusher" {
+            self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_stereo_widening" {
             self.remap_defaults[key].as_str().unwrap_or("")
@@ -14891,7 +14940,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_bitcrusher" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -14918,6 +14967,7 @@ impl OperationPanel {
             "transport_srt"
                 | "transport_rist"
                 | "render_queue"
+                | "audio_bitcrusher"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
@@ -16721,6 +16771,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-bitcrusher" {
+            if let Some(stop) = &self.operation.bitcrusher_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-movie" {
             if let Some(movie) = &self.operation.movie { movie.cancel(); }
             return Ok(());
@@ -17250,7 +17307,12 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "generation_loss_detection" {
+            self.operation.remap_defaults = if value == "audio_bitcrusher" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::bitcrusher_panel_defaults()?
+            } else if value == "generation_loss_detection" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::generation_panel_defaults()?
@@ -17305,6 +17367,9 @@ impl App {
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
             self.operation.versions = VersionBrowser::default();
+            if value == "audio_bitcrusher" {
+                self.operation.bool_defaults.insert("hardware".into(), self.operation.remap_defaults["hardware"] == true);
+            }
             if value == "media_version_grouping" {
                 self.operation.workers.clear();
                 let defaults = crate::engine_cli::version_panel_defaults()?;
@@ -18559,7 +18624,7 @@ impl App {
                 }
                 self.operation.last_response = None;
                 self.operation.result.clear();
-            } else if self.operation.kind == "per_app_audio" && self.operation.action != value {
+            } else if matches!(self.operation.kind, "per_app_audio" | "audio_bitcrusher") && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -18841,6 +18906,7 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let vibrato = self.operation.kind == "audio_vibrato" && field == "output";
+            let bitcrusher_folder = self.operation.kind == "audio_bitcrusher" && field == "output";
             let generation_report = self.operation.kind == "generation_loss_detection" && field == "output";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
@@ -18848,7 +18914,7 @@ impl App {
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
             let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
             let silence_output = self.operation.kind == "silence_splitting" && field == "output";
-            let folder = vibrato || silence_output || generation_report || color_report || timecode_report || analysis_report || movie || stereo || phaser_output || tremolo || matches!(
+            let folder = vibrato || silence_output || color_report || timecode_report || generation_report || analysis_report || movie || stereo || phaser_output || tremolo || bitcrusher_folder || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -18857,7 +18923,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if vibrato {
+            let title = if bitcrusher_folder {
+                "Choose the output folder".into()
+            } else if vibrato {
                 "Choose the output folder".into()
             } else if silence_output {
                 "Choose the output folder".into()
@@ -18875,7 +18943,14 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if vibrato {
+                if bitcrusher_folder {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let format = disc_library::audio_codecs::AudioFormat::from_path(source)
+                        .unwrap_or(disc_library::audio_codecs::AudioFormat::Wav);
+                    path.push(format!("{stem}-bitcrusher.{}", format.extension()));
+                    self.operation.fields.remove("overwrite");
+                } else if vibrato {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let extension = match self.operation.display_choice("format") {
@@ -18999,7 +19074,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_bitcrusher" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -19008,7 +19083,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "media_version_grouping" {
+            if name == "audio_bitcrusher" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bitcrusher_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|fields| crate::engine_cli::bitcrusher_operation(&fields, Some(&stop)));
+                    let _ = tx.send(result);
+                });
+            } else if name == "media_version_grouping" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.versions.cancel = Some(cancel.clone());
                 self.operation.versions.selected.clear();
@@ -19342,7 +19425,19 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "media_version_grouping" {
+        let hint = if self.operation.kind == "audio_bitcrusher" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "New media file".into(),
+                "track" if self.operation.action == "preview" => "First track".into(),
+                "track" => "All tracks".into(),
+                "downsample_hz" if saved == 0 => "Use rate divisor (0)".into(),
+                "hp_cutoff_hz" | "lp_cutoff_hz" | "bit_mask" if saved == 0 => "Off (0)".into(),
+                "workers" | "buffer_frames" | "bitrate_kbps" if saved == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {saved}"),
+            }
+        } else if self.operation.kind == "media_version_grouping" {
             let default = &self.operation.versions.defaults[key];
             match key {
                 "root" => "Choose a library folder".into(),
@@ -19542,7 +19637,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_bitcrusher" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19550,8 +19645,10 @@ impl App {
         } else {
             w
         };
-        // Keep the selected directory visible at the end of a long library path.
-        let value = if self.operation.kind == "media_version_grouping" && key == "root" && !active {
+        let value = if self.operation.kind == "audio_bitcrusher" && path_field && !active {
+            let reversed: String = value.chars().rev().collect();
+            crate::ui_font::fit_text(&reversed, entry_width - 12, 13, true).chars().rev().collect()
+        } else if self.operation.kind == "media_version_grouping" && key == "root" && !active {
             let reversed: String = value.chars().rev().collect();
             crate::ui_font::fit_text(&reversed, entry_width - 8, 13, true).chars().rev().collect()
         } else if self.operation.kind == "generation_loss_detection" && path_field && !active {
@@ -20132,6 +20229,7 @@ impl App {
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
                 self.operation.quality = None;
+                self.operation.bitcrusher_stop = None;
                 self.operation.generation = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -21547,7 +21645,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "audio_vibrato" && key == "overwrite" {
+                let label = if self.operation.kind == "audio_bitcrusher" {
+                    let title = if key == "hardware" { "Audio device" } else { "Replace output" };
+                    format!("{title}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_vibrato" && key == "overwrite" {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
                     format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
@@ -21691,6 +21792,10 @@ impl App {
                         ("audio_vibrato", "waveform") => "Pitch waveform".into(),
                         ("audio_vibrato", "resource_mode") => "Resource mode".into(),
                         ("audio_vibrato", "format") => "Output format".into(),
+                        ("audio_bitcrusher", "resource_mode") => "Resource mode".into(),
+                        ("audio_bitcrusher", "dither") => "Dither".into(),
+                        ("audio_bitcrusher", "low_bit_mode") => "Low-bit mode".into(),
+                        ("audio_bitcrusher", "bit_op") => "Bit operation".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -21805,6 +21910,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "audio_bitcrusher"
                     || self.operation.kind == "teletext_subtitles"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
@@ -21879,7 +21985,16 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "teletext_subtitles" {
+                    let choice_label = if self.operation.kind == "audio_bitcrusher" {
+                        match *choice {
+                            "off" => "Off", "rectangular" => "Rect", "triangular" => "Tri",
+                            "highpass" => "HP Tri", "truncate" => "Trunc", "preserve" => "Keep",
+                            "noise" => "Noise", "none" => "Off", "invert" => "Invert",
+                            "zero" => "Zero", "copy" => "Copy", "auto" => "Auto",
+                            "standard" => "Std", "performance" => "Perf", "yolo" => "YOLO",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "teletext_subtitles" {
                         match *choice {
                             "auto" => "Auto", "srt" => "SRT", "vtt" => "WebVTT", "ttml" => "TTML",
                             "media" => "Recording", "pts" => "Original PTS", "boxed" => "Boxed",
@@ -22046,7 +22161,21 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "teletext_subtitles" {
+                let label = if self.operation.kind == "audio_bitcrusher" {
+                    match key {
+                        "source" => "Source audio or video", "output" => "Output file",
+                        "bit_depth" => "Bit depth (>= 1)", "rate_divisor" => "Rate divisor (>= 1)",
+                        "downsample_hz" => "Downsample Hz (0 = divisor)",
+                        "mix" => "Wet mix (0–1)", "smooth" => "Smoothing (0–1)",
+                        "in_gain_db" => "Input gain (dB)", "out_gain_db" => "Output gain (dB)",
+                        "scale" => "Amplitude scale (0–1)", "jitter" => "Clock jitter (0–1)",
+                        "hp_cutoff_hz" => "High-pass cutoff (Hz)", "lp_cutoff_hz" => "Low-pass cutoff (Hz)",
+                        "bit_mask" => "Bit mask (0 = off)", "bit_copy_source" => "Bit copy source",
+                        "seed" => "Random seed", "track" => "Track index (from 0)",
+                        "workers" => "CPU workers", "buffer_frames" => "Frames per buffer",
+                        "bitrate_kbps" => "Lossy audio bitrate (kbps)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "teletext_subtitles" {
                     match key {
                         "source" => "Recording",
                         "output" if self.operation.action == "embed" => "Transport stream with DVB TTML",
@@ -22468,7 +22597,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening");
+                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "audio_bitcrusher" | "generation_loss_detection" | "audio_stereo_widening");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -22536,6 +22665,8 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "audio_bitcrusher" {
+                if self.operation.action == "preview" { "Preview audio" } else { "Save media" }
             } else if self.operation.kind == "silence_splitting" {
                 match self.operation.action {
                     "split" => "Save tracks",
@@ -22608,7 +22739,9 @@ impl App {
             },
             1,
         );
-        if self.operation.subtitle_cancel.is_some() {
+        if self.operation.bitcrusher_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bitcrusher", "Cancel", 0);
+        } else if self.operation.subtitle_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
         } else if self.operation.vibrato_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
@@ -35688,6 +35821,112 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_bitcrusher_panel_previews_renders_and_recovers_with_saved_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bitcrusher-panel");
+        let source = data.path.join("tone.mp4");
+        let output = data.path.join("mix.mp4");
+        write_adaptive_panel_movie(&source);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.apply_studio_json_setting("audio_bitcrusher", r#"{"dither":"highpass","mix":0.4,"hardware":false}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_bitcrusher").unwrap();
+        assert_eq!(app.operation.display_choice("dither"), "highpass");
+        let mut reached = std::collections::BTreeSet::new();
+        for mode in ["render","preview"] {
+            app.action(&format!("op:action:{mode}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+        }
+        for hit in [
+            "op:field:source","op:field:output","op:pick:source","op:pick:output",
+            "op:action:render","op:action:preview",
+            "op:field:mix","op:field:rate_divisor","op:field:downsample_hz","op:field:bit_depth",
+            "op:choice:dither:triangular","op:choice:dither:highpass",
+            "op:choice:low_bit_mode:preserve","op:choice:low_bit_mode:noise",
+            "op:field:smooth","op:field:in_gain_db","op:field:out_gain_db",
+            "op:field:scale","op:field:jitter","op:field:hp_cutoff_hz","op:field:lp_cutoff_hz",
+            "op:choice:bit_op:invert","op:choice:bit_op:zero","op:choice:bit_op:copy",
+            "op:field:bit_mask","op:field:bit_copy_source","op:field:seed","op:field:track",
+            "op:toggle:overwrite","op:toggle:hardware","op:field:workers",
+            "op:choice:resource_mode:yolo","op:field:buffer_frames","op:field:bitrate_kbps",
+        ] {
+            assert!(reached.contains(hit), "Missing {hit}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [("source", source.to_str().unwrap()), ("bit_depth","5.5"),
+            ("rate_divisor","3.25"), ("mix","0.8"), ("smooth","0.4")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:dither:triangular").unwrap();
+        app.action("op:choice:low_bit_mode:preserve").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.action("op:field:lp_cutoff_hz").unwrap();
+        app.input("7500");
+        app.action("op:field:seed").unwrap();
+        app.input("19");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app,&mut canvas);
+        let preview = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(preview["monitor"]["hardware_active"], false);
+        assert_eq!(preview["monitor"]["frames"], 19 * 1024);
+        assert!(!output.exists());
+        app.action("op:action:render").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:fields:2").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:fields:0").unwrap();
+        app.operation.fields.insert("track".into(),"5".into());
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("track 5"), "{}",app.operation.result);
+        assert!(!output.exists() && app.operation.last_response.is_none());
+        app.operation.fields.remove("track");
+        execute(&mut app,&mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["video_preserved"], true);
+        assert_eq!(result["workers_used"], 3);
+        assert_eq!(result["dither"], "triangular");
+        assert_eq!(result["low_bit_mode"], "preserve");
+        assert_eq!(result["smooth"], 0.4);
+        assert_eq!(result["lp_cutoff_hz"], 7500.0);
+        assert_eq!(result["mix"], 0.8);
+        assert_eq!(result["rate_divisor"], 3.25);
+        assert_eq!(result["seed"], 19);
+        assert_eq!(result["bit_depth"], 5.5);
+        assert_eq!(result["tracks"][0]["frames"], 19 * 1024);
+        assert!(result["tracks"][0]["changed_samples"].as_u64().unwrap() > 0);
+        let movie = crate::footage::read(&output).unwrap();
+        assert_eq!((movie.width,movie.height,movie.frames.len()),(128,96,10));
+        assert_eq!(movie.audio.len(),1);
+        assert_eq!(movie.audio[0].frames(), 19 * 1024);
+        if let Some(dir) = std::env::var_os("DISC_BITCRUSHER_SNAPSHOTS") {
+            for (page,name) in [(0,"effect"),(1,"shaping"),(2,"resources")] {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                let path = PathBuf::from(&dir).join(format!("bitcrusher-{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(),"Audio bitcrusher");
+            }
+        }
+        let published = std::fs::read(&output).unwrap();
+        app.operation.fields.insert("buffer_frames".into(), "1".into());
+        app.operation.fields.insert("overwrite".into(), "true".into());
+        app.action("op:execute").unwrap();
+        assert!(app.operation.running);
+        app.action("op:cancel-bitcrusher").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.to_ascii_lowercase().contains("cancel"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(std::fs::read(&output).unwrap(), published);
     }
 
     #[test]

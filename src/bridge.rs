@@ -12712,6 +12712,10 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "audio_bitcrusher" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));
+        }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

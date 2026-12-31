@@ -12,6 +12,7 @@ mod unified_pipeline;
 mod guided;
 mod audio_io;
 mod preview_audio;
+mod bitcrusher_media;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;

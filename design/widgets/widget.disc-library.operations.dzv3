@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4e85d3a8fbc39466a816db1915987bc6da052bbd1af0076834851d35027264d1",
+  "content_digest": "sha256:c90b716e95c589a886e239b84a43f6571ca7a62a654768bba353513b166af034",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1825,6 +1825,38 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_bitcrusher": {
+      "label": "Audio bitcrusher",
+      "actions": ["render", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "bit_depth:float",
+        "rate_divisor:float",
+        "downsample_hz:float",
+        "mix:float",
+        "dither:choice:off|rectangular|triangular|highpass",
+        "low_bit_mode:choice:truncate|preserve|noise",
+        "smooth:float",
+        "in_gain_db:float",
+        "out_gain_db:float",
+        "scale:float",
+        "jitter:float",
+        "hp_cutoff_hz:float",
+        "lp_cutoff_hz:float",
+        "bit_op:choice:none|invert|zero|copy",
+        "bit_mask:uint",
+        "bit_copy_source:uint",
+        "seed:uint",
+        "track:uint",
+        "overwrite:bool",
+        "hardware:bool",
+        "workers:uint",
+        "buffer_frames:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint"
       ]
     },
     "audio_stereo_widening": {
