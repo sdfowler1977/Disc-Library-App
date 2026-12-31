@@ -2396,7 +2396,7 @@ fn now_ns() -> u64 {
 }
 
 /// A file's modification time in nanoseconds since the epoch.
-fn modified_ns(meta: &fs::Metadata) -> i64 {
+pub(crate) fn modified_ns(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
