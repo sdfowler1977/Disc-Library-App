@@ -46,6 +46,7 @@ mod color_scopes;
 mod halftone_print;
 mod emboss_effect;
 mod oil_paint;
+mod posterize_effect;
 mod kaleidoscope;
 mod tilt_shift;
 mod motion_blur;

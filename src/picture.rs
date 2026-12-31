@@ -3971,6 +3971,459 @@ where
 }
 
 
+/// Convert a product-owned posterize report to the shared operation boundary JSON value.
+fn posterize_report_json(
+    report: &crate::posterize_effect::Report,
+    settings: &crate::posterize_effect::Settings,
+) -> R<Value> {
+    serde_json::from_str(&report.to_json(settings).to_json_string())
+        .map_err(|e| format!("Posterize report serialization error: {e}"))
+}
+
+/// Reduce every colour channel of a picture or a clip to a number of levels.
+///
+/// The ladder, the dither and the strength carry over the whole source, and
+/// the keyframes carry them over the timeline of a clip.
+fn posterize_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The posterize request must be a JSON object")?;
+    crate::posterize_effect::validate_request_fields(fields.keys().map(String::as_str))?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::posterize_effect::Settings::from_json_str(&x.to_string())?;
+    refuse_key_destination(output)?;
+    let workers = crate::posterize_effect::effective_workers(settings.workers, &policy);
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if is_still_source(source) {
+        return posterize_still(
+            source,
+            output,
+            out_ext.as_deref(),
+            &settings,
+            workers,
+            &policy,
+        );
+    }
+    posterize_clip(
+        source,
+        output,
+        out_ext.as_deref(),
+        bitrate_kbps,
+        &settings,
+        workers,
+        &policy,
+    )
+}
+
+/// Reduce the colour channels of a still picture to a number of levels.
+///
+/// An 8-bit still executes directly in the 8-bit sample domain `[0, 255]` so
+/// `changed_pixels` matches the exact written 8-bit artifact. A 16-bit still
+/// executes in full 16-bit `[0, 65535]` precision and writes 16-bit output.
+fn posterize_still(
+    source: &Path,
+    output: &Path,
+    out_ext: Option<&str>,
+    settings: &crate::posterize_effect::Settings,
+    workers: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Value> {
+    let format = match out_ext {
+        Some("png") => "png",
+        Some("ppm") => "ppm",
+        other => {
+            return Err(format!(
+                "Posterize picture output must be a PNG or PPM file, not {}",
+                other.unwrap_or("a file without an extension")
+            ))
+        }
+    };
+    let frame_settings = settings.at(0);
+    let is_ppm_source = source
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+    if is_ppm_source {
+        // Fast 8-bit streaming path for 8-bit binary P6 PPMs (`maxval = 255`).
+        // 16-bit P6 PPMs (`maxval = 65535`) and extensionless non-PPM stills
+        // fall through to `decode_still_picture`, which preserves full 16-bit
+        // precision.
+        if let Ok((w, h, mut reader)) = open_ppm_stream(source) {
+            use std::io::Read;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_add(row_bytes)
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease = reserve_picture_memory(
+                "Posterize",
+                policy,
+                total_bytes,
+                "decoded RGBA picture buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Posterize could not allocate RGBA picture: {e}"))?;
+            rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Posterize could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    // Opaque 8-bit alpha ceiling (`u8::MAX = 255`; ISO/IEC 15948 PNG).
+                    dst[3] = 255;
+                }
+            }
+            let report = crate::posterize_effect::posterize_bytes(
+                &mut rgba,
+                width,
+                height,
+                frame_settings,
+                workers,
+                settings.accelerator,
+                policy,
+            )?;
+            let posterize_json = posterize_report_json(&report, settings)?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 8,
+                    "frames": 1,
+                    "alpha": true,
+                    "posterize": posterize_json,
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(8);
+            result["alpha"] = json!(false);
+            result["posterize"] = posterize_json;
+            return Ok(result);
+        }
+    }
+
+    // Any still that did not take the 8-bit PPM fast path (including 16-bit
+    // P6 PPMs with `maxval = 65535`, PNG, BMP, and JPEG) is decoded through
+    // `decode_still_picture` under a reserved lease, and the source bytes and
+    // decoded planes are dropped as soon as they have been read.
+    let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+    enum DecodedStill {
+        Rgba8(Vec<u8>, crate::memory_budget::DispatchLease),
+        Samples16(
+            Vec<crate::video_filters::Sample16>,
+            crate::memory_budget::DispatchLease,
+        ),
+    }
+    let (w, h, source_depth, has_alpha, primaries, transfer, decoded_buf) = {
+        let _file_lease =
+            reserve_picture_memory("Posterize", policy, file_len, "source picture file")?;
+        let bytes = fs::read(source).map_err(|e| e.to_string())?;
+        let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+        drop(bytes);
+        drop(_file_lease);
+        // PNG/PPM 32-bit unsigned image dimension limit (`u32::MAX = 4_294_967_295`).
+        let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+        let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
+        let source_depth = frame.depth;
+        let has_alpha = frame.alpha.is_some();
+        let primaries = frame.primaries;
+        let transfer = frame.transfer;
+        let count = frame
+            .width
+            .checked_mul(frame.height)
+            .ok_or("Picture dimensions overflow")?;
+        if source_depth <= 8 {
+            // Execute 8-bit stills directly in `[0, 255]` so `changed_pixels`
+            // describes the exact written 8-bit output bytes without 16->8 rounding drift.
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA8 picture byte count overflows")?;
+            let rgba_lease = reserve_picture_memory(
+                "Posterize",
+                policy,
+                rgba_bytes as u64,
+                "8-bit still picture buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Posterize could not allocate 8-bit picture: {e}"))?;
+            let (red, green, blue) = frame.display_rgb();
+            for i in 0..count {
+                // Exact 16-bit (0..=65535) to 8-bit (0..=255) scale: 65535 / 255 = 257,
+                // half-up rounding bias 128 = 257 / 2; opaque default = 255 (`u8::MAX`).
+                let alpha = frame
+                    .alpha
+                    .as_ref()
+                    .map_or(255, |plane| ((u32::from(plane[i]) + 128) / 257) as u8);
+                rgba.extend_from_slice(&[red[i], green[i], blue[i], alpha]);
+            }
+            (
+                w,
+                h,
+                source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                DecodedStill::Rgba8(rgba, rgba_lease),
+            )
+        } else {
+            let samples_bytes = u64::try_from(
+                count
+                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                    .ok_or("16-bit picture byte count overflows")?,
+            )
+            .map_err(|_| "16-bit picture byte count overflows")?;
+            let samples_lease = reserve_picture_memory(
+                "Posterize",
+                policy,
+                samples_bytes,
+                "16-bit still picture buffer",
+            )?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Posterize could not allocate 16-bit picture: {e}"))?;
+            for i in 0..count {
+                samples.push(crate::video_filters::Sample16 {
+                    r: frame.red[i],
+                    g: frame.green[i],
+                    b: frame.blue[i],
+                    // Opaque 16-bit alpha ceiling (`u16::MAX = 65535`; ISO/IEC 15948 PNG).
+                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+                });
+            }
+            (
+                w,
+                h,
+                source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                DecodedStill::Samples16(samples, samples_lease),
+            )
+        }
+    };
+
+    match decoded_buf {
+        DecodedStill::Rgba8(mut rgba, rgba_lease) => {
+            let report = crate::posterize_effect::posterize_bytes(
+                &mut rgba,
+                w as usize,
+                h as usize,
+                frame_settings,
+                workers,
+                settings.accelerator,
+                policy,
+            )?;
+            let posterize_json = posterize_report_json(&report, settings)?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                drop(rgba);
+                drop(rgba_lease);
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 8,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "posterize": posterize_json,
+                }));
+            }
+            let row_bytes = (w as usize)
+                .checked_mul(3)
+                .ok_or("PPM row width overflows")?;
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Posterize could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            drop(rgba);
+            drop(rgba_lease);
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(8);
+            result["alpha"] = json!(false);
+            result["posterize"] = posterize_json;
+            Ok(result)
+        }
+        DecodedStill::Samples16(mut samples, samples_lease) => {
+            let report = crate::posterize_effect::posterize_samples(
+                &mut samples,
+                w as usize,
+                h as usize,
+                frame_settings,
+                workers,
+                settings.accelerator,
+                policy,
+            )?;
+            let posterize_json = posterize_report_json(&report, settings)?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                drop(samples);
+                drop(samples_lease);
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 16,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "posterize": posterize_json,
+                }));
+            }
+            if source_depth > 8 {
+                write_samples16_as_ppm_streaming(output, w, h, &samples, policy)?;
+            } else {
+                write_samples_as_ppm_streaming("Posterize", output, w, h, &samples, policy)?;
+            }
+            drop(samples);
+            drop(samples_lease);
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
+            result["alpha"] = json!(false);
+            result["posterize"] = posterize_json;
+            Ok(result)
+        }
+    }
+}
+
+/// Reduce the colour channels of a clip to a number of levels.
+///
+/// The frames of a clip stand on their own, so they are reduced on several
+/// workers at once. A frame outside the active range is written unchanged.
+fn posterize_clip(
+    source: &Path,
+    output: &Path,
+    out_ext: Option<&str>,
+    bitrate_kbps: u32,
+    settings: &crate::posterize_effect::Settings,
+    workers: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Value> {
+    let container = match out_ext {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Posterize video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    // Two-frame sequential read cache (current + lookahead) matching sibling zero-radius clip painters.
+    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
+        let header = reader.header();
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            return posterize_high_depth_video(
+                reader,
+                output,
+                container,
+                bitrate_kbps,
+                settings,
+                workers,
+                policy,
+                compressed_audio.as_deref(),
+            );
+        }
+    }
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let clip_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    let _clip_lease =
+        reserve_picture_memory("Posterize", policy, clip_bytes, "decoded RGBA video clip")?;
+    let report = crate::posterize_effect::posterize_clip(
+        &mut rgba_clip.frames,
+        rgba_clip.width,
+        rgba_clip.height,
+        rgba_clip.fps,
+        settings,
+        workers,
+        policy,
+    )?;
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    Ok(json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "bit_depth": 8,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+        "posterize": posterize_report_json(&report, settings)?,
+    }))
+}
+
 /// Paint a picture through a watercolour wash and write the result.
 fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let fields = x
@@ -4954,6 +5407,82 @@ fn halftone_high_depth_video(
         &mut painter,
     )?;
     result["halftone"] = painter.report.to_json(settings);
+    Ok(result)
+}
+
+/// The posterizer that reduces the frames of a high-depth clip.
+struct PosterizePainter<'a> {
+    settings: &'a crate::posterize_effect::Settings,
+    workers: usize,
+    policy: &'a crate::memory_budget::BudgetPolicy,
+    fps: (u32, u32),
+    report: crate::posterize_effect::Report,
+}
+
+impl ClipPainter for PosterizePainter<'_> {
+    fn radius(&self) -> usize {
+        0
+    }
+
+    fn paint(
+        &mut self,
+        centre: &mut [crate::video_filters::Sample16],
+        _before: &[&[crate::video_filters::Sample16]],
+        _after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        index: usize,
+    ) -> R<()> {
+        let time_ms = crate::posterize_effect::frame_time_ms(index as u64, self.fps);
+        if !self.settings.active_at(time_ms) {
+            self.report.frames += 1;
+            return Ok(());
+        }
+        let measured = crate::posterize_effect::posterize_samples(
+            centre,
+            width,
+            height,
+            self.settings.at(time_ms),
+            self.workers,
+            self.settings.accelerator,
+            self.policy,
+        )?;
+        self.report.merge(&measured);
+        Ok(())
+    }
+}
+
+/// Reduce a high-depth clip to a number of levels and write the result.
+fn posterize_high_depth_video(
+    reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::posterize_effect::Settings,
+    workers: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    let fps = reader.header().fps;
+    let mut painter = PosterizePainter {
+        settings,
+        workers,
+        policy,
+        fps,
+        report: crate::posterize_effect::Report::default(),
+    };
+    let mut result = high_depth_video(
+        reader,
+        output,
+        container,
+        bitrate_kbps,
+        policy,
+        compressed_audio,
+        &[],
+        "Posterize",
+        &mut painter,
+    )?;
+    result["posterize"] = posterize_report_json(&painter.report, settings)?;
     Ok(result)
 }
 
@@ -8054,6 +8583,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == crate::oil_paint::OPERATION {
         return oil_paint_effect_operation(source, output, x);
+    }
+    if name == "posterize_effect" {
+        return posterize_effect_operation(source, output, x);
     }
     if name == "kaleidoscope" {
         return kaleidoscope_operation(source, output, x);

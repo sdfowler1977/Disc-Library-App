@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:cc4057fe23f72fc9a72b20ba7a63e8675542cb56eb707ff307f4fc3a0e94a91e",
+  "content_digest": "sha256:95373eae6e292c919b2642edadc5a05df7b3644c52c8e5d17d73cba1c016f9c3",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -356,6 +356,22 @@
         "accelerator_min_edge:uint",
         "jpeg_quality:uint",
         "jpeg_subsampling:choice:444|422|420",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "posterize_effect": {
+      "label": "Posterize effect",
+      "fields": [
+        "source:path",
+        "output:path",
+        "levels:uint",
+        "dither:choice:none|ordered|floyd_steinberg",
+        "strength:float",
+        "keyframes:list:time_ms.uint|levels.uint|strength.float|dither.text|easing.text",
+        "start_seconds:float",
+        "end_seconds:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
       ]
     },

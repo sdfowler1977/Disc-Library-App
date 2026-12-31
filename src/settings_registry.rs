@@ -7246,6 +7246,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"jpeg_quality":92,"jpeg_subsampling":"444"}"#,
     ),
     (
+        "posterize_effect",
+        "Reduce every colour channel to a number of levels (source, output, levels, dither, strength, keyframes, start_seconds, end_seconds, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "kaleidoscope",
         "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",

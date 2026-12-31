@@ -425,6 +425,44 @@ fn properties_oil_paint_effect(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_posterize_effect(_name: &str, props: &mut Value) {
+    // Published GIMP Posterize defines 2..=256 levels per channel;
+    // MIN_LEVELS (1) is a product-defined single-level midpoint extension
+    // with no artificial upper ceiling beyond u32::MAX.
+    props["levels"] = json!({"type":"integer","minimum":crate::posterize_effect::MIN_LEVELS});
+    props["dither"] = json!({"type":"string","enum":["none","ordered","floyd_steinberg"]});
+    // Linear dry/wet blend factor on the closed unit interval [0, 1].
+    props["strength"] = json!({"type":"number","minimum":0,"maximum":1});
+    // Source timeline timestamps start at 0 s (frame 0) with no upper cap.
+    props["start_seconds"] = json!({"type":"number","minimum":0});
+    props["end_seconds"] = json!({"type":"number","minimum":0});
+    // 0 selects automatic resource-policy scheduling; positive values pick explicit workers.
+    props["workers"] = json!({"type":"integer","minimum":0});
+    // Compute accelerator preference (R20).
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+    // Positive 32-bit unsigned bitrate in kbps (1..=u32::MAX, matching chroma_key::parse_bitrate_kbps).
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    props["keyframes"] = json!({
+        "type":"array",
+        "items":{
+            "type":"object",
+            "required":["time_ms"],
+            "additionalProperties":false,
+            "properties":{
+                // Timeline moment in whole milliseconds from frame 0 (>= 0).
+                "time_ms":{"type":"integer","minimum":0},
+                "levels":{"type":"integer","minimum":crate::posterize_effect::MIN_LEVELS},
+                "strength":{"type":"number","minimum":0,"maximum":1},
+                "dither":{"type":"string","enum":["none","ordered","floyd_steinberg"]},
+                "easing":{"type":"string","enum":[
+                    "ease_in_out","linear","ease_in","ease_out","hold"
+                ]}
+            }
+        }
+    });
+}
+
+#[inline(never)]
 fn properties_kaleidoscope(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     props["segments"] = json!({"type":"integer","minimum":1});
@@ -994,6 +1032,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("halftone_print", properties_halftone_print),
     ("emboss_effect", properties_emboss_effect),
     ("oil_paint_effect", properties_oil_paint_effect),
+    ("posterize_effect", properties_posterize_effect),
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
     ("motion_blur", properties_motion_blur),
