@@ -28,17 +28,40 @@ The setup is local to the shared studio settings store. An export override chang
 | --- | --- |
 | `enabled` | Live studio and streaming protection. Default off. |
 | `emails`, `phones`, `cards` | Independent detection switches. Each defaults on. |
-| `protected_windows` | Desktop IDs in decimal or hexadecimal, or studio source IDs. The UI accepts comma-separated entries. |
-| `regions` | Rectangles in source picture or live scene pixels, measured from top left. Each requires `x`, `y`, `width` and `height`. Optional `start_ms` is inclusive and `end_ms` exclusive, relative to presentation time. Omit both for every frame. |
+| `protected_windows` | Positive desktop IDs in decimal or hexadecimal, or non-empty studio source IDs. The UI accepts comma-separated entries. |
+| `regions` | Rectangles in source picture or live scene pixels, measured from top left. `x` and `y` are nonnegative; `width` and `height` are at least 1 pixel. A supplied `end_ms` must be greater than `start_ms`; start is inclusive and end exclusive, relative to presentation time. Omit both for every frame. At application time a rectangle is clipped to the current frame bounds. |
 | `style`, `color` | `solid` (default), `pixelate` or `blur`. Solid defaults to opaque black, with six hexadecimal RGB digits. |
-| `strength`, `padding` | Block size or blur radius in pixels (default 16, minimum 2) and extra pixels around each mask (default 3). |
-| `contrast`, `min_height`, `tolerance` | Minimum local luminance difference (1–255, default 36), minimum text height (default 5 pixels) and allowed glyph difference (0–1, default 0.28). Higher tolerance can increase false positives. |
-| `workers` | Zero uses all available logical CPUs. Positive values select a worker count. Independent rows are split across that many workers when there is enough work. |
+| `strength`, `padding` | Block size or blur radius in pixels (default 16, minimum 2, no configured maximum) and extra pixels around each mask (default 3, nonnegative, no configured maximum). |
+| `contrast`, `min_height`, `tolerance` | Minimum local luminance difference (default 36, minimum 1, no configured maximum), minimum text height (default 5 pixels, minimum 1, no configured maximum), and allowed glyph difference (default 0.28, finite and nonnegative, no configured maximum). Contrast is measured as an 8-bit luma delta (0–255); a higher configured threshold is accepted but no glyph can meet it. Higher tolerance can increase false positives. |
+| `workers` | Zero uses all available logical CPUs. Positive values select a worker count. The requested value is stored and passed unchanged to the row scheduler, which creates workers only for nonempty row stripes. |
 | `source`, `output`, `overwrite` | Input recording and new path. Existing files require explicit replacement for each job. Publication occurs after the output is finished and checked. |
 | `frame` | Zero-based preview frame, default 0. |
-| `bitrate_kbps` | Export rate. Zero selects lossless coding, a positive value requests variable bitrate. Uncompressed precision formats require zero. |
+| `bitrate_kbps` | Export rate. Zero selects lossless coding, a positive value requests variable bitrate. The current codec contract represents this value as `u32`, so its representable range is 0 through 4,294,967,295 kbps. Uncompressed precision formats require zero. |
 
-The detector reads pixels of both polarities at local contrast boundaries and groups connected glyphs by line. It compares their normalized shapes with a local set of raster typefaces. It looks for an address separator with a domain, grouped phone digits and card-length numbers. A check digit helps identify card numbers. Long payment-like runs are conservatively covered even when a digit is uncertain. The detector works best with horizontal, separated, high-contrast Latin text. Tiny, rotated, decorative, joined or heavily compressed text and visually ambiguous number groups need manual review.
+## Numeric parameter references
+
+The values in this table are the operation's exact schema and validation boundaries. The contract and parser use the same values. Limits on `x`, `y`, `width`, `height`, and timed regions describe valid geometry and ordering; they do not cap the selectable frame area. During rendering, geometry is intersected with the current frame rectangle from `(0, 0)` through `(width, height)`. `strength`, `padding`, `contrast`, `min_height`, and `tolerance` have no configured upper limit. `workers: 0` selects all available logical CPUs; every positive worker count is stored and passed unchanged to the row scheduler, which only creates threads for nonempty row stripes.
+
+The bitrate maximum is the representation limit of the current `u32` codec field (`u32::MAX`, exactly 4,294,967,295), not a smaller policy ceiling. See the Rust standard-library definition of [`u32::MAX`](https://doc.rust-lang.org/std/primitive.u32.html#associatedconstant.MAX).
+
+Preview `frame` is zero-based and must identify a frame present in the source. Pixelation uses at least one tile along each nonempty region axis so regions smaller than `strength` remain covered. Alpha-bearing sources and sources above 12-bit precision use the uncompressed output path and require `bitrate_kbps` 0; the built-in encoder path handles up to 12-bit input.
+
+## Detector numeric references
+
+These classifier values describe recognition behavior; they are not ceilings on the user settings above.
+
+| Stage | Exact value used |
+| --- | --- |
+| Local sampling | `min(frame_width, 4 × min_height)` pixels. Luma is eight-bit, so a measured local delta is in `0..=255`. |
+| Glyph row | The reference height is the element at `floor(2 × glyph_count / 3)` in the sorted component heights. Candidate search extends `height / 4` above and below the seed. |
+| Component geometry | Reject height above `1.5 × reference_height`, width above `2 × reference_height`, and, for components at least `0.5 × reference_height`, center offset above `0.4 × reference_height`. |
+| Line grouping | Join components with a gap up to `1.5 × reference_height`. Require at least 5 components in a candidate line and at least 5 in a candidate group, of which at least 3 meet `min_height`. |
+| Glyph signature | Sample a `9 × 14` grid (126 bits). Shape difference is Hamming distance divided by 126 plus aspect-ratio difference multiplied by 0.16. |
+| Email glyphs | An at-sign candidate must have height at least `0.8 × reference_height`; a tolerance-based at-sign also requires width at least `0.9 × reference_height`. Domain search requires 3 glyphs after the at-sign and joins gaps up to `0.75 × reference_height` (or adjacent dots). |
+| Numeric glyphs | Require height at least `0.75 × reference_height` and width no greater than the reference height. Distance checks use `1.35 × tolerance`, `0.45 × tolerance`, and `0.65 × tolerance`; a narrow `1` has width no greater than `0.5 × reference_height`. Numeric runs also break at gaps above `0.75 × reference_height`. |
+| Number run | Require at least 7 digits and at least half of the digits to meet the recognizer's certainty rule. Phone candidates are capped at 15 digits by [ITU-T E.164, Annex A.3.1.1](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-E.164-202602-I%21%21PDF-E&lang=e&type=items#page=28); card candidates use 12 through 19 digits, with the 19-digit maximum in [ISO/IEC 7812-1](https://www.iso.org/standard/70484.html) and [ISO's PAN length overview](https://www.iso.org/news/2016/11/Ref2146.html). |
+
+The detector reads pixels of both polarities at local contrast boundaries and groups connected glyphs by line. It compares their normalized shapes with a local set of raster typefaces. It looks for an address separator with a domain, grouped phone digits and card-length numbers. A 12-digit card candidate must pass Luhn; longer payment-like runs are conservatively covered even when a digit is uncertain. The detector works best with horizontal, separated, high-contrast Latin text. Tiny, rotated, decorative, joined or heavily compressed text and visually ambiguous number groups need manual review.
 
 Live masks precede program delivery. Recorded processing reads pictures in presentation order, retains the video clock and writes only the newly rendered picture track and audio. It does not copy the source video as an alternate track, subtitle text, attachments or authoring metadata. Compatible audio packets are remuxed. Other supported source containers use decoded sound with a lossless audio track. A failed or cancelled render discards its staged file.
 

@@ -45,6 +45,9 @@ fn properties_combing_detection(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_live_private_data_redaction(_name: &str, props: &mut Value) {
+    // Match docs/private-data-redaction.md: x/y >= 0, width/height >= 1,
+    // tolerance >= 0 with no maximum, contrast >= 1 with no maximum,
+    // strength >= 2, min_height >= 1, and bitrate_kbps <= u32::MAX.
     let uint = json!({"type":"integer","minimum":0});
     props["protected_windows"] = json!({"anyOf":[
         {"type":"string","description":"Comma-separated window or studio source IDs"},
@@ -55,10 +58,11 @@ fn properties_live_private_data_redaction(_name: &str, props: &mut Value) {
         "properties":{"x":uint,"y":uint,"width":{"type":"integer","minimum":1},
             "height":{"type":"integer","minimum":1},"start_ms":uint,"end_ms":uint}
     }});
-    props["tolerance"] = json!({"type":"number","minimum":0,"maximum":1});
-    props["contrast"] = json!({"type":"integer","minimum":1,"maximum":255});
+    props["tolerance"] = json!({"type":"number","minimum":0});
+    props["contrast"] = json!({"type":"integer","minimum":1});
     props["strength"]["minimum"] = json!(2);
     props["min_height"]["minimum"] = json!(1);
+    // The codec input is u32; the documented maximum is exactly 4_294_967_295.
     props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
 }
 
@@ -1042,6 +1046,37 @@ mod tests {
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),
         }
+    }
+
+    #[test]
+    fn live_redaction_recognition_parameters_have_no_artificial_upper_limits() {
+        let name = crate::private_data_redaction::NAME;
+        let (_, _, raw_defaults) = crate::settings_registry::OPERATIONS
+            .iter()
+            .find(|operation| operation.0 == name)
+            .unwrap();
+        let entry = direct(name, "", raw_defaults);
+        let properties = &entry["inputSchema"]["properties"];
+        for key in ["tolerance", "contrast"] {
+            assert!(
+                properties[key].get("maximum").is_none(),
+                "{name}.{key} must not carry an artificial maximum: {}",
+                properties[key]
+            );
+        }
+
+        let mut request: Value = serde_json::from_str(raw_defaults).unwrap();
+        request["action"] = json!("configure");
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(512);
+        check(name, &request, false)
+            .expect("the operation contract accepts recognition settings above the old ceilings");
+
+        request["tolerance"] = json!(-0.1);
+        assert!(check(name, &request, false).is_err());
+        request["tolerance"] = json!(2.0);
+        request["contrast"] = json!(0);
+        assert!(check(name, &request, false).is_err());
     }
 
     #[test]

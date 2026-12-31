@@ -24308,9 +24308,9 @@ impl App {
                         "color" => "Solid color (#RRGGBB)",
                         "strength" => "Block size or blur radius (px)",
                         "padding" => "Mask padding (px)",
-                        "contrast" => "Minimum contrast (1–255)",
+                        "contrast" => "Minimum contrast (>=1; no upper limit)",
                         "min_height" => "Minimum text height (px)",
-                        "tolerance" => "Glyph tolerance (0–1)",
+                        "tolerance" => "Glyph tolerance (finite, >=0; no upper limit)",
                         "workers" => "CPU workers",
                         "bitrate_kbps" => "Video bitrate (kb/s)",
                         _ => key,
@@ -47337,6 +47337,12 @@ mod operation_tests {
                 .iter()
                 .any(|h| h.action == format!("op:field:{key}")));
         }
+        app.action("op:field:contrast").unwrap();
+        app.input("512");
+        app.action("op:field:tolerance").unwrap();
+        app.input("2.0");
+        assert_eq!(app.operation.field("contrast"), "512");
+        assert_eq!(app.operation.field("tolerance"), "2.0");
         app.action("op:field:workers").unwrap();
         app.input("2");
         app.action("op:fields:0").unwrap();

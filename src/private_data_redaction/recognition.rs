@@ -1,5 +1,7 @@
 //! Local-contrast segmentation, connected ink runs and scale-normalized
 //! glyph matching. Work stays in memory. Only category and geometry escape.
+//! Exact fixed thresholds and their references are listed in
+//! docs/private-data-redaction.md under "Detector numeric references".
 use super::{
     mask::{stripes, Raster},
     reserve, Kind, Policy, Rect, R,
@@ -27,10 +29,13 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
     let mut ink = vec![0; w * h];
     // Estimate a local black and white point on each side of each cell.
     // The overlap keeps thin strokes on cell boundaries connected.
-    let cell = (policy.min_height.saturating_mul(4)).max(32).min(w);
+    // Sample width is min(4 * min_height, frame width), as documented.
+    let cell = policy.min_height.saturating_mul(4).min(w);
     stripes(&mut ink, w, policy.workers, |base, stripe| {
         let mut luma = vec![0u8; w];
         for (row, mask) in stripe.chunks_mut(w).enumerate() {
+            // The detector's contrast field is an uncapped threshold over the
+            // documented eight-bit luma delta range, 0 through 255.
             let mut lo = 255;
             let mut hi = 0;
             for (x, out) in luma.iter_mut().enumerate() {
@@ -39,7 +44,7 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
                 lo = lo.min(*out);
                 hi = hi.max(*out);
             }
-            if hi - lo < policy.contrast {
+            if usize::from(hi - lo) < policy.contrast {
                 continue;
             }
             for (index, chunk) in mask.chunks_mut(cell).enumerate() {
@@ -47,7 +52,7 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
                 let samples = &luma[x.saturating_sub(cell)..(x + 2 * cell).min(w)];
                 let low = *samples.iter().min().unwrap();
                 let high = *samples.iter().max().unwrap();
-                if high - low < policy.contrast {
+                if usize::from(high - low) < policy.contrast {
                     continue;
                 }
                 let pivot = low + (high - low) / 2;
@@ -170,6 +175,8 @@ fn lines(pieces: &mut [Rect], min_height: usize, mut consume: impl FnMut(&[Rect]
             used[j] = true;
             line.push(r);
         }
+        // The h/4 search band, 1.5h/2h/0.4h geometry filters, and 5/3
+        // component criteria are listed in the feature docs.
         if line.len() < 5 {
             continue;
         }
@@ -196,7 +203,8 @@ fn lines(pieces: &mut [Rect], min_height: usize, mut consume: impl FnMut(&[Rect]
 }
 
 // Sample ink at the centres of a 9 by 14 grid. 126 bits fit in one word,
-// independent of the physical size of the type on the display.
+// independent of the physical size of the type on the display. See the
+// documented detector grid in docs/private-data-redaction.md.
 fn signature(w: usize, h: usize, mut pixel: impl FnMut(usize, usize) -> bool) -> u128 {
     let mut bits = 0;
     for y in 0..14 {
@@ -277,6 +285,7 @@ fn classify(area: Rect, pixels: &[u8], stride: usize, polarity: u8) -> Glyph {
         at: 2.,
     };
     for t in templates() {
+        // The docs record the 126-bit normalization and 0.16 aspect-ratio weight.
         let difference =
             (shape ^ t.shape).count_ones() as f64 / 126.0 + (ratio - t.ratio).abs() * 0.16;
         if difference < glyph.best_distance {
@@ -320,6 +329,7 @@ fn bounds(group: &[Glyph]) -> Rect {
 fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
     let mut heights: Vec<_> = line.iter().map(|g| g.area.height()).collect();
     heights.sort_unstable();
+    // Use the documented floor(2N/3) height order statistic as line scale.
     let h = heights[heights.len() * 2 / 3];
     if h < policy.min_height {
         return;
@@ -329,6 +339,8 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
     let dot =
         |g: &Glyph| g.area.height() * 2 < h && g.area.width() * 2 <= h && g.area.end_y >= baseline;
     if policy.emails {
+        // Email glyph shape, width, height, look-ahead and gap thresholds are
+        // listed in the "Detector numeric references" documentation table.
         for (i, g) in line.iter().enumerate().skip(1) {
             let likely_at =
                 g.best == b'@' || (g.at <= policy.tolerance && g.area.width() * 10 >= h * 9);
@@ -368,8 +380,8 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
     let narrow_one =
         |g: &Glyph| g.digit == 1 && matches!(g.best, b'l' | b'I' | b'|') && g.area.width() * 2 <= h;
     let numeric = |g: &Glyph| {
-        // A smoothed edge can shift a stroke by a sample. Allow an ambiguous
-        // digit within a run only if it is close to the best competing glyph.
+        // The 0.75h/1.0h geometry tests and 1.35/0.45 tolerance factors are
+        // documented. Edge smoothing permits only close competing glyphs.
         g.area.height() * 4 >= h * 3
             && g.area.width() <= h
             && g.distance <= policy.tolerance * 1.35
@@ -410,6 +422,8 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
             }
             i += 1;
         }
+        // The 7-digit detector floor, 50% certainty threshold, 15-digit phone
+        // limit (ITU-T E.164), and 12–19 card range are documented above.
         if digits.len() < 7 || certain * 2 < digits.len() {
             continue;
         }
@@ -417,6 +431,8 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
             start -= 1;
         }
         let international = line[start].best == b'+';
+        // The documented PAN range is 12–19: twelve requires Luhn, while
+        // thirteen through nineteen are conservatively covered without it.
         let payment = (12..=19).contains(&digits.len())
             && !international
             && (luhn(&digits) || digits.len() >= 13);

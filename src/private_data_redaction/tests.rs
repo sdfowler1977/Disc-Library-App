@@ -236,9 +236,9 @@ fn explicit_workers_and_invalid_settings() {
         json!({"min_height":0}),
         json!({"color":"#ffffffZ"}),
         json!({"workers":-1}),
-        json!({"contrast":256}),
+        json!({"contrast":0}),
         json!({"style":"none"}),
-        json!({"tolerance":1.1}),
+        json!({"tolerance":-0.1}),
         json!({"regions":[{"x":0,"y":0,"width":0,"height":1}]}),
         json!({"protected_windows":[0]}),
     ] {

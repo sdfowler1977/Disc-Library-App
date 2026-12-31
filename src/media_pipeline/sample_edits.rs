@@ -550,7 +550,7 @@ fn track_body(
         }
         let bytes: u64 = actual_sizes.iter().map(|&n| u64::from(n)).sum();
         let bps = (bytes as f64 * 8.0 * f64::from(t.timescale) / ticks as f64) as u32;
-        Mp4Writer::audio_sample_description(spec, &[], bps)
+        Mp4Writer::audio_sample_description(spec, &[], bps, None)
     } else {
         sanitize_stsd(stsd, t.is_video())?
     };

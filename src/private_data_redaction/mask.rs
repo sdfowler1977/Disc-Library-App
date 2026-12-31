@@ -188,7 +188,8 @@ pub(super) fn paint(policy: &Policy, picture: &mut impl Raster, r: Rect) -> R<()
     match policy.style {
         Style::Solid(color) => picture.solid(&[(r, Kind::Region)], color, workers),
         Style::Pixelate => {
-            // Distribute the remainder instead of leaking single-pixel edge tiles.
+            // The documented minimum of one tile per nonempty axis keeps small
+            // regions covered; distribute remainders instead of edge tiles.
             let nx = (w / size).max(1);
             let ny = (h / size).max(1);
             let _lease = reserve(nx * ny * std::mem::size_of::<Rgb>())?;

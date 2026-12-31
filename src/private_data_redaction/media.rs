@@ -351,6 +351,7 @@ pub(super) fn process(
     }
     let end = if preview { start + 1 } else { h.frame_count };
     let yolo = memory_budget::shared_config().mode.is_yolo();
+    // The operation contract documents the exact u32 representation boundary.
     let bitrate = u32::try_from(count(request, "bitrate_kbps")?).map_err(|_| "Invalid bitrate")?;
     let (stage, file) = mp4::open_unique_scratch_file(output, "redaction")?;
     let mut stage = Stage(stage);
@@ -403,6 +404,8 @@ pub(super) fn process(
         } else {
             RateControlMode::Vbr
         };
+        // Alpha and source precision above the built-in 12-bit encoder path
+        // require the documented uncompressed output path.
         let encoder = if h.has_alpha || h.bit_depth > 12 {
             if bitrate != 0 {
                 return Err("Uncompressed precision video requires bitrate_kbps 0".into());

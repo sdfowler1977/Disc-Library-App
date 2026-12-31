@@ -47,6 +47,7 @@ impl Rect {
         }
     }
     fn padded(self, n: usize, w: usize, h: usize) -> Self {
+        // Padding is clipped only to the current frame dimensions, as documented.
         Self {
             x: self.x.saturating_sub(n),
             y: self.y.saturating_sub(n),
@@ -82,7 +83,7 @@ pub(crate) struct Policy {
     style: Style,
     strength: usize,
     padding: usize,
-    contrast: u8,
+    contrast: usize,
     min_height: usize,
     tolerance: f64,
     pub(super) workers: usize,
@@ -183,6 +184,7 @@ impl Policy {
         let mut sources = Vec::new();
         for id in selected_ids(&v["protected_windows"])? {
             match window_id(&id) {
+                // Desktop identifiers are positive in the published schema and docs.
                 Some(0) => return Err("Window IDs must be positive".into()),
                 Some(n) => windows.push(n),
                 None if id.starts_with("0x")
@@ -221,6 +223,8 @@ impl Policy {
             };
             let start_ms = time("start_ms")?.unwrap_or_default();
             let end_ms = time("end_ms")?;
+            // The schema documents nonnegative x/y, width/height >= 1, and
+            // end_ms > start_ms when the end is present.
             if width == 0 || height == 0 || end_ms.is_some_and(|end| end <= start_ms) {
                 return Err("A protected region needs a positive size and duration".into());
             }
@@ -239,10 +243,14 @@ impl Policy {
         let tolerance = v["tolerance"]
             .as_f64()
             .ok_or("Invalid recognition tolerance")?;
+        // Keep the documented parameter boundaries: strength >= 2,
+        // min_height >= 1, contrast >= 1, and finite tolerance >= 0.
+        // Tolerance and contrast have no configured upper limit.
         if strength < 2
             || min_height == 0
-            || !(1..=255).contains(&contrast)
-            || !(0.0..=1.0).contains(&tolerance)
+            || contrast == 0
+            || !tolerance.is_finite()
+            || tolerance < 0.0
         {
             return Err("Invalid strength, minimum text height, contrast or tolerance".into());
         }
@@ -254,7 +262,7 @@ impl Policy {
             style,
             strength,
             padding: count(v, "padding")?,
-            contrast: contrast as u8,
+            contrast,
             min_height,
             tolerance,
             windows,
@@ -375,6 +383,7 @@ impl Policy {
             if let Some(win) = first {
                 let project = |start: i32, len: u32, base: i32, extent: u32, output: usize| {
                     let relative = i64::from(start) - i64::from(base);
+                    // Project window geometry into the dynamic capture extent.
                     let clip = |n: i64| n.clamp(0, i64::from(extent)) as u64 * output as u64;
                     let extent = u64::from(extent.max(1));
                     (
@@ -473,4 +482,22 @@ pub(crate) fn live() -> R<Arc<Policy>> {
     };
     *cache = Some((path, stamp, policy.clone()));
     Ok(policy)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recognition_tolerance_and_contrast_accept_values_above_previous_ceilings() {
+        let mut config = defaults();
+        config["contrast"] = json!(512);
+        config["tolerance"] = json!(2.0);
+
+        let policy = Policy::parse(&config).unwrap();
+
+        assert_eq!(policy.contrast, 512);
+        assert_eq!(policy.tolerance, 2.0);
+    }
 }
