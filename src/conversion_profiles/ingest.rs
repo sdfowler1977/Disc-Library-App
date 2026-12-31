@@ -156,7 +156,11 @@ impl Clock {
         ((u128::from(frame) * 1000 * u128::from(self.fps.1) + u128::from(self.fps.0 / 2))
             / u128::from(self.fps.0)) as u64
     }
-    fn tc(self, frame: u64) -> String {
+    /// Whether the clock on this rate skips numbers.
+    pub(super) fn drop_frame(self) -> bool {
+        self.drop
+    }
+    pub(super) fn tc(self, frame: u64) -> String {
         let rate = u128::from(self.timebase.max(1));
         let skip = if self.drop { rate / 15 } else { 0 };
         let minute = rate * 60 - skip;
@@ -176,7 +180,7 @@ impl Clock {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Chapter,

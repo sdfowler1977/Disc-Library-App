@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:2e3a583820f87dcb4bf04b3c4e9db3d1bb243463b32e41b6e1b2c27238ce24a8",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2916,6 +2916,9 @@
         "sidecars:choice:auto|true|false",
         "detect_scenes:choice:auto|true|false",
         "scene_threshold:uint",
+        "export_format:choice:xml|json|csv|edl",
+        "csv_delimiter:choice:comma|semicolon|tab|pipe",
+        "export_frame_rate:text",
         "audio_codec:choice:auto|aac|pcm|flac|ac3",
         "audio_bit_depth:choice:auto|16|24",
         "audio_bitrate_kbps:uint",

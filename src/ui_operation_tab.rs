@@ -13919,11 +13919,15 @@ impl OperationPanel {
                             | "source"
                             | "output"
                             | "start_frame"
+                            | "workers"
                             | "markers"
                             | "drop_frame"
                             | "sidecars"
                             | "detect_scenes"
                             | "scene_threshold"
+                            | "export_format"
+                            | "csv_delimiter"
+                            | "export_frame_rate"
                     ),
                     _ => false,
                 }
@@ -15517,6 +15521,20 @@ impl OperationPanel {
                     overrides.insert("cfr".into(), serde_json::json!([num, den]));
                 }
             }
+            if let Some(val) = values.remove("export_frame_rate") {
+                if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+                    let num = n
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate numerator")?;
+                    let den = d
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate denominator")?;
+                    values.insert("export_frame_rate".into(), serde_json::json!([num, den]));
+                }
+            }
             for key in [
                 "target_kbps",
                 "max_kbps",
@@ -15575,7 +15593,7 @@ impl OperationPanel {
             {
                 values.insert("overrides".into(), OperationValue::Object(overrides));
             }
-            if self.action != "apply" {
+            if !matches!(self.action, "apply" | "export") {
                 values.remove("workers");
             }
         }
