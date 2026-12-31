@@ -28,6 +28,309 @@ use crate::media_pipeline::{
     types::MediaTags,
 };
 
+/// The indexed picture reader also supports raw timed streams and tape
+/// recordings outside the general container reader. Only tape carries PCM.
+pub(crate) fn indexed_sound(source: &Path) -> Result<Option<Vec<Soundtrack>>, String> {
+    use std::io::Read;
+    let mut signature = [0; 9];
+    let mut file = fs::File::open(source).map_err(|e| e.to_string())?;
+    if file.read_exact(&mut signature).is_err() {
+        return Ok(None);
+    }
+    if &signature == b"DISCTAPE1" {
+        let tape = crate::vhs_restore::read_container(source)?;
+        let mut tracks = Vec::new();
+        if !tape.samples.is_empty() {
+            tracks.push(Soundtrack::new(tape.sample_rate, tape.channels, tape.samples));
+        }
+        return Ok(Some(tracks));
+    }
+    Ok((&signature == b"YUV4MPEG2" || &signature[..4] == b"DKIF").then(Vec::new))
+}
+
+fn picture_range(
+    start: u64,
+    end: u64,
+    fps: (u32, u32),
+    count: usize,
+) -> Result<std::ops::Range<usize>, String> {
+    let (num, den) = fps;
+    if num == 0 || den == 0 {
+        return Err("The loop source has no picture cadence".into());
+    }
+    let ticks = u128::from(den) * 1000;
+    let frame = |ms: u64| u128::from(ms) * u128::from(num);
+    let first = usize::try_from(frame(start) / ticks).map_err(|_| "Loop start exceeds the picture clock")?;
+    let last = usize::try_from(frame(end).div_ceil(ticks))
+        .map_err(|_| "Loop end exceeds the picture clock")?
+        .min(count);
+    if first >= last {
+        return Err("The loop span holds no pictures".into());
+    }
+    Ok(first..last)
+}
+
+/// Render a loop when packet copying cannot represent the requested format.
+/// This also covers sources with no audio and elementary or legacy video.
+pub(crate) fn render_loop(
+    source: &Path,
+    start: u64,
+    end: u64,
+    output: &Path,
+) -> Result<crate::playback_loops::Exported, String> {
+    use crate::media_pipeline::source::{detect, SourceKind};
+    use crate::playback_loops::{frame_at, Exported};
+    let avi = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
+    let format = if avi {
+        None
+    } else {
+        Some(AudioFormat::resolve_output(output, None)?)
+    };
+    let movie = avi
+        || format.is_some_and(AudioFormat::supports_video)
+            && !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("mka"));
+    let mut video = None;
+    let mut _picture_memory = None;
+    let mut _audio_memory: Vec<disc_library::memory_budget::HostMemoryLease> = Vec::new();
+    let mut audio_cropped = false;
+    let mut audio = match detect(source) {
+        Ok(SourceKind::Mp4) => {
+            let yolo = crate::memory_budget::effective_config().mode.is_yolo();
+            let tracks = mp4::read_tracks_budgeted(source, yolo)?;
+            let has_video = tracks.iter().any(|t| t.is_video());
+            if !movie || !has_video {
+                let (decoded, leases) = crate::footage::read_mp4_audio_span_from_tracks(
+                    source, &tracks, start, end, false,
+                )?;
+                drop(tracks);
+                _audio_memory = leases;
+                audio_cropped = true;
+                decoded
+            } else {
+                drop(tracks);
+                // Read the selected pictures only, even for a short loop near
+                // the end of a long recording.
+                use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+                let mut reader = PrecisionVideoReader::open(source, 2)?;
+                let header = reader.header();
+                let range = picture_range(start, end, header.fps, header.frame_count)?;
+                let bytes = header
+                    .width
+                    .checked_mul(header.height)
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| n.checked_mul(range.len()))
+                    .ok_or("Loop picture size overflow")?;
+                _picture_memory =
+                    Some(disc_library::preview_media_io::reserve_preview_memory(bytes, 0)?);
+                let mut pictures = DecodedVideo {
+                    width: header.width,
+                    height: header.height,
+                    fps: header.fps,
+                    frames: Vec::new(),
+                };
+                for index in range {
+                    pictures.frames.push(match reader.load_frame(index)? {
+                        PrecisionFrame::Yuv(frame) => frame.to_rgb24(),
+                        PrecisionFrame::Rgb16(frame) => frame.to_rgb24(),
+                    });
+                }
+                video = Some(pictures);
+                drop(reader);
+                let tracks = mp4::read_tracks_budgeted(source, yolo)?;
+                let (decoded, leases) = crate::footage::read_mp4_audio_span_from_tracks(
+                    source, &tracks, start, end, true,
+                )?;
+                drop(tracks);
+                _audio_memory = leases;
+                audio_cropped = true;
+                decoded
+            }
+        }
+        Ok(SourceKind::Matroska)
+            if !movie
+                || !mkv::read_mkv_metadata(source)?
+                    .tracks
+                    .iter()
+                    .any(|t| t.track_type == 1) =>
+        {
+            crate::legacy_footage::read_matroska_audio_only(source)?
+        }
+        Ok(SourceKind::Avi) if !movie => crate::legacy_footage::read_avi_audio_only(source)?,
+        Ok(SourceKind::Avi | SourceKind::Matroska) => {
+            // Read the selected pictures only, even for a short loop near
+            // the end of a long recording.
+            use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+            let mut reader = PrecisionVideoReader::open(source, 2)?;
+            let header = reader.header();
+            let range = picture_range(start, end, header.fps, header.frame_count)?;
+            let bytes = header
+                .width
+                .checked_mul(header.height)
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| n.checked_mul(range.len()))
+                .ok_or("Loop picture size overflow")?;
+            _picture_memory = Some(disc_library::preview_media_io::reserve_preview_memory(bytes, 0)?);
+            let mut pictures = DecodedVideo {
+                width: header.width,
+                height: header.height,
+                fps: header.fps,
+                frames: Vec::new(),
+            };
+            for index in range {
+                pictures.frames.push(match reader.load_frame(index)? {
+                    PrecisionFrame::Yuv(frame) => frame.to_rgb24(),
+                    PrecisionFrame::Rgb16(frame) => frame.to_rgb24(),
+                });
+            }
+            video = Some(pictures);
+            reader.read_audio_tracks()?
+        }
+        Ok(kind) if kind != SourceKind::Ac3Elementary => {
+            let mut clip = crate::footage::read(source)?;
+            if movie && !clip.frames.is_empty() {
+                let range = picture_range(start, end, clip.fps, clip.frames.len())?;
+                clip.frames.truncate(range.end);
+                clip.frames.drain(..range.start);
+                video = Some(DecodedVideo {
+                    width: clip.width,
+                    height: clip.height,
+                    frames: clip.frames,
+                    fps: clip.fps,
+                });
+            }
+            clip.audio
+        }
+        _ => {
+            if let Some(sound) = indexed_sound(source)? {
+                use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+                if movie {
+                    let mut frame = read_source_frame(source, &FrameSelector::default(), 0)?;
+                    let range = picture_range(start, end, frame.media.fps, frame.media.frame_count as usize)?;
+                    let bytes = frame
+                        .rgb
+                        .len()
+                        .checked_mul(range.len())
+                        .ok_or("Loop picture size overflow")?;
+                    _picture_memory = Some(disc_library::preview_media_io::reserve_preview_memory(bytes, 0)?);
+                    let mut pictures = DecodedVideo {
+                        width: frame.width as usize,
+                        height: frame.height as usize,
+                        fps: frame.media.fps,
+                        frames: Vec::new(),
+                    };
+                    for i in range {
+                        if i != 0 {
+                            frame = read_source_frame(
+                                source,
+                                &FrameSelector {
+                                    frame: Some(i as u64),
+                                    ..Default::default()
+                                },
+                                0,
+                            )?;
+                        }
+                        pictures.frames.push(std::mem::take(&mut frame.rgb));
+                    }
+                    video = Some(pictures);
+                }
+                sound
+            } else {
+                read_media(source)
+                    .map_err(|e| format!("Cannot decode loop source: {e}"))?
+                    .audio
+            }
+        }
+    };
+    let mut duration_ms = 0;
+    if audio_cropped {
+        for track in &audio {
+            duration_ms =
+                duration_ms.max(track.frames() as u64 * 1000 / u64::from(track.sample_rate));
+        }
+    } else {
+        for track in &mut audio {
+            let first = frame_at(start, track.sample_rate);
+            if video.is_none() && frame_at(end, track.sample_rate) > track.frames() {
+                return Err("The loop end sits past the end of the audio track".into());
+            }
+            let last = frame_at(end, track.sample_rate).min(track.frames());
+            if first >= last {
+                return Err("The loop span holds no samples on a sound track".into());
+            }
+            let range = first * track.channels..last * track.channels;
+            track.samples.truncate(range.end);
+            track.samples.drain(..range.start);
+            if let Some(precise) = &mut track.source_f64_samples {
+                precise.truncate(range.end);
+                precise.drain(..range.start);
+            }
+            duration_ms =
+                duration_ms.max((last - first) as u64 * 1000 / u64::from(track.sample_rate));
+        }
+    }
+    let Some(mut pictures) = video else {
+        if avi || audio.is_empty() {
+            return Err("The requested loop span or output needs more media than the source contains".into());
+        }
+        let result = write_media(output, &MediaProgram::audio_only(audio), None, 0)?;
+        return Ok(Exported {
+            duration_ms,
+            tracks: result.audio_tracks,
+        });
+    };
+    let (num, den) = pictures.fps;
+    let ticks = u128::from(den) * 1000;
+    let frame_count = pictures.frames.len();
+    if avi {
+        // The uncompressed writer expects top-down, four-byte aligned BGR rows.
+        let row = pictures.width * 3;
+        let stride = row.next_multiple_of(4);
+        for frame in &mut pictures.frames {
+            let mut bytes = vec![0; stride * pictures.height];
+            for (rgb, bgr) in frame.chunks_exact(row).zip(bytes.chunks_exact_mut(stride)) {
+                for (from, to) in rgb.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
+                    to.copy_from_slice(&[from[2], from[1], from[0]]);
+                }
+            }
+            *frame = bytes;
+        }
+        let tracks = audio.iter().map(|t| (t, 24)).collect::<Vec<_>>();
+        crate::legacy_footage::write_avi(
+            output,
+            pictures.width,
+            pictures.height,
+            pictures.fps,
+            crate::legacy_footage::AviVideoCodec::Rgb24,
+            &pictures.frames,
+            &tracks,
+        )?;
+    } else {
+        let mut encoded = encode_decoded_video(&pictures)?;
+        encoded.fps = pictures.fps;
+        encoded.timescale = num;
+        encoded.durations.fill(den);
+        match format {
+            Some(AudioFormat::Mp4) => {
+                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0)?
+            }
+            Some(AudioFormat::Mov) => {
+                write_isobmff(output, Mp4Brand::QuickTime, true, Some(&encoded), &audio, None, 0)?
+            }
+            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None)?,
+            _ => return Err("Select a movie container for the clip".into()),
+        }
+    }
+    let checked = crate::footage::probe_precision_header(output)?;
+    if checked.frame_count != frame_count || checked.audio_tracks != audio.len() {
+        return Err("The exported clip has incomplete picture or sound tracks".into());
+    }
+    let picture_ms = (frame_count as u128 * ticks).div_ceil(u128::from(num)) as u64;
+    Ok(Exported {
+        duration_ms: duration_ms.max(picture_ms),
+        tracks: 1 + checked.audio_tracks,
+    })
+}
+
 /// Compressed H.264 / HEVC video stream extracted from an MP4, MOV, or MKV
 /// source so video can be carried through without re-encoding.
 #[derive(Debug, Clone)]
@@ -1459,5 +1762,266 @@ mod tests {
             .expect_err("write_media must reject '..'");
         assert!(err.contains("'..'"), "unexpected write error: {err}");
         assert!(!dir.path.join("escaped.wav").exists());
+    }
+
+    fn make_long_track(seconds: usize, freq: f64, lang: [u8; 3], name: &str) -> Soundtrack {
+        let rate = 48_000u32;
+        let frames = seconds * rate as usize;
+        let samples: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / rate as f64;
+                let v = ((2.0 * std::f64::consts::PI * freq * t).sin() * 0.25) as f32;
+                [v, -v * 0.8]
+            })
+            .collect();
+        let mut s = Soundtrack::new(rate, 2, samples);
+        s.language = lang;
+        s.name = name.to_owned();
+        s
+    }
+
+    #[test]
+    fn mp4_audio_span_decode_is_duration_independent_and_matches_full_crop() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("mp4-audio-span-decode");
+        let long = make_long_track(6, 440.0, *b"eng", "English");
+        let prog = MediaProgram::audio_only(vec![long.clone()]);
+
+        // 1. AAC-LC MP4 (~2.30 MB full decoded PCM)
+        let aac_path = dir.path.join("long_aac.mp4");
+        write_media(&aac_path, &prog, None, 0).unwrap();
+
+        // 2. ALAC M4A (~2.30 MB full decoded PCM)
+        let alac_path = dir.path.join("long_alac.alac");
+        write_media(&alac_path, &prog, None, 0).unwrap();
+
+        // 3. Uncompressed PCM MOV (sowt 16-bit, ~2.30 MB full decoded PCM)
+        let pcm_path = dir.path.join("long_pcm.mov");
+        {
+            let mut writer =
+                Mp4Writer::create(&pcm_path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+            writer.set_brand(Mp4Brand::QuickTime);
+            let tid = writer.add_audio(AudioTrackSpec::pcm(
+                "English",
+                *b"eng",
+                48_000,
+                2,
+                mp4::PcmDepth::Bits16,
+            ));
+            let raw: Vec<u8> = long
+                .samples
+                .iter()
+                .flat_map(|&v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+                .collect();
+            for chunk in raw.chunks(4096 * 4) {
+                writer
+                    .write_audio_sample_with_duration(tid, chunk, (chunk.len() / 4) as u32)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        // 4. AC-3 MP4 (~2.30 MB full decoded PCM)
+        let ac3_path = dir.path.join("long_ac3.mp4");
+        {
+            let mut writer =
+                Mp4Writer::create(&ac3_path, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
+            let tid = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+            let mut enc = ac3::Ac3StreamEncoder::new(48_000, 2, 192).unwrap();
+            for (pkt, frames) in enc.push_f32(&long.samples).unwrap() {
+                writer
+                    .write_audio_sample_with_duration(tid, &pkt, frames)
+                    .unwrap();
+            }
+            for (pkt, frames) in enc.flush().unwrap() {
+                writer
+                    .write_audio_sample_with_duration(tid, &pkt, frames)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let span_budget = 512 * 1024u64;
+        for (label, path, tolerance) in [
+            ("aac", &aac_path, 1e-4f32),
+            ("alac", &alac_path, 0.0f32),
+            ("pcm", &pcm_path, 0.0f32),
+            ("ac3", &ac3_path, 1e-4f32),
+        ] {
+            // Full-track decode exceeds 512 KiB and must refuse before allocating.
+            let full_err = crate::footage::read_mp4_audio_track(path, 0, Some(span_budget))
+                .expect_err(&format!("{label}: full decode should exceed 512 KiB ceiling"));
+            assert!(
+                full_err.contains("memory budget"),
+                "{label}: expected memory budget refusal, got {full_err}"
+            );
+
+            // Unbounded full decode for reference crop comparison.
+            let (full_sound, full_bytes, full_peak) =
+                crate::footage::read_mp4_audio_track(path, 0, None).unwrap();
+            let first = crate::playback_loops::frame_at(4500, full_sound.sample_rate);
+            let last = crate::playback_loops::frame_at(5000, full_sound.sample_rate);
+            let expected =
+                &full_sound.samples[first * full_sound.channels..last * full_sound.channels];
+
+            // Span-aware decode of [4500, 5000) ms must succeed within 512 KiB.
+            let (span_sound, span_bytes, span_peak) = crate::footage::read_mp4_audio_track_span(
+                path,
+                0,
+                4500,
+                5000,
+                false,
+                Some(span_budget),
+            )
+            .unwrap_or_else(|e| panic!("{label}: span decode failed under 512 KiB: {e}"));
+
+            assert_eq!(
+                span_sound.samples.len(),
+                expected.len(),
+                "{label}: span sample count mismatch"
+            );
+            assert!(
+                span_bytes < full_bytes / 3,
+                "{label}: expected span decode to read far less than full track ({span_bytes} vs {full_bytes})"
+            );
+            assert!(
+                span_peak <= span_budget && span_peak < full_peak / 2,
+                "{label}: expected span peak ({span_peak}) <= {span_budget} and < full/2 ({full_peak})"
+            );
+            let max_diff = span_sound
+                .samples
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= tolerance,
+                "{label}: span samples differed from full-track crop by {max_diff} (tol {tolerance})"
+            );
+
+            // Tight budget smaller than the 192 KiB span must refuse before decoding.
+            let tight_err = crate::footage::read_mp4_audio_track_span(
+                path,
+                0,
+                4500,
+                5000,
+                false,
+                Some(64 * 1024),
+            )
+            .expect_err(&format!("{label}: 64 KiB budget must reject 192 KiB span"));
+            assert!(
+                tight_err.contains("memory budget"),
+                "{label}: expected memory budget refusal, got {tight_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mp4_audio_only_loop_render_enforces_r16_budget_across_tracks_and_yolo() {
+        use disc_library::memory_budget::{
+            apply_shared_config, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
+        };
+
+        let _env = crate::overrides::test_env_lock();
+        let _budget = SharedBudgetTestGuard::lock();
+        let dir = crate::overrides::TestDataDir::new("mp4-loop-r16-budget");
+
+        // Build an 8-second single-track AAC MP4 (~3.07 MB full decoded PCM)
+        // and a 4-second two-track AAC MP4 (~1.54 MB full decoded PCM per track).
+        let single_mp4 = dir.path.join("eight_sec.mp4");
+        let single_prog =
+            MediaProgram::audio_only(vec![make_long_track(8, 440.0, *b"eng", "English")]);
+        write_media(&single_mp4, &single_prog, None, 0).unwrap();
+
+        let multi_mp4 = dir.path.join("two_track.mp4");
+        let multi_prog = MediaProgram::audio_only(vec![
+            make_long_track(4, 440.0, *b"eng", "English"),
+            make_long_track(4, 660.0, *b"spa", "Spanish"),
+        ]);
+        write_media(&multi_mp4, &multi_prog, None, 0).unwrap();
+
+        // 1. Standard mode with 1-byte ceiling refuses before decode or writer.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let out_one = dir.path.join("refused_one_byte.wav");
+        let err = render_loop(&single_mp4, 7000, 7500, &out_one)
+            .err()
+            .expect("1-byte Standard ceiling must refuse MP4 audio loop render");
+        assert!(
+            err.contains("memory budget") && !err.contains("Standard conversion needs"),
+            "expected early MP4 reader/decode budget refusal, got: {err}"
+        );
+        assert!(!out_one.exists());
+
+        // 2. Standard mode ceiling large enough for moov (~100 KiB) but smaller
+        //    than the 500 ms span PCM (~192 KiB) refuses at MP4 audio decode.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(100 * 1024),
+            reserve: None,
+        });
+        let out_mid = dir.path.join("refused_span_decode.wav");
+        let err = render_loop(&single_mp4, 7000, 7500, &out_mid)
+            .err()
+            .expect("100 KiB Standard ceiling must refuse 192 KiB audio span decode");
+        assert!(
+            err.contains("MP4 AAC audio track exceeds the current memory budget"),
+            "expected MP4 AAC decode budget refusal before output writer, got: {err}"
+        );
+        assert!(!out_mid.exists());
+
+        // 3. Standard mode ceiling (1.8 MiB) smaller than the 3.07 MB full track
+        //    yet large enough for the 500 ms span (~192 KiB) + WAV output writer
+        //    succeeds because decode is span-aware.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1_800_000),
+            reserve: None,
+        });
+        let out_span = dir.path.join("span_within_ceiling.wav");
+        let exported = render_loop(&single_mp4, 7000, 7500, &out_span)
+            .unwrap_or_else(|e| panic!("span-aware MP4->WAV should fit 1.8 MiB ceiling: {e}"));
+        assert_eq!(exported.tracks, 1);
+        assert_eq!(exported.duration_ms, 500);
+        assert!(out_span.is_file());
+
+        // 4. Multi-track cumulative R16 enforcement: ceiling of 320 KiB fits
+        //    track 0's 500 ms span (~192 KiB) but NOT both tracks (~384 KiB).
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(320 * 1024),
+            reserve: None,
+        });
+        let tracks = mp4::read_tracks_budgeted(&multi_mp4, false).unwrap();
+        let err = crate::footage::read_mp4_audio_span_from_tracks(
+            &multi_mp4, &tracks, 2000, 2500, false,
+        )
+        .expect_err("cumulative 2-track span decode must refuse under 320 KiB ceiling");
+        assert!(
+            err.contains("memory budget"),
+            "expected cumulative memory budget refusal on second track, got: {err}"
+        );
+        drop(tracks);
+
+        // 5. YOLO mode lifts software memory ceilings even when ceiling=1 byte.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let out_yolo_wav = dir.path.join("yolo_single.wav");
+        let exported = render_loop(&single_mp4, 7000, 7500, &out_yolo_wav)
+            .unwrap_or_else(|e| panic!("YOLO mode must lift ceilings for MP4->WAV: {e}"));
+        assert_eq!(exported.tracks, 1);
+        assert_eq!(exported.duration_ms, 500);
+
+        let out_yolo_mka = dir.path.join("yolo_multi.mka");
+        let exported = render_loop(&multi_mp4, 2000, 2500, &out_yolo_mka)
+            .unwrap_or_else(|e| panic!("YOLO mode must lift ceilings for multi-track MP4->MKA: {e}"));
+        assert_eq!(exported.tracks, 2);
+        assert_eq!(exported.duration_ms, 500);
     }
 }

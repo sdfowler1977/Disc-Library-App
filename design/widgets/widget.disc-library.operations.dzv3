@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:7f2af2ec9a26efb2cea2a0215ee7a541a6a78211689268775c7bd6d4517f0b85",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -307,6 +307,53 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "emboss_effect": {
+      "label": "Emboss",
+      "fields": [
+        "source:path",
+        "output:path",
+        "angle:float",
+        "strength:float",
+        "depth:float",
+        "contrast:float",
+        "blend:float",
+        "grayscale:bool",
+        "time_range_start:float",
+        "time_range_end:float",
+        "keyframes:list:time.float|angle.float|strength.float|depth.float|contrast.float|blend.float|grayscale.bool",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "oil_paint_effect": {
+      "label": "Oil paint",
+      "fields": [
+        "source:path",
+        "output:path",
+        "brush_size:uint",
+        "stroke_length:uint",
+        "brush_layers:uint",
+        "palette_colors:uint",
+        "palette_strength:float",
+        "paint_relief:float",
+        "light_angle:float",
+        "detail:float",
+        "canvas_texture:float",
+        "canvas_grain:uint",
+        "blend:float",
+        "directions:uint",
+        "anisotropy:float",
+        "temporal_smoothing:float",
+        "spacing:float",
+        "seed:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "accelerator_min_edge:uint",
+        "jpeg_quality:uint",
+        "jpeg_subsampling:choice:444|422|420",
         "bitrate_kbps:uint"
       ]
     },
@@ -1785,6 +1832,26 @@
         "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
       ]
     },
+    "replay_gain_tagging": {
+      "label": "ReplayGain",
+      "actions": ["analyze", "write", "read", "remove", "playback"],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "in_place:bool",
+        "output:path",
+        "output_directory:path",
+        "overwrite:bool",
+        "target_lufs:float",
+        "peak_mode:choice:sample|true_peak",
+        "playback_mode:choice:track|album|off",
+        "preamp_db:float",
+        "prevent_clipping:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "loudness_normalizer": {
       "label": "Loudness normalizer",
       "fields": [
@@ -1825,6 +1892,38 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_bitcrusher": {
+      "label": "Audio bitcrusher",
+      "actions": ["render", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "bit_depth:float",
+        "rate_divisor:float",
+        "downsample_hz:float",
+        "mix:float",
+        "dither:choice:off|rectangular|triangular|highpass",
+        "low_bit_mode:choice:truncate|preserve|noise",
+        "smooth:float",
+        "in_gain_db:float",
+        "out_gain_db:float",
+        "scale:float",
+        "jitter:float",
+        "hp_cutoff_hz:float",
+        "lp_cutoff_hz:float",
+        "bit_op:choice:none|invert|zero|copy",
+        "bit_mask:uint",
+        "bit_copy_source:uint",
+        "seed:uint",
+        "track:uint",
+        "overwrite:bool",
+        "hardware:bool",
+        "workers:uint",
+        "buffer_frames:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint"
       ]
     },
     "audio_stereo_widening": {
@@ -1887,6 +1986,24 @@
         "mix:float",
         "track:uint",
         "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
+    "audio_declipping": {
+      "label": "Audio declipping",
+      "actions": ["render", "analyze"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "negative_threshold:float",
+        "sensitivity:float",
+        "min_run:uint",
+        "headroom_db:float",
+        "max_lift_db:float",
+        "track:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
@@ -4004,6 +4121,26 @@
         "yolo:bool"
       ]
     },
+    "playback_loops": {
+      "label": "Playback loops",
+      "actions": [
+        "set",
+        "list",
+        "delete",
+        "clear",
+        "activate",
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "repeats:uint",
+        "output:path",
+        "overwrite:bool"
+      ]
+    },
     "spherical_video": {
       "label": "Spherical video",
       "actions": [
@@ -4315,6 +4452,94 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "post_save_verification": {
+      "label": "Post-save verification",
+      "actions": [
+        "verify",
+        "list",
+        "review",
+        "reverify"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "id:text",
+        "job:text",
+        "expected_chapters:uint",
+        "expected_runtime_ms:uint",
+        "audio_languages:text",
+        "subtitle_languages:text",
+        "expected_audio_tracks:uint",
+        "expected_subtitle_tracks:uint",
+        "status:choice:reviewed|open",
+        "note:text",
+        "check_chapters:bool",
+        "check_runtime:bool",
+        "check_tracks:bool",
+        "check_timing:bool",
+        "check_languages:bool",
+        "check_quality:bool",
+        "runtime_tolerance_ms:uint",
+        "chapter_tolerance:uint",
+        "timing_tolerance_ms:uint",
+        "quality_samples:uint",
+        "psnr_floor_db:float",
+        "ssim_floor:float",
+        "identify_languages:bool",
+        "measure_quality:bool",
+        "auto_verify:bool",
+        "workers:uint",
+        "queue_dir:path"
+      ]
+    },
+    "studio_compositor": {
+      "label": "Studio compositor",
+      "actions": [
+        "status",
+        "render"
+      ],
+      "fields": [
+        "show_file:path",
+        "show:text",
+        "scene:text",
+        "output:path",
+        "sources_file:path",
+        "sources:text",
+        "width:uint",
+        "height:uint",
+        "bit_depth:choice:8|16",
+        "transparent:bool",
+        "cancel_file:path",
+        "accelerator:choice:auto|cpu|gpu|npu",
+        "workers:uint",
+        "layout:choice:program|studio_mode|multiview",
+        "transition:choice:cut|fade|swipe|slide|luma_wipe",
+        "transition_to_scene:text",
+        "transition_progress:float",
+        "frames:uint",
+        "fps:uint",
+        "fps_num:uint",
+        "fps_den:uint",
+        "cfr:bool",
+        "frame_durations_ms:text",
+        "codec:choice:h264|h264_intra|hevc|hevc_intra",
+        "rate_control:choice:vbr|cbr|cqp|crf|lossless",
+        "passes:choice:1|2",
+        "bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp:uint",
+        "crf:uint",
+        "keyframe_interval:uint",
+        "b_frames:uint",
+        "profile:choice:baseline|main|high|mezzanine",
+        "color_space:choice:bt709|bt601|bt2020_pq|bt2020_hlg",
+        "full_range:bool",
+        "audio_source:path",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_resync:text"
       ]
     }
   }

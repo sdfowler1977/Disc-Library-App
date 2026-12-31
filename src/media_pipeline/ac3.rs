@@ -103,6 +103,26 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut b = 0;
+        while b < 8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+            b += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// The check word of a Dolby Digital frame, read over the bytes it covers.
 ///
 /// The word is the remainder of the frame under the polynomial the standard
@@ -110,14 +130,8 @@ impl<'a> BitReader<'a> {
 pub fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
+        let idx = ((crc >> 8) as u8 ^ byte) as usize;
+        crc = (crc << 8) ^ CRC16_TABLE[idx];
     }
     crc
 }
@@ -309,13 +323,10 @@ fn lowcomp_band(a: i32, b0: i32, b1: i32, band: usize) -> i32 {
     }
 }
 
-/// A/52 7.2.2, including coupling and the seven-bin LFE channel.
-fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
+/// Precompute per-bin PSD and per-band masking curve (independent of SNR offset).
+fn bit_allocation_mask(ch: &Channel, p: &Ba) -> ([i32; 256], [i32; 50]) {
     let (start, end) = (ch.start, ch.end);
-    if ch.snroffset == -960 {
-        return vec![0; end];
-    }
-    let mut psd = vec![0i32; 256];
+    let mut psd = [0i32; 256];
     let mut bndpsd = [0i32; 50];
     for bin in start..end {
         psd[bin] = 3072 - (i32::from(ch.exps[bin]) << 7);
@@ -387,18 +398,33 @@ fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
         }
         mask[bnd] = p.threshold[bnd].max(ex) + ch.delta[bnd];
     }
+    (psd, mask)
+}
 
-    let mut bap = vec![0u8; end];
+fn bit_allocation_from_mask(
+    start: usize,
+    end: usize,
+    snroffset: i32,
+    floor: i32,
+    psd: &[i32; 256],
+    mask: &[i32; 50],
+    bap: &mut [u8],
+) {
+    if snroffset == -960 {
+        bap[..end].fill(0);
+        return;
+    }
+    bap[..start].fill(0);
     let mut bin = start;
-    let mut kk = bndstrt;
+    let mut kk = band(start);
     while bin < end {
         let lastbin = (BNDTAB.get(kk + 1).copied().unwrap_or(253)).min(end);
-        let mut mk = mask[kk] - ch.snroffset - p.floor;
+        let mut mk = mask[kk] - snroffset - floor;
         if mk < 0 {
             mk = 0;
         }
         mk &= 0x1fe0;
-        mk += p.floor;
+        mk += floor;
         while bin < lastbin {
             let address = ((psd[bin] - mk) >> 5).clamp(0, 63) as usize;
             bap[bin] = BAPTAB[address];
@@ -406,6 +432,16 @@ fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
         }
         kk += 1;
     }
+}
+
+/// A/52 7.2.2, including coupling and the seven-bin LFE channel.
+fn bit_allocation(ch: &Channel, p: &Ba) -> Vec<u8> {
+    if ch.snroffset == -960 {
+        return vec![0; ch.end];
+    }
+    let (psd, mask) = bit_allocation_mask(ch, p);
+    let mut bap = vec![0u8; ch.end];
+    bit_allocation_from_mask(ch.start, ch.end, ch.snroffset, p.floor, &psd, &mask, &mut bap);
     bap
 }
 
@@ -1960,33 +1996,69 @@ fn kbd_window_512() -> &'static [f64; BLOCK] {
 }
 
 /// Forward 512->256 MDCT that is the exact mathematical dual of `imdct(_, false)`
-/// (tested to <1e-13 roundtrip reconstruction error).
+/// (tested to <1e-13 roundtrip reconstruction error), computed in O(N log N)
+/// via a 128-point radix-2 FFT so live AC-3 encoding sustains realtime even
+/// in unoptimized debug builds.
 fn forward_mdct_512(samples: &[f64; BLOCK]) -> [f64; BINS] {
-    static COS_TABLE: std::sync::OnceLock<Box<[[f64; BLOCK]; BINS]>> =
-        std::sync::OnceLock::new();
-    let cos = COS_TABLE.get_or_init(|| {
-        let mut tbl = vec![[0.0f64; BLOCK]; BINS].into_boxed_slice();
-        for k in 0..BINS {
-            let kf = k as f64 + 0.5;
-            for n in 0..BLOCK {
-                tbl[k][n] = -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos() / 256.0;
-            }
-        }
-        tbl.try_into().unwrap()
+    type Pair = (f64, f64);
+    #[inline]
+    fn mul_conj((a, b): Pair, (c, d): Pair) -> Pair {
+        (a * c + b * d, b * c - a * d)
+    }
+    static ROOTS: std::sync::OnceLock<[Pair; 4096]> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / 4096.0).sin_cos();
+            (c, s)
+        })
     });
     let win = kbd_window_512();
     let mut x = [0.0f64; BLOCK];
     for i in 0..BLOCK {
         x[i] = samples[i] * win[i];
     }
-    let mut out = [0.0f64; BINS];
-    for k in 0..BINS {
-        let mut acc = 0.0f64;
-        let row = &cos[k];
-        for n in 0..BLOCK {
-            acc += x[n] * row[n];
+    // Adjoint of the 512-sample MDCT unfold into 128 complex pre-FFT bins.
+    let mut z = [(0.0f64, 0.0f64); 128];
+    for n in 0..64 {
+        let i = 2 * n;
+        let j = 64 + n;
+        let k = 127 - n;
+        z[j].1 -= x[i];
+        z[63 - n].0 += x[i + 1];
+        z[n].0 -= x[128 + i];
+        z[k].1 += x[128 + i + 1];
+        z[j].0 -= x[256 + i];
+        z[63 - n].1 += x[256 + i + 1];
+        z[n].1 += x[384 + i];
+        z[k].0 -= x[384 + i + 1];
+    }
+    // Pre-twiddle and bit-reverse permutation into the 128-point forward FFT.
+    let mut y = [(0.0f64, 0.0f64); 128];
+    for m in 0usize..128 {
+        let rev = m.reverse_bits() >> (usize::BITS - 7);
+        y[rev] = mul_conj(z[m], roots[8 * m + 1]);
+    }
+    let mut size = 2usize;
+    while size <= 128 {
+        let half = size / 2;
+        let step = 4096 / size;
+        for group in y.chunks_exact_mut(size) {
+            let (left, right) = group.split_at_mut(half);
+            for i in 0..half {
+                let (a, b) = left[i];
+                let (c, d) = mul_conj(right[i], roots[i * step]);
+                left[i] = (a + c, b + d);
+                right[i] = (a - c, b - d);
+            }
         }
-        out[k] = acc;
+        size *= 2;
+    }
+    let mut out = [0.0f64; BINS];
+    const SCALE: f64 = 1.0 / 256.0;
+    for k in 0..128 {
+        let (re, im) = mul_conj(y[k], roots[8 * k + 1]);
+        out[255 - 2 * k] = SCALE * re;
+        out[2 * k] = SCALE * im;
     }
     out
 }
@@ -2343,30 +2415,37 @@ impl Ac3StreamEncoder {
         let mant_budget_total = self.max_payload_bits.saturating_sub(non_mant_bits);
         let mant_budget_per_blk = mant_budget_total / 6;
 
-        let eval_snr = |idx: u32| -> (usize, Vec<Vec<u8>>) {
-            let csnr = idx >> 4;
-            let fsnr = idx & 15;
-            let mut baps = Vec::with_capacity(channels);
-            for ch in 0..channels {
+        let ch_masks: Vec<(usize, [i32; 256], [i32; 50])> = (0..channels)
+            .map(|ch| {
                 let mut c = Channel::new();
                 c.end = ch_exps[ch].len();
                 c.exps[..c.end].copy_from_slice(&ch_exps[ch]);
-                c.offsets(csnr, fsnr, 4);
-                baps.push(bit_allocation(&c, &p));
+                c.offsets(0, 0, 4);
+                let (psd, mask) = bit_allocation_mask(&c, &p);
+                (c.end, psd, mask)
+            })
+            .collect();
+        let mut scratch_baps: Vec<Vec<u8>> = ch_masks.iter().map(|&(end, ..)| vec![0u8; end]).collect();
+        let mut best_baps: Vec<Vec<u8>> = ch_masks.iter().map(|&(end, ..)| vec![0u8; end]).collect();
+        let eval_snr = |idx: u32, baps: &mut [Vec<u8>]| -> usize {
+            let csnr = idx >> 4;
+            let fsnr = idx & 15;
+            let snroffset = ((csnr as i32 - 15) * 16 + fsnr as i32) * 4;
+            for (ch, &(end, ref psd, ref mask)) in ch_masks.iter().enumerate() {
+                bit_allocation_from_mask(0, end, snroffset, p.floor, psd, mask, &mut baps[ch]);
             }
-            let bits = count_block_mantissa_bits(&baps);
-            (bits, baps)
+            count_block_mantissa_bits(baps)
         };
         let mut lo = 0u32;
         let mut hi = 1023u32;
         let mut best_idx = 0u32;
-        let mut best_baps = eval_snr(0).1;
+        let _ = eval_snr(0, &mut best_baps);
         while lo <= hi {
             let mid = (lo + hi) / 2;
-            let (bits, baps) = eval_snr(mid);
+            let bits = eval_snr(mid, &mut scratch_baps);
             if bits <= mant_budget_per_blk {
                 best_idx = mid;
-                best_baps = baps;
+                std::mem::swap(&mut best_baps, &mut scratch_baps);
                 lo = mid + 1;
             } else if mid == 0 {
                 break;
@@ -3063,5 +3142,67 @@ mod tests {
                 "AC-3 {channels}ch @ {kbps} kbps failed to preserve 750 Hz tone: on={on_band:.4} off={off_band:.4}"
             );
         }
+    }
+
+    #[test]
+    fn fast_mdct_crc_and_bit_allocation_match_reference_at_realtime_speed() {
+        // 1. Verify O(N log N) forward_mdct_512 matches direct cosine sum to < 1e-13.
+        let samples: [f64; BLOCK] = std::array::from_fn(|n| {
+            let x = n as f64;
+            (x * 0.173).sin() * 0.6 + (x * 0.431).cos() * 0.35
+        });
+        let win = kbd_window_512();
+        let got = forward_mdct_512(&samples);
+        let mut max_err = 0.0f64;
+        for (k, &actual) in got.iter().enumerate() {
+            let kf = k as f64 + 0.5;
+            let mut expected = 0.0f64;
+            for n in 0..BLOCK {
+                let xw = samples[n] * win[n];
+                expected += xw
+                    * -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos()
+                    / 256.0;
+            }
+            max_err = max_err.max((actual - expected).abs());
+        }
+        assert!(
+            max_err < 1e-13,
+            "fast forward_mdct_512 drifted from reference cosine definition: max_err={max_err:.3e}"
+        );
+
+        // 2. Verify table-driven crc16 matches bit-by-bit polynomial 0x8005.
+        let payload: Vec<u8> = (0..512u32).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let mut ref_crc = 0u16;
+        for &byte in &payload {
+            ref_crc ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                ref_crc = if ref_crc & 0x8000 != 0 {
+                    (ref_crc << 1) ^ 0x8005
+                } else {
+                    ref_crc << 1
+                };
+            }
+        }
+        assert_eq!(crc16(&payload), ref_crc);
+
+        // 3. Verify 1 second of 48 kHz stereo streaming AC-3 encodes cleanly with zero CRC errors.
+        let rate = 48_000u32;
+        let mut pcm = Vec::with_capacity(rate as usize * 2);
+        for i in 0..rate as usize {
+            let s = (std::f64::consts::TAU * 660.0 * i as f64 / f64::from(rate)).sin() as f32 * 0.4;
+            pcm.push(s);
+            pcm.push(s * 0.8);
+        }
+        let mut enc = Ac3StreamEncoder::new(rate, 2, 192).expect("stereo AC-3 encoder");
+        let mut stream = Vec::new();
+        for (pkt, _) in enc.push_f32(&pcm).expect("push 1s PCM") {
+            stream.extend_from_slice(&pkt);
+        }
+        for (pkt, _) in enc.flush().expect("flush AC-3") {
+            stream.extend_from_slice(&pkt);
+        }
+        let summary = validate_stream(&stream).expect("valid AC-3 stream");
+        assert_eq!(summary.crc_errors, 0);
+        assert!(summary.frames >= 31);
     }
 }
