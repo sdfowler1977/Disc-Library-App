@@ -200,45 +200,58 @@ impl Image {
     }
 }
 
-/// Read-only borrowed view of a retained picture's dimensions and samples.
-///
-/// This view intentionally does not implement `Clone` or `Copy` and borrows
-/// fixed slices instead of exposing `&Image`, so callers cannot use
-/// `decoded.image().clone()` to duplicate pixel buffers outside the active R16
-/// memory reservation. Copying a retained [`Decoded`] picture goes through
-/// [`Decoded::try_clone`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct ImageView<'a> {
-    /// The width of the picture in pixels.
-    pub width: u32,
-    /// The height of the picture in pixels.
-    pub height: u32,
-    /// Read-only view of the red, green and blue samples of every pixel.
-    pub rgb: &'a [u8],
-    /// Read-only view of the alpha sample of every pixel when present.
-    pub alpha: Option<&'a [u8]>,
+/// Mutable guard over an [`Encoded`] picture's byte buffer that records any
+/// `Vec` capacity changes in the shared R16 host-memory ledger when dropped.
+#[derive(Debug)]
+pub struct EncodedBytesMut<'a> {
+    encoded: &'a mut Encoded,
 }
 
-impl<'a> ImageView<'a> {
-    /// Total pixel buffer bytes this view references.
-    pub fn retained_bytes(&self) -> usize {
-        self.rgb
-            .len()
-            .saturating_add(self.alpha.map_or(0, <[u8]>::len))
-    }
+impl std::ops::Deref for EncodedBytesMut<'_> {
+    type Target = Vec<u8>;
 
-    /// The number of pixels in the picture.
-    pub fn pixels(&self) -> usize {
-        self.width as usize * self.height as usize
+    fn deref(&self) -> &Self::Target {
+        &self.encoded.bytes
     }
+}
 
-    /// The colour of one pixel.
-    pub fn colour(&self, pixel: usize) -> [u8; 3] {
-        [
-            self.rgb[pixel * 3],
-            self.rgb[pixel * 3 + 1],
-            self.rgb[pixel * 3 + 2],
-        ]
+impl std::ops::DerefMut for EncodedBytesMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.encoded.bytes
+    }
+}
+
+impl Drop for EncodedBytesMut<'_> {
+    fn drop(&mut self) {
+        self.encoded.sync_memory_accounting();
+    }
+}
+
+/// Mutable guard over a [`Decoded`] picture's [`Image`] that records any
+/// pixel-buffer capacity changes in the shared R16 host-memory ledger when
+/// dropped.
+#[derive(Debug)]
+pub struct DecodedImageMut<'a> {
+    decoded: &'a mut Decoded,
+}
+
+impl std::ops::Deref for DecodedImageMut<'_> {
+    type Target = Image;
+
+    fn deref(&self) -> &Self::Target {
+        &self.decoded.image
+    }
+}
+
+impl std::ops::DerefMut for DecodedImageMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.decoded.image
+    }
+}
+
+impl Drop for DecodedImageMut<'_> {
+    fn drop(&mut self) {
+        self.decoded.sync_memory_accounting();
     }
 }
 
@@ -246,18 +259,21 @@ impl<'a> ImageView<'a> {
 ///
 /// The encoded file buffer holds an RAII reservation against the process-wide
 /// R16 memory ledger for as long as it is alive, so encoded outputs retained
-/// across parallel workers or callers stay accounted for until dropped. The
-/// byte buffer is private and `Clone` is intentionally omitted so callers
-/// cannot grow or duplicate encoded buffers outside the active memory ceiling;
-/// copying goes through [`Encoded::try_clone`].
+/// across parallel workers or callers stay accounted for until dropped.
+/// Cloning records the cloned buffer's allocated capacity in the shared ledger
+/// (while [`Encoded::try_clone`] checks headroom before allocating). Callers
+/// retain full mutable buffer access through [`Encoded::bytes`] or
+/// [`Encoded::bytes_mut`] (which reconciles the ledger automatically on drop)
+/// and owned buffer extraction through [`Encoded::into_bytes`] or moving
+/// [`Encoded::bytes`].
 #[derive(Debug)]
 pub struct Encoded {
+    /// The bytes of the written file. Declared before `memory_lease` so the
+    /// heap buffer drops before the ledger reservation is released.
+    pub bytes: Vec<u8>,
     /// The picture changed no sample: every colour of the picture is in the
     /// palette, or the format stores the colour samples themselves.
     pub exact: bool,
-    /// The bytes of the written file. Declared before `memory_lease` so the
-    /// heap buffer drops before the ledger reservation is released.
-    bytes: Vec<u8>,
     /// The reservation covering the retained encoded file buffer.
     memory_lease: crate::memory_budget::HostMemoryLease,
 }
@@ -280,8 +296,8 @@ impl Encoded {
         let lease =
             crate::memory_budget::reserve_host_memory(bytes.capacity() as u64, resident as u64)?;
         Ok(Encoded {
-            exact,
             bytes,
+            exact,
             memory_lease: lease,
         })
     }
@@ -289,6 +305,31 @@ impl Encoded {
     /// Read-only view of the encoded PCX file bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Mutable guard over the encoded PCX byte buffer that reconciles this
+    /// picture's ledger reservation with the final `Vec` capacity when dropped.
+    pub fn bytes_mut(&mut self) -> EncodedBytesMut<'_> {
+        EncodedBytesMut { encoded: self }
+    }
+
+    /// Extract the owned encoded PCX byte buffer, releasing this wrapper's
+    /// ledger reservation.
+    pub fn into_bytes(self) -> Vec<u8> {
+        let Encoded {
+            bytes,
+            memory_lease,
+            ..
+        } = self;
+        drop(memory_lease);
+        bytes
+    }
+
+    /// Reconcile this picture's ledger reservation with its current allocated
+    /// buffer capacity after direct mutations to [`Encoded::bytes`].
+    pub fn sync_memory_accounting(&mut self) {
+        self.memory_lease
+            .set_recorded_bytes(self.retained_bytes() as u64);
     }
 
     /// Number of encoded bytes in the written picture.
@@ -336,10 +377,22 @@ impl Encoded {
             lease.expand(retained - lease.bytes(), 0)?;
         }
         Ok(Encoded {
-            exact: self.exact,
             bytes: copy,
+            exact: self.exact,
             memory_lease: lease,
         })
+    }
+}
+
+impl Clone for Encoded {
+    fn clone(&self) -> Self {
+        let bytes = self.bytes.clone();
+        let memory_lease = crate::memory_budget::record_host_memory(bytes.capacity() as u64);
+        Encoded {
+            bytes,
+            exact: self.exact,
+            memory_lease,
+        }
     }
 }
 
@@ -349,25 +402,33 @@ impl AsRef<[u8]> for Encoded {
     }
 }
 
+impl AsMut<[u8]> for Encoded {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
 /// A picture read back from a file.
 ///
 /// The picture holds an RAII reservation against the process-wide R16 memory
 /// ledger for as long as its colour and alpha buffers are alive, so a retained
 /// preview or sequence picture stays accounted for until it is dropped or
-/// replaced. The retained [`Image`] is private so callers cannot grow its
-/// `rgb` or `alpha` buffers past the active reservation; in-place edits use
-/// fixed-length slices and size-changing updates go through checked mutators.
-/// Copying goes through [`Decoded::try_clone`] so an over-budget copy is
-/// refused instead of bypassing the active memory ceiling.
+/// replaced. Cloning records the cloned image's allocated buffer capacity in
+/// the shared ledger (while [`Decoded::try_clone`] checks headroom before
+/// allocating). Callers retain full access to [`Decoded::image`], mutable
+/// access through [`Decoded::image_mut`] (which reconciles the ledger
+/// automatically on drop) or checked mutators (`replace_image`, `set_rgb`,
+/// `set_alpha`, `ensure_alpha`, `clear_alpha`), and owned extraction through
+/// [`Decoded::into_image`] or moving [`Decoded::image`].
 #[derive(Debug)]
 pub struct Decoded {
+    /// The picture the file carries. Declared before `memory_lease` so heap
+    /// buffers drop before the ledger reservation is released.
+    pub image: Image,
     /// The format the file carried.
     pub format: PixelFormat,
     /// The storage the file carried.
     pub compression: Compression,
-    /// The picture the file carries. Declared before `memory_lease` so heap
-    /// buffers drop before the ledger reservation is released.
-    image: Image,
     /// The reservation covering the retained colour and alpha buffers.
     memory_lease: crate::memory_budget::HostMemoryLease,
 }
@@ -399,25 +460,42 @@ impl Decoded {
             resident as u64,
         )?;
         Ok(Decoded {
+            image,
             format,
             compression,
-            image,
             memory_lease: lease,
         })
     }
 
-    /// Read-only borrowed view of the retained picture.
-    ///
-    /// Returns an [`ImageView`] rather than `&Image` so callers cannot call
-    /// `decoded.image().clone()` to copy pixel buffers outside the active R16
-    /// memory reservation.
-    pub fn image(&self) -> ImageView<'_> {
-        ImageView {
-            width: self.image.width,
-            height: self.image.height,
-            rgb: &self.image.rgb,
-            alpha: self.image.alpha.as_deref(),
-        }
+    /// Borrow the retained [`Image`].
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    /// Mutable guard over the retained [`Image`] that reconciles this
+    /// picture's ledger reservation with the final buffer capacities when
+    /// dropped.
+    pub fn image_mut(&mut self) -> DecodedImageMut<'_> {
+        DecodedImageMut { decoded: self }
+    }
+
+    /// Extract the owned [`Image`], releasing this wrapper's ledger
+    /// reservation.
+    pub fn into_image(self) -> Image {
+        let Decoded {
+            image,
+            memory_lease,
+            ..
+        } = self;
+        drop(memory_lease);
+        image
+    }
+
+    /// Reconcile this picture's ledger reservation with its current allocated
+    /// pixel buffer capacities after direct mutations to [`Decoded::image`].
+    pub fn sync_memory_accounting(&mut self) {
+        self.memory_lease
+            .set_recorded_bytes(self.retained_bytes() as u64);
     }
 
     /// The width of the retained picture in pixels.
@@ -475,7 +553,7 @@ impl Decoded {
         }
         let old_image = std::mem::replace(&mut self.image, image);
         drop(old_image);
-        self.memory_lease.shrink(next_bytes);
+        self.memory_lease.set_recorded_bytes(next_bytes);
         Ok(())
     }
 
@@ -499,7 +577,8 @@ impl Decoded {
         }
         let old_rgb = std::mem::replace(&mut self.image.rgb, rgb);
         drop(old_rgb);
-        self.memory_lease.shrink(self.retained_bytes() as u64);
+        self.memory_lease
+            .set_recorded_bytes(self.retained_bytes() as u64);
         Ok(())
     }
 
@@ -521,7 +600,8 @@ impl Decoded {
         }
         let old_alpha = std::mem::replace(&mut self.image.alpha, alpha);
         drop(old_alpha);
-        self.memory_lease.shrink(self.retained_bytes() as u64);
+        self.memory_lease
+            .set_recorded_bytes(self.retained_bytes() as u64);
         Ok(())
     }
 
@@ -549,6 +629,8 @@ impl Decoded {
                 }
             }
             self.image.alpha = Some(plane);
+            self.memory_lease
+                .set_recorded_bytes(self.retained_bytes() as u64);
         }
         Ok(self
             .image
@@ -562,7 +644,8 @@ impl Decoded {
     pub fn clear_alpha(&mut self) {
         let old_alpha = self.image.alpha.take();
         drop(old_alpha);
-        self.memory_lease.shrink(self.retained_bytes() as u64);
+        self.memory_lease
+            .set_recorded_bytes(self.retained_bytes() as u64);
     }
 
     /// Total allocated pixel buffer bytes this picture currently retains,
@@ -620,11 +703,24 @@ impl Decoded {
             lease.expand(retained - lease.bytes(), 0)?;
         }
         Ok(Decoded {
+            image,
             format: self.format,
             compression: self.compression,
-            image,
             memory_lease: lease,
         })
+    }
+}
+
+impl Clone for Decoded {
+    fn clone(&self) -> Self {
+        let image = self.image.clone();
+        let memory_lease = crate::memory_budget::record_host_memory(image.retained_bytes() as u64);
+        Decoded {
+            image,
+            format: self.format,
+            compression: self.compression,
+            memory_lease,
+        }
     }
 }
 
@@ -2363,5 +2459,46 @@ mod tests {
         assert_eq!(decoded.format, PixelFormat::Palette8);
         assert_eq!(decoded.width(), width);
         assert_eq!(decoded.height(), height);
+    }
+
+    #[test]
+    fn encoded_and_decoded_clone_mutate_and_extract_owned_buffers() {
+        let mut encoded =
+            encode(&picture(4, 3), PixelFormat::Rgb24, Compression::Rle).expect("encode works");
+        let cloned_enc = encoded.clone();
+        assert_eq!(cloned_enc.bytes, encoded.bytes);
+        assert_eq!(cloned_enc.leased_bytes(), cloned_enc.retained_bytes());
+        assert_eq!(cloned_enc.unreserved_resident_bytes(), 0);
+        drop(cloned_enc);
+
+        let orig_len = encoded.len();
+        encoded.as_mut()[0] = MANUFACTURER;
+        {
+            let mut buf = encoded.bytes_mut();
+            buf.push(0xAA);
+        }
+        assert_eq!(encoded.len(), orig_len + 1);
+        assert_eq!(encoded.leased_bytes(), encoded.retained_bytes());
+        assert_eq!(encoded.unreserved_resident_bytes(), 0);
+
+        let mut decoded = decode(&encoded.bytes[..orig_len]).expect("decode works");
+        let cloned_dec = decoded.clone();
+        assert_eq!(cloned_dec.image, decoded.image);
+        assert_eq!(cloned_dec.leased_bytes(), cloned_dec.retained_bytes());
+        assert_eq!(cloned_dec.unreserved_resident_bytes(), 0);
+        drop(cloned_dec);
+
+        {
+            let mut img = decoded.image_mut();
+            img.rgb[0] ^= 0xFF;
+            img.rgb.reserve_exact(512);
+        }
+        assert_eq!(decoded.leased_bytes(), decoded.retained_bytes());
+        assert_eq!(decoded.unreserved_resident_bytes(), 0);
+
+        let raw_bytes: Vec<u8> = encoded.into_bytes();
+        assert_eq!(raw_bytes.len(), orig_len + 1);
+        let owned_image: Image = decoded.into_image();
+        assert_eq!((owned_image.width, owned_image.height), (4, 3));
     }
 }

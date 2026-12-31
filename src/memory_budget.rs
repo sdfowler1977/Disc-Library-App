@@ -1869,6 +1869,39 @@ impl HostMemoryLease {
         }
     }
 
+    /// Atomically update this live lease to record `new_bytes` in the shared
+    /// ledger (releasing the entry when `new_bytes == 0`) without refusing an
+    /// already-allocated buffer.
+    pub fn set_recorded_bytes(&mut self, new_bytes: u64) {
+        if new_bytes == self.bytes {
+            return;
+        }
+        if new_bytes < self.bytes {
+            self.shrink(new_bytes);
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if self.id == 0 {
+            if ledger.dispatches.try_reserve(1).is_err() {
+                return;
+            }
+            let Some(id) = ledger.next_dispatch.checked_add(1) else {
+                return;
+            };
+            ledger.next_dispatch = id;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: new_bytes,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = new_bytes;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
     /// Atomically grow this live reservation by `additional_bytes` after
     /// verifying that `additional_bytes + unreserved_resident` fits within
     /// the remaining R16 headroom (lifted in YOLO mode).
@@ -3956,5 +3989,40 @@ mod tests {
         let _verify = SharedBudgetTestGuard::lock();
         assert_eq!(shared_config(), baseline_cfg);
         assert_eq!(shared_parallel_encodes(), baseline_pe);
+    }
+
+    #[test]
+    fn host_memory_lease_set_recorded_bytes_grows_shrinks_and_releases() {
+        let _guard = SharedBudgetTestGuard::lock();
+        let base = shared_reserved_host_bytes();
+        let mut lease = HostMemoryLease::empty();
+        assert_eq!(lease.bytes(), 0);
+
+        // Grow from empty (id == 0).
+        lease.set_recorded_bytes(1024);
+        assert_eq!(lease.bytes(), 1024);
+        assert_eq!(shared_reserved_host_bytes(), base + 1024);
+
+        // Grow in-place without transient double-counting.
+        lease.set_recorded_bytes(4096);
+        assert_eq!(lease.bytes(), 4096);
+        assert_eq!(shared_reserved_host_bytes(), base + 4096);
+
+        // Shrink in-place.
+        lease.set_recorded_bytes(512);
+        assert_eq!(lease.bytes(), 512);
+        assert_eq!(shared_reserved_host_bytes(), base + 512);
+
+        // Setting zero releases the ledger entry cleanly.
+        lease.set_recorded_bytes(0);
+        assert_eq!(lease.bytes(), 0);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Can record again after releasing.
+        lease.set_recorded_bytes(256);
+        assert_eq!(lease.bytes(), 256);
+        assert_eq!(shared_reserved_host_bytes(), base + 256);
+        drop(lease);
+        assert_eq!(shared_reserved_host_bytes(), base);
     }
 }

@@ -2514,7 +2514,7 @@ fn read_pcx(path: &Path) -> Result<pcx::Decoded, String> {
 }
 
 /// The bytes one picture's import sample holds.
-fn sample_bytes(image: &pcx::ImageView<'_>) -> Result<usize, String> {
+fn sample_bytes(image: &pcx::Image) -> Result<usize, String> {
     image
         .pixels()
         .checked_mul(8)
@@ -2522,13 +2522,13 @@ fn sample_bytes(image: &pcx::ImageView<'_>) -> Result<usize, String> {
 }
 
 /// The samples of one picture as the imported source carries them.
-fn source_sample(image: &pcx::ImageView<'_>) -> Result<Vec<u8>, String> {
+fn source_sample(image: &pcx::Image) -> Result<Vec<u8>, String> {
     let mut sample = Vec::new();
     sample
         .try_reserve_exact(sample_bytes(image)?)
         .map_err(|e| format!("{OPERATION_NAME}: cannot allocate the frame sample: {e}"))?;
     for pixel in 0..image.pixels() {
-        let alpha = image.alpha.map_or(255, |plane| plane[pixel]);
+        let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
         let colour = image.colour(pixel);
         sample.extend_from_slice(&(u16::from(alpha) * 257).to_be_bytes());
         sample.extend_from_slice(&(u16::from(colour[0]) * 257).to_be_bytes());
@@ -2646,12 +2646,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
                 pixel_format.name()
             ));
         }
-        let sample_len = sample_bytes(&image)?;
+        let sample_len = sample_bytes(image)?;
         // The sample buffer lives as long as the picture that filled it, so it
         // is reserved against the shared R16 memory ledger for that lifetime.
         let _sample_lease = reserve_host_memory(sample_len as u64, 0)
             .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))?;
-        let sample = source_sample(&image)?;
+        let sample = source_sample(image)?;
         writer
             .write_video_sample(&sample, true)
             .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;

@@ -8,14 +8,20 @@ before allocating, using fallible reservations (`try_reserve_exact` /
 
 ## Tracked lifetimes
 
-- **Codec encode and decode (`src/pcx.rs`)**: `Encoded` and `Decoded` hold
-  private byte/pixel buffers alongside their `HostMemoryLease` (declared so
-  buffers drop before leases release). Cloning goes through `try_clone`, and
-  in-place edits expose fixed-length slices while size-changing mutators
-  (`replace_image`, `set_rgb`, `set_alpha`, `ensure_alpha`, `clear_alpha`)
-  reserve peak simultaneous capacity before replacing buffers. `Palette8`
-  quantisation reserves its deduplication vectors, `HashMap` buckets (including
-  transient rehash peaks), and in-place median-cut working arrays.
+- **Codec encode and decode (`src/pcx.rs`)**: `Encoded` and `Decoded` expose
+  their public `bytes: Vec<u8>` and `image: Image` buffers alongside their
+  `HostMemoryLease` (declared so buffers drop before leases release). Both
+  types implement `Clone` using `record_host_memory` so infallible copies
+  record their allocated capacity in the shared ledger without removing
+  cloning, while `try_clone` provides budget-checked pre-allocation cloning.
+  Callers retain mutable access through `bytes` / `bytes_mut` and `image` /
+  `image_mut` (with the RAII guards reconciling capacity changes on drop via
+  `sync_memory_accounting`), owned extraction through `into_bytes` /
+  `into_image` or field moves, and checked peak-reserving mutators
+  (`replace_image`, `set_rgb`, `set_alpha`, `ensure_alpha`, `clear_alpha`).
+  `Palette8` quantisation reserves its deduplication vectors, `HashMap`
+  buckets (including transient rehash peaks), and in-place median-cut working
+  arrays.
 - **Sequence export and import (`src/pcx_sequence.rs`)**:
   - `export` scales worker concurrency against `export_slot_bytes` (combining
     reader/conversion buffers and `pcx::encode_peak_bytes`), leases the output
