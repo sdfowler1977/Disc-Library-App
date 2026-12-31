@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:73a99784bbdf075503016583723d2b541cc4b54416740f028c41149942162473",
+  "content_digest": "sha256:9417c67a52c4f58580f91213ad6111faad40d3af5ce61e52e193a353dfb57b00",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4065,6 +4065,26 @@
         "background:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "playback_loops": {
+      "label": "Playback loops",
+      "actions": [
+        "set",
+        "list",
+        "delete",
+        "clear",
+        "activate",
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "repeats:uint",
+        "output:path",
+        "overwrite:bool"
       ]
     },
     "spherical_video": {

@@ -11,6 +11,7 @@ mod ai_providers;
 mod unified_pipeline;
 mod guided;
 mod audio_io;
+mod preview_audio;
 #[allow(dead_code)]
 mod audio_mastering;
 mod auto_reframe;
@@ -200,7 +201,7 @@ pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;
 mod picture_clock;
-use disc_library::{design_widgets, preview_viewport};
+use disc_library::{design_widgets, preview_viewport, playback_loops};
 mod studio_viewport;
 mod queue;
 mod queue_device;
