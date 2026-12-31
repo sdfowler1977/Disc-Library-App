@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use disc_library::captions_engine::{parse_srt, parse_vtt};
+use disc_library::captions_engine::{parse_mcc, parse_scc, parse_srt, parse_vtt};
 
 const RATE: u64 = 48_000;
 
@@ -1186,7 +1186,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     );
     assert_eq!(
         props["format"]["enum"],
-        json!(["auto", "srt", "vtt", "ass", "ttml"]),
+        json!(["auto", "srt", "vtt", "ass", "ttml", "scc", "mcc"]),
         "the served surface publishes the format choices"
     );
     assert_eq!(
@@ -1475,7 +1475,7 @@ fn the_operations_widget_carries_the_control_and_a_valid_digest() {
             .find_map(|field| field.strip_prefix(&prefix).map(str::to_owned))
             .unwrap_or_else(|| panic!("the control does not offer a choice for {name}"))
     };
-    assert_eq!(choice("format"), "auto|srt|vtt|ass|ttml");
+    assert_eq!(choice("format"), "auto|srt|vtt|ass|ttml|scc|mcc");
     assert_eq!(choice("resource_mode"), "auto|standard|performance|yolo");
 
     // The digest is the hash of the document without it, so the control is
@@ -2366,4 +2366,146 @@ fn drift_and_confidence_settings_are_configurable_across_cli_settings_and_rpc() 
         }),
     );
     assert_eq!(rpc_after["files"][0]["confidence"], json!("medium"));
+}
+
+#[test]
+fn cli_refuses_input_overwrites_batch_collisions_and_converts_scc_mcc_outputs() {
+    let dir = scratch("audit-repairs-e2e");
+    let data = dir.data();
+    let (media, subtitles) = constant_offset_pair(dir.path());
+    let media_before = fs::read(&media).expect("media reads");
+    let subs_before = fs::read(&subtitles).expect("subtitles read");
+
+    // 1. Overwriting inputs via apply/mux (even with overwrite=true) or report (even without overwrite) is refused.
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "apply",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "output": subtitles.to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("would overwrite"), "{err}");
+
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "report": subtitles.to_string_lossy(),
+        }),
+    );
+    assert!(err.contains("would overwrite"), "{err}");
+
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "report": media.to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("would overwrite"), "{err}");
+
+    assert_eq!(fs::read(&media).unwrap(), media_before);
+    assert_eq!(fs::read(&subtitles).unwrap(), subs_before);
+
+    // 2. Batch collisions (explicit single output and colliding stems in output_directory) are refused.
+    let dir_a = dir.join("reel_a");
+    let dir_b = dir.join("reel_b");
+    let out_dir = dir.join("batch_out");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let wav_a = dir_a.join("scene.wav");
+    let wav_b = dir_b.join("scene.wav");
+    fs::copy(&media, &wav_a).unwrap();
+    fs::copy(&media, &wav_b).unwrap();
+
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "apply",
+            "sources": [wav_a.to_string_lossy(), wav_b.to_string_lossy()],
+            "subtitles": subtitles.to_string_lossy(),
+            "output": out_dir.join("one.srt").to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("cannot share one output file"), "{err}");
+
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "mux",
+            "sources": [wav_a.to_string_lossy(), wav_b.to_string_lossy()],
+            "subtitles": subtitles.to_string_lossy(),
+            "media_output": out_dir.join("one.mp4").to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("cannot share one media_output file"), "{err}");
+
+    let err = operation_fails(
+        &data,
+        json!({
+            "action": "apply",
+            "sources": [wav_a.to_string_lossy(), wav_b.to_string_lossy()],
+            "subtitles": subtitles.to_string_lossy(),
+            "output_directory": out_dir.to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("Batch output collision"), "{err}");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // 3. Applying SRT subtitles to .scc and .mcc output paths produces genuine SCC and MCC files.
+    let scc_out = dir.join("aligned.scc");
+    operation(
+        &data,
+        json!({
+            "action": "apply",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "output": scc_out.to_string_lossy(),
+        }),
+    );
+    let scc_text = fs::read_to_string(&scc_out).expect("aligned.scc reads");
+    assert!(
+        scc_text.starts_with("Scenarist_SCC"),
+        "expected SCC format, got: {scc_text}"
+    );
+    let scc_cues = parse_scc(&scc_text).expect("aligned.scc parses as SCC");
+    assert_eq!(scc_cues.len(), 2);
+    assert!((scc_cues[0].start_ms as i64 - 1_000).abs() <= 45);
+    assert!((scc_cues[1].start_ms as i64 - 3_000).abs() <= 45);
+
+    let mcc_out = dir.join("aligned.mcc");
+    operation(
+        &data,
+        json!({
+            "action": "apply",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "output": mcc_out.to_string_lossy(),
+        }),
+    );
+    let mcc_text = fs::read_to_string(&mcc_out).expect("aligned.mcc reads");
+    assert!(
+        mcc_text.starts_with("File Format=MacCaption_MCC"),
+        "expected MCC format, got: {mcc_text}"
+    );
+    let mcc_cues = parse_mcc(&mcc_text).expect("aligned.mcc parses as MCC");
+    assert_eq!(mcc_cues.len(), 2);
+    assert!((mcc_cues[0].start_ms as i64 - 1_000).abs() <= 45);
+    assert!((mcc_cues[1].start_ms as i64 - 3_000).abs() <= 45);
+
+    // Sources remain untouched throughout.
+    assert_eq!(fs::read(&media).unwrap(), media_before);
+    assert_eq!(fs::read(&subtitles).unwrap(), subs_before);
 }

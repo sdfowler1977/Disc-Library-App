@@ -36,12 +36,18 @@
 //!   requires `n >= 3` (`df = n - 2 >= 1`), 1-parameter alignment confidence
 //!   requires `matched >= 2` and `df >= 1`, outlier rejection applies the
 //!   Hampel / Leys et al. (2013) `3 * MAD` rule floored at one voice-activity
-//!   frame (`frame_ms`), and frame RMS uses a `1e-9` (`-180 dBFS`, below
-//!   24-bit PCM `-138.5 dBFS`) floor to prevent `log10(0.0) = -inf`.
+//!   frame (`frame_ms`), frame RMS uses a `1e-9` (`-180 dBFS`, below
+//!   24-bit PCM `-138.5 dBFS`) floor to prevent `log10(0.0) = -inf`, video
+//!   framerate rationals floor numerator and denominator at `1`
+//!   (ISO/IEC 14496-12 positive timescale/rate), offset-peak bandwidths and
+//!   radii are bounded only by the caller's `search_window_ms` (floored at
+//!   `1 ms` for divisor safety), `Iterator::step_by` and budget denominators
+//!   floor at `1`, and parallel worker partitions satisfy `[1, item_count]`.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
@@ -321,7 +327,7 @@ struct Config {
     /// Maximum residual MAD in milliseconds allowed for `"medium"` confidence
     /// (default `250.0`, ITU-R BT.1359-1 / EBU R37 acceptability tolerance).
     medium_confidence_mad_ms: f64,
-    /// The output subtitle format override: srt, vtt, ass or ttml.
+    /// The output subtitle format override: srt, vtt, ass, ttml, scc or mcc.
     format: Option<String>,
     /// The requested worker budget; zero means the policy decides.
     workers: usize,
@@ -535,10 +541,10 @@ fn config_of(input: &Value) -> R<Config> {
         let trimmed = format.trim().to_ascii_lowercase();
         match trimmed.as_str() {
             "" | "auto" => config.format = None,
-            "srt" | "vtt" | "ass" | "ttml" => config.format = Some(trimmed),
+            "srt" | "vtt" | "ass" | "ttml" | "scc" | "mcc" => config.format = Some(trimmed),
             other => {
                 return Err(format!(
-                    "Unknown format {other:?}. It reads auto, srt, vtt, ass, ttml."
+                    "Unknown format {other:?}. It reads auto, srt, vtt, ass, ttml, scc, mcc."
                 ))
             }
         }
@@ -633,15 +639,15 @@ impl Document {
                 Document::Ass(document) => Ok(ass_with_cues(document, &self.cues()).write()),
                 _ => Ok(AssDocument::from_cues(&self.cues(), "Default").write()),
             },
-            own => match own {
-                _ => match self {
-                    Document::Srt(cues) => Ok(write_srt(cues)),
-                    Document::Vtt(cues) => Ok(write_vtt(cues)),
-                    Document::Ass(document) => Ok(document.write()),
-                    Document::Ttml(cues) => Ok(write_ttml(cues)),
-                    Document::Scc(cues) => try_write_scc(cues),
-                    Document::Mcc(cues) => try_write_mcc(cues),
-                },
+            "scc" => try_write_scc(&self.cues()),
+            "mcc" => try_write_mcc(&self.cues()),
+            _ => match self {
+                Document::Srt(cues) => Ok(write_srt(cues)),
+                Document::Vtt(cues) => Ok(write_vtt(cues)),
+                Document::Ass(document) => Ok(document.write()),
+                Document::Ttml(cues) => Ok(write_ttml(cues)),
+                Document::Scc(cues) => try_write_scc(cues),
+                Document::Mcc(cues) => try_write_mcc(cues),
             },
         }
     }
@@ -1219,6 +1225,7 @@ fn find_offset_peaks(
     }
     let mut target_cues = cue_indices.len();
     if offset_pair_budget > 0 && cue_indices.len() > 1 {
+        // `Iterator::step_by(0)` panics in Rust std, so stride is floored at 1.
         let probe_step = (cue_indices.len() / 16).max(1);
         let mut probe_sum = 0usize;
         let mut probe_count = 0usize;
@@ -1229,6 +1236,7 @@ fn find_offset_peaks(
             probe_sum += hi.saturating_sub(lo);
             probe_count += 1;
         }
+        // Floor divisors and target sample count at 1 to prevent division by zero and keep >= 1 sample.
         let avg_per_cue = (probe_sum / probe_count.max(1)).max(1);
         let budget_cues = (offset_pair_budget / avg_per_cue).max(1);
         target_cues = target_cues.min(budget_cues);
@@ -1332,6 +1340,7 @@ fn find_offset_peaks(
             for &(delta, slot_u32, dur_sim) in &deltas[eval_lo..eval_hi] {
                 let slot = slot_u32 as usize;
                 let dist = (delta - mid).abs();
+                // 1 ms floor matches SRT/WebVTT integer millisecond quantum and guards against division by zero.
                 let w = (1.0 - 0.75 * (dist / tol.max(1.0))) * (1.0 + 0.15 * f64::from(dur_sim));
                 if best_per_cue[slot].0 == 0.0 {
                     touched.push(slot);
@@ -1555,6 +1564,8 @@ fn score_candidate_matching(
         .iter()
         .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
         .collect();
+    // 1 ms floor matches SRT/WebVTT integer millisecond quantum (validated >= 1 ms in config_of)
+    // and guards against division by zero.
     let offset_tiebreak = 1.0e-4 * (median(&abs_deltas) / config.search_window_ms.max(1.0));
     let total = accuracy - seg_penalty - drift_penalty - offset_tiebreak;
     Some((within_max_offset, total))
@@ -1607,6 +1618,7 @@ fn match_cues_with_config(
         config.offset_sample_cues,
         config.max_offset_peaks,
     );
+    // Search radii are bounded only by the caller's configured `search_window_ms`.
     let tight_radius = (config.frame_ms as f64 * 12.0).min(window_ms);
     let med_radius = config.segment_gap_ms.min(window_ms);
 
@@ -1999,6 +2011,18 @@ fn request_of(input: &Value) -> R<Request> {
     if media_output.is_some() && output_directory.is_some() {
         return Err("the request carries both media_output and output_directory".to_string());
     }
+    if sources.len() > 1 && output.is_some() {
+        return Err(
+            "a batch of several sources cannot share one output file; use output_directory"
+                .to_string(),
+        );
+    }
+    if sources.len() > 1 && media_output.is_some() {
+        return Err(
+            "a batch of several sources cannot share one media_output file; use output_directory"
+                .to_string(),
+        );
+    }
     if output.is_none() && output_directory.is_none() && sources.len() > 1 && action == "apply" {
         return Err(
             "a batch of several sources needs output_directory, or one output for one source"
@@ -2056,6 +2080,7 @@ struct Analysis {
     segments: Vec<SpeechSegment>,
     matches: Vec<Option<usize>>,
     fit: AlignmentFit,
+    assignment: Vec<usize>,
     aligned: Vec<Cue>,
     media_fps: Option<f64>,
 }
@@ -2170,6 +2195,7 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         segments: speech,
         matches,
         fit,
+        assignment,
         aligned,
         media_fps,
     })
@@ -2177,35 +2203,47 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
 
 /// The segment index of every cue: a matched cue takes the segment of its
 /// pair, and an unmatched cue takes the segment of its nearest matched
-/// neighbour, so no cue is ever left behind.
+/// neighbour, so no cue is ever left behind. Computed in O(n) via two linear
+/// sweeps (nearest matched cue to the left, then nearest matched cue to the
+/// right).
 fn cue_segment_assignment(cue_count: usize, fit: &AlignmentFit, pairs: &[Pair]) -> Vec<usize> {
-    let mut assignment: Vec<Option<usize>> = vec![None; cue_count];
+    let mut matched: Vec<Option<usize>> = vec![None; cue_count];
     for (pair, segment_index) in pairs.iter().zip(pair_segments(&fit.segments)) {
-        assignment[pair.cue_index] = Some(segment_index);
-    }
-    for index in 0..cue_count {
-        if assignment[index].is_some() {
-            continue;
+        if pair.cue_index < cue_count {
+            matched[pair.cue_index] = Some(segment_index);
         }
-        let left = (0..index).rev().find(|other| assignment[*other].is_some());
-        let right = (index + 1..cue_count).find(|other| assignment[*other].is_some());
-        assignment[index] = Some(match (left, right) {
-            (Some(left), Some(right)) => {
-                if index - left <= right - index {
-                    assignment[left].unwrap_or(0)
-                } else {
-                    assignment[right].unwrap_or(0)
+    }
+    let mut nearest_left: Vec<Option<(usize, usize)>> = vec![None; cue_count];
+    let mut last_left: Option<(usize, usize)> = None;
+    for index in 0..cue_count {
+        if let Some(seg) = matched[index] {
+            last_left = Some((index, seg));
+        }
+        nearest_left[index] = last_left;
+    }
+
+    let mut assignment = vec![0usize; cue_count];
+    let mut last_right: Option<(usize, usize)> = None;
+    for index in (0..cue_count).rev() {
+        if let Some(seg) = matched[index] {
+            last_right = Some((index, seg));
+            assignment[index] = seg;
+        } else {
+            assignment[index] = match (nearest_left[index], last_right) {
+                (Some((left, left_seg)), Some((right, right_seg))) => {
+                    if index - left <= right - index {
+                        left_seg
+                    } else {
+                        right_seg
+                    }
                 }
-            }
-            (Some(left), None) => assignment[left].unwrap_or(0),
-            (None, Some(right)) => assignment[right].unwrap_or(0),
-            (None, None) => 0,
-        });
+                (Some((_, left_seg)), None) => left_seg,
+                (None, Some((_, right_seg))) => right_seg,
+                (None, None) => 0,
+            };
+        }
     }
     assignment
-        .into_iter()
-        .map(|entry| entry.unwrap_or(0))
-        .collect()
 }
 
 /// The confidence the match, degrees of freedom, and residual carry under
@@ -2265,8 +2303,6 @@ fn preview_rows(analysis: &Analysis, assignment: &[usize]) -> Vec<Value> {
 /// Returns every detected speech segment in `speech_segment_list` and every
 /// cue in `preview` without fixed truncation.
 fn analysis_document(analysis: &Analysis, config: &Config) -> Value {
-    let assignment =
-        cue_segment_assignment(analysis.cues.len(), &analysis.fit, &matched_pairs(analysis));
     let unmatched = analysis.cues.len() - analysis.fit.matched;
     json!({
         "action": null,
@@ -2305,37 +2341,170 @@ fn analysis_document(analysis: &Analysis, config: &Config) -> Value {
             analysis.fit.degrees_of_freedom,
             config,
         ),
-        "preview": preview_rows(analysis, &assignment),
+        "preview": preview_rows(analysis, &analysis.assignment),
     })
 }
 
-/// The matched pairs of an analysis, in cue order.
-fn matched_pairs(analysis: &Analysis) -> Vec<Pair> {
-    analysis
-        .matches
-        .iter()
-        .enumerate()
-        .filter_map(|(index, segment)| {
-            segment.map(|segment| Pair {
-                cue_index: index,
-                cue_ms: analysis.cues[index].start_ms as f64,
-                seg_ms: analysis.segments[segment].start_ms as f64,
-            })
-        })
-        .collect()
+// ---------------------------------------------------------------------------
+// Path safety, collision detection, and writes
+// ---------------------------------------------------------------------------
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate a unique staging suffix so concurrent or same-stem writes never
+/// share a staging path.
+fn next_staging_tag() -> String {
+    let seq = STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    format!("alignment-staging-{}-{seq}", std::process::id())
 }
 
-// ---------------------------------------------------------------------------
-// The writes
-// ---------------------------------------------------------------------------
+/// Normalize a path key for collision comparison (stripping Windows verbatim
+/// prefixes and case-folding on Windows).
+fn normalize_key_for_platform(path: PathBuf) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+/// Resolve a path to a canonical form even when its leaf or parent directories
+/// do not exist yet, handling `.`, `..`, relative paths, and symlinks along
+/// every existing prefix.
+fn resolve_path_for_identity(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut resolved = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if resolved.exists() {
+                    if let Ok(canon) = std::fs::canonicalize(resolved.join("..")) {
+                        resolved = canon;
+                        continue;
+                    }
+                }
+                resolved.pop();
+            }
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Return every alias key identifying `path` on disk: its canonical-parent
+/// directory entry path, its symlink-resolved target path, and on Unix its
+/// `(dev, ino)` filesystem identity when the target exists (covering hard
+/// links and bind mounts).
+fn path_alias_keys(path: &Path) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    let mut push_unique = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+
+    let entry_path = if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let base = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        resolve_path_for_identity(base).join(name)
+    } else {
+        resolve_path_for_identity(path)
+    };
+    push_unique(normalize_key_for_platform(entry_path));
+
+    let resolved_path = resolve_path_for_identity(path);
+    push_unique(normalize_key_for_platform(resolved_path));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            push_unique(format!("inode:{}:{}", meta.dev(), meta.ino()));
+        }
+    }
+    keys
+}
+
+/// Build the lookup table of every input path alias (all sources and the
+/// source subtitle file) mapped to a human-readable description.
+fn input_path_aliases(request: &Request) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    let sub_label = format!("source subtitle {}", request.subtitles.display());
+    for key in path_alias_keys(&request.subtitles) {
+        aliases.entry(key).or_insert_with(|| sub_label.clone());
+    }
+    for source in &request.sources {
+        let src_label = format!("source media {}", source.display());
+        for key in path_alias_keys(source) {
+            aliases.entry(key).or_insert_with(|| src_label.clone());
+        }
+    }
+    aliases
+}
+
+/// Refuse any write whose destination aliases a source media or subtitle file.
+fn refuse_input_overwrite(request: &Request, destination: &Path, role: &str) -> R<()> {
+    let inputs = input_path_aliases(request);
+    for key in path_alias_keys(destination) {
+        if let Some(input_label) = inputs.get(&key) {
+            return Err(format!(
+                "The {role} {} would overwrite {input_label}; sources are never modified",
+                destination.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Render `request.name_template` for `source` and verify that it names one
+/// single file rather than an empty string or path traversal.
+fn rendered_template_name(request: &Request, source: &Path) -> R<String> {
+    let stem = source
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("subtitles");
+    let name = request.name_template.replace("{name}", stem);
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(format!(
+            "The name_template renders {name:?} for {}, which is not one file name",
+            source.display()
+        ));
+    }
+    Ok(name)
+}
 
 /// The destination of one aligned subtitle file.
-fn subtitle_destination(analysis: &Analysis, request: &Request) -> R<PathBuf> {
+fn subtitle_destination_for(source: &Path, request: &Request) -> R<PathBuf> {
     let format = request
         .config
         .format
         .clone()
-        .unwrap_or_else(|| destination_format(request, &analysis.subtitles));
+        .unwrap_or_else(|| destination_format(request, &request.subtitles));
     if let Some(output) = &request.output {
         return Ok(output.clone());
     }
@@ -2343,12 +2512,7 @@ fn subtitle_destination(analysis: &Analysis, request: &Request) -> R<PathBuf> {
         .output_directory
         .as_ref()
         .ok_or_else(|| "the request carries no output_directory".to_string())?;
-    let stem = analysis
-        .source
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("subtitles");
-    let name = request.name_template.replace("{name}", stem);
+    let name = rendered_template_name(request, source)?;
     Ok(directory.join(format!("{name}.{format}")))
 }
 
@@ -2372,10 +2536,88 @@ fn destination_format(request: &Request, subtitles: &Path) -> String {
     }
 }
 
+/// Plan every destination in the batch and verify before writing anything
+/// that:
+/// 1. No output or report path aliases any input media or subtitle file.
+/// 2. No two sources in a batch resolve to the same output path.
+/// 3. The report path does not collide with any planned output path and does
+///    not overwrite an existing file when `overwrite` is false.
+fn plan_and_validate_paths(request: &Request) -> R<Vec<Option<PathBuf>>> {
+    let inputs = input_path_aliases(request);
+    let mut planned: Vec<Option<PathBuf>> = Vec::with_capacity(request.sources.len());
+    let mut seen_outputs: BTreeMap<String, (usize, PathBuf)> = BTreeMap::new();
+    let mut all_output_keys: BTreeSet<String> = BTreeSet::new();
+
+    for (index, source) in request.sources.iter().enumerate() {
+        let dest = match request.action.as_str() {
+            "apply" => Some(subtitle_destination_for(source, request)?),
+            "mux" => Some(media_destination_for(source, request)?),
+            _ => None,
+        };
+        if let Some(path) = &dest {
+            let role = if request.action == "mux" {
+                "media_output"
+            } else {
+                "output"
+            };
+            let keys = path_alias_keys(path);
+            for key in &keys {
+                if let Some(input_label) = inputs.get(key) {
+                    return Err(format!(
+                        "The {role} {} would overwrite {input_label}; sources are never modified",
+                        path.display()
+                    ));
+                }
+                if let Some((prev_index, prev_path)) = seen_outputs.get(key) {
+                    return Err(format!(
+                        "Batch output collision: {} and {} both resolve to {} (previously {})",
+                        request.sources[*prev_index].display(),
+                        source.display(),
+                        path.display(),
+                        prev_path.display()
+                    ));
+                }
+            }
+            for key in keys {
+                seen_outputs.insert(key.clone(), (index, path.clone()));
+                all_output_keys.insert(key);
+            }
+        }
+        planned.push(dest);
+    }
+
+    if let Some(report) = &request.report {
+        let report_keys = path_alias_keys(report);
+        for key in &report_keys {
+            if let Some(input_label) = inputs.get(key) {
+                return Err(format!(
+                    "The report {} would overwrite {input_label}; sources are never modified",
+                    report.display()
+                ));
+            }
+            if all_output_keys.contains(key) {
+                return Err(format!(
+                    "The report {} collides with a planned output path",
+                    report.display()
+                ));
+            }
+        }
+        if (report.exists() || report.symlink_metadata().is_ok()) && !request.overwrite {
+            return Err(format!(
+                "The report {} already exists; set overwrite to replace it",
+                report.display()
+            ));
+        }
+    }
+
+    Ok(planned)
+}
+
 /// Write one aligned subtitle file, staging it and publishing it atomically.
 /// The source subtitle file is never touched.
 fn write_aligned_subtitle(analysis: &Analysis, request: &Request, destination: &Path) -> R<u64> {
-    if destination.exists() && !request.overwrite {
+    refuse_input_overwrite(request, destination, "output")?;
+    if (destination.exists() || destination.symlink_metadata().is_ok()) && !request.overwrite {
         return Err(format!(
             "The output {} already exists; set overwrite to replace it",
             destination.display()
@@ -2388,6 +2630,7 @@ fn write_aligned_subtitle(analysis: &Analysis, request: &Request, destination: &
             .map(|value| value.to_ascii_lowercase())
             .unwrap_or_default();
         match named.as_str() {
+            "srt" => "srt".to_owned(),
             "vtt" => "vtt".to_owned(),
             "ass" | "ssa" => "ass".to_owned(),
             "ttml" | "xml" | "dfxp" => "ttml".to_owned(),
@@ -2406,13 +2649,11 @@ fn write_aligned_subtitle(analysis: &Analysis, request: &Request, destination: &
                 .map_err(|error| format!("Cannot create {}: {error}", destination.display()))?;
         }
     }
-    let staging = destination.with_extension(format!(
-        "{}.alignment-staging",
-        destination
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("srt")
-    ));
+    let file_name = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("subtitles");
+    let staging = destination.with_file_name(format!(".{file_name}.{}", next_staging_tag()));
     std::fs::write(&staging, text.as_bytes())
         .map_err(|error| format!("Cannot stage {}: {error}", staging.display()))?;
     if let Err(error) = std::fs::rename(&staging, destination) {
@@ -2426,7 +2667,7 @@ fn write_aligned_subtitle(analysis: &Analysis, request: &Request, destination: &
 }
 
 /// The destination of one muxed media file.
-fn media_destination(analysis: &Analysis, request: &Request) -> R<PathBuf> {
+fn media_destination_for(source: &Path, request: &Request) -> R<PathBuf> {
     if let Some(media_output) = &request.media_output {
         return Ok(media_output.clone());
     }
@@ -2434,14 +2675,8 @@ fn media_destination(analysis: &Analysis, request: &Request) -> R<PathBuf> {
         .output_directory
         .as_ref()
         .ok_or_else(|| "the request carries no output_directory".to_string())?;
-    let stem = analysis
-        .source
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("subtitles");
-    let name = request.name_template.replace("{name}", stem);
-    let source_ext = analysis
-        .source
+    let name = rendered_template_name(request, source)?;
+    let source_ext = source
         .extension()
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
@@ -2463,6 +2698,7 @@ fn write_muxed_media(
     destination: &Path,
     program: &MediaProgram,
 ) -> R<u64> {
+    refuse_input_overwrite(request, destination, "media_output")?;
     let extension = destination
         .extension()
         .and_then(|value| value.to_str())
@@ -2474,11 +2710,17 @@ fn write_muxed_media(
             destination.display()
         ));
     }
-    if destination.exists() && !request.overwrite {
+    if (destination.exists() || destination.symlink_metadata().is_ok()) && !request.overwrite {
         return Err(format!(
             "The media output {} already exists; set overwrite to replace it",
             destination.display()
         ));
+    }
+    if let Some(parent) = destination.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create {}: {error}", destination.display()))?;
+        }
     }
     let cues: Vec<(u64, u64, String)> = analysis
         .aligned
@@ -2489,26 +2731,22 @@ fn write_muxed_media(
         Some(track) => format!("Aligned {}", track + 1),
         None => "Aligned".to_owned(),
     };
-    let staging = if destination.exists() {
-        let stem = destination
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("subtitles");
-        let mut staging = destination.to_path_buf();
-        staging.set_file_name(format!(".{stem}.alignment-staging.{extension}"));
-        Some(staging)
-    } else {
-        None
-    };
-    let target = staging.as_deref().unwrap_or(destination);
-    audio_io::write_media_with_subtitles(target, program, &name, &cues, None)?;
-    if let Some(staging) = &staging {
-        std::fs::rename(staging, destination).map_err(|error| {
-            format!(
-                "Cannot move the finished mux into {}: {error}",
-                destination.display()
-            )
-        })?;
+    let stem = destination
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("subtitles");
+    let staging = destination.with_file_name(format!(".{stem}.{}.{extension}", next_staging_tag()));
+    if let Err(error) = audio_io::write_media_with_subtitles(&staging, program, &name, &cues, None)
+    {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, destination) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!(
+            "Cannot move the finished mux into {}: {error}",
+            destination.display()
+        ));
     }
     let bytes = std::fs::metadata(destination)
         .map_err(|error| format!("Cannot stat {}: {error}", destination.display()))?
@@ -2597,7 +2835,11 @@ fn ordered_work<T: Send + Sync>(
 /// Never multiply the request's worker budget by the number of sources.
 /// Explicit user-requested worker counts are honored without clamping per R16;
 /// automatic YOLO uses all available CPU cores.
-fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)> {
+fn run_batch(
+    request: &Request,
+    destinations: &[Option<PathBuf>],
+    policy: &BudgetPolicy,
+) -> R<(Vec<Value>, usize)> {
     let limits = policy.runtime_limits();
     // At least 1 worker thread is required to execute the batch.
     let workers = match request.config.workers {
@@ -2607,26 +2849,42 @@ fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)>
     }
     .max(1);
     if let [source] = request.sources.as_slice() {
-        let (document, used) = process_source(request, source, workers)?;
+        let (document, used) =
+            process_source(request, source, destinations[0].as_deref(), workers)?;
         return Ok((vec![document], used));
     }
     if workers == 1 {
         let documents = request
             .sources
             .iter()
-            .map(|source| process_source(request, source, 1).map(|(document, _)| document))
+            .enumerate()
+            .map(|(index, source)| {
+                process_source(request, source, destinations[index].as_deref(), 1)
+                    .map(|(document, _)| document)
+            })
             .collect::<R<_>>()?;
         return Ok((documents, 1));
     }
 
     let (results, used) = ordered_work(request.sources.len(), workers, |index| {
-        process_source(request, &request.sources[index], 1).map(|(document, _)| document)
+        process_source(
+            request,
+            &request.sources[index],
+            destinations[index].as_deref(),
+            1,
+        )
+        .map(|(document, _)| document)
     });
     Ok((results.into_iter().collect::<R<_>>()?, used))
 }
 
 /// Align one source and, for the write actions, publish its output.
-fn process_source(request: &Request, source: &Path, workers: usize) -> R<(Value, usize)> {
+fn process_source(
+    request: &Request,
+    source: &Path,
+    planned_destination: Option<&Path>,
+    workers: usize,
+) -> R<(Value, usize)> {
     let analysis = analyse_source(request, source, workers)?;
     let mut document = analysis_document(&analysis, &request.config);
     document["action"] = json!(request.action);
@@ -2634,13 +2892,19 @@ fn process_source(request: &Request, source: &Path, workers: usize) -> R<(Value,
     match request.action.as_str() {
         "analyze" => {}
         "apply" => {
-            let destination = subtitle_destination(&analysis, request)?;
+            let destination = match planned_destination {
+                Some(path) => path.to_path_buf(),
+                None => subtitle_destination_for(source, request)?,
+            };
             let bytes = write_aligned_subtitle(&analysis, request, &destination)?;
             document["output"] = json!(destination.display().to_string());
             document["bytes"] = json!(bytes);
         }
         "mux" => {
-            let destination = media_destination(&analysis, request)?;
+            let destination = match planned_destination {
+                Some(path) => path.to_path_buf(),
+                None => media_destination_for(source, request)?,
+            };
             let program = audio_io::read_media(source)?;
             let bytes = write_muxed_media(&analysis, request, &destination, &program)?;
             document["media_output"] = json!(destination.display().to_string());
@@ -2658,12 +2922,13 @@ fn process_source(request: &Request, source: &Path, workers: usize) -> R<(Value,
 /// all call.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
+    let destinations = plan_and_validate_paths(&request)?;
     let policy = resolve_resource_policy(request.config.resource_mode);
     let _budget = memory_budget::enter_local_config(memory_budget::BudgetConfig {
         mode: policy.mode,
         ..memory_budget::effective_config()
     });
-    let (documents, workers) = run_batch(&request, &policy)?;
+    let (documents, workers) = run_batch(&request, &destinations, &policy)?;
 
     let summary = json!({
         "action": request.action,
@@ -2673,13 +2938,21 @@ pub fn operation(input: &Value) -> R<Value> {
         "files": documents,
     });
     if let Some(path) = &request.report {
-        write_report(path, &summary)?;
+        write_report(&request, path, &summary)?;
     }
     Ok(summary)
 }
 
-/// Write the operation report as pretty JSON.
-fn write_report(path: &Path, summary: &Value) -> R<()> {
+/// Write the operation report as pretty JSON via atomic staging, never
+/// overwriting a source input or an existing file unless `overwrite` is set.
+fn write_report(request: &Request, path: &Path, summary: &Value) -> R<()> {
+    refuse_input_overwrite(request, path, "report")?;
+    if (path.exists() || path.symlink_metadata().is_ok()) && !request.overwrite {
+        return Err(format!(
+            "The report {} already exists; set overwrite to replace it",
+            path.display()
+        ));
+    }
     let text = serde_json::to_string_pretty(summary)
         .map_err(|error| format!("Cannot render the report: {error}"))?;
     if let Some(parent) = path.parent() {
@@ -2688,8 +2961,18 @@ fn write_report(path: &Path, summary: &Value) -> R<()> {
                 .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
         }
     }
-    std::fs::write(path, format!("{text}\n"))
-        .map_err(|error| format!("Cannot write the report: {error}"))
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("report.json");
+    let staging = path.with_file_name(format!(".{file_name}.{}", next_staging_tag()));
+    std::fs::write(&staging, format!("{text}\n"))
+        .map_err(|error| format!("Cannot stage the report: {error}"))?;
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!("Cannot publish the report: {error}"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4232,5 +4515,464 @@ mod tests {
         assert!((fit.segments[0].offset_ms - 1_500.0).abs() <= 5.0);
         assert!((fit.segments[1].offset_ms - 6_500.0).abs() <= 5.0);
         assert!(fit.residual_mad_ms <= 5.0);
+    }
+
+    #[test]
+    fn writes_refuse_overwriting_input_media_or_subtitles_even_with_overwrite() {
+        let (media, subtitles) = fixture("no-input-overwrite");
+        let dir = media.parent().expect("fixture has parent").to_path_buf();
+        let media_before = std::fs::read(&media).expect("media reads");
+        let subs_before = std::fs::read(&subtitles).expect("subtitles read");
+
+        // 1. apply targeting source subtitles or source media with overwrite=true is refused.
+        for target in [&subtitles, &media] {
+            let err = operation(&json!({
+                "action": "apply",
+                "source": media.display().to_string(),
+                "subtitles": subtitles.display().to_string(),
+                "output": target.display().to_string(),
+                "overwrite": true,
+            }))
+            .expect_err("apply must refuse overwriting an input file");
+            assert!(
+                err.contains("would overwrite") && err.contains("sources are never modified"),
+                "{err}"
+            );
+        }
+
+        // 2. apply via output_directory landing on source subtitles with overwrite=true is refused.
+        let err = operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output_directory": dir.display().to_string(),
+            "name_template": "{name}",
+            "overwrite": true,
+        }))
+        .expect_err("apply output_directory must refuse colliding with source subtitles");
+        assert!(err.contains("would overwrite"), "{err}");
+
+        // 3. mux targeting source media or source subtitles with overwrite=true is refused.
+        let mp4_source = dir.join("clip.mp4");
+        audio_io::write_media(&mp4_source, &burst_program(), None, 0).expect("mp4 fixture writes");
+        let mp4_before = std::fs::read(&mp4_source).expect("mp4 reads");
+        let err = operation(&json!({
+            "action": "mux",
+            "source": mp4_source.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "media_output": mp4_source.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect_err("mux must refuse overwriting source media");
+        assert!(err.contains("would overwrite"), "{err}");
+
+        let err = operation(&json!({
+            "action": "mux",
+            "source": mp4_source.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output_directory": dir.display().to_string(),
+            "name_template": "{name}",
+            "overwrite": true,
+        }))
+        .expect_err("mux output_directory must refuse overwriting source media");
+        assert!(err.contains("would overwrite"), "{err}");
+
+        // 4. report targeting source media or source subtitles is refused with and without overwrite.
+        for overwrite in [false, true] {
+            for target in [&subtitles, &media] {
+                let err = operation(&json!({
+                    "action": "analyze",
+                    "source": media.display().to_string(),
+                    "subtitles": subtitles.display().to_string(),
+                    "report": target.display().to_string(),
+                    "overwrite": overwrite,
+                }))
+                .expect_err("report must never overwrite an input file");
+                assert!(err.contains("would overwrite"), "{err}");
+            }
+        }
+
+        // 5. Relative parent-dir alias (e.g. sub/../movie.srt) is refused.
+        let alias = dir.join("nonexistent-sub").join("..").join("movie.srt");
+        let err = operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": alias.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect_err("relative alias to source subtitle must be refused");
+        assert!(err.contains("would overwrite"), "{err}");
+
+        // 6. Symlink alias to source subtitle is refused on Unix.
+        #[cfg(unix)]
+        {
+            let link = dir.join("sub_link.srt");
+            std::os::unix::fs::symlink(&subtitles, &link).expect("symlink created");
+            let err = operation(&json!({
+                "action": "analyze",
+                "source": media.display().to_string(),
+                "subtitles": subtitles.display().to_string(),
+                "report": link.display().to_string(),
+                "overwrite": true,
+            }))
+            .expect_err("report through symlink to source subtitle must be refused");
+            assert!(err.contains("would overwrite"), "{err}");
+        }
+
+        // 7. report colliding with planned output is refused.
+        let output = dir.join("aligned.srt");
+        let err = operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": output.display().to_string(),
+            "report": output.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect_err("report colliding with output must be refused");
+        assert!(err.contains("collides with a planned output"), "{err}");
+        assert!(!output.exists(), "refused request writes nothing");
+
+        // 8. Existing non-input report requires overwrite=true.
+        let existing_report = dir.join("existing_report.json");
+        std::fs::write(&existing_report, "{\"stale\":true}\n").expect("stale report writes");
+        let err = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "report": existing_report.display().to_string(),
+        }))
+        .expect_err("existing report without overwrite must be refused");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&existing_report).unwrap(),
+            "{\"stale\":true}\n"
+        );
+        operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "report": existing_report.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect("report replaces existing non-input file when overwrite=true");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing_report).unwrap()).unwrap();
+        assert_eq!(parsed["action"], json!("analyze"));
+
+        // All source inputs remain byte-for-byte identical.
+        assert_eq!(std::fs::read(&media).unwrap(), media_before);
+        assert_eq!(std::fs::read(&subtitles).unwrap(), subs_before);
+        assert_eq!(std::fs::read(&mp4_source).unwrap(), mp4_before);
+    }
+
+    #[test]
+    fn batch_requests_refuse_shared_explicit_output_and_colliding_stems() {
+        let dir = scratch("batch-collisions");
+        let dir_a = dir.join("season1");
+        let dir_b = dir.join("season2");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let src_a = dir_a.join("episode.wav");
+        let src_b = dir_b.join("episode.wav");
+        let src_distinct = dir_b.join("episode_two.wav");
+        audio_io::write_media(&src_a, &burst_program(), None, 0).unwrap();
+        audio_io::write_media(&src_b, &burst_program(), None, 0).unwrap();
+        audio_io::write_media(&src_distinct, &burst_program(), None, 0).unwrap();
+        let subtitles = dir.join("subtitles.srt");
+        std::fs::write(&subtitles, srt_text()).unwrap();
+
+        // 1. Multiple sources with one explicit `output` is refused.
+        let single_out = out_dir.join("shared.srt");
+        let err = operation(&json!({
+            "action": "apply",
+            "sources": [src_a.display().to_string(), src_distinct.display().to_string()],
+            "subtitles": subtitles.display().to_string(),
+            "output": single_out.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect_err("multiple sources cannot share one output file");
+        assert!(err.contains("cannot share one output file"), "{err}");
+        assert!(!single_out.exists());
+
+        // 2. Multiple sources with one explicit `media_output` is refused.
+        let single_media = out_dir.join("shared.mp4");
+        let err = operation(&json!({
+            "action": "mux",
+            "sources": [src_a.display().to_string(), src_distinct.display().to_string()],
+            "subtitles": subtitles.display().to_string(),
+            "media_output": single_media.display().to_string(),
+            "overwrite": true,
+        }))
+        .expect_err("multiple sources cannot share one media_output file");
+        assert!(err.contains("cannot share one media_output file"), "{err}");
+        assert!(!single_media.exists());
+
+        // 3. Multiple sources sharing a stem collide in output_directory for both apply and mux.
+        for action in ["apply", "mux"] {
+            let err = operation(&json!({
+                "action": action,
+                "sources": [src_a.display().to_string(), src_b.display().to_string()],
+                "subtitles": subtitles.display().to_string(),
+                "output_directory": out_dir.display().to_string(),
+                "overwrite": true,
+            }))
+            .expect_err("colliding stems in output_directory must be refused");
+            assert!(err.contains("Batch output collision"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&out_dir).unwrap().count(),
+            0,
+            "collision must fail before writing any output or staging file"
+        );
+
+        // 4. Constant name_template without {name} collides across distinct stems.
+        let err = operation(&json!({
+            "action": "apply",
+            "sources": [src_a.display().to_string(), src_distinct.display().to_string()],
+            "subtitles": subtitles.display().to_string(),
+            "output_directory": out_dir.display().to_string(),
+            "name_template": "fixed_name",
+            "overwrite": true,
+        }))
+        .expect_err("constant name_template across multiple sources must be refused");
+        assert!(err.contains("Batch output collision"), "{err}");
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+
+        // 5. Distinct stems in output_directory succeed cleanly in parallel with zero stray staging files.
+        let summary = operation(&json!({
+            "action": "apply",
+            "sources": [src_a.display().to_string(), src_distinct.display().to_string()],
+            "subtitles": subtitles.display().to_string(),
+            "output_directory": out_dir.display().to_string(),
+            "name_template": "{name}_aligned",
+        }))
+        .expect("distinct batch outputs succeed");
+        assert_eq!(summary["processed"], json!(2));
+        assert!(out_dir.join("episode_aligned.srt").exists());
+        assert!(out_dir.join("episode_two_aligned.srt").exists());
+        assert_eq!(
+            std::fs::read_dir(&out_dir).unwrap().count(),
+            2,
+            "no leftover staging files"
+        );
+    }
+
+    #[test]
+    fn document_and_apply_render_scc_mcc_and_srt_conversions_accurately() {
+        let cues = vec![
+            cue(1_000, 1_500, "Hello there"),
+            cue(2_500, 3_000, "General Kenobi"),
+        ];
+        // Direct Document::render conversions from SRT to SCC and MCC.
+        let scc_text = Document::Srt(cues.clone())
+            .render("scc")
+            .expect("SRT converts to SCC");
+        assert!(
+            scc_text.starts_with("Scenarist_SCC"),
+            "expected SCC header, got: {scc_text}"
+        );
+        let reparsed_scc = parse_scc(&scc_text).expect("rendered SCC parses cleanly");
+        assert_eq!(reparsed_scc.len(), 2);
+        assert_eq!(reparsed_scc[0].text, "Hello there");
+        assert_eq!(reparsed_scc[1].text, "General Kenobi");
+
+        let mcc_text = Document::Srt(cues.clone())
+            .render("mcc")
+            .expect("SRT converts to MCC");
+        assert!(
+            mcc_text.starts_with("File Format=MacCaption_MCC"),
+            "expected MCC header, got: {mcc_text}"
+        );
+        let reparsed_mcc = parse_mcc(&mcc_text).expect("rendered MCC parses cleanly");
+        assert_eq!(reparsed_mcc.len(), 2);
+        assert_eq!(reparsed_mcc[0].text, "Hello there");
+        assert_eq!(reparsed_mcc[1].text, "General Kenobi");
+
+        // End-to-end operation apply from SRT -> .scc and .mcc via destination extension.
+        let (media, subtitles) = fixture("scc-mcc-convert");
+        let dir = media.parent().unwrap().to_path_buf();
+
+        let scc_out = dir.join("aligned.scc");
+        operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": scc_out.display().to_string(),
+        }))
+        .expect("apply to .scc succeeds");
+        let written_scc = std::fs::read_to_string(&scc_out).unwrap();
+        assert!(
+            written_scc.starts_with("Scenarist_SCC"),
+            "aligned.scc must contain SCC, not SRT: {written_scc}"
+        );
+        let parsed_scc = parse_scc(&written_scc).expect("aligned.scc parses as SCC");
+        assert_eq!(parsed_scc.len(), 2);
+        assert!((parsed_scc[0].start_ms as i64 - 1_000).abs() <= 40);
+        assert!((parsed_scc[1].start_ms as i64 - 2_200).abs() <= 40);
+
+        let mcc_out = dir.join("aligned.mcc");
+        operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": mcc_out.display().to_string(),
+        }))
+        .expect("apply to .mcc succeeds");
+        let written_mcc = std::fs::read_to_string(&mcc_out).unwrap();
+        assert!(
+            written_mcc.starts_with("File Format=MacCaption_MCC"),
+            "aligned.mcc must contain MCC, not SRT: {written_mcc}"
+        );
+        let parsed_mcc = parse_mcc(&written_mcc).expect("aligned.mcc parses as MCC");
+        assert_eq!(parsed_mcc.len(), 2);
+        assert!((parsed_mcc[0].start_ms as i64 - 1_000).abs() <= 40);
+        assert!((parsed_mcc[1].start_ms as i64 - 2_200).abs() <= 40);
+
+        // Explicit format: "scc" and "mcc" with output_directory.
+        let out_dir = dir.join("broadcast_out");
+        operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output_directory": out_dir.display().to_string(),
+            "format": "scc",
+        }))
+        .expect("explicit format scc succeeds");
+        assert!(std::fs::read_to_string(out_dir.join("movie.scc"))
+            .unwrap()
+            .starts_with("Scenarist_SCC"));
+
+        // VTT input -> .srt destination extension converts to SRT instead of writing WEBVTT.
+        let vtt_sub = dir.join("movie.vtt");
+        std::fs::write(
+            &vtt_sub,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:01.200\nHello there\n\n00:00:02.200 --> 00:00:02.400\nGeneral Kenobi\n\n",
+        )
+        .unwrap();
+        let srt_from_vtt = dir.join("converted.srt");
+        operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": vtt_sub.display().to_string(),
+            "output": srt_from_vtt.display().to_string(),
+        }))
+        .expect("VTT apply to .srt succeeds");
+        let written_srt = std::fs::read_to_string(&srt_from_vtt).unwrap();
+        assert!(
+            !written_srt.starts_with("WEBVTT"),
+            "converted.srt must contain SRT, not WEBVTT: {written_srt}"
+        );
+        let parsed_srt = parse_srt(&written_srt).expect("converted.srt parses as SRT");
+        assert_eq!(parsed_srt.len(), 2);
+        assert_eq!(parsed_srt[0].text, "Hello there");
+    }
+
+    #[test]
+    fn cue_segment_assignment_assigns_nearest_matched_neighbor_in_linear_time() {
+        // Exact nearest-matched-neighbor assignment across an unmatched gap between two segments.
+        let fit = AlignmentFit {
+            segments: vec![
+                SegmentFit {
+                    first_cue: 2,
+                    last_cue: 2,
+                    offset_ms: 0.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+                SegmentFit {
+                    first_cue: 9,
+                    last_cue: 9,
+                    offset_ms: 5_000.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+            ],
+            offset_ms: 0.0,
+            scale: 1.0,
+            drift_detected: false,
+            manual_offset_ms: 0.0,
+            matched: 2,
+            degrees_of_freedom: 0,
+            residual_median_ms: 0.0,
+            residual_mad_ms: 0.0,
+        };
+        let pairs = vec![pair(2, 2_000.0, 2_000.0), pair(9, 9_000.0, 14_000.0)];
+        let assigned = cue_segment_assignment(12, &fit, &pairs);
+        // Cues 0..=5 are closer to matched cue 2 (seg 0); cues 6..=11 are closer to matched cue 9 (seg 1).
+        assert_eq!(assigned, vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
+
+        // Equidistant tie favors the left matched neighbor (`index - left <= right - index`).
+        let tie_pairs = vec![pair(0, 0.0, 0.0), pair(4, 4_000.0, 9_000.0)];
+        let tie_fit = AlignmentFit {
+            segments: vec![
+                SegmentFit {
+                    first_cue: 0,
+                    last_cue: 0,
+                    offset_ms: 0.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+                SegmentFit {
+                    first_cue: 4,
+                    last_cue: 4,
+                    offset_ms: 5_000.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+            ],
+            ..fit.clone()
+        };
+        assert_eq!(
+            cue_segment_assignment(5, &tie_fit, &tie_pairs),
+            vec![0, 0, 0, 1, 1]
+        );
+
+        // Large unmatched run: 50,000 cues with only two matched endpoints must complete
+        // in linear time rather than quadratic O(n^2) scans.
+        let n = 50_000usize;
+        let large_pairs = vec![
+            pair(10, 10_000.0, 10_000.0),
+            pair(
+                n - 11,
+                (n - 11) as f64 * 1_000.0,
+                (n - 11) as f64 * 1_000.0 + 5_000.0,
+            ),
+        ];
+        let large_fit = AlignmentFit {
+            segments: vec![
+                SegmentFit {
+                    first_cue: 10,
+                    last_cue: 10,
+                    offset_ms: 0.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+                SegmentFit {
+                    first_cue: n - 11,
+                    last_cue: n - 11,
+                    offset_ms: 5_000.0,
+                    scale: 1.0,
+                    pairs: 1,
+                },
+            ],
+            ..fit
+        };
+        let started = std::time::Instant::now();
+        let large_assigned = cue_segment_assignment(n, &large_fit, &large_pairs);
+        let elapsed = started.elapsed();
+        assert_eq!(large_assigned.len(), n);
+        assert_eq!(large_assigned[0], 0);
+        assert_eq!(large_assigned[24_999], 0);
+        assert_eq!(large_assigned[25_000], 1);
+        assert_eq!(large_assigned[n - 1], 1);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "50,000-cue assignment took {elapsed:?} (expected linear time)"
+        );
     }
 }
