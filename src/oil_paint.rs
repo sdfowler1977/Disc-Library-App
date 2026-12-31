@@ -268,25 +268,54 @@ impl Settings {
     }
 
     /// Whether the control set is within the range the brush can work with.
+    ///
+    /// Every control bound and its exact reference value (the same table is
+    /// kept in `docs/oil-paint-effect.md`):
+    /// - `brush_size`, `stroke_length` at least 1: one pixel is the smallest
+    ///   brush the picture grid can represent (the image-resolution floor).
+    /// - `brush_layers` at least 1: a painting carries at least one brush
+    ///   layer; Hertzmann 1998 stacks coarse-to-fine layers from there.
+    /// - `palette_colors` at least 2: a recolorization palette needs at least
+    ///   two distinct swatches to pull colour off the source (Semmo et al.
+    ///   2015).
+    /// - `canvas_grain` at least 1: one pixel per grain cell is the smallest
+    ///   weave the canvas carries.
+    /// - `directions` at least 1: TAU / directions needs one contour direction.
+    /// - share controls (`palette_strength`, `paint_relief`, `detail`,
+    ///   `canvas_texture`, `blend`, `anisotropy`, `temporal_smoothing`) within
+    ///   0 to 1: a share is a fraction of the whole effect, 0 = none, 1 = full.
+    /// - `light_angle`: any finite angle in degrees.
+    /// - `spacing` at least 0.25: Hertzmann 1998 demonstrates grid-spacing
+    ///   factors of 0.5 and 1; 0.25 is half the smallest demonstrated factor.
+    ///   No operational ceiling is imposed above the floor: the engine's
+    ///   one-pixel lattice floor (see `layer_schedule`) bounds the densest
+    ///   possible packing, so any spacing above the floor stays executable.
     pub fn validate(&self) -> R<()> {
+        // One pixel is the smallest brush the picture grid can represent.
         if self.brush_size == 0 {
             return Err("brush_size must be at least 1 pixel".into());
         }
+        // One pixel is the shortest stroke the picture grid can represent.
         if self.stroke_length == 0 {
             return Err("stroke_length must be at least 1 pixel".into());
         }
+        // A painting carries at least one brush layer.
         if self.brush_layers == 0 {
             return Err("brush_layers must be at least 1".into());
         }
+        // A recolorization palette needs at least two distinct swatches.
         if self.palette_colors < 2 {
             return Err("palette_colors must be at least 2".into());
         }
+        // One pixel per grain cell is the smallest weave the canvas carries.
         if self.canvas_grain == 0 {
             return Err("canvas_grain must be at least 1 pixel".into());
         }
+        // TAU / directions needs at least one contour direction.
         if self.directions == 0 {
             return Err("directions must be at least 1".into());
         }
+        // A share is a fraction of the whole effect: 0 = none, 1 = full.
         for (name, value) in [
             ("palette_strength", self.palette_strength),
             ("paint_relief", self.paint_relief),
@@ -308,9 +337,14 @@ impl Settings {
                 self.light_angle
             ));
         }
-        if !(0.25..=4.0).contains(&self.spacing) {
+        // Hertzmann 1998 demonstrates grid-spacing factors of 0.5 and 1; the
+        // 0.25 floor is half the smallest demonstrated factor. The engine's
+        // one-pixel lattice floor (see `layer_schedule`) bounds the densest
+        // possible packing, so no artificial operational ceiling is imposed
+        // above the floor.
+        if !(self.spacing >= 0.25) {
             return Err(format!(
-                "spacing carries {}, which is outside the share of 0.25 to 4 of the brush width",
+                "spacing carries {}, which is below the 0.25 minimum share of the brush width",
                 self.spacing
             ));
         }
@@ -324,19 +358,29 @@ impl Settings {
     /// Each subsequent layer halves brush width and stroke length down to a
     /// 1-pixel geometric floor (stopping early once the 1-pixel floor is
     /// reached so large `brush_layers` requests never repeat identical 1 px
-    /// layers).
+    /// layers). The halving schedule is the multi-size stroke scheme of
+    /// Hertzmann 1998 (painterly rendering with curved brush strokes of
+    /// multiple sizes): every layer paints at a distinct, strictly smaller
+    /// geometric scale.
+    ///
+    /// Every `.max(1.0)` below is the image-resolution floor: one pixel is
+    /// the smallest brush, stroke, and lattice spacing the picture grid can
+    /// represent, so no layer can pack below the grid itself. That floor is
+    /// what bounds the densest possible stroke packing for any `spacing`.
     fn layer_schedule(&self) -> Vec<LayerSpec> {
         let mut layers = Vec::new();
         let base_brush = f64::from(self.brush_size);
         let base_stroke = f64::from(self.stroke_length);
         for index in 0..self.brush_layers {
-            // The scale halves with every layer, so even a brush that spans the
-            // whole `u32` range keeps shrinking until it reaches the 1-pixel
-            // floor instead of repeating the layer a clamped exponent held it
-            // at.
+            // The scale halves with every layer (the Hertzmann 1998 multiple-
+            // size schedule), so even a brush that spans the whole `u32` range
+            // keeps shrinking until it reaches the 1-pixel resolution floor
+            // instead of repeating the layer a clamped exponent held it at.
             let factor = 0.5_f64.powi(i32::try_from(index).unwrap_or(i32::MAX));
+            // 1 px = the image-resolution floor for brush and stroke.
             let brush_size = (base_brush * factor).max(1.0);
             let stroke_length = (base_stroke * factor).max(1.0);
+            // 1 px = the image-resolution floor for lattice spacing.
             let spacing = (self.spacing * brush_size).max(1.0);
             if let Some(prev) = layers.last() {
                 let prev: &LayerSpec = prev;
@@ -1130,6 +1174,24 @@ impl ExecutionReceipt {
     }
 }
 
+/// The measured geometry of one executed coarse-to-fine brush layer: the
+/// multi-size stroke schedule of Hertzmann 1998 as the engine carried it out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerGeometry {
+    /// Zero-based layer index (`0` = coarsest foundation layer).
+    pub index: u32,
+    /// The brush width this layer executed, in pixels.
+    pub brush_size: f64,
+    /// The stroke length this layer executed, in pixels.
+    pub stroke_length: f64,
+    /// The lattice spacing this layer executed, in pixels.
+    pub spacing: f64,
+    /// The geometric scale of this layer relative to layer 0.
+    pub scale_factor: f64,
+    /// The brush marks this layer laid down.
+    pub strokes: u64,
+}
+
 /// What one painting run measured.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
@@ -1137,10 +1199,15 @@ pub struct Report {
     pub strokes: u64,
     /// The brush marks laid down per coarse-to-fine layer.
     pub layer_strokes: Vec<u64>,
+    /// The measured geometry of each executed coarse-to-fine layer.
+    pub layer_geometry: Vec<LayerGeometry>,
     /// The number of coarse-to-fine brush layers executed.
     pub layers_executed: u32,
     /// The number of perceptual OKLab palette swatches extracted.
     pub palette_colors_extracted: usize,
+    /// The extracted OKLab palette swatches `(L, a, b)` the recolorization
+    /// guided the paint with (Semmo et al. 2015), as measured at execution.
+    pub palette_oklab: Vec<[f64; 3]>,
     /// Mean accumulated impasto brush relief height across painted pixels.
     pub mean_relief: f64,
     /// The pixels the frame carried.
@@ -1172,6 +1239,17 @@ impl Report {
         for (dst, &src) in self.layer_strokes.iter_mut().zip(&other.layer_strokes) {
             *dst += src;
         }
+        // The layer geometry derives from the resolved settings and is
+        // identical for every frame of a clip, so the last measured frame's
+        // geometry represents the whole run.
+        if !other.layer_geometry.is_empty() {
+            self.layer_geometry = other.layer_geometry.clone();
+        }
+        // A clip keeps one palette across frames; the first frame that
+        // measured one carries it for the whole run.
+        if self.palette_oklab.is_empty() && !other.palette_oklab.is_empty() {
+            self.palette_oklab = other.palette_oklab.clone();
+        }
         self.layers_executed = self.layers_executed.max(other.layers_executed);
         self.palette_colors_extracted = self
             .palette_colors_extracted
@@ -1192,8 +1270,27 @@ impl Report {
             "brush_layers": settings.brush_layers,
             "layers_executed": self.layers_executed,
             "layer_strokes": self.layer_strokes,
+            "layer_geometry": self
+                .layer_geometry
+                .iter()
+                .map(|g| {
+                    json!({
+                        "index": g.index,
+                        "brush_size": g.brush_size,
+                        "stroke_length": g.stroke_length,
+                        "spacing": g.spacing,
+                        "scale_factor": g.scale_factor,
+                        "strokes": g.strokes,
+                    })
+                })
+                .collect::<Vec<_>>(),
             "palette_colors": settings.palette_colors,
             "palette_colors_extracted": self.palette_colors_extracted,
+            "palette_oklab": self
+                .palette_oklab
+                .iter()
+                .map(|c| json!([c[0], c[1], c[2]]))
+                .collect::<Vec<_>>(),
             "palette_strength": settings.palette_strength,
             "paint_relief": settings.paint_relief,
             "light_angle": settings.light_angle,
@@ -2942,6 +3039,7 @@ pub fn paint<P: Picture + ?Sized>(
     };
     let palette_ref = owned_palette.as_ref();
     report.palette_colors_extracted = palette_ref.map_or(0, OilPalette::len);
+    report.palette_oklab = palette_ref.map_or_else(Vec::new, |palette| palette.colours.clone());
 
     // Stage 2: Structure-tensor contour direction & coherence analysis.
     let (contours, device, cpu_backend, fallback, contours_peak_bytes, contour_workers) =
@@ -3049,6 +3147,18 @@ pub fn paint<P: Picture + ?Sized>(
         .max(canvas_bytes.saturating_add(surface_bytes));
     let resident_bytes = peak_working_bytes.saturating_add(frame_memory_bytes);
     report.strokes = total_strokes;
+    report.layer_geometry = layers
+        .iter()
+        .enumerate()
+        .map(|(position, layer)| LayerGeometry {
+            index: layer.index,
+            brush_size: layer.brush_size,
+            stroke_length: layer.stroke_length,
+            spacing: layer.spacing,
+            scale_factor: layer.scale_factor,
+            strokes: layer_strokes_counts.get(position).copied().unwrap_or(0),
+        })
+        .collect();
     report.layer_strokes = layer_strokes_counts;
     report.layers_executed = layers.len() as u32;
     report.mean_relief = mean_relief;
@@ -4394,24 +4504,108 @@ mod tests {
             "palette_strength": 0.6,
             "paint_relief": 0.75,
             "light_angle": -135.0,
+            "spacing": 8.0,
         }))
-        .expect("large brush_layers, palette_colors, and negative finite light_angle must be accepted");
+        .expect(
+            "large brush_layers, palette_colors, spacing above the former 4.0 ceiling, and \
+             negative finite light_angle must be accepted",
+        );
         assert_eq!(parsed.brush_layers, 12);
         assert_eq!(parsed.palette_colors, 512);
         assert_eq!(parsed.palette_strength, 0.6);
         assert_eq!(parsed.paint_relief, 0.75);
         assert_eq!(parsed.light_angle, -135.0);
+        assert_eq!(parsed.spacing, 8.0);
+
+        // The 0.25 floor is the smallest accepted share of the brush width.
+        let floored = Settings::from_json(&json!({"spacing": 0.25}))
+            .expect("spacing at the 0.25 floor must be accepted");
+        assert_eq!(floored.spacing, 0.25);
+        floored.validate().expect("the floor itself must validate");
 
         for bad in [
             json!({"brush_layers": 0}),
             json!({"palette_colors": 1}),
             json!({"palette_strength": 1.2}),
             json!({"paint_relief": -0.1}),
+            json!({"spacing": 0.1}),
+            json!({"spacing": -1.0}),
+            json!({"spacing": 0.0}),
         ] {
             assert!(
                 Settings::from_json(&bad).is_err(),
                 "expected invalid control {bad} to be refused"
             );
         }
+    }
+
+    #[test]
+    fn the_receipt_reports_the_measured_multiscale_geometry_and_extracted_palette() {
+        let (width, height) = (96, 72);
+        let mut source = rich_scene(width, height);
+        let budget = policy();
+        let settings = Settings {
+            brush_size: 12,
+            stroke_length: 28,
+            brush_layers: 3,
+            palette_strength: 0.5,
+            palette_colors: 6,
+            canvas_texture: 0.0,
+            paint_relief: 0.0,
+            blend: 1.0,
+            workers: 2,
+            ..Settings::default()
+        };
+        let report = paint_bytes(&mut source, width, height, &settings, None, &budget).unwrap();
+
+        // Hertzmann 1998 multi-size schedule as executed: every layer paints
+        // at a distinct, strictly smaller geometric scale.
+        assert_eq!(report.layer_geometry.len(), 3);
+        for (position, layer) in report.layer_geometry.iter().enumerate() {
+            assert_eq!(layer.index, position as u32);
+            let expected = 0.5_f64.powi(position as i32);
+            assert!(
+                (layer.scale_factor - expected).abs() < 1e-9,
+                "layer {position} scale {} must be the halved Hertzmann factor {expected}",
+                layer.scale_factor
+            );
+            assert!(
+                layer.brush_size > 1.0 && layer.stroke_length > 1.0,
+                "layer {position} must paint above the one-pixel resolution floor"
+            );
+            assert!(
+                (layer.spacing - settings.spacing * layer.brush_size).abs() < 1e-9,
+                "layer {position} spacing {} must follow the requested share of its brush width",
+                layer.spacing
+            );
+        }
+        for pair in report.layer_geometry.windows(2) {
+            assert!(
+                pair[0].brush_size > pair[1].brush_size,
+                "coarse-to-fine layers must strictly shrink: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                pair[0].stroke_length > pair[1].stroke_length,
+                "coarse-to-fine strokes must strictly shrink: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(
+            report.strokes,
+            report.layer_geometry.iter().map(|l| l.strokes).sum::<u64>()
+        );
+
+        // Semmo et al. 2015 palette filtering: the extracted swatches the
+        // recolorization used are reported alongside the extraction count.
+        assert_eq!(report.palette_oklab.len(), report.palette_colors_extracted);
+        assert!(report.palette_colors_extracted >= 2);
+        assert_eq!(
+            report.palette_oklab.len(),
+            settings.palette_colors as usize,
+            "the requested palette must extract end to end"
+        );
     }
 }

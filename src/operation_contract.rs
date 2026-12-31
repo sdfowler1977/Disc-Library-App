@@ -356,6 +356,27 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
 
 #[inline(never)]
 fn properties_oil_paint_effect(_name: &str, props: &mut Value) {
+    // Every published bound and its exact reference value (the same table is
+    // kept in `docs/oil-paint-effect.md`):
+    // - brush_size / stroke_length / directions / canvas_grain minimum 1: one
+    //   pixel is the smallest representable brush, stroke, contour direction,
+    //   and grain cell (the image-resolution floor).
+    // - brush_layers minimum 1: a painting carries at least one brush layer
+    //   (Hertzmann 1998 stacks coarse-to-fine layers from there).
+    // - palette_colors minimum 2: a recolorization palette needs at least two
+    //   distinct swatches (Semmo et al. 2015).
+    // - share controls (palette_strength, paint_relief, detail,
+    //   canvas_texture, blend, anisotropy, temporal_smoothing) minimum 0
+    //   maximum 1: a share is a fraction of the whole effect, 0 = none,
+    //   1 = full.
+    // - spacing minimum 0.25 with no maximum: Hertzmann 1998 demonstrates
+    //   grid-spacing factors of 0.5 and 1; 0.25 is half the smallest
+    //   demonstrated factor, and the engine's one-pixel lattice floor bounds
+    //   the densest packing, so no operational ceiling is published.
+    // - jpeg_quality minimum 1 maximum 100: the ITU-T T.81 quantization
+    //   quality scale.
+    // - seed / workers / accelerator_min_edge / bitrate_kbps minimum 0: the
+    //   natural floors (workers 0 selects automatic capacity).
     props["brush_size"] = json!({"type":"integer","minimum":1});
     props["stroke_length"] = json!({"type":"integer","minimum":1});
     props["brush_layers"] = json!({"type":"integer","minimum":1});
@@ -370,7 +391,11 @@ fn properties_oil_paint_effect(_name: &str, props: &mut Value) {
     props["directions"] = json!({"type":"integer","minimum":1});
     props["anisotropy"] = json!({"type":"number","minimum":0,"maximum":1});
     props["temporal_smoothing"] = json!({"type":"number","minimum":0,"maximum":1});
-    props["spacing"] = json!({"type":"number","minimum":0.25,"maximum":4});
+    // Hertzmann 1998 demonstrates grid-spacing factors of 0.5 and 1; the 0.25
+    // floor is half the smallest demonstrated factor, and the engine's
+    // one-pixel lattice floor bounds the densest packing, so no operational
+    // ceiling is published above it.
+    props["spacing"] = json!({"type":"number","minimum":0.25});
     props["seed"] = json!({"type":"integer","minimum":0});
     props["workers"] = json!({"type":"integer","minimum":0});
     props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
@@ -1283,6 +1308,17 @@ mod tests {
             "oil_paint_effect.palette_colors must not carry an artificial maximum: {}",
             props["palette_colors"]
         );
+        assert!(
+            props["spacing"].get("maximum").is_none(),
+            "oil_paint_effect.spacing must not carry an artificial maximum above the \
+             Hertzmann 1998 demonstrated range: {}",
+            props["spacing"]
+        );
+        assert_eq!(
+            props["spacing"]["minimum"], 0.25,
+            "oil_paint_effect.spacing must keep the 0.25 floor (half the smallest \
+             spacing factor 0.5 demonstrated in Hertzmann 1998)"
+        );
         check(
             "oil_paint_effect",
             &json!({
@@ -1295,13 +1331,16 @@ mod tests {
                 "palette_strength": 0.65,
                 "paint_relief": 0.7,
                 "light_angle": 135.0,
+                "spacing": 8.0,
                 "workers": 96,
                 "accelerator_min_edge": 256,
             }),
             false,
         )
         .expect(
-            "contract accepts brush_size > 64, stroke_length > 64, multi-scale/palette/relief controls, workers > 64 and accelerator_min_edge > 64",
+            "contract accepts brush_size > 64, stroke_length > 64, spacing 8.0 above the \
+             former 4.0 ceiling, multi-scale/palette/relief controls, workers > 64 and \
+             accelerator_min_edge > 64",
         );
         check(
             "oil_paint_effect",
@@ -1330,6 +1369,15 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse a detail share above one"
+        );
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "spacing": 0.1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse spacing below the 0.25 floor"
         );
     }
 

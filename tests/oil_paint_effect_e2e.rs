@@ -2647,3 +2647,518 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
     let webp_bytes = fs::read(&rpc_webp).unwrap();
     assert!(webp_bytes.starts_with(b"RIFF") && &webp_bytes[8..12] == b"WEBP");
 }
+
+// ---------------------------------------------------------------------------
+// Published-reference demonstrations: the measurements below tie the painted
+// output to the properties the cited methods establish, instead of comparing
+// internal configuration deltas.
+//   - Hertzmann 1998, "Painterly Rendering with Curved Brush Strokes of
+//     Multiple Sizes": multi-size coarse-to-fine strokes, and a painterly
+//     rendering that preserves the structure of the source picture.
+//   - Semmo et al. 2015, palette-based oil-painting filtering: recolorization
+//     pulls the painted colour onto the extracted palette.
+//   - JCAD 2020, layered oil-painting simulation: the impasto brush height
+//     field accumulates with every layered deposition and reverses polarity
+//     under a rotated raking light.
+// ---------------------------------------------------------------------------
+
+/// sRGB gamma decode matching the engine's `srgb_to_linear_f64`.
+fn reference_srgb_to_linear(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// sRGB (each channel in 0..=1) to OKLab, matching the engine's colour
+/// science constants exactly.
+fn reference_srgb_to_oklab(rgb: [f64; 3]) -> [f64; 3] {
+    let r = reference_srgb_to_linear(rgb[0]);
+    let g = reference_srgb_to_linear(rgb[1]);
+    let b = reference_srgb_to_linear(rgb[2]);
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ]
+}
+
+/// Plain (unweighted) squared OKLab distance between two colours.
+fn reference_oklab_sq_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dl = a[0] - b[0];
+    let da = a[1] - b[1];
+    let db = a[2] - b[2];
+    dl * dl + da * da + db * db
+}
+
+/// Luma of one pixel.
+fn reference_luma(p: [u8; 3]) -> f64 {
+    0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+}
+
+/// Hertzmann 1998: every coarse-to-fine layer executes at a distinct,
+/// strictly smaller brush scale, and the measured geometry follows the
+/// requested spacing share of each layer's own brush width.
+#[test]
+fn published_multiscale_layers_paint_at_strictly_smaller_brush_scales_over_cli_and_rpc() {
+    let home = ScratchDir::new("published-multiscale");
+    let (width, height) = (96usize, 72usize);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": home.join("multi.ppm"),
+            "brush_size": 12,
+            "stroke_length": 28,
+            "brush_layers": 3,
+            "palette_strength": 0.0,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let oil = &receipt["oil_paint"];
+    let geometry = oil["layer_geometry"].as_array().expect("layer_geometry array");
+    assert_eq!(
+        geometry.len(),
+        3,
+        "every requested brush layer must report measured geometry: {geometry:?}"
+    );
+    let spacing_share = oil["spacing"].as_f64().expect("spacing");
+    for (position, layer) in geometry.iter().enumerate() {
+        assert_eq!(layer["index"], json!(position));
+        // Hertzmann 1998 renders with brush strokes of multiple sizes: the
+        // executed schedule halves the geometric scale with every layer.
+        let expected_scale = 0.5f64.powi(position as i32);
+        let scale = layer["scale_factor"].as_f64().expect("scale_factor");
+        assert!(
+            (scale - expected_scale).abs() < 1e-9,
+            "layer {position} executed scale {scale}, not the halved Hertzmann \
+             multi-size factor {expected_scale}"
+        );
+        let brush = layer["brush_size"].as_f64().expect("brush_size");
+        assert!(
+            brush > 1.0,
+            "layer {position} must paint above the one-pixel resolution floor"
+        );
+        assert!(
+            layer["stroke_length"].as_f64().expect("stroke_length") > 1.0,
+            "layer {position} strokes must stay above the one-pixel resolution floor"
+        );
+        assert!(
+            layer["strokes"].as_u64().expect("strokes") > 0,
+            "every coarse-to-fine layer must lay brush marks: {geometry:?}"
+        );
+        // The executed lattice spacing follows the requested share of the
+        // layer's own brush width.
+        let executed_spacing = layer["spacing"].as_f64().expect("spacing");
+        assert!(
+            (executed_spacing - spacing_share * brush).abs() < 1e-9,
+            "layer {position} spacing {executed_spacing} must be the requested share \
+             {spacing_share} of its own brush width {brush}"
+        );
+    }
+    for pair in geometry.windows(2) {
+        assert!(
+            pair[0]["brush_size"].as_f64().unwrap() > pair[1]["brush_size"].as_f64().unwrap(),
+            "successive layers must strictly shrink brush size: {:?} then {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            pair[0]["stroke_length"].as_f64().unwrap() > pair[1]["stroke_length"].as_f64().unwrap(),
+            "successive layers must strictly shrink stroke length: {:?} then {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // The served surface executes the identical measured multi-size schedule
+    // and paints bit-identical bytes.
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-multi.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "brush_size": 12,
+        "stroke_length": 28,
+        "brush_layers": 3,
+        "palette_strength": 0.0,
+        "paint_relief": 0.0,
+        "canvas_texture": 0.0,
+        "blend": 1.0,
+        "workers": 2,
+    }));
+    assert_eq!(
+        rpc_res["oil_paint"]["layer_geometry"],
+        oil["layer_geometry"],
+        "the served surface must report the same measured multi-scale geometry"
+    );
+    assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&home.join("multi.ppm")).unwrap());
+}
+
+/// Hertzmann 1998: the painterly rendering preserves the structure of the
+/// source picture. Block-averaged luma correlation and normalized
+/// low-frequency error between source and painting measure that property on
+/// the written bytes.
+#[test]
+fn published_painting_preserves_the_pictures_large_scale_structure() {
+    let home = ScratchDir::new("published-structure");
+    let (width, height) = (96usize, 72usize);
+    let source_pixels = painterly_benchmark_scene(width, height);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &source_pixels);
+    let painted_out = home.join("painted.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": painted_out,
+            "brush_size": 10,
+            "stroke_length": 24,
+            "brush_layers": 3,
+            "palette_strength": 0.3,
+            "detail": 0.45,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let (_, _, painted_px) = read_ppm(&painted_out);
+
+    // Average luma over 6x6 blocks (16x12 blocks over the 96x72 picture).
+    let block_luma = |buf: &[[u8; 3]]| -> Vec<f64> {
+        let (bw, bh) = (width / 6, height / 6);
+        let mut out = Vec::with_capacity(bw * bh);
+        for by in 0..bh {
+            for bx in 0..bw {
+                let mut sum = 0.0f64;
+                for y in by * 6..(by + 1) * 6 {
+                    for x in bx * 6..(bx + 1) * 6 {
+                        sum += reference_luma(buf[y * width + x]);
+                    }
+                }
+                out.push(sum / 36.0);
+            }
+        }
+        out
+    };
+    let src_blocks = block_luma(&source_pixels);
+    let painted_blocks = block_luma(&painted_px);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let (ms, mp) = (mean(&src_blocks), mean(&painted_blocks));
+    let (mut cov, mut vs, mut vp) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..src_blocks.len() {
+        let ds = src_blocks[i] - ms;
+        let dp = painted_blocks[i] - mp;
+        cov += ds * dp;
+        vs += ds * ds;
+        vp += dp * dp;
+    }
+    let corr = cov / (vs.sqrt() * vp.sqrt()).max(1e-9);
+    assert!(
+        corr >= 0.90,
+        "the painting must preserve the picture's large-scale structure \
+         (block-luma correlation {corr:.4} must be at least 0.90)"
+    );
+
+    // The low-frequency error stays small relative to the source's own block
+    // spread, so the rendered picture remains the same scene.
+    let mut err = 0.0f64;
+    for i in 0..src_blocks.len() {
+        let d = src_blocks[i] - painted_blocks[i];
+        err += d * d;
+    }
+    let rms = (err / src_blocks.len() as f64).sqrt();
+    let spread = ((src_blocks.iter().map(|v| (v - ms).powi(2)).sum::<f64>())
+        / src_blocks.len() as f64)
+        .sqrt();
+    let normalized = rms / spread.max(1e-9);
+    assert!(
+        normalized <= 0.15,
+        "block-averaged luma error must stay within 15% of the source spread \
+         (normalized {normalized:.4})"
+    );
+}
+
+/// Semmo et al. 2015: palette-based filtering. At full palette strength the
+/// painted colour is pulled onto the extracted palette, measured as the
+/// nearest-swatch OKLab distance of every written pixel against the palette
+/// the engine reports having extracted.
+#[test]
+fn published_palette_filtering_pulls_paint_colour_onto_the_extracted_palette() {
+    let home = ScratchDir::new("published-palette");
+    let (width, height) = (96usize, 72usize);
+    let source_pixels = painterly_benchmark_scene(width, height);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &source_pixels);
+    let painted_out = home.join("palette.ppm");
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": painted_out,
+            "brush_size": 8,
+            "stroke_length": 20,
+            "palette_colors": 6,
+            "palette_strength": 1.0,
+            "detail": 1.0,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let swatches: Vec<[f64; 3]> = receipt["oil_paint"]["palette_oklab"]
+        .as_array()
+        .expect("palette_oklab array")
+        .iter()
+        .map(|swatch| {
+            let c = swatch.as_array().expect("swatch triplet");
+            [
+                c[0].as_f64().expect("L"),
+                c[1].as_f64().expect("a"),
+                c[2].as_f64().expect("b"),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        swatches.len(),
+        6,
+        "the receipt must report every extracted swatch the recolorization used"
+    );
+    for i in 0..swatches.len() {
+        for j in (i + 1)..swatches.len() {
+            assert!(
+                reference_oklab_sq_dist(swatches[i], swatches[j]) > 1e-6,
+                "extracted swatches must be distinct: {:?} and {:?}",
+                swatches[i],
+                swatches[j]
+            );
+        }
+    }
+    let (_, _, painted_px) = read_ppm(&painted_out);
+    let median_nearest_swatch_distance = |buf: &[[u8; 3]]| -> f64 {
+        let mut dists: Vec<f64> = buf
+            .iter()
+            .map(|p| {
+                let lab = reference_srgb_to_oklab([
+                    f64::from(p[0]) / 255.0,
+                    f64::from(p[1]) / 255.0,
+                    f64::from(p[2]) / 255.0,
+                ]);
+                swatches
+                    .iter()
+                    .map(|s| reference_oklab_sq_dist(lab, *s))
+                    .fold(f64::INFINITY, f64::min)
+                    .sqrt()
+            })
+            .collect();
+        dists.sort_by(f64::total_cmp);
+        dists[dists.len() / 2]
+    };
+    let source_median = median_nearest_swatch_distance(&source_pixels);
+    let painted_median = median_nearest_swatch_distance(&painted_px);
+    assert!(
+        painted_median < source_median * 0.5,
+        "palette filtering must pull the painted colour toward the extracted \
+         palette (median nearest-swatch distance {painted_median:.4} must be below \
+         half the source's {source_median:.4})"
+    );
+
+    // The served surface extracts the identical palette and paints identical
+    // bytes.
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-palette.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "brush_size": 8,
+        "stroke_length": 20,
+        "palette_colors": 6,
+        "palette_strength": 1.0,
+        "detail": 1.0,
+        "paint_relief": 0.0,
+        "canvas_texture": 0.0,
+        "blend": 1.0,
+        "workers": 2,
+    }));
+    assert_eq!(
+        rpc_res["oil_paint"]["palette_oklab"],
+        receipt["oil_paint"]["palette_oklab"],
+        "the served surface must report the identical extracted palette"
+    );
+    assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&painted_out).unwrap());
+}
+
+/// JCAD 2020: the layered impasto brush height field accumulates with every
+/// added brush layer, and its directional shading reverses when the raking
+/// light rotates by 180 degrees.
+#[test]
+fn published_impasto_height_field_accumulates_and_reverses_under_raking_light() {
+    let home = ScratchDir::new("published-relief");
+    let (width, height) = (96usize, 72usize);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+
+    let deposited_height = |res: &Value| -> f64 {
+        let oil = &res["oil_paint"];
+        let mean = oil["mean_relief"].as_f64().expect("mean_relief");
+        let painted = oil["painted_pixels"].as_f64().expect("painted_pixels");
+        mean * painted
+    };
+    let paint_request = |output: PathBuf, layers: u32, angle: f64| {
+        json!({
+            "source": source,
+            "output": output,
+            "brush_size": 10,
+            "stroke_length": 24,
+            "brush_layers": layers,
+            "palette_strength": 0.0,
+            "paint_relief": 0.8,
+            "light_angle": angle,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        })
+    };
+    let single = cli_ok(&home, &paint_request(home.join("single-relief.ppm"), 1, 0.0));
+    let multi = cli_ok(&home, &paint_request(home.join("multi-relief.ppm"), 3, 0.0));
+    let west = cli_ok(&home, &paint_request(home.join("west-relief.ppm"), 3, 180.0));
+    // The polarity reversal compares relieved paint against a relief-free
+    // reference of the same painting.
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": home.join("bare.ppm"),
+            "brush_size": 10,
+            "stroke_length": 24,
+            "brush_layers": 3,
+            "palette_strength": 0.0,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+
+    let single_height = deposited_height(&single);
+    let multi_height = deposited_height(&multi);
+    assert!(
+        single["oil_paint"]["mean_relief"].as_f64().unwrap() > 0.15,
+        "the brush height field must accumulate real relief: {}",
+        single["oil_paint"]["mean_relief"]
+    );
+    assert!(
+        multi_height > single_height,
+        "every added brush layer must deposit more impasto height \
+         (single={single_height:.2} vs multi={multi_height:.2})"
+    );
+
+    // Signed luma delta from unrelieved paint under 0 deg vs 180 deg raking
+    // light must be strongly negatively correlated (bright side flips to
+    // shadow), the JCAD 2020 brush-height lighting behaviour.
+    let (_, _, bare_px) = read_ppm(&home.join("bare.ppm"));
+    let (_, _, multi_px) = read_ppm(&home.join("multi-relief.ppm"));
+    let (_, _, west_px) = read_ppm(&home.join("west-relief.ppm"));
+    let (mut dot, mut ne, mut nw) = (0.0f64, 0.0f64, 0.0f64);
+    for ((b, m), w) in bare_px.iter().zip(&multi_px).zip(&west_px) {
+        let lb = reference_luma(*b);
+        let dm = reference_luma(*m) - lb;
+        let dw = reference_luma(*w) - lb;
+        dot += dm * dw;
+        ne += dm * dm;
+        nw += dw * dw;
+    }
+    let corr = dot / (ne.sqrt() * nw.sqrt()).max(1e-9);
+    assert!(
+        corr < -0.35,
+        "rotating light_angle by 180 degrees must invert the impasto diffuse \
+         relief polarity (corr={corr:.3})"
+    );
+    assert!(
+        west["oil_paint"]["mean_relief"].as_f64().unwrap() > 0.0,
+        "the height field must persist under the rotated light: {west}"
+    );
+}
+
+/// Blocker-1 regression: stroke spacing carries no operational ceiling above
+/// the 0.25 floor. Hertzmann 1998 defines grid spacing as a style parameter
+/// (demonstrated factors 0.5 and 1); spacing 8.0 - twice the former artificial
+/// 4.0 ceiling - paints end to end over CLI and served RPC, and the floor
+/// still refuses anything below 0.25.
+#[test]
+fn spacing_beyond_the_former_ceiling_paints_over_cli_and_rpc() {
+    let home = ScratchDir::new("spacing-ceiling");
+    let (width, height) = (96usize, 72usize);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+
+    let wide = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": home.join("wide.ppm"),
+            "brush_size": 8,
+            "stroke_length": 20,
+            "spacing": 8.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(wide["oil_paint"]["spacing"], json!(8.0));
+    let executed = wide["oil_paint"]["layer_geometry"]
+        .as_array()
+        .expect("layer_geometry array")
+        .first()
+        .expect("at least one executed layer")["spacing"]
+        .as_f64()
+        .expect("layer spacing");
+    assert!(
+        (executed - 8.0 * 8.0).abs() < 1e-9,
+        "the wide lattice must execute at spacing * brush width (8.0 * 8.0 = 64.0 px), \
+         measured {executed}"
+    );
+    let (_, _, wide_px) = read_ppm(&home.join("wide.ppm"));
+    assert!(!wide_px.is_empty());
+
+    // The 0.25 floor still refuses a denser packing than the published
+    // demonstrations reach.
+    let refused = cli_err(
+        &home,
+        &json!({
+            "source": source,
+            "output": home.join("tight.ppm"),
+            "spacing": 0.1,
+        }),
+    );
+    assert!(
+        refused.contains("spacing"),
+        "the refusal must name the spacing control: {refused}"
+    );
+
+    // The served surface paints the identical wide-spacing picture.
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-wide.ppm");
+    let rpc = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "brush_size": 8,
+        "stroke_length": 20,
+        "spacing": 8.0,
+        "blend": 1.0,
+        "workers": 2,
+    }));
+    assert_eq!(rpc["oil_paint"]["spacing"], json!(8.0));
+    assert_eq!(fs::read(&rpc_out).unwrap(), fs::read(&home.join("wide.ppm")).unwrap());
+}
