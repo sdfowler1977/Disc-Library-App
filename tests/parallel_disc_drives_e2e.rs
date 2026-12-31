@@ -510,7 +510,10 @@ fn concurrent_served_rpc_requests_share_the_worker_pool_and_preserve_unrelated_t
     let handle_a = std::thread::spawn(move || rpc_a.call("parallel_disc_intake", req_a));
     let handle_b = std::thread::spawn(move || rpc_b.call("parallel_disc_intake", req_b));
 
-    for (label, res) in [("A", handle_a.join().unwrap()), ("B", handle_b.join().unwrap())] {
+    for (label, res) in [
+        ("A", handle_a.join().unwrap()),
+        ("B", handle_b.join().unwrap()),
+    ] {
         assert_eq!(res["isError"], json!(false), "batch {label}: {res}");
         let receipt = &res["structuredContent"];
         assert_eq!(receipt["completed"], json!(1), "batch {label}: {receipt}");
@@ -643,7 +646,12 @@ fn pack_dvd_lpcm_24bit_stereo(pairs: &[[i32; 4]]) -> Vec<u8> {
     out
 }
 
-fn write_lpcm_vob_from_authored_video(dir: &Path, name: &str, flags: u8, lpcm_bytes: &[u8]) -> PathBuf {
+fn write_lpcm_vob_from_authored_video(
+    dir: &Path,
+    name: &str,
+    flags: u8,
+    lpcm_bytes: &[u8],
+) -> PathBuf {
     let video_es = disc_library::media_pipeline::mpeg2::generate_mpeg2_clip(
         &disc_library::media_pipeline::mpeg2::Mpeg2ClipSpec {
             width: 64,
@@ -825,7 +833,8 @@ fn preview_audio_decodes_20bit_and_24bit_dvd_lpcm_end_to_end() {
     );
 
     // 5. Reserved quant=3 DVD LPCM fails honestly without affecting later runs.
-    let reserved = write_lpcm_vob_from_authored_video(&dir, "lpcm_reserved.vob", (3 << 6) | 1, &[0u8; 24]);
+    let reserved =
+        write_lpcm_vob_from_authored_video(&dir, "lpcm_reserved.vob", (3 << 6) | 1, &[0u8; 24]);
     let err = cli_error(&dir, &["--preview-audio", &path_text(&reserved)]);
     assert!(err.contains("reserved DVD LPCM"), "unexpected error: {err}");
     let after = cli(&dir, &["--preview-audio", &path_text(&vob_24)]);
@@ -849,7 +858,11 @@ fn preview_audio_statistics_cutoff_is_runtime_configurable_with_no_fixed_30s_lim
     // 1. Default setting (0 = unlimited) decodes the full 32,000 ms past 30,000 ms.
     let default_rec = cli(&dir, &["--preview-audio", &path_text(&long_vob)]);
     assert_eq!(default_rec["duration_ms"], json!(32_000), "{default_rec}");
-    assert_eq!(default_rec["sample_frames"], json!(total_frames), "{default_rec}");
+    assert_eq!(
+        default_rec["sample_frames"],
+        json!(total_frames),
+        "{default_rec}"
+    );
     assert_eq!(default_rec["max_duration_ms"], Value::Null, "{default_rec}");
     assert_eq!(default_rec["reached_limit"], json!(false), "{default_rec}");
 
@@ -911,4 +924,80 @@ fn preview_audio_statistics_cutoff_is_runtime_configurable_with_no_fixed_30s_lim
         err.contains("--preview-audio-stats-ms"),
         "unexpected error: {err}"
     );
+}
+
+/// Submitting a mounted optical drive by `drive_id` together with its nested
+/// `.../VIDEO_TS` path deduplicates to a single intake, and submitting the
+/// mounted `.../VIDEO_TS` path alone still completes through the drive path.
+#[test]
+fn mounted_video_ts_path_deduplicates_with_drive_id_and_intakes_end_to_end() {
+    let dir = scratch("mounted-video-ts-e2e");
+    let out = dir.join("library");
+    fs::create_dir_all(&out).unwrap();
+    let dvd = dvd_tree(&dir);
+    let video_ts = dvd.join("VIDEO_TS");
+
+    let dup_receipt = intake_with(
+        &dir,
+        Some(&dvd),
+        json!({
+            "action": "start",
+            "workers": 2,
+            "drives": [
+                {
+                    "drive_id": path_text(&dvd),
+                    "title": "Mounted Drive Once",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": path_text(&out)
+                },
+                {
+                    "source": path_text(&video_ts),
+                    "title": "Duplicate Mounted Video TS",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": path_text(&out)
+                }
+            ]
+        }),
+    );
+    assert_eq!(dup_receipt["completed"], json!(1), "{dup_receipt}");
+    assert_eq!(dup_receipt["failed"], json!(1), "{dup_receipt}");
+    let results = dup_receipt["results"].as_array().expect("results array");
+    assert!(
+        results.iter().any(|item| item["phase"] == "Unavailable"
+            && item["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("more than once"))),
+        "duplicate mounted VIDEO_TS submission must be rejected: {dup_receipt}"
+    );
+    let saved = results
+        .iter()
+        .find(|item| item["phase"] == "Saved")
+        .expect("single mounted drive intake must save");
+    assert!(PathBuf::from(saved["output"].as_str().unwrap()).is_file());
+
+    let out_single = dir.join("library-single");
+    fs::create_dir_all(&out_single).unwrap();
+    let folder_receipt = intake_with(
+        &dir,
+        Some(&dvd),
+        json!({
+            "action": "start",
+            "workers": 1,
+            "drives": [
+                {
+                    "source": path_text(&video_ts),
+                    "title": "Mounted Video TS Direct",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": path_text(&out_single)
+                }
+            ]
+        }),
+    );
+    assert_eq!(folder_receipt["completed"], json!(1), "{folder_receipt}");
+    assert_eq!(folder_receipt["failed"], json!(0), "{folder_receipt}");
+    let folder_saved = PathBuf::from(folder_receipt["results"][0]["output"].as_str().unwrap());
+    assert!(folder_saved.is_file());
 }

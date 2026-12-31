@@ -30,6 +30,32 @@ pub fn kind(root: &Path) -> String {
     }
     .into()
 }
+
+/// Return the enumerated mounted optical drive that contains `path`, if any.
+///
+/// Matches both the mount root itself and nested paths inside the disc tree
+/// (such as `.../VIDEO_TS` or `.../BDMV`, including trailing slashes and
+/// symlinks), preferring the deepest matching mount root.
+pub fn drive_for_path(path: &Path) -> Option<Drive> {
+    if !path.is_absolute() || !path.exists() {
+        return None;
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut best: Option<(usize, Drive)> = None;
+    for drive in drives() {
+        if !drive.root.is_dir() {
+            continue;
+        }
+        let root = fs::canonicalize(&drive.root).unwrap_or_else(|_| drive.root.clone());
+        if target == root || target.starts_with(&root) {
+            let depth = root.components().count();
+            if best.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
+                best = Some((depth, drive));
+            }
+        }
+    }
+    best.map(|(_, drive)| drive)
+}
 #[cfg(windows)]
 fn mounted_volume(root: &Path) -> Drive {
     use std::hash::{Hash, Hasher};
@@ -43,8 +69,12 @@ fn mounted_volume(root: &Path) -> Drive {
     label.hash(&mut hasher);
     for index in ["VIDEO_TS/VIDEO_TS.IFO", "BDMV/index.bdmv"] {
         if let Ok(file) = File::open(root.join(index)) {
+            // Read at most 65,536 bytes (32 × 2,048-byte DVD-Video Part 3 /
+            // ISO 9660 / UDF logical sectors) to match `linux_volume` in
+            // `src/linux_drives.rs` for identical cross-platform drive keys.
+            const VOLUME_INDEX_HASH_BYTES: u64 = 32 * 2048;
             let mut data = Vec::new();
-            let _ = file.take(65536).read_to_end(&mut data);
+            let _ = file.take(VOLUME_INDEX_HASH_BYTES).read_to_end(&mut data);
             data.hash(&mut hasher);
         }
     }

@@ -226,11 +226,23 @@ impl Job {
         Ok(output)
     }
 
-    fn restore_sound(&mut self, tx: &Sender<Job>, cfg: &Config, d: &Drive) -> R<()> {
+    fn restore_sound(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        d: &Drive,
+        worker_slot: Option<(&Arc<JobScheduler>, &mut Option<JobPermit>)>,
+    ) -> R<()> {
         let requests = sound_requests(d);
         let reader = reader_lock(d);
-        let permit = crate::queue::lock_reader(&reader, &self.stop)
-            .map_err(|_| "Reader unavailable")?;
+        let permit = crate::queue::lock_reader_for_job(&reader, &self.stop, worker_slot)
+            .map_err(|err| {
+                if err == "Drive worker interrupted" {
+                    "Reader unavailable".into()
+                } else {
+                    err
+                }
+            })?;
         if !drives().contains(d) {
             return Err("Insert the original DVD".into());
         }

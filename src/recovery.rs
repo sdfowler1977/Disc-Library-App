@@ -828,11 +828,21 @@ impl Job {
             && self.phase != "Saved"
             && self.local().join("recovery/layout.json").is_file()
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn repair_from_folder(
         &mut self,
         tx: &Sender<Job>,
         cfg: &Config,
         folder: &Path,
+    ) -> R<()> {
+        self.repair_from_folder_with_slot(tx, cfg, folder, None)
+    }
+    pub(super) fn repair_from_folder_with_slot(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        folder: &Path,
+        worker_slot: Option<(&Arc<JobScheduler>, &mut Option<JobPermit>)>,
     ) -> R<()> {
         cfg.validate()?;
         preflight(cfg, &self.name)?;
@@ -858,10 +868,18 @@ impl Job {
             "Comparing the second copy against all readable sectors",
         );
         let reader = self.drive.as_ref().map(reader_lock);
-        let _guard = reader
-            .as_ref()
-            .map(|lock| lock_reader(lock, &self.stop).map_err(|_| "Drive interrupted"))
-            .transpose()?;
+        let _guard = match reader.as_ref() {
+            Some(lock) => Some(
+                super::lock_reader_for_job(lock, &self.stop, worker_slot).map_err(|err| {
+                    if err == "Drive worker interrupted" {
+                        "Drive interrupted".into()
+                    } else {
+                        err
+                    }
+                })?,
+            ),
+            None => None,
+        };
         let mut map = Map::open(&data, tag, total, || self.check())?;
         let mut last = Instant::now();
         compare_known(&mut map, &title, |at| {

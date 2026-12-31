@@ -32,7 +32,10 @@ pub struct PreviewAudio {
 }
 
 impl PreviewAudio {
-    /// Convert a 16-bit full-scale amplitude (0..=32768) to dBFS.
+    /// Convert a 16-bit full-scale amplitude (0..=32768, where 2^15 = 32768 is
+    /// `i16::MIN.unsigned_abs()` per two's-complement 16-bit PCM) to dBFS.
+    /// Exact digital silence returns `-96.0` dBFS (16-bit PCM silence floor
+    /// matching existing `PreviewAudio::db(0)`, ≈ 6.02 dB/bit × 16 bits, AES17).
     pub fn db(level: u32) -> f32 {
         if level == 0 {
             -96.0
@@ -41,7 +44,8 @@ impl PreviewAudio {
         }
     }
 
-    /// Convert a normalized full-scale amplitude (0.0..=1.0) to dBFS.
+    /// Convert a normalized full-scale amplitude (0.0..=1.0, where 1.0 = 0 dBFS
+    /// per AES17 / IEC 61606-3 digital full scale) to dBFS.
     pub fn norm_db(norm: f64) -> f64 {
         if norm <= 0.0 || !norm.is_finite() {
             -96.0
@@ -81,6 +85,7 @@ impl PreviewAudio {
     }
 
     fn update_peak_norm(&self, norm: f64) {
+        // Digital full-scale ceiling: 1.0 == 0 dBFS (AES17 / IEC 61606-3).
         let clamped = if norm.is_finite() && norm > 0.0 {
             norm.min(1.0)
         } else {
@@ -276,8 +281,10 @@ fn record_preview_f32(
     for &s in samples {
         let abs = f64::from(s).abs();
         if abs.is_finite() {
+            // Digital full-scale ceiling: 1.0 == 0 dBFS (AES17 / IEC 61606-3).
             peak_norm = peak_norm.max(abs.min(1.0));
         }
+        // Signed 16-bit two's-complement range: i16::MIN (-32768) ..= i16::MAX (32767).
         let q = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         peak = peak.max(q.unsigned_abs() as u32);
     }
@@ -290,6 +297,7 @@ fn scaled_peak_u32(peak_norm: f64) -> u32 {
     if !peak_norm.is_finite() || peak_norm <= 0.0 {
         0
     } else {
+        // Non-zero 16-bit magnitude range: 1..=32768 (|i16::MIN| = 2^15 = 32768).
         ((peak_norm * 32768.0).round() as u32).clamp(1, 32768)
     }
 }
@@ -489,8 +497,9 @@ pub fn preview_mpeg_ps_audio_with_options(
                 24 => (6 * channels, 2u64),
                 _ => unreachable!(),
             };
-            // Process in ~10 ms slices so live level updates and runtime duration limits
-            // take effect accurately even when PES packets carry long LPCM payloads.
+            // Streaming batch slice (10 ms = hz / 100, 100 Hz UI level cadence);
+            // does not truncate output because the loop consumes every complete
+            // DVD-Video Part 3 packing unit unless `options.max_duration_ms` is set.
             let target_batch_units = ((hz / 100) / unit_frames).max(1) as usize;
             let mut consumed = 0usize;
             while lpcm_pending.len().saturating_sub(consumed) >= unit_bytes {

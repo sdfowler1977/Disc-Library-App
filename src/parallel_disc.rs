@@ -85,10 +85,61 @@ fn all_drive_entries() -> Vec<Value> {
         .collect()
 }
 
+fn canonical_source_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+fn disc_tree_root(path: &Path) -> PathBuf {
+    if !path.is_dir() {
+        return path.to_path_buf();
+    }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return path.to_path_buf();
+    };
+    if name.eq_ignore_ascii_case("VIDEO_TS") || name.eq_ignore_ascii_case("BDMV") {
+        return path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| path.to_path_buf());
+    }
+    if name.eq_ignore_ascii_case("PLAYLIST")
+        || name.eq_ignore_ascii_case("CLIPINF")
+        || name.eq_ignore_ascii_case("STREAM")
+    {
+        if let Some(parent) = path.parent() {
+            if parent
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("BDMV"))
+            {
+                return parent
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| parent.to_path_buf());
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn resolve_drive(id: &str) -> Result<Drive, String> {
+    let candidate = Path::new(id);
+    let canon_candidate = std::fs::canonicalize(candidate).ok();
     let drive = disc::drives()
         .into_iter()
-        .find(|drive| drive.root.to_string_lossy() == id)
+        .find(|drive| {
+            drive.root.to_string_lossy() == id
+                || canon_candidate.as_ref().is_some_and(|target| {
+                    std::fs::canonicalize(&drive.root)
+                        .ok()
+                        .is_some_and(|root| root == *target)
+                })
+        })
         .ok_or_else(|| format!("Optical drive {id:?} is not currently enumerated"))?;
     if drive.key.is_empty() {
         return Err(format!(
@@ -128,20 +179,37 @@ fn source_path(item: &Value) -> Result<(PathBuf, Option<Drive>, String), String>
     match (item.get("drive_id"), item.get("source")) {
         (Some(Value::String(id)), None) if !id.trim().is_empty() => {
             let drive = resolve_drive(id.trim())?;
-            Ok((drive.root.clone(), Some(drive), id.trim().to_owned()))
+            let key = canonical_source_key(&drive.root);
+            Ok((drive.root.clone(), Some(drive), key))
         }
         (None, Some(Value::String(raw))) if !raw.trim().is_empty() => {
             let path = PathBuf::from(raw.trim());
             if !path.is_absolute() {
                 return Err("Disc image or folder source paths must be absolute".into());
             }
-            if !disc_image_path(&path) && !disc_tree_path(&path) {
+            let is_image = disc_image_path(&path);
+            let is_tree = !is_image && disc_tree_path(&path);
+            if !is_image && !is_tree {
                 return Err(format!(
                     "{} is not a readable disc image or VIDEO_TS/BDMV folder",
                     path.display()
                 ));
             }
-            Ok((path.clone(), None, path.display().to_string()))
+            if let Some(drive) = disc::drive_for_path(&path) {
+                if is_image {
+                    let key = canonical_source_key(&path);
+                    return Ok((path, Some(drive), key));
+                }
+                let key = canonical_source_key(&drive.root);
+                return Ok((drive.root.clone(), Some(drive), key));
+            }
+            if is_image {
+                let key = canonical_source_key(&path);
+                return Ok((path, None, key));
+            }
+            let root = disc_tree_root(&path);
+            let key = canonical_source_key(&root);
+            Ok((root, None, key))
         }
         (Some(_), Some(_)) => Err("Provide drive_id or source for each disc, not both".into()),
         _ => Err("Each disc requires a drive_id or source".into()),
@@ -218,6 +286,16 @@ fn update_config(config: &mut Config, item: &Value) -> Result<(), String> {
     config.validate()
 }
 
+/// Full FIPS 180-4 256-bit SHA-256 hex digest of a source identifier (64 hex
+/// characters, untruncated).
+fn drive_hash(id: &str) -> String {
+    let digest = Sha256::digest(id.as_bytes());
+    digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
 fn drive_tag(id: &str) -> String {
     let component = id
         .trim_end_matches(['/', '\\', ':'])
@@ -227,13 +305,8 @@ fn drive_tag(id: &str) -> String {
     let readable: String = component
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-        .take(18)
         .collect();
-    let digest = Sha256::digest(id.as_bytes());
-    let hash = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let hash = drive_hash(id);
     if readable.is_empty() {
         hash
     } else {
@@ -364,7 +437,11 @@ pub(crate) fn prepare(input: &Value, base_config: Config) -> Result<BatchPlan, S
         let key = output_key(&config, &job.name);
         if !output_names.insert(key) {
             let suffix = drive_tag(&source_key);
-            let name = disc::clean(&format!("{} ({suffix})", job.name));
+            let mut name = disc::clean(&format!("{} ({suffix})", job.name));
+            if name.is_empty() {
+                let hash = drive_hash(&source_key);
+                name = disc::clean(&format!("{} ({hash})", job.name));
+            }
             if name.is_empty() {
                 failures.push(IntakeFailure {
                     drive_id,
@@ -564,9 +641,11 @@ mod tests {
         assert!(source_path(&json!({"source": "relative.iso"}))
             .unwrap_err()
             .contains("absolute"));
-        assert!(source_path(&json!({"source": missing.display().to_string()}))
-            .unwrap_err()
-            .contains("not a readable disc image"));
+        assert!(
+            source_path(&json!({"source": missing.display().to_string()}))
+                .unwrap_err()
+                .contains("not a readable disc image")
+        );
         assert!(source_path(&json!({"drive_id": "/not/enumerated"}))
             .unwrap_err()
             .contains("not currently enumerated"));
@@ -603,10 +682,10 @@ mod tests {
     fn drive_tags_use_the_last_path_component() {
         let tag = drive_tag("/run/media/shawn/MOVIE");
         assert!(tag.starts_with("MOVIE-"));
-        assert_eq!(tag.len(), "MOVIE-".len() + 16);
+        assert_eq!(tag.len(), "MOVIE-".len() + 64);
         assert!(drive_tag("///").starts_with("disc-"));
         assert!(drive_tag("D:").starts_with("D-"));
-        assert_eq!(drive_tag("D:").len(), "D-".len() + 16);
+        assert_eq!(drive_tag("D:").len(), "D-".len() + 64);
     }
 
     #[test]
@@ -783,8 +862,14 @@ mod tests {
 
         // Both permits are still held: all 8 tasks must sit queued with zero worker threads spawned.
         let (live, spawned, peak_live, _peak_active, queued) = scheduler.stats();
-        assert_eq!(live, 0, "no worker thread may exist while all permits are held");
-        assert_eq!(spawned, 0, "no worker thread may be spawned before acquiring a permit");
+        assert_eq!(
+            live, 0,
+            "no worker thread may exist while all permits are held"
+        );
+        assert_eq!(
+            spawned, 0,
+            "no worker thread may be spawned before acquiring a permit"
+        );
         assert_eq!(peak_live, 0);
         assert_eq!(queued, 8);
 
@@ -806,9 +891,18 @@ mod tests {
         let (live, spawned, peak_live, peak_active, queued) = scheduler.stats();
         assert_eq!(live, 0);
         assert_eq!(queued, 0);
-        assert!(peak_live <= 2, "live threads exceeded pool bound: {peak_live}");
-        assert!(spawned <= 2, "worker pool spawned more threads than its bound: {spawned}");
-        assert!(peak_active <= 2, "active permits exceeded pool bound: {peak_active}");
+        assert!(
+            peak_live <= 2,
+            "live threads exceeded pool bound: {peak_live}"
+        );
+        assert!(
+            spawned <= 2,
+            "worker pool spawned more threads than its bound: {spawned}"
+        );
+        assert!(
+            peak_active <= 2,
+            "active permits exceeded pool bound: {peak_active}"
+        );
         assert!(
             peak_running.load(Ordering::SeqCst) <= 2,
             "concurrent executions exceeded pool bound"
@@ -931,7 +1025,10 @@ mod tests {
         assert!(events.iter().all(|(kind, _)| *kind == "stopped"));
         let (live, spawned, peak_live, _peak_active, queued) = scheduler.stats();
         assert_eq!(live, 0);
-        assert_eq!(spawned, 0, "cancelled queued tasks must not spawn any worker threads");
+        assert_eq!(
+            spawned, 0,
+            "cancelled queued tasks must not spawn any worker threads"
+        );
         assert_eq!(peak_live, 0);
         assert_eq!(queued, 0);
     }
@@ -1137,11 +1234,16 @@ mod tests {
         canonical.as_object_mut().unwrap().remove("content_digest");
         let canonical_json = serde_json::to_string(&canonical).unwrap();
         let computed = format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()));
-        assert_eq!(declared, computed, "operations widget content_digest must match");
+        assert_eq!(
+            declared, computed,
+            "operations widget content_digest must match"
+        );
 
         let intake = &doc["controls"]["parallel_disc_intake"];
         assert_eq!(intake["label"], json!("Parallel disc intake"));
-        let fields = intake["fields"].as_array().expect("parallel_disc_intake fields");
+        let fields = intake["fields"]
+            .as_array()
+            .expect("parallel_disc_intake fields");
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "all_drives:bool"));
         let drives_spec = fields
@@ -1171,5 +1273,425 @@ mod tests {
 
         let intro = &doc["controls"]["intro_credits_markers"];
         assert_eq!(intro["label"], json!("Intro/credits markers"));
+    }
+
+    struct MountRootsGuard {
+        previous: Option<(String, String)>,
+    }
+
+    impl MountRootsGuard {
+        fn set(roots: &[&Path]) -> Self {
+            let previous = crate::overrides::get_cli_override("mount_roots");
+            let joined = std::env::join_paths(roots)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            crate::overrides::set_cli_override("mount_roots", "--mounts", &joined);
+            Self { previous }
+        }
+
+        fn clear(&self) {
+            crate::overrides::remove_cli_override("mount_roots");
+        }
+    }
+
+    impl Drop for MountRootsGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some((flag, value)) => {
+                    crate::overrides::set_cli_override("mount_roots", flag, value)
+                }
+                None => crate::overrides::remove_cli_override("mount_roots"),
+            }
+        }
+    }
+
+    #[test]
+    fn queen_dvd_jobs_hold_batch_permit_when_workers_is_one() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-queen-permit");
+        let out = data.path.join("movies");
+        fs::create_dir_all(&out).unwrap();
+
+        // Two distinct DVD drives that are intentionally not currently mounted
+        // in `disc::drives()`, so `queen_program` acquires `reader_lock(&drive)`
+        // and enters its mount-wait loop inside Queen DVD processing.
+        let root_a = disc_tree(&data.path, "queen-a");
+        let root_b = disc_tree(&data.path, "queen-b");
+        let drive_a = Drive {
+            root: root_a.clone(),
+            label: "QUEEN_A".into(),
+            key: "0000000000000001-QUEEN_A".into(),
+            kind: "DVD".into(),
+        };
+        let drive_b = Drive {
+            root: root_b.clone(),
+            label: "QUEEN_B".into(),
+            key: "0000000000000002-QUEEN_B".into(),
+            kind: "DVD".into(),
+        };
+
+        let mut cfg = base_config(&out);
+        cfg.queen = true;
+        cfg.height = 1080;
+        cfg.detail = false;
+        cfg.remote = false;
+
+        let scheduler = JobScheduler::unbounded(4).unwrap();
+        let batch = scheduler.register_batch(1);
+        assert_eq!(batch.limit(), 1);
+
+        let (tx, rx) = mpsc::channel();
+        let mut job_a = Job::new(root_a, Some(drive_a));
+        job_a.name = "Queen Movie A".into();
+        let stop_a = Arc::clone(&job_a.stop);
+        let id_a = job_a.id.clone();
+
+        let mut job_b = Job::new(root_b, Some(drive_b));
+        job_b.name = "Queen Movie B".into();
+        let stop_b = Arc::clone(&job_b.stop);
+        let id_b = job_b.id.clone();
+
+        job_a
+            .spawn_in_batch(
+                tx.clone(),
+                cfg.clone(),
+                true,
+                Arc::clone(&scheduler),
+                Some(batch.id()),
+            )
+            .unwrap();
+
+        // Wait until Job A is actively inside `queen_dvd` -> `queen_program`.
+        let entered_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut a_in_queen = false;
+        while std::time::Instant::now() < entered_deadline {
+            if let Ok(update) = rx.recv_timeout(Duration::from_millis(50)) {
+                if update.id == id_a && update.note == "Waiting for the original DVD to mount" {
+                    a_in_queen = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            a_in_queen,
+            "first Queen DVD job must enter queen_program and hold its batch permit"
+        );
+
+        // Submit Job B into the same workers=1 batch while Job A is active in queen_dvd.
+        job_b
+            .spawn_in_batch(tx, cfg, true, Arc::clone(&scheduler), Some(batch.id()))
+            .unwrap();
+
+        // Job B must stay queued with no second worker started while Job A runs.
+        let observe_until = std::time::Instant::now() + Duration::from_millis(300);
+        let mut b_started_early = false;
+        while std::time::Instant::now() < observe_until {
+            if let Ok(update) = rx.recv_timeout(Duration::from_millis(25)) {
+                if update.id == id_b {
+                    b_started_early = true;
+                    break;
+                }
+            }
+        }
+        let (live, _spawned, peak_live, peak_active, queued) = scheduler.stats();
+        assert!(
+            !b_started_early,
+            "second Queen DVD job started concurrently inside a workers=1 batch"
+        );
+        assert_eq!(
+            live, 1,
+            "only one worker thread may run in a workers=1 batch"
+        );
+        assert_eq!(peak_live, 1, "peak live worker threads must stay at 1");
+        assert_eq!(
+            peak_active, 1,
+            "batch permit must stay held throughout queen_dvd"
+        );
+        assert_eq!(
+            queued, 1,
+            "second Queen DVD job must remain queued until first exits"
+        );
+
+        // Stop Job A and verify Job B only enters queen_dvd afterwards.
+        stop_a.store(true, Ordering::Release);
+        let mut a_done = false;
+        let mut b_in_queen = false;
+        let finish_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!a_done || !b_in_queen) && std::time::Instant::now() < finish_deadline {
+            if let Ok(update) = rx.recv_timeout(Duration::from_millis(50)) {
+                if update.id == id_a && !update.active() {
+                    a_done = true;
+                } else if update.id == id_b
+                    && update.note == "Waiting for the original DVD to mount"
+                {
+                    assert!(
+                        a_done,
+                        "Job B must not enter queen_dvd before Job A finishes"
+                    );
+                    b_in_queen = true;
+                }
+            }
+        }
+        assert!(
+            a_done && b_in_queen,
+            "Job B must run after Job A releases its permit"
+        );
+
+        stop_b.store(true, Ordering::Release);
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while scheduler.stats().0 != 0 && std::time::Instant::now() < drain_deadline {
+            let _ = rx.recv_timeout(Duration::from_millis(25));
+        }
+        let (live, _spawned, peak_live, peak_active, queued) = scheduler.stats();
+        assert_eq!(live, 0);
+        assert_eq!(queued, 0);
+        assert_eq!(peak_live, 1);
+        assert_eq!(peak_active, 1);
+    }
+
+    #[test]
+    fn mounted_video_ts_path_shares_physical_drive_identity_and_deduplicates() {
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-mounted-video-ts");
+        let out = data.path.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let mounted = disc_tree(&data.path, "optical-dvd");
+        let video_ts = mounted.join("VIDEO_TS");
+        let local_copy = disc_tree(&data.path, "local-dvd");
+        let _mounts = MountRootsGuard::set(&[&mounted]);
+
+        let expected_drive = disc::drives()
+            .into_iter()
+            .find(|d| d.root == mounted)
+            .expect("mounted optical drive must be enumerated");
+        assert_eq!(expected_drive.kind, "DVD");
+        assert!(!expected_drive.key.is_empty());
+
+        // 1. Submitting drive_id and its mounted VIDEO_TS folder in the same batch deduplicates.
+        let base = base_config(&out);
+        let plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 2,
+                "drives": [
+                    {"drive_id": mounted.display().to_string(), "title": "Mounted A", "feature": 1},
+                    {"source": video_ts.display().to_string(), "title": "Mounted B", "feature": 1}
+                ]
+            }),
+            base.clone(),
+        )
+        .unwrap();
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.failures.len(), 1);
+        assert!(plan.failures[0].message.contains("more than once"));
+        assert_eq!(plan.jobs[0].job.drive.as_ref(), Some(&expected_drive));
+        assert_eq!(plan.jobs[0].job.source, expected_drive.root);
+
+        // 2. Reverse order (source VIDEO_TS first, drive_id second) also attaches the physical
+        //    drive and rejects the duplicate drive_id.
+        let reverse = prepare(
+            &json!({
+                "action": "start",
+                "workers": 2,
+                "drives": [
+                    {"source": video_ts.display().to_string(), "title": "Mounted B", "feature": 1},
+                    {"drive_id": mounted.display().to_string(), "title": "Mounted A", "feature": 1}
+                ]
+            }),
+            base.clone(),
+        )
+        .unwrap();
+        assert_eq!(reverse.jobs.len(), 1);
+        assert_eq!(reverse.failures.len(), 1);
+        assert!(reverse.failures[0].message.contains("more than once"));
+        assert_eq!(reverse.jobs[0].job.drive.as_ref(), Some(&expected_drive));
+        assert_eq!(reverse.jobs[0].job.source, expected_drive.root);
+
+        // 3. Direct Job::new on the mounted VIDEO_TS path also binds the physical drive.
+        let direct = Job::new(video_ts.clone(), None);
+        assert_eq!(direct.drive.as_ref(), Some(&expected_drive));
+        assert_eq!(direct.source, expected_drive.root);
+
+        // 4. Ordinary non-mounted folders deduplicate root vs VIDEO_TS without attaching a drive.
+        let local_plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 2,
+                "drives": [
+                    {"source": local_copy.display().to_string(), "title": "Local A", "feature": 1},
+                    {"source": local_copy.join("VIDEO_TS").display().to_string(), "title": "Local B", "feature": 1}
+                ]
+            }),
+            base,
+        )
+        .unwrap();
+        assert_eq!(local_plan.jobs.len(), 1);
+        assert_eq!(local_plan.failures.len(), 1);
+        assert!(local_plan.failures[0].message.contains("more than once"));
+        assert!(local_plan.jobs[0].job.drive.is_none());
+    }
+
+    #[test]
+    fn mounted_video_ts_folder_job_honours_physical_drive_lock_and_media_change() {
+        use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+        let _lock = test_env_lock();
+        let data = TestDataDir::new("parallel-disc-mounted-lock");
+        let clip = data.path.join("tiny.m2v");
+        fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        let mounted = data.path.join("mounted-dvd");
+        let authored = crate::disc_mastering::operation(&json!({
+            "action": "author_dvd",
+            "source": clip.to_str().unwrap(),
+            "output": mounted.to_str().unwrap(),
+            "include_menu": false,
+        }))
+        .expect("author_dvd must succeed");
+        assert_eq!(authored["verified"], json!(true));
+        let video_ts = mounted.join("VIDEO_TS");
+        let out = data.path.join("library");
+        fs::create_dir_all(&out).unwrap();
+
+        let mounts = MountRootsGuard::set(&[&mounted]);
+        let drive = disc::drives()
+            .into_iter()
+            .find(|d| d.root == mounted)
+            .expect("mounted DVD must be enumerated");
+
+        // 1. Holding the physical drive lock blocks a mounted VIDEO_TS source job until released.
+        let reader = queue::reader_lock(&drive);
+        let guard = reader.lock().unwrap();
+
+        let mut cfg = base_config(&out);
+        cfg.queen = false;
+        cfg.eject = false;
+        let plan = prepare(
+            &json!({
+                "action": "start",
+                "workers": 1,
+                "drives": [{
+                    "source": video_ts.display().to_string(),
+                    "title": "Locked Folder Job",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": out.display().to_string()
+                }]
+            }),
+            cfg.clone(),
+        )
+        .unwrap();
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].job.drive.as_ref(), Some(&drive));
+
+        let scheduler = JobScheduler::new(1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        plan.jobs
+            .into_iter()
+            .next()
+            .unwrap()
+            .job
+            .spawn_with_scheduler(tx, cfg.clone(), true, Arc::clone(&scheduler))
+            .unwrap();
+
+        // While the physical drive lock is held, the job must not enter Reading or Saved.
+        let blocked_until = std::time::Instant::now() + Duration::from_millis(250);
+        while std::time::Instant::now() < blocked_until {
+            if let Ok(update) = rx.recv_timeout(Duration::from_millis(25)) {
+                assert!(
+                    !matches!(update.phase.as_str(), "Reading" | "Converting" | "Saved"),
+                    "mounted VIDEO_TS job bypassed physical drive lock: {} ({})",
+                    update.phase,
+                    update.note
+                );
+            }
+        }
+
+        // Release the physical drive lock; the job must now complete and save.
+        drop(guard);
+        let mut final_job = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(update) => {
+                    let done = !update.active();
+                    final_job = Some(update);
+                    if done {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let saved = final_job.expect("locked VIDEO_TS job must finish after drive lock releases");
+        assert_eq!(saved.phase, "Saved", "unexpected outcome: {}", saved.note);
+        assert!(saved.saved.is_file());
+
+        // 2. Removing the disc after planning must fail the mounted VIDEO_TS job with a media-change error.
+        let plan_ejected = prepare(
+            &json!({
+                "action": "start",
+                "workers": 1,
+                "drives": [{
+                    "source": video_ts.display().to_string(),
+                    "title": "Ejected Folder Job",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": out.display().to_string()
+                }]
+            }),
+            cfg.clone(),
+        )
+        .unwrap();
+        mounts.clear();
+        let (tx2, rx2) = mpsc::channel();
+        plan_ejected
+            .jobs
+            .into_iter()
+            .next()
+            .unwrap()
+            .job
+            .spawn_with_scheduler(tx2, cfg, true, scheduler)
+            .unwrap();
+        let mut ejected_outcome = None;
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline2 {
+            match rx2.recv_timeout(Duration::from_millis(100)) {
+                Ok(update) => {
+                    let done = !update.active();
+                    ejected_outcome = Some(update);
+                    if done {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let failed =
+            ejected_outcome.expect("ejected VIDEO_TS job must report media-change failure");
+        assert_eq!(
+            failed.phase, "Attention",
+            "expected Attention: {}",
+            failed.note
+        );
+        assert!(
+            failed.note.contains("Reinsert the original disc"),
+            "mounted VIDEO_TS job must detect disc removal: {}",
+            failed.note
+        );
     }
 }

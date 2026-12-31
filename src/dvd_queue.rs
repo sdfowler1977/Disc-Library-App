@@ -226,10 +226,25 @@ impl Job {
             }
         }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn queen_dvd(&mut self, tx: &Sender<Job>, cfg: &Config) -> R<()> {
-        self.queen_program(tx,cfg,None)
+        self.queen_program(tx, cfg, None, None)
     }
-    fn queen_program(&mut self,tx:&Sender<Job>,cfg:&Config,program_index:Option<&Record>)->R<()> {
+    fn queen_dvd_with_slot(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        worker_slot: Option<(&Arc<JobScheduler>, &mut Option<JobPermit>)>,
+    ) -> R<()> {
+        self.queen_program(tx, cfg, None, worker_slot)
+    }
+    fn queen_program(
+        &mut self,
+        tx: &Sender<Job>,
+        cfg: &Config,
+        program_index: Option<&Record>,
+        worker_slot: Option<(&Arc<JobScheduler>, &mut Option<JobPermit>)>,
+    ) -> R<()> {
         cfg.validate()?;
         let drive = self
             .drive
@@ -287,8 +302,14 @@ impl Job {
         }
         self.event(tx, "Queued", 0., "Waiting for DVD drive");
         let reader = crate::queue::reader_lock(&drive);
-        let permit = crate::queue::lock_reader(&reader, &self.stop)
-            .map_err(|_| "Reader interrupted")?;
+        let permit = crate::queue::lock_reader_for_job(&reader, &self.stop, worker_slot)
+            .map_err(|err| {
+                if err == "Drive worker interrupted" {
+                    "Reader interrupted".into()
+                } else {
+                    err
+                }
+            })?;
         self.check()?;
         let started = Instant::now();
         while !drives().contains(&drive) && started.elapsed() < Duration::from_secs(12) {

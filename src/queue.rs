@@ -69,6 +69,45 @@ pub(crate) fn lock_reader<'a>(lock: &'a Mutex<()>, stop: &AtomicBool) -> R<Mutex
     }
 }
 
+/// Acquire a physical drive lock for a worker job while preserving its
+/// scheduler permit across all active work. If the drive is already busy, the
+/// worker slot is released only while blocked waiting on the drive lock and
+/// reacquired for the same batch before returning.
+pub(crate) fn lock_reader_with_permit<'a>(
+    lock: &'a Mutex<()>,
+    stop: &AtomicBool,
+    scheduler: &Arc<JobScheduler>,
+    permit: &mut Option<JobPermit>,
+) -> R<MutexGuard<'a, ()>> {
+    if stop.load(Ordering::Acquire) {
+        return Err("Drive worker interrupted".into());
+    }
+    match lock.try_lock() {
+        Ok(guard) => return Ok(guard),
+        Err(TryLockError::Poisoned(_)) => return Err("Drive worker interrupted".into()),
+        Err(TryLockError::WouldBlock) => {}
+    }
+    let batch_id = permit.as_ref().and_then(JobPermit::batch_id);
+    drop(permit.take());
+    let guard = lock_reader(lock, stop)?;
+    let reacquired = scheduler
+        .acquire_worker(stop, batch_id)
+        .ok_or("Stopped before a disc worker became available")?;
+    *permit = Some(reacquired);
+    Ok(guard)
+}
+
+fn lock_reader_for_job<'a>(
+    lock: &'a Mutex<()>,
+    stop: &AtomicBool,
+    worker_slot: Option<(&Arc<JobScheduler>, &mut Option<JobPermit>)>,
+) -> R<MutexGuard<'a, ()>> {
+    match worker_slot {
+        Some((scheduler, permit)) => lock_reader_with_permit(lock, stop, scheduler, permit),
+        None => lock_reader(lock, stop),
+    }
+}
+
 struct BatchState {
     active: usize,
     limit: usize,
@@ -1038,7 +1077,15 @@ pub struct Job {
     pub extras_failed: Vec<crate::bonus_extras::FailedExtra>,
 }
 impl Job {
-    pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
+    pub fn new(mut p: PathBuf, mut d: Option<Drive>) -> Self {
+        if d.is_none() {
+            if let Some(drive) = crate::disc::drive_for_path(&p) {
+                if p.is_dir() {
+                    p = drive.root.clone();
+                }
+                d = Some(drive);
+            }
+        }
         let label = if let Some(x) = &d {
             x.label.clone()
         } else {
@@ -1452,25 +1499,28 @@ impl Job {
         cfg: &Config,
         approve: bool,
         scheduler: &Arc<JobScheduler>,
-        mut permit: JobPermit,
+        permit: JobPermit,
     ) -> R<()> {
+        let mut permit = Some(permit);
         self.check()?;
+        if self.drive.is_none() && self.ready.as_os_str().is_empty() {
+            if let Some(drive) = crate::disc::drive_for_path(&self.source) {
+                if self.source.is_dir() {
+                    self.source = drive.root.clone();
+                }
+                self.drive = Some(drive);
+            }
+        }
         if let Some(d)=self.drive.clone().filter(|d|self.ready.as_os_str().is_empty() && self.donor.is_none() && sound_pending(d)){
-            drop(permit);
-            return self.restore_sound(tx,cfg,&d);
+            return self.restore_sound(tx,cfg,&d,Some((scheduler,&mut permit)));
         }
         if self.trigger=="auto" && !self.manual.load(Ordering::Relaxed) && self.donor.is_none()
             && self.ready.as_os_str().is_empty() {
             if let Some(d) = self.drive.clone() {
-                let batch_id = permit.batch_id();
-                drop(permit);
                 let reader = reader_lock(&d);
-                let _reader = lock_reader(&reader, &self.stop)?;
+                let _reader = lock_reader_with_permit(&reader, &self.stop, scheduler, &mut permit)?;
                 let bonus = crate::playback::bonus_disc(&d);
                 drop(_reader);
-                permit = scheduler
-                    .acquire_worker(&self.stop, batch_id)
-                    .ok_or("Stopped before a disc worker became available")?;
                 if bonus {
                     self.check()?;
                     if !self.manual.load(Ordering::Relaxed) && drives().contains(&d) {
@@ -1499,7 +1549,6 @@ impl Job {
                                 let mut note =
                                     "Insert the movie disc. This DVD contains special features.";
                                 if cfg.eject {
-                                    drop(permit);
                                     let result = release_disc(&d);
                                     crate::reliability::step(self, result, "");
                                     if matches!(result, "eject_busy" | "eject_failed") {
@@ -1515,15 +1564,14 @@ impl Job {
             }
         }
         if let Some(folder)=self.donor.take(){
-            self.repair_from_folder(tx,cfg,&folder)?;
+            self.repair_from_folder_with_slot(tx,cfg,&folder,Some((scheduler,&mut permit)))?;
             if cfg.queen {
                 let drive=self.drive.as_ref().ok_or("Missing original disc identity")?;
                 if self.reusable_dvd(cfg,drive).is_none(){return Err("Repaired source did not match job settings".into())}
             }
         }
         if cfg.queen && self.drive.as_ref().is_some_and(|d|d.kind=="DVD") && self.ready.as_os_str().is_empty() {
-            drop(permit);
-            return self.queen_dvd(tx, cfg);
+            return self.queen_dvd_with_slot(tx, cfg, Some((scheduler, &mut permit)));
         }
         if self.ready.as_os_str().is_empty() {
             if let Some(d) = &self.drive {
@@ -1547,8 +1595,7 @@ impl Job {
                     crate::watch_folder_convert_live::stage_disc_image(&self.source, &staged)?;
                 }
                 staged
-            } else if self.drive.is_none()
-                && self.source.is_dir()
+            } else if self.source.is_dir()
                 && self.source.file_name().is_some_and(|name| {
                     name.to_string_lossy().eq_ignore_ascii_case("VIDEO_TS")
                         || name.to_string_lossy().eq_ignore_ascii_case("BDMV")
@@ -1558,22 +1605,32 @@ impl Job {
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| self.source.clone())
+            } else if self.source.is_dir()
+                && self.source.file_name().is_some_and(|name| {
+                    let s = name.to_string_lossy();
+                    s.eq_ignore_ascii_case("PLAYLIST")
+                        || s.eq_ignore_ascii_case("CLIPINF")
+                        || s.eq_ignore_ascii_case("STREAM")
+                })
+                && self.source.parent().and_then(Path::file_name).is_some_and(|name| {
+                    name.to_string_lossy().eq_ignore_ascii_case("BDMV")
+                })
+            {
+                self.source
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.source.clone())
             } else {
                 self.source.clone()
             };
             if self.options.is_empty() {
                 let reader = self.drive.as_ref().map(reader_lock);
-                // Hold the drive reader across the scan without occupying a
-                // disc worker slot, then take the slot back for the job.
+                // Hold the drive reader across the scan while retaining the
+                // batch worker permit (yielding only while waiting on a busy drive).
                 let _scan_guard = match reader.as_ref() {
                     Some(lock) => {
-                        let batch_id = permit.batch_id();
-                        drop(permit);
-                        let guard = lock_reader(lock, &self.stop)?;
-                        permit = scheduler
-                            .acquire_worker(&self.stop, batch_id)
-                            .ok_or("Stopped before a disc worker became available")?;
-                        Some(guard)
+                        Some(lock_reader_with_permit(lock, &self.stop, scheduler, &mut permit)?)
                     }
                     None => None,
                 };
@@ -1619,13 +1676,7 @@ impl Job {
                 let drive_lock = self.drive.as_ref().map(reader_lock);
                 let _permit = match drive_lock.as_ref() {
                     Some(lock) => {
-                        let batch_id = permit.batch_id();
-                        drop(permit);
-                        let guard = lock_reader(lock, &self.stop)?;
-                        permit = scheduler
-                            .acquire_worker(&self.stop, batch_id)
-                            .ok_or("Stopped before a disc worker became available")?;
-                        Some(guard)
+                        Some(lock_reader_with_permit(lock, &self.stop, scheduler, &mut permit)?)
                     }
                     None => None,
                 };
