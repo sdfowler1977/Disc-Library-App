@@ -3069,6 +3069,7 @@ impl App {
         let allow_library_catalog = key == "lib:library"
             || key == "lib:playlists"
             || key == "lib:watch"
+            || key == "lib:versions"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
@@ -4005,6 +4006,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("media_versions_ui.rs");
 include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
@@ -6409,6 +6411,69 @@ mod ui_tests {
             QUIT.swap(false, Ordering::Relaxed),
             "MENU_QUIT must signal the product event loop to quit cleanly"
         );
+    }
+
+    #[test]
+    fn capture_performance_gui_reports_live_warnings_and_keeps_recording() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-performance-gui");
+        let mut settings = crate::engine_cli::runtime_settings().unwrap();
+        for key in ["audio.mic_device_1", "audio.desktop_device_1"] {
+            settings.set_user(key, crate::settings_registry::SettingValue::Text("Disabled".into())).unwrap();
+        }
+        crate::engine_cli::save_runtime_settings(&settings).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().name == "Color" { break; }
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(app.has_active_capture(), "{}", app.status);
+        let operation = |input: &str| crate::engine_cli::gui_operation("capture_performance", input);
+        operation(r#"{"action":"thresholds","window_frames":1,"render_ms_warn":0}"#).unwrap();
+        assert!(operation(r#"{"action":"thresholds","window_frames":0}"#).is_err());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            app.poll();
+            if let Some(view) = crate::capture_performance::live_status() {
+                if view["warnings"]["active"].as_array().unwrap().iter()
+                    .any(|warning| warning["metric"] == "render_ms") {
+                    assert!(view["latest"]["memory_load_percent"].is_number());
+                    assert_eq!(view["audio_underruns"], 0, "video-only scene");
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "{}", app.status);
+            thread::sleep(Duration::from_millis(30));
+        }
+        for mode in ["standard", "professional"] {
+            app.action(&format!("capmode:{mode}")).unwrap();
+            let mut canvas = Canvas::new(1920, 1080);
+            app.draw(&mut canvas);
+            if mode == "standard" {
+                let mut bottom = 0;
+                for action in ["capautorec", "auto", "eject", "cap_src_mgr_open"] {
+                    let hit = app.hits.iter().find(|hit| hit.action == action).unwrap();
+                    assert!(hit.y >= bottom, "{action} overlaps the previous row during capture");
+                    bottom = hit.y + hit.h;
+                }
+            }
+            if let Ok(dir) = std::env::var("DISC_TEST_CAPTURE_PERFORMANCE_IMAGES") {
+                canvas.save_snapshot(&format!("{dir}/capture-{mode}.png"), "Capture performance");
+            }
+            assert!(app.has_active_capture());
+        }
+        app.action("cs_record").unwrap();
+        assert!(!app.has_active_capture());
+        let status = operation(r#"{"action":"status"}"#).unwrap();
+        assert_eq!(status["active"], false);
+        assert!(status["frames"].as_u64().unwrap() > 0);
     }
 
     #[test]
