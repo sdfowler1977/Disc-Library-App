@@ -6,10 +6,12 @@
 //!   with bit-exact lossless remuxing, `ParallelNeuralPool` AI upscaling, HDR/10-bit EBML
 //!   preservation, Blu-ray PGS -> VobSub subtitle preservation, and never-downgrade floor.
 //! - Hi-Res Lossless & Lossy Audio extraction/conversion (`.flac`, `.wav`, `.m4a`, `.ac3`)
-//!   from any supported video OR audio source (`.wav`, `.flac`, `.ac3`, `.m4a`):
+//!   from any supported video OR audio source (`.wav`, `.flac`, `.au`/`.snd`, `.ac3`, `.m4a`):
 //!   - Genuine RFC 9639 Fixed-LPC (orders 0..=4) + Mid-Side Stereo + Rice/Rice2 compressed
 //!     FLAC encoder & decoder with RFC 1321 STREAMINFO MD5, CRC-8, and CRC-16 (16-bit & 24-bit).
 //!   - 16-bit & 24-bit Hi-Res RIFF WAVE reader & writer (plus 32-bit float WAV input).
+//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM and float decoding,
+//!     detected by content, preserving sample rate, channels and sample fidelity.
 //!   - ITU-R BS.1770 / EBU R128 loudness mastering + 4x oversampled true-peak look-ahead
 //!     limiting via `crate::audio_mastering`.
 //!   - Per-track audio selection and batch folder conversion.
@@ -20,6 +22,7 @@ use crate::media_pipeline::{self, aac, aac_lc, ac3, mkv, mp2, mp4, profile, ps, 
 use crate::quality::Quality;
 use crate::conversion_resources::{self, Profile};
 use crate::media_pipeline::compute::ConversionSchedule;
+use disc_library::audio_codecs::au;
 use disc_library::audio_codecs::flac::Md5;
 mod pcm;
 use std::fs::{self, File};
@@ -341,6 +344,8 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "m2v"
             | "wav"
             | "flac"
+            | "au"
+            | "snd"
             | "m4a"
             | "ac3"
     )
@@ -1573,7 +1578,7 @@ fn encode_video_with_export_settings(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / M4A / AC-3)
+// Pure-Rust Audio Extraction, Decoding & Mastering (WAV / FLAC / AU / M4A / AC-3)
 // ---------------------------------------------------------------------------
 
 enum ExtractedAudio {
@@ -1638,6 +1643,36 @@ fn extract_audio_track(
             sample_rate: sr,
             channels: ch,
             bit_depth: bps,
+            samples,
+        });
+    }
+    // A Sun/NeXT AU file is recognized by its content, exactly like the
+    // library import path, so `--convert` accepts `.au` and `.snd` sources.
+    if au::looks_like_au(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let header = au::parse(&bytes)?;
+        let frames = header.frames().saturating_mul(usize::from(header.channels));
+        if let Some(job) = job {
+            job.ensure(frames.saturating_mul(8) as u64)?;
+        }
+        // Quantize the codec's normalized samples onto the pipeline grid that
+        // carries their full fidelity. Every AU encoding round-trips exactly
+        // through its own scale, so integer sources stay bit-exact and float
+        // sources land on the same 24-bit grid the 32-bit float WAV path uses.
+        let bits = au::conversion_bit_depth(header.encoding);
+        let (scale, low, high) = if bits == 24 {
+            (8_388_608.0f64, -8_388_608.0f64, 8_388_607.0f64)
+        } else {
+            (32_768.0f64, -32_768.0f64, 32_767.0f64)
+        };
+        let samples = au::decode_range(&bytes, &header, 0, header.data_size as usize)?
+            .into_iter()
+            .map(|s| (f64::from(s) * scale).round().clamp(low, high) as i32)
+            .collect();
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: header.sample_rate,
+            channels: header.channels as u16,
+            bit_depth: bits,
             samples,
         });
     }
