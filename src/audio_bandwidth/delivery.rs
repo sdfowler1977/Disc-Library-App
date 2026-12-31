@@ -3,8 +3,7 @@
 use super::{audio_io, check, AudioFormat, MediaProgram, Soundtrack, R};
 use crate::media_pipeline::{
     matroska_soundtrack, mkv,
-    mp4::{self, Mp4Brand},
-    soundtrack,
+    mp4::{self, sample_edits::soundtrack, Mp4Brand},
 };
 use std::{
     fs::{self, File},
@@ -305,7 +304,7 @@ impl<'a> Target<'a> {
                             samples: &track.samples,
                         })
                         .collect();
-                    soundtrack::write(source, path, brand, &tracks, stop)?;
+                    soundtrack::write_bandwidth(source, path, brand, &tracks, stop)?;
                 } else {
                     let encoded = program
                         .video_decoded
