@@ -7802,6 +7802,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"recursive":true,"samples":12,"similarity_percent":90.0,"tagged_percent":78.0,"tolerance_ms":1000,"workers":0}"#,
     ),
     (
+        "portable_device_transfer",
+        "Transfer selected library items, playlists or collections to a connected portable, removable or network destination (scan, plan, transfer, status, profile_save, profile_list or profile_delete; destination, format, height, folder_template, file_template, include_subtitles, include_artwork, collision, verify, workers, reserve_bytes, items, playlist, collection, root, name)",
+        r#"{"format":"source","height":0,"folder_template":"{title}","file_template":"{title}","include_subtitles":true,"include_artwork":true,"collision":"rename","verify":true,"workers":0,"reserve_bytes":0}"#,
+    ),
+    (
         "library_export",
         "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
@@ -15474,6 +15479,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "dvd_remote"
         || key == "watch_state"
         || key == "media_version_grouping"
+        || key == "portable_device_transfer"
+        || key.starts_with("portable_device_transfer.")
         || key == "library_playlists"
         || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")

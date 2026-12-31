@@ -3108,6 +3108,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             crate::library_export::validate_request_fields(fields)?;
         }
         "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
+        "portable_device_transfer" => crate::portable_device_transfer::validate(fields, false)?,
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -7902,6 +7903,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         "transport_srt"
             | "job_notifications"
             | "autopilot"
+            | "portable_device_transfer"
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
@@ -8542,6 +8544,9 @@ fn operation_defaults_inner(
     if name == "media_version_grouping" {
         crate::media_version_grouping::validate(&values, true)?;
     }
+    if name == "portable_device_transfer" {
+        crate::portable_device_transfer::validate(&values, true)?;
+    }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
     }
@@ -9155,6 +9160,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::media_version_grouping::operation(&x, Some(cancel))
         }
+        "portable_device_transfer" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::portable_device_transfer::operation(&x, Some(cancel))
+        }
         "teletext_subtitles" => {
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
@@ -9532,6 +9542,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "clip_color_match"
             | "library_export"
             | "media_version_grouping"
+            | "portable_device_transfer"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -9700,6 +9711,24 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // The portable transfer reads a different field set per action, so a
+    // saved default is dropped for the fields the action does not read. The
+    // action defaults to "scan", the same default the module itself applies
+    // to a request without an action.
+    let portable_device_transfer_allowed = if name == "portable_device_transfer" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "scan".to_owned());
+        let allowed = crate::portable_device_transfer::allowed_fields_for_action(&action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // The caption burn-in action is optional, so the request without one
     // takes the report action's field list; the request itself is validated
     // against the same list before it reaches the operation.
@@ -9854,6 +9883,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "library_export" | "library_search" | "live_voice_chain" | "audio_vibrato" | "audio_phaser" | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "media_version_grouping"
+                | "portable_device_transfer"
                 | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
@@ -10059,6 +10089,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(allowed) = action_allowed
             .or(library_export_allowed)
             .or(library_search_allowed)
+            .or(portable_device_transfer_allowed)
         {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -11201,6 +11232,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
+        "portable_device_transfer" => crate::portable_device_transfer::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),

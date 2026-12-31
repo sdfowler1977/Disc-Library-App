@@ -1043,6 +1043,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "surround_upmix"
                 | "library_export"
                 | "media_version_grouping"
+                | "portable_device_transfer"
                 | "library_search"
                 | "media_metadata"
                 | "live_voice_chain"
