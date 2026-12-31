@@ -19,6 +19,8 @@ pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod composition_outputs;
+pub mod studio_compositor;
 pub mod simulcast_failover;
 pub mod stream_health;
 pub mod jpeg;
