@@ -1,6 +1,6 @@
-//! VHS time-base, chroma-delay, head-switching and dropout engine.
+//! VHS time-base, chroma-delay, head-switching, dot-crawl and dropout engine.
 //!
-//! Four stages run over the 8-bit 4:2:0 planar pictures of a capture, in this
+//! Six stages run over the 8-bit 4:2:0 planar pictures of a capture, in this
 //! order:
 //!
 //! 1. Head-switching crop and inpaint. The head switch at a field join leaves
@@ -21,23 +21,36 @@
 //!    every line is resampled by its correction with a cubic kernel. A
 //!    periodicity measure reports the repeat distance of the helical-scan
 //!    component of the error.
-//! 4. Chroma-delay alignment. The chroma planes are matched against the luma
+//! 4. Sub-line refinement, when `subline_refine` is set. The sibling engine
+//!    of the [`comb`] module measures every line segment against the segments
+//!    around it and applies the sub-line correction the whole-line matched
+//!    filter of stage three cannot see, then locks the chroma edges with the
+//!    luma detail they carry.
+//! 5. Dot-crawl separation, when `dot_crawl` is set. The two-line cancellation
+//!    of the [`comb`] module removes the subcarrier riding on the luma. The
+//!    cancellation presumes the line alignment stages three and four provide,
+//!    so it runs after them.
+//! 6. Chroma-delay alignment. The chroma planes are matched against the luma
 //!    detail they carry, the residual horizontal delay is measured to subpixel
 //!    accuracy by normalised cross-correlation, and both chroma planes are
 //!    resampled by it.
 //!
 //! The stages run in this order on purpose: the band and the dropouts are
 //! removed first so the time-base measurement sees clean lines, the time base
-//! is corrected next so the chroma measurement sees the corrected luma, and
-//! the chroma delay is aligned last against that corrected luma.
+//! is corrected next so the chroma measurement sees the corrected luma, the
+//! dot crawl is separated once the lines are aligned, and the chroma delay is
+//! aligned last against that corrected luma.
 //!
 //! Everything is plain Rust over byte planes: no pointer, no operating system
 //! call beyond the thread count, no third-party runtime. A banded run writes
 //! the same bytes as a single-threaded one.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
 use crate::vhs_restore::Clip;
 use std::thread;
+
+pub mod comb;
+pub mod line_refine;
 
 // ---------------------------------------------------------------- settings
 
@@ -78,6 +91,17 @@ pub struct Settings {
     /// Drift, in code values, between the temporal reference and the current
     /// picture that still counts as a static scene.
     pub temporal_motion_limit: f64,
+    /// Refine the time base below whole lines after the time-base stage. The
+    /// segment measurement of the [`line_refine`] engine removes the sub-line
+    /// component the whole-line matched filter cannot see, and locks the
+    /// chroma edges with the luma detail they carry. The stage takes its
+    /// correction limit and strength from `jitter_limit` and
+    /// `jitter_strength`.
+    pub subline_refine: bool,
+    /// Separate the dot crawl from the luma after the time base is corrected.
+    /// The two-line cancellation needs the line alignment the time-base and
+    /// sub-line stages provide, so it runs after them.
+    pub dot_crawl: bool,
 }
 
 impl Default for Settings {
@@ -97,6 +121,8 @@ impl Default for Settings {
             dropout_max_run: 8,
             temporal_reference: true,
             temporal_motion_limit: 24.0,
+            subline_refine: false,
+            dot_crawl: false,
         }
     }
 }
@@ -126,6 +152,30 @@ pub struct Metrics {
     pub luma_noise: f64,
     /// Chroma deviation from the plane mean, in code values.
     pub chroma_noise: f64,
+    /// Standard deviation of the sub-line time-base error at the boundary of
+    /// the refinement stage, in pixels.
+    pub subline_jitter: f64,
+    /// Largest absolute sub-line line offset at the boundary of the
+    /// refinement stage, in pixels.
+    pub subline_peak: f64,
+    /// Mean absolute chroma edge misalignment at the boundary of the
+    /// refinement stage, in chroma samples.
+    pub chroma_misalignment: f64,
+    /// Mean match confidence the sub-line refinement trusted, from 0 to 1.
+    /// Carried by the before measurement of the pass.
+    pub subline_confidence: f64,
+    /// Field strips the refinement stage processed across the capture.
+    pub refinement_strips: usize,
+    /// Subcarrier-band amplitude of the dot crawl at the boundary of the
+    /// separation stage, in code values.
+    pub dot_crawl: f64,
+    /// Pixels the comb stage separated across the capture.
+    pub combed_pixels: usize,
+    /// Frames whose luma the comb stage carried through unchanged for want
+    /// of crosstalk.
+    pub comb_backed_off: usize,
+    /// Mean absolute crosstalk the comb stage removed, in code values.
+    pub crosstalk_removed: f64,
 }
 
 /// Outcome of one correction pass.
@@ -153,6 +203,15 @@ struct Totals {
     dropout_samples: usize,
     luma_noise: f64,
     chroma_noise: f64,
+    subline_jitter: f64,
+    subline_peak: f64,
+    chroma_misalignment: f64,
+    subline_confidence: f64,
+    refinement_strips: usize,
+    dot_crawl: f64,
+    combed_pixels: usize,
+    comb_backed_off: usize,
+    crosstalk_removed: f64,
 }
 
 impl Totals {
@@ -167,6 +226,15 @@ impl Totals {
         self.dropout_samples += measured.dropout_samples;
         self.luma_noise += measured.luma_noise;
         self.chroma_noise += measured.chroma_noise;
+        self.subline_jitter += measured.subline_jitter;
+        self.subline_peak = self.subline_peak.max(measured.subline_peak);
+        self.chroma_misalignment += measured.chroma_misalignment;
+        self.subline_confidence += measured.subline_confidence;
+        self.refinement_strips += measured.refinement_strips;
+        self.dot_crawl += measured.dot_crawl;
+        self.combed_pixels += measured.combed_pixels;
+        self.comb_backed_off += measured.comb_backed_off;
+        self.crosstalk_removed += measured.crosstalk_removed;
     }
     fn finish(self) -> Metrics {
         let n = self.frames.max(1) as f64;
@@ -180,6 +248,15 @@ impl Totals {
             dropout_samples: self.dropout_samples,
             luma_noise: self.luma_noise / n,
             chroma_noise: self.chroma_noise / n,
+            subline_jitter: self.subline_jitter / n,
+            subline_peak: self.subline_peak,
+            chroma_misalignment: self.chroma_misalignment / n,
+            subline_confidence: self.subline_confidence / n,
+            refinement_strips: self.refinement_strips,
+            dot_crawl: self.dot_crawl / n,
+            combed_pixels: self.combed_pixels,
+            comb_backed_off: self.comb_backed_off,
+            crosstalk_removed: self.crosstalk_removed / n,
         }
     }
 }
@@ -1255,7 +1332,111 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 .fold(0.0f64, |peak, v| peak.max(v.abs()));
         }
 
-        // Stage four: the chroma delay is measured against the corrected luma
+        // Stage four: the sub-line refinement removes the component of the
+        // time-base error that lives inside a line, which the whole-line
+        // matched filter of stage three cannot see. It runs on the corrected
+        // picture, so its segment measurement starts from the coarse state,
+        // and the residual the report carries is measured after it.
+        if settings.subline_refine {
+            let refine_settings = line_refine::Settings {
+                workers: settings.workers,
+                jitter_limit,
+                jitter_strength: settings.jitter_strength,
+                field_order: refine_field_order(clip.field_order),
+                ..Default::default()
+            };
+            let refined = line_refine::refine(
+                &clip.luma,
+                w,
+                h,
+                &clip.cb,
+                &clip.cr,
+                cw,
+                ch,
+                &refine_settings,
+            );
+            // The refinement's own measurement of the stage boundary reaches
+            // the report: the sub-line error before and after the pass, the
+            // chroma misalignment the edge lock found, how much the
+            // measurement that drove the correction was trusted, and the
+            // field strips the pass processed.
+            pre.subline_jitter = refined.metrics.jitter_before;
+            pre.subline_peak = refined.metrics.jitter_peak_before;
+            pre.chroma_misalignment = refined.metrics.chroma_misalignment_before;
+            pre.subline_confidence = refined.metrics.confidence;
+            post.subline_jitter = refined.metrics.jitter_after;
+            post.subline_peak = refined.metrics.jitter_peak_after;
+            post.chroma_misalignment = refined.metrics.chroma_misalignment_after;
+            post.refinement_strips = refined.metrics.strips;
+            clip.luma = refined.luma;
+            clip.cb = refined.cb;
+            clip.cr = refined.cr;
+            if jitter_enabled {
+                let residual = measure_jitter(
+                    &clip.luma,
+                    w,
+                    h,
+                    jitter_limit.round() as usize,
+                    settings.jitter_confidence,
+                    bands,
+                );
+                post.jitter = rms(&residual.shifts);
+                post.jitter_peak = residual
+                    .shifts
+                    .iter()
+                    .fold(0.0f64, |peak, v| peak.max(v.abs()));
+            }
+        }
+
+        // Stage five: the dot crawl rides on the luma as a subcarrier. The
+        // two-line cancellation of the comb removes it once the lines are
+        // aligned, which stages three and four have done.
+        if settings.dot_crawl {
+            let comb_settings = comb::Settings {
+                workers: settings.workers,
+                ..Default::default()
+            };
+            // The subcarrier amplitude the picture carries at the stage
+            // boundary, measured with the comb's own instrument before the
+            // stage touches it.
+            pre.dot_crawl = comb::dot_crawl_energy(
+                &clip.luma,
+                w,
+                h,
+                comb_settings.subcarrier_period,
+                &comb_settings,
+            );
+            let separated = comb::separate_planar(
+                &clip.luma,
+                w,
+                h,
+                &clip.cb,
+                &clip.cr,
+                cw,
+                ch,
+                &comb_settings,
+            );
+            // The comb's measurement of the stage boundary reaches the
+            // report: the subcarrier energy that remains after the
+            // separation, the pixels the comb separated, the frames it
+            // carried through unchanged, and the crosstalk amplitude it
+            // removed, measured from the plane it wrote.
+            post.dot_crawl = separated.luma_metrics.after;
+            post.combed_pixels =
+                separated.luma_metrics.combed_pixels + separated.chroma_metrics.combed_pixels;
+            post.comb_backed_off = usize::from(separated.luma_metrics.backed_off);
+            post.crosstalk_removed = separated
+                .luma_crosstalk
+                .iter()
+                .map(|value| (*value as i64 - 128).unsigned_abs())
+                .sum::<u64>() as f64
+                / separated.luma_crosstalk.len().max(1) as f64;
+            clip.luma = separated.luma;
+            clip.cb = separated.cb;
+            clip.cr = separated.cr;
+        }
+
+        // Stage six: the chroma delay is measured against the corrected luma
         // and removed last.
         if settings.chroma_align {
             let delay = measure_chroma_delay(
@@ -1298,6 +1479,20 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
     report.before = before.finish();
     report.after = after.finish();
     Ok(report)
+}
+
+/// The field layout of the capture in the vocabulary of the refinement
+/// engine, which keeps its own copy of the enum so the two engines stay
+/// independently compilable.
+fn refine_field_order(order: crate::vhs_restore::FieldOrder) -> line_refine::FieldOrder {
+    match order {
+        crate::vhs_restore::FieldOrder::Unknown => line_refine::FieldOrder::Unknown,
+        crate::vhs_restore::FieldOrder::Progressive => line_refine::FieldOrder::Progressive,
+        crate::vhs_restore::FieldOrder::TopFieldFirst => line_refine::FieldOrder::TopFieldFirst,
+        crate::vhs_restore::FieldOrder::BottomFieldFirst => {
+            line_refine::FieldOrder::BottomFieldFirst
+        }
+    }
 }
 // ---------------------------------------------------------------- tests
 

@@ -8,25 +8,13 @@
 // the page restates none of them and shows the engine's refusal when the
 // engine gives one.
 
-/// The bytes held back from a volume before a box set is written to it: the
-/// operating system's own writes and the headroom a batch needs to finish.
-const SERIES_VOLUME_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-
-/// The soundtrack channel count a planned episode is estimated with. A
-/// planned episode carries no soundtrack probe, so the estimate prices the
-/// stereo layout the engine delivers for a source of fewer than six channels.
-const SERIES_PLANNED_CHANNELS: u32 = 2;
-
-/// The episode and disc rows the plan list shows before it stops.
-const SERIES_LISTED_ROWS: usize = 9;
-
 /// The Series Planner page's state: the two shipped widget surfaces the page
 /// drives, the request the operator typed and what the engine answered.
 struct SeriesPanel {
     /// The series planner widget, bound to the series engine.
-    planner: crate::dazzle_series_widgets::SeriesPlannerSurface,
+    planner: crate::series_widgets::SeriesPlannerSurface,
     /// The delivery profile widget, bound to the delivery engine.
-    profiles: crate::dazzle_series_widgets::DeliveryProfilesSurface,
+    profiles: crate::series_widgets::DeliveryProfilesSurface,
     /// Which field keyboard input routes to. Empty when no field is focused.
     editing: String,
     /// The series name the plan is written under.
@@ -50,8 +38,8 @@ struct SeriesPanel {
 impl Default for SeriesPanel {
     fn default() -> Self {
         Self {
-            planner: crate::dazzle_series_widgets::SeriesPlannerSurface::new(),
-            profiles: crate::dazzle_series_widgets::DeliveryProfilesSurface::new(),
+            planner: crate::series_widgets::SeriesPlannerSurface::new(),
+            profiles: crate::series_widgets::DeliveryProfilesSurface::new(),
             editing: String::new(),
             show: String::new(),
             year: String::new(),
@@ -97,33 +85,32 @@ impl SeriesPanel {
     /// The discs come from the request file the form names, because only a
     /// disc read carries a title inventory; the series name, the year, the
     /// season, the library root and the container come from the form and
-    /// override whatever the file carries. The whole request goes through the
-    /// engine's own parser, so the form cannot describe a request the engine
-    /// would refuse for a shape it does not carry.
+    /// override whatever the file carries. Resolution and parsing go through
+    /// the engine's own `request_of` entry point, so the form, the Operations
+    /// panel, the command line and the RPC surface share one contract.
     fn request(&self) -> R<crate::series_planner::PlannerRequest> {
         let mut value = serde_json::Map::new();
         let named = self.request_file.trim();
         if !named.is_empty() {
-            let text =
-                fs::read_to_string(named).map_err(|e| format!("The request file cannot be read: {e}"))?;
-            let file: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|e| format!("The request file is not JSON: {e}"))?;
-            match file.as_object() {
-                Some(map) => {
-                    for (key, item) in map {
-                        value.insert(key.clone(), item.clone());
-                    }
-                }
-                None => return Err("The request file must carry a JSON object.".to_owned()),
-            }
+            value.insert("request_file".into(), serde_json::json!(named));
         }
         if !self.show.trim().is_empty() {
             value.insert("show".into(), serde_json::json!(self.show.trim()));
         }
-        if let Ok(year) = self.year.trim().parse::<u16>() {
+        if !self.year.trim().is_empty() {
+            let year = self
+                .year
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "Year must be a whole number.".to_owned())?;
             value.insert("year".into(), serde_json::json!(year));
         }
-        if let Ok(season) = self.season.trim().parse::<u16>() {
+        if !self.season.trim().is_empty() {
+            let season = self
+                .season
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| "Season must be a whole number.".to_owned())?;
             value.insert("season".into(), serde_json::json!(season));
         }
         if !self.destination.trim().is_empty() {
@@ -133,10 +120,7 @@ impl SeriesPanel {
             );
         }
         if !self.extension.trim().is_empty() {
-            value.insert(
-                "extension".into(),
-                serde_json::json!(self.extension.trim()),
-            );
+            value.insert("extension".into(), serde_json::json!(self.extension.trim()));
         }
         crate::series_planner::request_of(&serde_json::Value::Object(value))
     }
@@ -155,15 +139,18 @@ impl App {
         // carries no tab for this page, so Back is the only way off it.
         c.icon(33, top - 30, "queue", CYAN);
         c.txt(57, top - 42, 320, "Series planner", 21, true, WHITE);
-        c.txt(
-            392,
-            top - 38,
-            (w - 572).max(120),
-            "Order the discs, number the episodes and check the box set.",
-            14,
-            false,
-            MUTED,
-        );
+        let subtitle_w = w - 572;
+        if subtitle_w > 0 {
+            c.txt(
+                392,
+                top - 38,
+                subtitle_w,
+                "Order the discs, number the episodes and check the box set.",
+                14,
+                false,
+                MUTED,
+            );
+        }
         self.btn(c, w - 164, top - 44, 140, 28, "close", "Back", 0);
 
         // Left column: the request the plan is built from. The row height is
@@ -182,7 +169,16 @@ impl App {
         self.series_field(c, x, sw, &mut y, "series_request", "Request file", true);
         self.btn(c, x, y + 8, 156, 40, "series_load", "Load request", 0);
         self.btn(c, x + 168, y + 8, 156, 40, "series_plan", "Plan library", 1);
-        self.btn(c, x + 336, y + 8, 156, 40, "series_volume", "Check volume", 0);
+        self.btn(
+            c,
+            x + 336,
+            y + 8,
+            156,
+            40,
+            "series_volume",
+            "Check volume",
+            0,
+        );
         if !self.series.note.is_empty() {
             c.text(x, y + 56, sw, 24, &self.series.note, 13, false, AMBER, 1);
         }
@@ -190,9 +186,8 @@ impl App {
         // The commands the shipped widget declares, read from the declaration
         // itself so the page cannot drift from the shipped document. The list
         // is drawn only where the panel carries all of it.
-        let commands =
-            crate::dazzle_series_widgets::declared_commands(self.series.planner.declaration());
-        let listed = y + 68;
+        let commands = crate::series_widgets::declared_commands(self.series.planner.declaration());
+        let listed = y + 88;
         if listed + 28 + 22 * commands.len() as i32 <= bottom - 8 {
             c.txt(x, listed, sw, "Widget commands", 15, true, WHITE);
             for (index, (command, summary)) in commands.iter().enumerate() {
@@ -262,8 +257,7 @@ impl App {
                     lines.push((note.clone(), false, MUTED));
                 }
                 lines.push(("Episodes".to_owned(), true, WHITE));
-                let shown = plan.episodes.len().min(SERIES_LISTED_ROWS);
-                for episode in plan.episodes.iter().take(shown) {
+                for episode in &plan.episodes {
                     lines.push((
                         format!(
                             "S{:02}E{:02}  {} · {} min · {}",
@@ -277,20 +271,13 @@ impl App {
                         SOFT,
                     ));
                 }
-                if plan.episodes.len() > shown {
-                    lines.push((
-                        format!(
-                            "… {} more of {}",
-                            plan.episodes.len() - shown,
-                            plan.episodes.len()
-                        ),
-                        false,
-                        MUTED,
-                    ));
-                }
                 lines.push(("Discs".to_owned(), true, WHITE));
-                for disc in plan.discs.iter().take(SERIES_LISTED_ROWS) {
-                    let runtime: u64 = disc.episodes.iter().map(|episode| episode.duration_ms).sum();
+                for disc in &plan.discs {
+                    let runtime: u64 = disc
+                        .episodes
+                        .iter()
+                        .map(|episode| episode.duration_ms)
+                        .sum();
                     lines.push((
                         format!(
                             "{} · {} episodes · {} min · {} set aside",
@@ -305,7 +292,7 @@ impl App {
                 }
                 if !plan.hints.is_empty() {
                     lines.push(("Boundary hints".to_owned(), true, WHITE));
-                    for hint in plan.hints.iter().take(SERIES_LISTED_ROWS) {
+                    for hint in &plan.hints {
                         lines.push((
                             format!(
                                 "{} · segment {} · {} ms over {} episodes agreeing ({}-{} ms)",
@@ -325,10 +312,19 @@ impl App {
         }
 
         // One row is held back for the marker that says how many plan lines
-        // did not fit, so the marker never lands on the readouts.
+        // did not fit in the fixed-height panel, so the marker never lands on
+        // the readouts.
         let reserve = readouts.len() as i32 * 22;
-        let room = ((ph - 68 - reserve) / 22).max(1) as usize;
-        let shown = lines.len().min(room);
+        let floor = top + ph - 12 - reserve;
+        let available_rows = usize::try_from((floor - (top + 44)) / 22).unwrap_or(0);
+        let (shown, overflow) = if lines.len() <= available_rows {
+            (lines.len(), 0)
+        } else if available_rows > 0 {
+            let shown = available_rows - 1;
+            (shown, lines.len() - shown)
+        } else {
+            (0, 0)
+        };
         for (index, (line, bold, colour)) in lines.iter().take(shown).enumerate() {
             c.txt(
                 plan_x,
@@ -340,20 +336,27 @@ impl App {
                 *colour,
             );
         }
-        if lines.len() > shown {
+        if overflow > 0 {
             c.txt(
                 plan_x,
                 top + 44 + shown as i32 * 22,
                 plan_w,
-                &format!("… {} more lines", lines.len() - shown),
+                &format!("… {overflow} more lines"),
                 13,
                 false,
                 MUTED,
             );
         }
-        let floor = top + ph - 12 - reserve;
         for (index, (line, colour)) in readouts.iter().enumerate() {
-            c.txt(plan_x, floor + index as i32 * 22, plan_w, line, 13, false, *colour);
+            c.txt(
+                plan_x,
+                floor + index as i32 * 22,
+                plan_w,
+                line,
+                13,
+                false,
+                *colour,
+            );
         }
     }
 
@@ -399,9 +402,46 @@ impl App {
             if shown == label { MUTED } else { WHITE },
         );
         if browsable {
-            self.btn(c, x + w - 42, *y + 16, 42, 30, &format!("{key}_browse"), "folder", 0);
+            self.btn(
+                c,
+                x + w - 42,
+                *y + 16,
+                42,
+                30,
+                &format!("{key}_browse"),
+                "@folder",
+                0,
+            );
         }
         *y += 52;
+    }
+
+    /// Open a native file or folder picker for the Series Planner page.
+    fn series_pick(&mut self, folder: bool, title: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(picker) = self.test_series_picker.as_mut() {
+            return picker(folder, title);
+        }
+        pick(self.win, folder, title)
+    }
+
+    /// Choose the library root folder via the native folder picker.
+    fn run_series_browse_dest(&mut self) {
+        if let Some(path) = self.series_pick(true, "Choose the library root folder") {
+            self.series.destination = path.to_string_lossy().into_owned();
+            self.series.editing = "series_dest".to_owned();
+            self.series.note = format!("Library root: {}", self.series.destination);
+        }
+    }
+
+    /// Choose a series request JSON file via the native file picker and load
+    /// its fields into the form.
+    fn run_series_browse_request(&mut self) {
+        if let Some(path) = self.series_pick(false, "Choose a series request JSON file") {
+            self.series.request_file = path.to_string_lossy().into_owned();
+            self.series.editing = "series_request".to_owned();
+            self.run_series_load();
+        }
     }
 
     /// Plan the library the series request describes.
@@ -412,9 +452,8 @@ impl App {
                 Ok(plan) => {
                     // A new library plan makes the program plan and the
                     // capacity verdict of the old one stale.
-                    self.series.planner = crate::dazzle_series_widgets::SeriesPlannerSurface::new();
-                    self.series.profiles =
-                        crate::dazzle_series_widgets::DeliveryProfilesSurface::new();
+                    self.series.planner = crate::series_widgets::SeriesPlannerSurface::new();
+                    self.series.profiles = crate::series_widgets::DeliveryProfilesSurface::new();
                     self.series.plan = Some(plan);
                     self.series.note = String::new();
                 }
@@ -433,7 +472,10 @@ impl App {
             Err(error) => self.series.note = error,
             Ok(request) => {
                 self.series.show = request.show.clone();
-                self.series.year = request.year.map(|year| year.to_string()).unwrap_or_default();
+                self.series.year = request
+                    .year
+                    .map(|year| year.to_string())
+                    .unwrap_or_default();
                 self.series.season = request
                     .season
                     .map(|season| season.to_string())
@@ -477,12 +519,15 @@ impl App {
                 }
             },
         };
+        // Pass 0 for source_channels: per delivery_profiles::PlaybackProfile::select,
+        // zero denotes an unprobed soundtrack so the delivery engine selects its own
+        // audio layout without the UI inventing a fixed channel count.
         let estimate = match self.series.profiles.estimate_delivery(
             &profile.id,
             profile.width,
             profile.height,
             seconds,
-            SERIES_PLANNED_CHANNELS,
+            0,
         ) {
             Err(error) => {
                 self.series.note = error;
@@ -509,24 +554,34 @@ impl App {
             }
             Ok(free) => free,
         };
+        // Read the operator's configured destination volume reserve from the
+        // settings registry rather than applying a hardcoded reserve constant.
+        let reserve_bytes = self
+            .studio_settings
+            .get_int("network_delivery.reserve_bytes")
+            .ok()
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0);
         match self
             .series
             .profiles
-            .check_space(estimate.total_bytes, free, SERIES_VOLUME_RESERVE_BYTES)
+            .check_space(estimate.total_bytes, free, reserve_bytes)
         {
             Err(error) => self.series.note = error,
-            Ok(view) => self.series.note = if view.fits {
-                format!(
-                    "The {} box set fits the volume with {} bytes to spare.",
-                    estimate.profile,
-                    free.saturating_sub(view.required_bytes)
-                )
-            } else {
-                format!(
-                    "The {} box set is short by {} bytes.",
-                    estimate.profile, view.shortfall_bytes
-                )
-            },
+            Ok(view) => {
+                self.series.note = if view.fits {
+                    format!(
+                        "The {} box set fits the volume with {} bytes to spare.",
+                        estimate.profile,
+                        free - view.required_bytes
+                    )
+                } else {
+                    format!(
+                        "The {} box set is short by {} bytes.",
+                        estimate.profile, view.shortfall_bytes
+                    )
+                }
+            }
         }
     }
 }

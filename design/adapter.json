@@ -124,6 +124,10 @@
     "page.disc-library.preview.title_action": {
       "bound": true,
       "provenance": "dialogs.rs|\"pause\""
+    },
+    "settings.studio_json": {
+      "bound": true,
+      "provenance": "ui_settings_tab.rs|self.studio_settings"
     }
   }
 }

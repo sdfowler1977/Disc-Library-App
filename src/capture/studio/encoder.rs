@@ -458,7 +458,9 @@ pub fn audio_packet_bytes(chunk: &AudioChunk) -> Vec<u8> {
 pub struct Packetizer {
     config: EncoderConfig,
     key_interval_frames: u32,
+    key_interval_ms: u64,
     frames_since_key: u32,
+    last_key_pts: Option<u64>,
     config_emitted: bool,
     video_started: bool,
     audio_started: bool,
@@ -479,14 +481,21 @@ impl Packetizer {
         // The cadence of the key pictures comes from the profile the
         // negotiation worked out, and the caller's interval bounds it: a
         // decoder is never further from a resynchronisation point than the
-        // caller allows.
+        // caller allows, measured in both frames and presentation time.
         let bound = key_interval_seconds.saturating_mul(config.fps);
         let key_interval_frames = config.profile.keyframe_interval_frames.min(bound).max(1);
+        let profile_ms = (u64::from(key_interval_frames) * 1000 / u64::from(config.fps.max(1))).max(1);
+        let key_interval_ms = u64::from(key_interval_seconds)
+            .saturating_mul(1000)
+            .min(profile_ms)
+            .max(1);
         Ok(Self {
             config,
             key_interval_frames,
+            key_interval_ms,
             // Seeded to the interval so the first media packet is a key frame.
             frames_since_key: key_interval_frames,
+            last_key_pts: None,
             config_emitted: false,
             video_started: false,
             audio_started: false,
@@ -509,6 +518,11 @@ impl Packetizer {
         self.audio_packets
     }
 
+    /// The last scheduled audio packet timestamp, once audio has started.
+    pub fn last_audio_pts(&self) -> Option<u64> {
+        self.audio_started.then_some(self.last_audio_pts)
+    }
+
     /// The kind of the next video packet at `pts_ms`.
     pub fn next_video(&mut self, pts_ms: u64) -> R<PacketKind> {
         if self.video_started && pts_ms <= self.last_video_pts {
@@ -519,18 +533,25 @@ impl Packetizer {
         }
         self.video_started = true;
         self.last_video_pts = pts_ms;
+        let elapsed_since_key = self
+            .last_key_pts
+            .is_some_and(|last| pts_ms.saturating_sub(last) >= self.key_interval_ms);
         let kind = if !self.config_emitted {
             self.config_emitted = true;
             PacketKind::Config
-        } else if self.frames_since_key.saturating_add(1) >= self.key_interval_frames {
+        } else if self.frames_since_key.saturating_add(1) >= self.key_interval_frames
+            || elapsed_since_key
+        {
             // The frame about to be emitted is the key-interval-th frame
-            // since the last key frame, so it starts a new group.
+            // or has reached the time bound since the last key frame, so it
+            // starts a new group.
             PacketKind::KeyFrame
         } else {
             PacketKind::DeltaFrame
         };
         if kind == PacketKind::KeyFrame {
             self.frames_since_key = 0;
+            self.last_key_pts = Some(pts_ms);
         } else if kind == PacketKind::DeltaFrame {
             self.frames_since_key += 1;
         }
@@ -559,8 +580,34 @@ impl Packetizer {
 pub trait PacketSink {
     /// Accept one packet.
     fn write_packet(&mut self, packet: &Packet) -> R<()>;
+    /// The recording sink receives a program packet and its aligned float
+    /// stems together. Network sinks receive only their selected mix.
+    fn write_bundle(&mut self, packet: &Packet, _stems: &[&[f32]]) -> R<()> {
+        self.write_packet(packet)
+    }
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
+    /// Ask the next encoded picture to be a keyframe, where the sink encodes.
+    fn request_keyframe(&mut self) {}
+    /// Whether this sink (or any downstream sink it wraps) needs a fresh
+    /// keyframe immediately, e.g. right after reconnecting or failing over to
+    /// a backup endpoint mid-stream.
+    fn wants_keyframe(&self) -> bool {
+        false
+    }
+    /// Tell a sink how much wall time the recording has spent paused so a
+    /// wall-clock stamped timeline can subtract it.
+    fn set_paused_offset_ms(&mut self, _offset_ms: u64) {}
+    /// Notify a sink that a packet was dropped by an upstream gate (such as
+    /// recording pause or ad-skip) so any side-band queues paired with that
+    /// packet (e.g. isolated secondary audio tracks) are discarded identically.
+    fn discard_dropped_packet(&mut self, _kind: PacketKind) {}
+    /// Live measured wire telemetry counters from a network transport sink,
+    /// preserving unavailable metrics as `None` and distinguishing receiver
+    /// measurements from local estimates.
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        None
+    }
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of
@@ -1123,10 +1170,32 @@ mod tests {
 
         let restored = read_packet_file(&path).unwrap();
         assert_eq!(restored.packets, packets);
-        // The recording states the codec and the picture format it holds.
+        // The recording states the codec, the picture format and the
+        // lookahead it holds: whatever this machine's own negotiation
+        // landed on. A machine without a HEVC encoder falls back to AV1,
+        // and a machine whose AV1 encoder takes the picture at ten bits
+        // records a P010 picture; the announcement names the real profile
+        // and the file carries it back unchanged.
+        let receipt = config.receipt();
         assert_eq!(restored.announcement, config.announcement());
         assert!(
-            restored.announcement.contains("format=NV12"),
+            restored
+                .announcement
+                .contains(&format!("codec={}", receipt.codec.label())),
+            "{}",
+            restored.announcement
+        );
+        assert!(
+            restored
+                .announcement
+                .contains(&format!("format={}", receipt.pixel_format.label())),
+            "{}",
+            restored.announcement
+        );
+        assert!(
+            restored
+                .announcement
+                .contains(&format!("lookahead={}", receipt.lookahead_frames)),
             "{}",
             restored.announcement
         );
@@ -1171,5 +1240,26 @@ mod tests {
         sink.finish().unwrap();
         assert!(sink.finished);
         assert_eq!(sink.packets.len(), 1);
+    }
+
+    #[test]
+    fn slow_capture_cadence_still_forces_keyframes_by_presentation_time() {
+        // 30 fps profile with a 2-second keyframe bound (60 frames), driven at
+        // 4 fps (250 ms between frames). Keyframes must still arrive every 2 s
+        // in presentation time rather than stretching to 15 seconds.
+        let mut packetizer = Packetizer::new(config(), 2).unwrap();
+        assert_eq!(packetizer.next_video(0).unwrap(), PacketKind::Config);
+        assert_eq!(packetizer.next_video(250).unwrap(), PacketKind::KeyFrame);
+        for i in 1..8u64 {
+            assert_eq!(
+                packetizer.next_video(250 + i * 250).unwrap(),
+                PacketKind::DeltaFrame,
+                "frame {i}"
+            );
+        }
+        assert_eq!(
+            packetizer.next_video(250 + 8 * 250).unwrap(),
+            PacketKind::KeyFrame
+        );
     }
 }

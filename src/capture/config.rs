@@ -12,7 +12,7 @@ use std::fs;
 use crate::queue;
 
 /// Which monitor the Basic mode watches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MonitorFocus {
     /// Follow whichever monitor currently shows playing video.
     #[default]
@@ -21,6 +21,16 @@ pub enum MonitorFocus {
     Primary,
     /// Stay on the monitor at this index in the enumerated order.
     Index(u16),
+    /// Capture every monitor at once.
+    All,
+    /// Capture the chosen monitors at once.
+    Set(Vec<u16>),
+    /// Stay on the monitor carrying this stable display identifier.
+    DisplayId(String),
+    /// Capture the monitors carrying these stable display identifiers.
+    DisplayIds(Vec<String>),
+    /// Follow the window at this identifier on the display that owns it.
+    Window(u64),
 }
 
 /// Which encoder family the Studio mode prefers.
@@ -40,17 +50,112 @@ fn parse_truthy(v: &str) -> bool {
 }
 
 impl MonitorFocus {
-    fn parse(v: &str) -> Self {
-        match v.trim() {
+    pub fn parse(v: &str) -> Self {
+        let v = v.trim();
+        match v {
             "primary" => MonitorFocus::Primary,
-            other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
+            "all" => MonitorFocus::All,
+            other => {
+                if let Some(set) = other.strip_prefix("set:") {
+                    let indices: Vec<u16> = set
+                        .split(',')
+                        .filter_map(|item| item.trim().parse::<u16>().ok())
+                        .collect();
+                    if !indices.is_empty() {
+                        return MonitorFocus::Set(indices);
+                    }
+                }
+                if let Some(set) = other.strip_prefix("monitors:") {
+                    let parts: Vec<&str> = set
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !parts.is_empty() {
+                        if parts.iter().all(|p| p.parse::<u16>().is_ok()) {
+                            let indices: Vec<u16> =
+                                parts.iter().filter_map(|p| p.parse().ok()).collect();
+                            return if indices.len() == 1 {
+                                MonitorFocus::Index(indices[0])
+                            } else {
+                                MonitorFocus::Set(indices)
+                            };
+                        }
+                        let ids: Vec<String> = parts
+                            .into_iter()
+                            .map(|id| {
+                                if id.starts_with("monitor:") {
+                                    id.to_owned()
+                                } else {
+                                    format!("monitor:{id}")
+                                }
+                            })
+                            .collect();
+                        return if ids.len() == 1 {
+                            MonitorFocus::DisplayId(ids[0].clone())
+                        } else {
+                            MonitorFocus::DisplayIds(ids)
+                        };
+                    }
+                }
+                if let Some(one) = other.strip_prefix("monitor:") {
+                    let one = one.trim();
+                    if let Ok(index) = one.parse::<u16>() {
+                        return MonitorFocus::Index(index);
+                    }
+                    if !one.is_empty() {
+                        return MonitorFocus::DisplayId(format!("monitor:{one}"));
+                    }
+                }
+                if let Some(one) = other.strip_prefix("display:") {
+                    let one = one.trim();
+                    if !one.is_empty() {
+                        return MonitorFocus::DisplayId(format!("monitor:{one}"));
+                    }
+                }
+                if let Some(window) = other.strip_prefix("window:") {
+                    if let Ok(id) = window.trim().parse::<u64>() {
+                        return MonitorFocus::Window(id);
+                    }
+                }
+                other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default()
+            }
         }
     }
-    fn serialize(&self) -> String {
+    pub fn serialize(&self) -> String {
         match self {
             MonitorFocus::AutoDetect => "auto".to_owned(),
             MonitorFocus::Primary => "primary".to_owned(),
             MonitorFocus::Index(i) => i.to_string(),
+            MonitorFocus::All => "all".to_owned(),
+            MonitorFocus::Set(indices) => {
+                let mut text = String::from("set:");
+                for (position, index) in indices.iter().enumerate() {
+                    if position > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(&index.to_string());
+                }
+                text
+            }
+            MonitorFocus::DisplayId(id) => {
+                if id.starts_with("monitor:") {
+                    id.clone()
+                } else {
+                    format!("monitor:{id}")
+                }
+            }
+            MonitorFocus::DisplayIds(ids) => {
+                let mut text = String::from("monitors:");
+                for (position, id) in ids.iter().enumerate() {
+                    if position > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(id.strip_prefix("monitor:").unwrap_or(id));
+                }
+                text
+            }
+            MonitorFocus::Window(id) => format!("window:{id}"),
         }
     }
 }
@@ -182,6 +287,22 @@ pub struct BasicSettings {
     pub timing: String,
     /// The MP4 container used for new recordings.
     pub container: String,
+    /// Optional manual capture region `(x, y, width, height)` relative to the
+    /// focused display/window scope, carried from `capture.region`.
+    pub capture_region: Option<(i32, i32, u32, u32)>,
+    /// Capture region framing mode (`"manual"` or `"ai"`), carried from
+    /// `capture.region_mode`.
+    pub region_mode: String,
+    /// Whether DPI-aware physical-pixel framing is enabled, carried from
+    /// `capture.dpi_framing`.
+    pub dpi_framing: bool,
+    /// Runtime-selectable window/display capture backend (`"auto"`, `"wgc"`,
+    /// `"dxgi_dwm"`, `"bitblt"`, `"print_window"`, `"x11_ximage"`,
+    /// `"x11_composite"`, `"wayland_pipewire"`), carried from `capture.window_method`.
+    pub window_method: String,
+    /// Whether the mouse cursor is included in captured frames, carried from
+    /// `capture.capture_cursor`.
+    pub capture_cursor: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -212,10 +333,20 @@ impl Default for BasicSettings {
             keyframe_interval_frames: 0,
             timing: "cfr".to_owned(),
             container: "mp4".to_owned(),
+            capture_region: None,
+            region_mode: "manual".to_owned(),
+            dpi_framing: true,
+            window_method: "auto".to_owned(),
+            capture_cursor: true,
             audio_tracks: Vec::new(),
         }
     }
 }
+
+/// Default consecutive commercial-ad frames required before live ad-skip enters an ad break.
+pub const DEFAULT_AD_SKIP_ENTER_FRAMES: u64 = 6;
+/// Default consecutive active-video frames required before live ad-skip resumes recording.
+pub const DEFAULT_AD_SKIP_RESUME_FRAMES: u64 = 4;
 
 /// Studio, streaming and device choices for the Studio mode.
 #[derive(Clone, Debug, PartialEq)]
@@ -255,8 +386,44 @@ pub struct StudioSettings {
     /// SDI device selection by the name the driver reports; empty means the
     /// first supported device.
     pub sdi_device: String,
+    /// Optional paired SDI key/matte device for dual-link key/fill capture.
+    pub sdi_key_device: String,
+    /// SDI input raster/frame-rate format (`auto`, `1080p59.94`, `2160p30`, or `WxH@FPS`).
+    pub sdi_input_format: String,
     pub sdi_timecode: bool,
+    /// SDI timecode carrier (`auto`, `rp188_vitc`, `rp188_ltc`, `ltc`, `free_run`, `record_run`, `off`).
+    pub sdi_timecode_source: String,
+    /// SDI timecode drop-frame mode (`auto`, `drop_frame`, `non_drop_frame`).
+    pub sdi_timecode_drop_frame: String,
     pub sdi_key_fill: bool,
+    /// SDI key/fill compositing mode (`off`, `internal_key`, `external_key_fill`, `external_key_inverted`, `premultiplied_key_fill`).
+    pub sdi_key_fill_mode: String,
+    /// SDI embedded audio channel selection (`off`, `1+2`, `3+4`, ..., `1-8`, `1-16`, `all`).
+    pub sdi_audio_channels: String,
+    /// Optional recorded SDI fixture file path for testing the SDI capture path without hardware.
+    pub sdi_fixture_path: String,
+    /// Optional paired recorded SDI key fixture file path.
+    pub sdi_key_fixture_path: String,
+    /// Multicore worker threads for SDI decode/compositing (`0` = automatic per resource mode; uncapped in YOLO mode).
+    pub sdi_workers: usize,
+    /// Uncapped YOLO resource override for SDI decode/compositing.
+    pub sdi_yolo: bool,
+    /// Maximum allowed key/fill timestamp skew in milliseconds (`0` = auto half-frame period).
+    pub sdi_key_fill_max_skew_ms: u64,
+    /// Key/fill timestamp synchronization policy (`align`, `strict`, `nearest`).
+    pub sdi_key_fill_sync_policy: String,
+    /// Consecutive `CommercialAd` frames required to enter a live ad break (any positive count).
+    pub ad_skip_enter_frames: u64,
+    /// Consecutive `ActiveVideo` frames required to exit a live ad break (any positive count).
+    pub ad_skip_resume_frames: u64,
+    /// True when `ad_skip_enter_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_enter_frames_explicit: bool,
+    /// True when `ad_skip_resume_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_resume_frames_explicit: bool,
+    /// Runtime-configurable thresholds for live frame and commercial classification.
+    pub ad_skip_analysis: super::analysis::FrameAnalysisConfig,
+    /// True when `ad_skip_analysis` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_analysis_explicit: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -283,9 +450,62 @@ impl Default for StudioSettings {
             camera_effects: true,
             mic_effects: true,
             sdi_device: String::new(),
+            sdi_key_device: String::new(),
+            sdi_input_format: "auto".to_owned(),
             sdi_timecode: true,
+            sdi_timecode_source: "auto".to_owned(),
+            sdi_timecode_drop_frame: "auto".to_owned(),
             sdi_key_fill: true,
+            sdi_key_fill_mode: "external_key_fill".to_owned(),
+            sdi_audio_channels: "1+2".to_owned(),
+            sdi_fixture_path: String::new(),
+            sdi_key_fixture_path: String::new(),
+            sdi_workers: 0,
+            sdi_yolo: false,
+            sdi_key_fill_max_skew_ms: 0,
+            sdi_key_fill_sync_policy: "align".to_owned(),
+            ad_skip_enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
+            ad_skip_resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
+            ad_skip_enter_frames_explicit: false,
+            ad_skip_resume_frames_explicit: false,
+            ad_skip_analysis: super::analysis::FrameAnalysisConfig::default(),
+            ad_skip_analysis_explicit: false,
             audio_tracks: Vec::new(),
+        }
+    }
+}
+
+/// Resolved once per recording from the shared settings registry. Source
+/// selection and framing belong to this session, never to the saved scenes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaptureAutomation {
+    pub grab: bool,
+    pub crop: bool,
+    pub upscale: bool,
+    pub start: bool,
+    pub levels: bool,
+    pub calculate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuidedInput {
+    Screen,
+    Tape,
+    #[cfg(windows)]
+    Deck {
+        video: disc_os_ffi::capture_devices::CameraInfo,
+        sound: disc_os_ffi::capture_devices::CameraInfo,
+    },
+    Media(std::path::PathBuf),
+}
+
+impl GuidedInput {
+    pub fn is_tape(&self) -> bool {
+        match self {
+            Self::Tape => true,
+            #[cfg(windows)]
+            Self::Deck { .. } => true,
+            _ => false,
         }
     }
 }
@@ -293,6 +513,8 @@ impl Default for StudioSettings {
 /// Every persisted choice of the unified capture engine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineSettings {
+    pub automation: CaptureAutomation,
+    pub guided: Option<GuidedInput>,
     pub ai_enabled: bool,
     pub basic: BasicSettings,
     pub studio: StudioSettings,
@@ -301,6 +523,8 @@ pub struct EngineSettings {
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
+            automation: CaptureAutomation::default(),
+            guided: None,
             ai_enabled: true,
             basic: BasicSettings::default(),
             studio: StudioSettings::default(),
@@ -357,6 +581,21 @@ impl EngineSettings {
         out.push_str(&format!("cap.basic.keyframes={}\n", b.keyframe_interval_frames));
         out.push_str(&format!("cap.basic.timing={}\n", b.timing));
         out.push_str(&format!("cap.basic.container={}\n", b.container));
+        if let Some((rx, ry, rw, rh)) = b.capture_region {
+            out.push_str(&format!("cap.basic.region={rx},{ry},{rw},{rh}\n"));
+        }
+        if b.region_mode != "manual" {
+            out.push_str(&format!("cap.basic.region_mode={}\n", b.region_mode));
+        }
+        if !b.dpi_framing {
+            out.push_str("cap.basic.dpi_framing=false\n");
+        }
+        if b.window_method != "auto" {
+            out.push_str(&format!("cap.basic.window_method={}\n", b.window_method));
+        }
+        if !b.capture_cursor {
+            out.push_str("cap.basic.capture_cursor=false\n");
+        }
         if !b.audio_tracks.is_empty() {
             let tracks: Vec<String> = b.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.basic.audio_tracks={}\n", tracks.join(";")));
@@ -386,8 +625,58 @@ impl EngineSettings {
         if !a.sdi_device.is_empty() {
             out.push_str(&format!("cap.adv.sdi_device={}\n", a.sdi_device));
         }
+        if !a.sdi_key_device.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_device={}\n", a.sdi_key_device));
+        }
+        if a.sdi_input_format != "auto" {
+            out.push_str(&format!("cap.adv.sdi_input_format={}\n", a.sdi_input_format));
+        }
         out.push_str(&format!("cap.adv.sdi_timecode={}\n", a.sdi_timecode));
+        if a.sdi_timecode_source != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_source={}\n", a.sdi_timecode_source));
+        }
+        if a.sdi_timecode_drop_frame != "auto" {
+            out.push_str(&format!("cap.adv.sdi_timecode_drop_frame={}\n", a.sdi_timecode_drop_frame));
+        }
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
+        if a.sdi_key_fill_mode != "external_key_fill" {
+            out.push_str(&format!("cap.adv.sdi_key_fill_mode={}\n", a.sdi_key_fill_mode));
+        }
+        if a.sdi_audio_channels != "1+2" {
+            out.push_str(&format!("cap.adv.sdi_audio_channels={}\n", a.sdi_audio_channels));
+        }
+        if !a.sdi_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_fixture_path={}\n", a.sdi_fixture_path));
+        }
+        if !a.sdi_key_fixture_path.is_empty() {
+            out.push_str(&format!("cap.adv.sdi_key_fixture_path={}\n", a.sdi_key_fixture_path));
+        }
+        if a.sdi_workers > 0 {
+            out.push_str(&format!("cap.adv.sdi_workers={}\n", a.sdi_workers));
+        }
+        if a.sdi_yolo {
+            out.push_str("cap.adv.sdi_yolo=true\n");
+        }
+        if a.sdi_key_fill_max_skew_ms > 0 {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_max_skew_ms={}\n",
+                a.sdi_key_fill_max_skew_ms
+            ));
+        }
+        if a.sdi_key_fill_sync_policy != "align" {
+            out.push_str(&format!(
+                "cap.adv.sdi_key_fill_sync_policy={}\n",
+                a.sdi_key_fill_sync_policy
+            ));
+        }
+        out.push_str(&format!("cap.adv.ad_skip_enter_frames={}\n", a.ad_skip_enter_frames));
+        out.push_str(&format!("cap.adv.ad_skip_resume_frames={}\n", a.ad_skip_resume_frames));
+        for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
+            let field = setting_key.trim_start_matches("capture.");
+            if let Some(val) = a.ad_skip_analysis.get_field(setting_key) {
+                out.push_str(&format!("cap.adv.{field}={val}\n"));
+            }
+        }
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -447,6 +736,21 @@ impl EngineSettings {
                 }
                 "cap.basic.timing" => self.basic.timing = v.to_owned(),
                 "cap.basic.container" => self.basic.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
+                "cap.basic.region" => {
+                    self.basic.capture_region = parse_region_tuple(v);
+                }
+                "cap.basic.region_mode" => {
+                    if !v.is_empty() {
+                        self.basic.region_mode = v.to_owned();
+                    }
+                }
+                "cap.basic.dpi_framing" => self.basic.dpi_framing = parse_truthy(v),
+                "cap.basic.window_method" => {
+                    if let Ok(m) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(v) {
+                        self.basic.window_method = m.as_str().to_owned();
+                    }
+                }
+                "cap.basic.capture_cursor" => self.basic.capture_cursor = parse_truthy(v),
                 "cap.basic.audio_tracks" => {
                     self.basic.audio_tracks = parse_audio_tracks(v)
                 }
@@ -481,10 +785,46 @@ impl EngineSettings {
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
+                "cap.adv.sdi_key_device" => self.studio.sdi_key_device = v.to_owned(),
+                "cap.adv.sdi_input_format" => self.studio.sdi_input_format = v.to_owned(),
                 "cap.adv.sdi_timecode" => self.studio.sdi_timecode = parse_truthy(v),
+                "cap.adv.sdi_timecode_source" => self.studio.sdi_timecode_source = v.to_owned(),
+                "cap.adv.sdi_timecode_drop_frame" => self.studio.sdi_timecode_drop_frame = v.to_owned(),
                 "cap.adv.sdi_key_fill" => self.studio.sdi_key_fill = parse_truthy(v),
+                "cap.adv.sdi_key_fill_mode" => self.studio.sdi_key_fill_mode = v.to_owned(),
+                "cap.adv.sdi_audio_channels" => self.studio.sdi_audio_channels = v.to_owned(),
+                "cap.adv.sdi_fixture_path" => self.studio.sdi_fixture_path = v.to_owned(),
+                "cap.adv.sdi_key_fixture_path" => self.studio.sdi_key_fixture_path = v.to_owned(),
+                "cap.adv.sdi_workers" => {
+                    self.studio.sdi_workers = v.parse().unwrap_or(self.studio.sdi_workers)
+                }
+                "cap.adv.sdi_yolo" => self.studio.sdi_yolo = parse_truthy(v),
+                "cap.adv.sdi_key_fill_max_skew_ms" => {
+                    self.studio.sdi_key_fill_max_skew_ms =
+                        v.parse().unwrap_or(self.studio.sdi_key_fill_max_skew_ms)
+                }
+                "cap.adv.sdi_key_fill_sync_policy" => {
+                    self.studio.sdi_key_fill_sync_policy = v.to_owned()
+                }
+                "cap.adv.ad_skip_enter_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_enter_frames = n;
+                    }
+                }
+                "cap.adv.ad_skip_resume_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_resume_frames = n;
+                    }
+                }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
-                _ => {}
+                other => {
+                    if let Some(field) = other.strip_prefix("cap.adv.ad_skip_") {
+                        let setting_key = format!("capture.ad_skip_{field}");
+                        if let Ok(n) = v.parse::<i64>() {
+                            let _ = self.studio.ad_skip_analysis.set_field(&setting_key, n);
+                        }
+                    }
+                }
             }
         }
     }
@@ -530,6 +870,26 @@ impl EngineSettings {
         if self.studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
         }
+        if self.studio.ad_skip_enter_frames == 0 {
+            return Err("The ad-skip enter debounce frame count must be positive".into());
+        }
+        if self.studio.ad_skip_resume_frames == 0 {
+            return Err("The ad-skip resume debounce frame count must be positive".into());
+        }
+        self.studio.ad_skip_analysis.validate()?;
+        if let Some((_, _, w, h)) = self.basic.capture_region {
+            if w == 0 || h == 0 {
+                return Err("The capture region must have positive width and height".into());
+            }
+        }
+        if !matches!(self.basic.region_mode.trim(), "manual" | "ai") {
+            return Err(format!(
+                "The capture region mode must be manual or ai, not {:?}",
+                self.basic.region_mode
+            ));
+        }
+        disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&self.basic.window_method)
+            .map_err(|e| format!("Invalid basic window capture method: {e}"))?;
         validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
         validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
         validate_audio_tracks(&self.basic.audio_tracks)?;
@@ -538,12 +898,31 @@ impl EngineSettings {
         if !endpoint.is_empty()
             && !(endpoint.starts_with("rtmp://")
                 || endpoint.starts_with("rtmps://")
-                || endpoint.starts_with("srt://"))
+                || endpoint.starts_with("srt://")
+                || endpoint.starts_with("rist://"))
         {
-            return Err("The stream endpoint must be an rtmp, rtmps or srt address".into());
+            return Err(
+                "The stream endpoint must be an rtmp, rtmps, srt or rist address".into(),
+            );
         }
         Ok(())
     }
+}
+
+/// Parse a persisted capture region `x,y,w,h`; returns `None` when empty or malformed.
+pub(crate) fn parse_region_tuple(v: &str) -> Option<(i32, i32, u32, u32)> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x = parts[0].parse::<i32>().ok()?;
+    let y = parts[1].parse::<i32>().ok()?;
+    let w = parts[2].parse::<u32>().ok()?;
+    let h = parts[3].parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((x, y, w, h))
 }
 
 /// Parse a persisted audio track list; a malformed track keeps the list empty
@@ -568,12 +947,12 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422, prores_422_hq, prores_4444 or prores_4444_xq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {
         return Err(format!(
-            "The {mode} rate control must be cbr, vbr, cqp or lossless, not {rate_control:?}"
+            "The {mode} rate control must be cbr, vbr, vbr_1pass, vbr_2pass, crf, cqp or lossless, not {rate_control:?}"
         ));
     }
     if timing != "cfr" && timing != "vfr" {
@@ -581,9 +960,9 @@ fn validate_encode_choices(
             "The {mode} timing must be cfr or vfr, not {timing:?}"
         ));
     }
-    if container != "mp4" {
+    if crate::container_recording::RecordingContainer::parse(container).is_none() {
         return Err(format!(
-            "The {mode} container must be mp4, not {container:?}"
+            "The {mode} container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
         ));
     }
     Ok(())
@@ -725,7 +1104,11 @@ mod tests {
         assert!(s.validate().is_err());
         s.studio.timing = "vfr".into();
         assert!(s.validate().is_ok());
-        s.studio.container = "mkv".into();
+        for valid_c in ["mp4", "hybrid_mp4", "fmp4", "mkv", "mov", "ts", "flv"] {
+            s.studio.container = valid_c.into();
+            assert!(s.validate().is_ok(), "{valid_c} must validate");
+        }
+        s.studio.container = "avi".into();
         assert!(s.validate().is_err());
         s.studio.container = "wmv".into();
         assert!(s.validate().is_err());

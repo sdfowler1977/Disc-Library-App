@@ -3,8 +3,7 @@
 //! that runs beside them, the camera the program hands pictures to, the keys
 //! that drive them and the numbers the program reports.
 
-#[path = "../src/streaming_outputs.rs"]
-mod streaming_outputs;
+use disc_library::streaming_outputs;
 
 use std::sync::{Arc, Mutex};
 
@@ -532,8 +531,19 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     let mut audio = context.clone();
     audio.extension = "WAV".to_string();
     assert!(template.render(&audio).unwrap().ends_with(".wav"));
+    // Every container the product writes is a name it can give a recording.
+    for extension in ["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"] {
+        let mut written = context.clone();
+        written.extension = extension.to_string();
+        assert!(
+            template.render(&written).unwrap().ends_with(&format!(".{extension}")),
+            "the product writes {extension} recordings"
+        );
+    }
+    // A container the product never writes is refused, so the name can never
+    // promise a file the program will not produce.
     let mut unsupported = context.clone();
-    unsupported.extension = "mkv".to_string();
+    unsupported.extension = "avi".to_string();
     assert!(template.render(&unsupported).is_err());
     let mut missing_extension = context.clone();
     missing_extension.extension.clear();
@@ -881,12 +891,13 @@ fn the_recording_rolls_to_a_new_file_before_the_disk_is_full() {
 fn every_name_the_surface_carries_is_stable() {
     // The transports are stored under their own names and shown under their
     // own labels.
-    assert_eq!(StreamProtocol::ALL.len(), 4);
+    assert_eq!(StreamProtocol::ALL.len(), 5);
     let transports = [
         (StreamProtocol::Rtmp, "rtmp", "RTMP", 1935),
         (StreamProtocol::Rtmps, "rtmps", "RTMPS", 1935),
         (StreamProtocol::Srt, "srt", "SRT", 9000),
         (StreamProtocol::Whip, "whip", "WHIP", 443),
+        (StreamProtocol::Rist, "rist", "RIST", 1968),
     ];
     for (protocol, id, label, port) in transports {
         assert_eq!(protocol.id(), id);
@@ -1128,4 +1139,247 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(telemetry.config().frame_window, 10);
     assert_eq!(telemetry.config().bitrate_window_ms, 500);
     assert_eq!(telemetry.config().disk_reserve_bytes, 1024);
+}
+
+#[test]
+fn the_fan_out_publishes_to_live_destinations_in_parallel_with_deterministic_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut manager = build_manager(Some(4));
+
+    struct ConcurrentSink {
+        entered: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        fail_msg: Option<String>,
+        delay_ms: u64,
+    }
+    impl FrameSink for ConcurrentSink {
+        fn submit(&mut self, _frame: &Frame) -> Result<(), String> {
+            let now = self.entered.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(now, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(self.delay_ms);
+            while Instant::now() < deadline {
+                if self.max_concurrent.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.entered.fetch_sub(1, Ordering::SeqCst);
+            if let Some(msg) = &self.fail_msg {
+                Err(msg.clone())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    for (id, fail_msg, delay_ms) in [
+        ("dest-0", Some("refused-0".to_string()), 80),
+        ("dest-1", None, 80),
+        ("dest-2", Some("refused-2".to_string()), 10),
+        ("dest-3", None, 10),
+    ] {
+        manager
+            .add_target(
+                target(id, 3000),
+                Box::new(ConcurrentSink {
+                    entered: Arc::clone(&entered),
+                    max_concurrent: Arc::clone(&max_concurrent),
+                    fail_msg,
+                    delay_ms,
+                }),
+            )
+            .unwrap();
+        manager.start(id).unwrap();
+        manager.connected(id).unwrap();
+    }
+
+    let picture = frame(1, 64, 48, PixelFormat::I420);
+    let report = manager.publish(&picture);
+    assert_eq!(report.delivered, 2);
+    // Refusals must be assembled in deterministic destination slot order even
+    // though dest-2 finishes faster than dest-0.
+    assert_eq!(
+        report.refused,
+        vec![
+            ("dest-0".to_string(), "refused-0".to_string()),
+            ("dest-2".to_string(), "refused-2".to_string()),
+        ]
+    );
+    if cores >= 2 {
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "multicore host ({cores} cores) must dispatch independent fan-out sinks concurrently"
+        );
+    }
+}
+
+#[test]
+fn persisted_state_never_serializes_plaintext_stream_key_and_rejects_raw_key_input() {
+    use streaming_outputs::{OperationState, TargetRecord};
+
+    let mut state = OperationState::default();
+    let secret = "sk_unit_secret_991188";
+    state.targets.push(TargetRecord {
+        id: "t1".into(),
+        name: "Primary".into(),
+        protocol: StreamProtocol::Rtmps,
+        url: "rtmps://127.0.0.1:1935/live".into(),
+        stream_key: secret.into(),
+        has_stream_key: true,
+        enabled: true,
+        bitrate_kbps: 4500,
+        width: 1920,
+        height: 1080,
+        frame_rate: 60,
+        codec: "h264".into(),
+        keyframe_interval_seconds: 2,
+        audio_tracks: 2,
+        state: ConnectionState::Disconnected,
+        frames_sent: 0,
+        bytes_sent: 0,
+        wire_bytes: 0,
+        reconnect_attempts: 0,
+        reconnect_at_ms: 0,
+        last_error: String::new(),
+        backup_url: String::new(),
+        backup_stream_key: String::new(),
+        has_backup_stream_key: false,
+        backup_stream_key_ref: String::new(),
+        failover_policy: disc_library::simulcast_failover::FailoverPolicy::default(),
+        failover: disc_library::simulcast_failover::FailoverRecord::default(),
+        dropped_frames: 0,
+        rtt_ms: 0,
+    });
+    let persisted = state.to_text();
+    assert!(
+        !persisted.contains(secret),
+        "OperationState::to_text must never contain plaintext stream_key: {persisted}"
+    );
+    assert!(persisted.contains("\"has_stream_key\":true"));
+    assert!(persisted.contains("\"stream_key_ref\":\"secret:streaming_outputs/t1\""));
+    let roundtrip = OperationState::from_text(&persisted).unwrap();
+    assert!(roundtrip.targets[0].has_stream_key);
+    assert!(roundtrip.targets[0].stream_key.is_empty());
+
+    // Raw stream_key in settings document must be rejected.
+    let raw_injection = r#"{"targets":[{"id":"t1","name":"Primary","url":"rtmps://127.0.0.1:1935/live","stream_key":"sk_leaked"}]}"#;
+    assert!(OperationState::from_text(raw_injection).is_err());
+
+    // Defense-in-depth sanitizer removes any legacy stream_key field.
+    let sanitized = streaming_outputs::sanitize_state_text(raw_injection);
+    assert!(!sanitized.contains("sk_leaked"));
+    assert!(sanitized.contains("\"has_stream_key\":true"));
+}
+
+#[test]
+fn fan_out_manager_publish_fails_over_mid_stream_when_established_primary_errors() {
+    use disc_library::simulcast_failover::{
+        FailoverEndpoint, FailoverPolicy, FailoverRecord,
+    };
+
+    /// Sink that accepts `ok_before_error` frames and then fails every further submit.
+    struct FailAfterSink {
+        ok_before_error: usize,
+        received: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl FrameSink for FailAfterSink {
+        fn submit(&mut self, frame: &Frame) -> Result<(), String> {
+            let mut list = self.received.lock().unwrap();
+            if list.len() >= self.ok_before_error {
+                return Err("RTMP primary connection reset mid-stream".into());
+            }
+            list.push(frame.sequence);
+            Ok(())
+        }
+    }
+
+    let primary_received = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let backup_received = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let backup_connects = Arc::new(Mutex::new(0usize));
+
+    let mut manager = build_manager(Some(10));
+    let primary_target = target("main", 4000);
+    let backup_target = StreamTarget::new(
+        "main",
+        StreamProtocol::Rtmps,
+        "backup.example.invalid",
+        1935,
+        "live",
+        "main-backup-key",
+        TargetSettings::new(4000, 1920, 1080, 2, 2).unwrap(),
+    )
+    .unwrap();
+
+    manager
+        .add_target(
+            primary_target,
+            Box::new(FailAfterSink {
+                ok_before_error: 1,
+                received: Arc::clone(&primary_received),
+            }),
+        )
+        .unwrap();
+
+    let backup_received_cb = Arc::clone(&backup_received);
+    let backup_connects_cb = Arc::clone(&backup_connects);
+    manager
+        .set_failover(
+            "main",
+            true,
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            FailoverEndpoint::Primary,
+            Some(Box::new(move |endpoint| {
+                assert_eq!(endpoint, FailoverEndpoint::Backup);
+                *backup_connects_cb.lock().unwrap() += 1;
+                let received = Arc::clone(&backup_received_cb);
+                Ok((
+                    backup_target.clone(),
+                    Box::new(FailAfterSink {
+                        ok_before_error: 100,
+                        received,
+                    }),
+                ))
+            })),
+        )
+        .unwrap();
+
+    manager.start("main").unwrap();
+    manager.connected("main").unwrap();
+
+    // Frame 0 succeeds on primary.
+    let r0 = manager.publish(&frame(0, 64, 48, PixelFormat::I420));
+    assert_eq!(r0.delivered, 1);
+    assert!(r0.refused.is_empty());
+    assert_eq!(
+        manager.target("main").unwrap().active_endpoint,
+        FailoverEndpoint::Primary
+    );
+
+    // Frame 1 hits send error on established primary -> FanOutManager::publish
+    // automatically fails over to backup and delivers frame 1 on backup!
+    let r1 = manager.publish(&frame(1, 64, 48, PixelFormat::I420));
+    assert_eq!(r1.delivered, 1, "mid-stream failover must deliver frame 1: {r1:?}");
+    assert!(r1.refused.is_empty(), "mid-stream failover recovered cleanly: {r1:?}");
+
+    // Frame 2 continues on backup.
+    let r2 = manager.publish(&frame(2, 64, 48, PixelFormat::I420));
+    assert_eq!(r2.delivered, 1);
+    assert!(r2.refused.is_empty());
+
+    let slot = manager.target("main").unwrap();
+    assert_eq!(slot.state, ConnectionState::Live);
+    assert_eq!(slot.active_endpoint, FailoverEndpoint::Backup);
+    assert_eq!(slot.failover.active, FailoverEndpoint::Backup);
+    assert_eq!(slot.failover.failovers, 1);
+    assert_eq!(slot.failover_events.len(), 1);
+    assert_eq!(*backup_connects.lock().unwrap(), 1);
+    assert_eq!(*primary_received.lock().unwrap(), vec![0]);
+    assert_eq!(*backup_received.lock().unwrap(), vec![1, 2]);
 }

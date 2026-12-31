@@ -25,6 +25,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use serde_json::{json, Value};
+
 use crate::media_pipeline::metadata;
 
 /// Size of the buffer used to copy surviving samples from one file to the
@@ -79,7 +81,21 @@ impl Track {
         language: [u8; 3],
         avc_config: &[u8],
     ) -> Track {
-        let mut entry = Vec::with_capacity(78 + 8 + avc_config.len());
+        Self::picture_with_codec(*b"avc1", *b"avcC", width, height, timescale, language, avc_config)
+    }
+
+    /// A picture track carrying any ISO BMFF visual sample entry fourcc
+    /// (`avc1`, `hvc1`, `av01`, etc.) and its configuration box (`avcC`, `hvcC`, `av1C`).
+    pub fn picture_with_codec(
+        codec: [u8; 4],
+        config_box: [u8; 4],
+        width: u32,
+        height: u32,
+        timescale: u32,
+        language: [u8; 3],
+        config: &[u8],
+    ) -> Track {
+        let mut entry = Vec::with_capacity(78 + 8 + config.len());
         entry.extend_from_slice(&[0u8; 6]);
         entry.extend_from_slice(&1u16.to_be_bytes());
         entry.extend_from_slice(&[0u8; 16]);
@@ -92,11 +108,13 @@ impl Track {
         entry.extend_from_slice(&[0u8; 32]);
         entry.extend_from_slice(&0x0018u16.to_be_bytes());
         entry.extend_from_slice(&(-1i16).to_be_bytes());
-        entry.extend_from_slice(&box_of(b"avcC", avc_config));
+        if !config.is_empty() {
+            entry.extend_from_slice(&box_of(&config_box, config));
+        }
         Track {
             name: "Picture".into(),
             handler: *b"vide",
-            codec: *b"avc1",
+            codec,
             timescale,
             media_start: 0,
             start_delay_ms: 0,
@@ -178,6 +196,9 @@ pub struct Summary {
     /// Trailing bytes of the file that recovery did not carry forward. Zero
     /// when every byte of the recording survived.
     pub dropped_bytes: u64,
+    /// How many bytes the file held before recovery. Paired with
+    /// `dropped_bytes` this says how much of the recording was torn.
+    pub file_bytes: u64,
 }
 
 /// A recording in progress.
@@ -262,6 +283,22 @@ impl Recorder {
     /// before the first sample is offered, so a recording that never reaches
     /// a fragment still leaves a file whose header a player can read.
     pub fn create(path: &Path, tracks: &[Track]) -> Result<Recorder, String> {
+        let states = Self::validate_tracks(tracks)?;
+        let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::finish_create(path, file, states)
+    }
+
+    /// Start a new crash-safe recording backed by an already opened file handle.
+    pub fn create_with_file(
+        path: &Path,
+        file: File,
+        tracks: &[Track],
+    ) -> Result<Self, String> {
+        let states = Self::validate_tracks(tracks)?;
+        Self::finish_create(path, file, states)
+    }
+
+    fn validate_tracks(tracks: &[Track]) -> Result<Vec<TrackState>, String> {
         if tracks.is_empty() {
             return Err("a recording needs at least one track".into());
         }
@@ -274,13 +311,23 @@ impl Recorder {
                 return Err(format!("track {index} carries no sample entry"));
             }
             states.push(TrackState {
-                shape: shape_of(track, index as u32 + 1,
-                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun")),
+                shape: shape_of(
+                    track,
+                    index as u32 + 1,
+                    !tracks[..index].iter().any(|prior| prior.handler == *b"soun"),
+                ),
                 decoded: 0,
                 pending: Vec::new(),
             });
         }
-        let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(states)
+    }
+
+    fn finish_create(
+        path: &Path,
+        file: File,
+        states: Vec<TrackState>,
+    ) -> Result<Self, String> {
         let mut recorder = Recorder {
             path: path.to_path_buf(),
             file,
@@ -288,8 +335,7 @@ impl Recorder {
             payload: Vec::new(),
             sequence: 1,
         };
-        let header = build_ftyp();
-        let mut header = header;
+        let mut header = build_ftyp();
         header.extend_from_slice(&build_moov(&recorder.tracks, None, &[], false));
         write_durable(&mut recorder.file, &header)?;
         Ok(recorder)
@@ -417,6 +463,15 @@ impl Recorder {
         let path = self.path.clone();
         drop(self.file);
         recover(&path)
+    }
+
+    /// Flush what is waiting and keep the fragmented MP4 (`ftyp` + `moov` +
+    /// `moof`/`mdat` sequence) on disk without collapsing fragments.
+    pub fn finish_fragmented(mut self) -> Result<Summary, String> {
+        self.flush_fragment()?;
+        let path = self.path.clone();
+        drop(self.file);
+        inspect(&path)
     }
 }
 
@@ -805,12 +860,15 @@ fn build_stbl(
     }
     let ctts = full_box(b"ctts", 0, 0, &ctts);
 
-    // Sync samples. A track whose every sample is a sync sample needs no box,
-    // because the absence of the box already says so.
+    // Sync samples. Video tracks carry an explicit sync-sample table so
+    // all-intra mezzanine streams (e.g. AVC-Intra) still advertise every IDR;
+    // audio tracks where every sample is independent omit the box.
     let mut stss = Vec::new();
     let mut have_stss = false;
     if let Some(found) = tables {
-        if !found.keyframes.is_empty() && found.keyframes.len() != found.sizes.len() {
+        if !found.keyframes.is_empty()
+            && (shape.handler == *b"vide" || found.keyframes.len() != found.sizes.len())
+        {
             stss.extend_from_slice(&(found.keyframes.len() as u32).to_be_bytes());
             for sample in &found.keyframes {
                 stss.extend_from_slice(&sample.to_be_bytes());
@@ -883,7 +941,10 @@ fn build_moof(tracks: &[TrackState], sequence: u32, data_offsets: &[u64]) -> Vec
         let offset = data_offsets.get(index).copied().unwrap_or(0);
         // No default fields: every sample of the fragment is described by the
         // run header, so the track header carries only the track it belongs to.
-        let tfhd = full_box(b"tfhd", 0, 0, &state.shape.track_id.to_be_bytes());
+        // `0x020000` is ISO/IEC 14496-12 `default-base-is-moof` (`iso6`), so
+        // every track's `trun.data_offset` is measured from the start of this
+        // `moof` box rather than chaining after the previous track's run.
+        let tfhd = full_box(b"tfhd", 0, 0x020000, &state.shape.track_id.to_be_bytes());
         let tfdt = full_box(b"tfdt", 1, 0, &state.decoded.to_be_bytes());
 
         // Every sample of the fragment is described here: how long it lasts,
@@ -1124,6 +1185,141 @@ pub fn recover(path: &Path) -> Result<Summary, String> {
     }
 }
 
+/// The product entry for crash recovery: finish the hybrid recordings a
+/// crash left behind and report what each one holds.
+///
+/// The path names either one recording or a directory of them. A directory is
+/// scanned one level deep: every regular file directly inside it is inspected,
+/// and the files that carry a movie header - the ones this writer produced -
+/// are recovered in place. A file that belongs to another writer, or that
+/// holds no movie header, is left alone; in a directory scan it is not
+/// reported, and named directly it fails the call, because a named file is a
+/// request about that file. A recording that already holds no fragment is
+/// reported as not recovered: `recover` leaves it exactly as it is.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    operation_with_reconciler(input, |_| false, |path| {
+        let after = inspect(path)?;
+        let verified = after.fragments == 0
+            && after.tracks.iter().any(|track| track.samples > 0);
+        Ok((verified, false))
+    })
+}
+
+pub fn operation_with_reconciler(
+    input: &Value,
+    is_active: impl Fn(&Path) -> bool,
+    reconcile: impl Fn(&Path) -> Result<(bool, bool), String>,
+) -> Result<Value, String> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "crash_safe_recover: expected a JSON object".to_owned())?;
+    for key in map.keys() {
+        if key != "path" {
+            return Err(format!("crash_safe_recover: unknown field {key:?}"));
+        }
+    }
+    let requested = match map.get("path") {
+        None | Some(Value::Null) => {
+            return Err("crash_safe_recover requires a path".to_owned());
+        }
+        Some(Value::String(path)) => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err("crash_safe_recover requires a path".to_owned());
+            }
+            trimmed
+        }
+        Some(_) => {
+            return Err("crash_safe_recover: path must be text".to_owned());
+        }
+    };
+    let path = Path::new(requested);
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("crash_safe_recover: {}: {e}", path.display()))?;
+    let candidates = if metadata.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("crash_safe_recover: {}: {e}", path.display()))?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|candidate| candidate.is_file())
+            .collect();
+        files.sort();
+        files
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let single = candidates.len() == 1;
+    let mut reports = Vec::new();
+    let mut recovered = 0usize;
+    for candidate in candidates {
+        let found = match inspect(&candidate) {
+            Ok(summary) if !summary.tracks.is_empty() => summary,
+            Ok(_) => {
+                if single {
+                    return Err(format!(
+                        "crash_safe_recover: {} holds no movie header to recover",
+                        candidate.display()
+                    ));
+                }
+                continue;
+            }
+            Err(e) => {
+                if single {
+                    return Err(format!("crash_safe_recover: {e}"));
+                }
+                continue;
+            }
+        };
+        // The receipt reports the recording as recovery found it - the
+        // fragments it held, its size before recovery, and the torn tail
+        // recovery dropped - together with what the recovered file holds now.
+        let fragments = found.fragments;
+        let dropped = found.dropped_bytes;
+        let file_bytes = found.file_bytes;
+        let had_samples = found.tracks.iter().any(|track| track.samples > 0);
+        if fragments > 0 && is_active(&candidate) {
+            if single {
+                return Err(format!(
+                    "crash_safe_recover: {}: recording is still active",
+                    candidate.display()
+                ));
+            }
+            continue;
+        }
+        let (summary, did_recover, verified, journal_cleared) = if fragments > 0 && had_samples {
+            let summary =
+                recover(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            let (verified, journal_cleared) =
+                reconcile(&candidate).map_err(|e| format!("crash_safe_recover: {e}"))?;
+            if verified {
+                recovered += 1;
+            }
+            (summary, verified, verified, journal_cleared)
+        } else {
+            (found, false, false, false)
+        };
+        reports.push(json!({
+            "path": candidate.to_string_lossy(),
+            "recovered": did_recover,
+            "verified": verified,
+            "journal_cleared": journal_cleared,
+            "fragments": fragments,
+            "dropped_bytes": dropped,
+            "file_bytes": file_bytes,
+            "tracks": summary.tracks.iter().map(|track| json!({
+                "samples": track.samples,
+                "keyframes": track.keyframes,
+                "duration_ms": track.duration_ms,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "recovered": recovered,
+        "files": reports,
+    }))
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".recovering");
@@ -1144,6 +1340,7 @@ fn summarize(collected: &Collected) -> Summary {
         tracks,
         fragments: collected.fragments,
         dropped_bytes: collected.dropped_bytes,
+        file_bytes: collected.file_length,
     }
 }
 
@@ -1154,6 +1351,82 @@ fn remux(
     collected: &Collected,
 ) -> Result<Summary, String> {
     let mut source = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to recover symbolic link {}",
+                path.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(temporary) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to write through symbolic link {}",
+                temporary.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            std::fs::remove_file(temporary)
+                .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "temporary recovery path {} is not a regular file",
+                temporary.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", temporary.display())),
+    }
+    let mut temp_opts = std::fs::OpenOptions::new();
+    temp_opts.write(true).create_new(true);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        temp_opts.custom_flags(0o400000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        temp_opts.custom_flags(0o100000);
+        #[cfg(target_os = "macos")]
+        temp_opts.custom_flags(0x0100);
+    }
+    let target = temp_opts
+        .open(temporary)
+        .map_err(|e| format!("{}: {e}", temporary.display()))?;
+    write_flat(&mut source, target, collected)?;
+    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    // The recovered file holds every sample that survived: it carries no
+    // fragment and no torn tail.
+    let mut summary = summarize(collected);
+    summary.fragments = 0;
+    summary.dropped_bytes = 0;
+    Ok(summary)
+}
+
+/// Flatten an owned fragment stream into a second reserved, empty file.
+/// Neither name is reopened, replaced or removed during finalization.
+pub(crate) fn flatten_into(mut source: File, target: File) -> Result<(), String> {
+    let collected = collect_file(source.try_clone().map_err(|e|e.to_string())?)?;
+    if collected.fragments == 0 || collected.dropped_bytes != 0 {
+        return Err("Incomplete comparison recording".into());
+    }
+    write_flat(&mut source, target, &collected)
+}
+
+fn write_flat(source: &mut File, mut target: File, collected: &Collected) -> Result<(), String> {
     let ftyp = if collected.ftyp.is_empty() {
         build_ftyp()
     } else {
@@ -1199,8 +1472,6 @@ fn remux(
     // so it is the part the playback-only rule is proved against.
     metadata::verify_clean_metadata(&header)?;
 
-    let mut target =
-        File::create(temporary).map_err(|e| format!("{}: {e}", temporary.display()))?;
     target
         .write_all(&header)
         .map_err(|e| format!("the write failed: {e}"))?;
@@ -1218,20 +1489,12 @@ fn remux(
             .map_err(|e| format!("the write failed: {e}"))?;
     }
     for tables in &collected.tables {
-        copy_samples(&mut source, &mut target, tables)?;
+        copy_samples(source, &mut target, tables)?;
     }
     target
         .sync_data()
         .map_err(|e| format!("the synchronize failed: {e}"))?;
-    drop(target);
-    std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))?;
-
-    // The recovered file holds every sample that survived: it carries no
-    // fragment and no torn tail.
-    let mut summary = summarize(collected);
-    summary.fragments = 0;
-    summary.dropped_bytes = 0;
-    Ok(summary)
+    Ok(())
 }
 
 /// Copy the samples of one track from the recording into the recovered file.
@@ -1264,7 +1527,9 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
         .seek(SeekFrom::Start(start))
         .map_err(|e| format!("the seek failed: {e}"))?;
     let mut left = length;
-    let mut buffer = vec![0u8; COPY_CHUNK];
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(COPY_CHUNK).map_err(|_|"Cannot allocate recording transfer buffer")?;
+    buffer.resize(COPY_CHUNK,0u8);
     while left > 0 {
         let want = (left.min(COPY_CHUNK as u64)) as usize;
         let mut filled = 0usize;
@@ -1289,11 +1554,12 @@ fn copy_range(source: &mut File, target: &mut File, start: u64, length: u64) -> 
 
 /// Read a recording and gather the samples that survived.
 fn collect(path: &Path) -> Result<Collected, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let file_length = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    collect_file(file).map_err(|e| format!("{}: {e}",path.display()))
+}
+
+fn collect_file(mut file: File) -> Result<Collected, String> {
+    let file_length = file.metadata().map_err(|e|e.to_string())?.len();
 
     let mut ftyp = Vec::new();
     let mut parsed: Vec<ParsedTrack> = Vec::new();
@@ -1907,9 +2173,14 @@ mod tests {
     use super::*;
     use crate::media_pipeline::mp4;
 
-    /// A scratch directory for one test, emptied before the test uses it.
+    /// A scratch directory for one test, isolated by process id and sequence.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("crash-safe-mp4-{name}"));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crash-safe-mp4-{name}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
@@ -2366,6 +2637,157 @@ mod tests {
             bytes,
             "recovering a finished file changed it"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_finishes_an_interrupted_recording_and_reports_it() {
+        let dir = scratch("operation-single");
+        let path = dir.join("recording.mp4");
+        let mut recorder = Recorder::create(&path, &tracks()).expect("create");
+        for index in 0..6usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            if index == 2 {
+                recorder.flush_fragment().expect("fragment");
+            }
+        }
+        // The recorder is dropped without finishing, and the tail of the last
+        // fragment is cut short: exactly what an interruption leaves behind.
+        drop(recorder);
+        let length = std::fs::metadata(&path).expect("metadata").len();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+        file.set_len(length - 16).expect("truncate");
+        drop(file);
+
+        let input = json!({"path": path.to_string_lossy()});
+        let result = operation(&input).expect("operation");
+        assert_eq!(result["recovered"], 1);
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["recovered"], true);
+        assert_eq!(files[0]["fragments"], 1);
+        assert_eq!(files[0]["dropped_bytes"], 16);
+        assert_eq!(files[0]["tracks"][0]["samples"], 3);
+        assert_eq!(files[0]["tracks"][1]["samples"], 2);
+
+        let after = inspect(&path).expect("inspect");
+        assert_eq!(after.fragments, 0);
+        assert_eq!(after.tracks[0].samples, 3);
+        assert_eq!(after.tracks[1].samples, 2);
+
+        // A second run finds nothing left to recover and leaves the file be.
+        let bytes = std::fs::read(&path).expect("read");
+        let again = operation(&input).expect("operation again");
+        assert_eq!(again["recovered"], 0);
+        assert_eq!(again["files"][0]["recovered"], false);
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_scans_a_directory_and_leaves_other_files_alone() {
+        let dir = scratch("operation-dir");
+        let interrupted = dir.join("a-interrupted.mp4");
+        let mut recorder = Recorder::create(&interrupted, &tracks()).expect("create");
+        for index in 0..3usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            recorder.flush_fragment().expect("fragment");
+        }
+        drop(recorder);
+
+        let finished = dir.join("b-finished.mp4");
+        let mut recorder = Recorder::create(&finished, &tracks()).expect("create");
+        for index in 0..2usize {
+            for track in 0..recorder.track_count() {
+                let data = payload(track, index, 32);
+                recorder
+                    .add_sample(
+                        track,
+                        &Sample {
+                            data: &data,
+                            duration: 1000,
+                            is_key: index == 0,
+                            composition_offset: 0,
+                        },
+                    )
+                    .expect("sample");
+            }
+            recorder.flush_fragment().expect("fragment");
+        }
+        recorder.finish().expect("finish");
+
+        std::fs::write(dir.join("c-notes.txt"), b"not a recording").expect("write");
+
+        let input = json!({"path": dir.to_string_lossy()});
+        let result = operation(&input).expect("operation");
+        assert_eq!(result["recovered"], 1);
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2, "the plain text file is not a recording");
+        assert_eq!(files[0]["path"], interrupted.to_string_lossy().to_string());
+        assert_eq!(files[0]["recovered"], true);
+        assert_eq!(files[1]["path"], finished.to_string_lossy().to_string());
+        assert_eq!(files[1]["recovered"], false);
+
+        let after = inspect(&interrupted).expect("inspect");
+        assert_eq!(after.fragments, 0);
+        assert_eq!(after.tracks[0].samples, 3);
+        assert_eq!(after.tracks[1].samples, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_operation_requires_a_path_and_refuses_a_file_that_is_not_a_recording() {
+        let dir = scratch("operation-errors");
+        assert!(operation(&json!({})).is_err());
+        assert!(operation(&json!({"path": "  "})).is_err());
+
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"plain text").expect("write");
+        let error = operation(&json!({"path": notes.to_string_lossy()}))
+            .expect_err("a named file without a movie header fails");
+        assert!(error.contains("no movie header"), "{error}");
+
+        let missing = dir.join("missing.mp4");
+        assert!(operation(&json!({"path": missing.to_string_lossy()})).is_err());
+
+        // Unknown fields and non-string path types are rejected cleanly.
+        let unknown = operation(&json!({"path": notes.to_string_lossy(), "bogus": 1}))
+            .expect_err("unknown fields must fail");
+        assert!(unknown.contains("unknown field"), "{unknown}");
+        let unknown_only = operation(&json!({"bogus": 1}))
+            .expect_err("unknown field without path must fail");
+        assert!(unknown_only.contains("unknown field"), "{unknown_only}");
+        assert!(operation(&json!({"path": 42})).is_err());
+        assert!(operation(&json!("not-an-object")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -39,10 +39,11 @@
     {
       "expected": [
         "Apply and reset are reachable by pointer and by keyboard.",
-        "Reset restores the measured crop."
+        "Reset restores the measured crop.",
+        "The crop overlay renders live over the focused monitor preview."
       ],
       "id": "acceptance.widget.capture-monitor-picker.actions_are_reachable",
-      "statement": "The actions are reachable and honest."
+      "statement": "The actions and crop overlay are reachable by pointer and keyboard."
     }
   ],
   "accessibility": {
@@ -75,15 +76,19 @@
   "actions": [],
   "capabilities": [
     "capture.monitor.focus",
-    "capture.crop.overlay"
+    "capture.crop.overlay",
+    "capture.source.selection",
+    "capture.dpi.framing",
+    "capture.window.method",
+    "capture.pointer"
   ],
-  "content_digest": "sha256:fcb2a7d4c7b33267295f1bb594637f86495a8abf1c12a9c140712a05fc8b9d28",
+  "content_digest": "sha256:7739c77db04cfcb5e5bb6e6dd9d3f7405b4a06438fb867ff59915224ffd90d35",
   "data_contracts": [
     "capture.monitor.focus",
     "capture.crop.bounds"
   ],
   "declaration_kind": "widget",
-  "description": "The controls that pick the monitors a capture focuses on and the area the capture crops.",
+  "description": "The controls that pick the monitors or window a capture focuses on and the area the capture crops.",
   "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
@@ -130,7 +135,7 @@
         "id": "decoration.disc-library.capture-monitor-picker.panel",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 360,
+          "minimum_height_dip": 148,
           "minimum_width_dip": 420,
           "order": 0,
           "overflow": "clip",
@@ -139,11 +144,16 @@
           "translation_expansion_percent": 100
         },
         "properties": {
+          "column_gap_dip": 12,
+          "control_height_dip": 18,
           "corner_radius_dip": 6,
-          "heading_height_dip": 30,
-          "inner_padding_dip": 8,
-          "row_gap_dip": 8,
-          "row_height_dip": 34,
+          "heading_height_dip": 24,
+          "inner_padding_dip": 16,
+          "left_column_width_dip": 244,
+          "preview_height_dip": 41,
+          "preview_width_dip": 96,
+          "row_gap_dip": 2,
+          "row_height_dip": 16,
           "title": "Capture monitor picker"
         },
         "semantics": {
@@ -169,8 +179,8 @@
             "id": "control.disc-library.capture-monitor-picker.focus-first",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
+              "minimum_height_dip": 16,
+              "minimum_width_dip": 120,
               "order": 0,
               "overflow": "clip",
               "placement": "fill",
@@ -178,6 +188,7 @@
               "translation_expansion_percent": 100
             },
             "properties": {
+              "binding": "cap_mon",
               "label": "First monitor",
               "monitor": "first",
               "off_state": "First monitor off",
@@ -206,8 +217,8 @@
             "id": "control.disc-library.capture-monitor-picker.focus-second",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
+              "minimum_height_dip": 16,
+              "minimum_width_dip": 120,
               "order": 1,
               "overflow": "clip",
               "placement": "fill",
@@ -215,6 +226,7 @@
               "translation_expansion_percent": 100
             },
             "properties": {
+              "binding": "cap_mon",
               "label": "Second monitor",
               "monitor": "second",
               "off_state": "Second monitor off",
@@ -243,8 +255,8 @@
             "id": "control.disc-library.capture-monitor-picker.focus-both",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
+              "minimum_height_dip": 16,
+              "minimum_width_dip": 38,
               "order": 2,
               "overflow": "clip",
               "placement": "fill",
@@ -252,10 +264,12 @@
               "translation_expansion_percent": 100
             },
             "properties": {
+              "binding": "cap_mon_all",
               "label": "Both monitors",
               "monitor": "both",
               "off_state": "Both monitors off",
               "on_state": "Both monitors on",
+              "short_text": "All",
               "summary": "Keep the whole desktop in the capture.",
               "title": "Both monitors"
             },
@@ -274,12 +288,54 @@
             "stable_id": "a5b4882e-95af-48ae-b466-15172fb72e56",
             "type": "component.v3.control.toggle",
             "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.display-list",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 50,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "all_binding": "cap_mon_all",
+              "all_text": "All",
+              "binding": "cap_mon",
+              "displays_per_page": 3,
+              "empty_state": "No displays found. Press Refresh.",
+              "field": "capture.source",
+              "label": "Displays",
+              "next_binding": "cap_mon_next",
+              "prev_binding": "cap_mon_prev",
+              "summary": "Select one or more displays from the paginated monitor list.",
+              "title": "Displays"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select one or more displays from the paginated monitor list.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Displays",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "listbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "3e71b48c-94d1-4a76-87f2-6d5d1a904e11",
+            "type": "component.v3.control.list",
+            "widget_class": "list"
           }
         ],
         "id": "content.disc-library.capture-monitor-picker.focus",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 34,
+          "minimum_height_dip": 66,
           "minimum_width_dip": 220,
           "order": 1,
           "overflow": "clip",
@@ -289,21 +345,22 @@
         },
         "properties": {
           "control": "exclusive_triple",
+          "displays_per_page": 3,
           "gap_dip": 8,
-          "label": "Focus",
+          "label": "Displays",
           "monitors": [
             "first",
             "second",
             "both"
           ],
-          "title": "Focus"
+          "title": "Displays"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
           "description": "The monitors the capture focuses on.",
           "focusable": true,
           "keyboard_operation": "complete",
-          "name": "Focus",
+          "name": "Displays",
           "non_drag_alternative": "required",
           "protected": false,
           "role": "radiogroup",
@@ -318,10 +375,10 @@
         "children": [
           {
             "children": [],
-            "id": "overlays.disc-library.capture-monitor-picker.crop",
+            "id": "control.disc-library.capture-monitor-picker.source-list",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 120,
+              "minimum_height_dip": 34,
               "minimum_width_dip": 220,
               "order": 0,
               "overflow": "clip",
@@ -330,8 +387,400 @@
               "translation_expansion_percent": 100
             },
             "properties": {
+              "binding": "cap_src",
+              "empty_state": "No capture sources. Press Refresh.",
+              "field": "capture.source",
+              "label": "Capture source",
+              "next_binding": "cap_src_next",
+              "prev_binding": "cap_src_prev",
+              "sources_per_page": 4,
+              "summary": "Paginated capture source targets synchronized with the monitor picker.",
+              "title": "Capture source"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Paginated capture source targets synchronized with the monitor picker.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Capture source",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "listbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "5c14f8a2-631b-42e9-9d25-83b0f4721c6a",
+            "type": "component.v3.control.list",
+            "widget_class": "list"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.window-selector",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 220,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_win_toggle",
+              "empty_state": "No windows",
+              "field": "capture.source",
+              "label": "Window target",
+              "next_binding": "cap_win_next",
+              "prev_binding": "cap_win_prev",
+              "summary": "Cycle and toggle a top-level desktop window target.",
+              "title": "Window target"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Cycle and toggle a top-level desktop window target.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Window target",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "74b29e31-18c4-4f08-a61e-92c84d5b30f2",
+            "type": "component.v3.control.selector",
+            "widget_class": "selector"
+          }
+        ],
+        "id": "content.disc-library.capture-monitor-picker.sources",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 52,
+          "minimum_width_dip": 220,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "label": "Capture source",
+          "sources_per_page": 4,
+          "title": "Capture source",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "The capture source list and window selector.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Capture source",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "c8234a19-5f72-4d3c-94b1-208f71a6e9d3",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.region-input",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 180,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "apply_shortcut": "Enter",
+              "binding": "capedit:region",
+              "field": "capture.region",
+              "hint_text": "Region (whole selection)",
+              "label": "Region",
+              "reset_shortcut": "Escape",
+              "summary": "Manual physical-pixel crop region inside the selected scope.",
+              "title": "Region"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Manual physical-pixel crop region inside the selected scope.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Region",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "textbox",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "e19a3d47-82f0-46bc-9e35-4176cb8204a8",
+            "type": "component.v3.control.text_input",
+            "widget_class": "text_input"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.dpi-framing",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 132,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_dpi_framing",
+              "control": "switch",
+              "field": "capture.dpi_framing",
+              "label": "DPI framing",
+              "off_state": "DPI framing: Off",
+              "on_state": "DPI framing: On",
+              "summary": "Frame logical monitor bounds in physical display pixels.",
+              "title": "DPI framing"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Frame logical monitor bounds in physical display pixels.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "DPI framing",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "9f04b7c2-3d18-48e5-b5a2-7c9012fe4d81",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.mode-manual",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 72,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_region_mode:manual",
+              "field": "capture.region_mode",
+              "label": "Manual",
+              "mode_value": "manual",
+              "summary": "Keep manual region framing without automatic content detection.",
+              "title": "Manual"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Keep manual region framing without automatic content detection.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Manual",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4b62e910-7c45-4319-8a6f-1e5398d0b7c4",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.mode-ai",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 72,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_region_mode:ai",
+              "field": "capture.region_mode",
+              "label": "AI crop",
+              "mode_value": "ai",
+              "summary": "Measure content bounds automatically and apply optional AI tightening.",
+              "title": "AI crop"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Measure content bounds automatically and apply optional AI tightening.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "AI crop",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "button",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "6d83a154-2b79-4c8e-91f3-50a7c62e89b5",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.window-method",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 180,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_window_method",
+              "control": "segmented",
+              "field": "capture.window_method",
+              "label": "Capture method",
+              "options": [
+                "auto",
+                "wgc",
+                "dxgi_dwm",
+                "bitblt",
+                "print_window",
+                "x11_ximage",
+                "x11_composite",
+                "wayland_pipewire"
+              ],
+              "summary": "Choose the window and display capture backend with automatic fallback.",
+              "title": "Capture method"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Choose the window and display capture backend with automatic fallback.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Capture method",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4e19c382-7b41-48f0-926d-15f83a9c4b0e",
+            "type": "component.v3.control.selector",
+            "widget_class": "selector"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.capture-cursor",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 76,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_capture_cursor",
+              "control": "switch",
+              "field": "capture.capture_cursor",
+              "label": "Capture pointer",
+              "off_state": "Pointer: Off",
+              "on_state": "Pointer: On",
+              "summary": "Include or exclude the mouse pointer across every capture method.",
+              "title": "Capture pointer"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Include or exclude the mouse pointer across every capture method.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Capture pointer",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7a52d019-6c34-4e8b-a103-8d471e6c2f95",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          }
+        ],
+        "id": "content.disc-library.capture-monitor-picker.region",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 38,
+          "minimum_width_dip": 220,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "label": "Capture region",
+          "title": "Capture region",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Region text field, density framing switch and manual or AI region mode.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Capture region",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "17a94c63-8e21-4b5f-a392-84d16f305b29",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "id": "overlays.disc-library.capture-monitor-picker.crop",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 41,
+              "minimum_width_dip": 96,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_overlay_preview",
               "drag_handles": 8,
               "even_pixel_edges": true,
+              "keyboard_move_step_px": 2,
               "label": "Cropped area",
               "snap_to_even_pixels": true,
               "title": "Cropped area"
@@ -356,9 +805,9 @@
         "id": "content.disc-library.capture-monitor-picker.overlay",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 120,
-          "minimum_width_dip": 220,
-          "order": 2,
+          "minimum_height_dip": 41,
+          "minimum_width_dip": 96,
+          "order": 4,
           "overflow": "clip",
           "placement": "fill",
           "slot": "content",
@@ -393,8 +842,8 @@
             "id": "control.disc-library.capture-monitor-picker.assist-toggle",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 140,
               "order": 0,
               "overflow": "clip",
               "placement": "fill",
@@ -402,6 +851,7 @@
               "translation_expansion_percent": 100
             },
             "properties": {
+              "binding": "cap_region_mode:ai",
               "control": "switch",
               "field": "assist",
               "label": "Assisted crop bounds",
@@ -431,8 +881,8 @@
             "id": "control.disc-library.capture-monitor-picker.assist-share",
             "layout": {
               "container_queries": "required",
-              "minimum_height_dip": 34,
-              "minimum_width_dip": 220,
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 140,
               "order": 1,
               "overflow": "clip",
               "placement": "fill",
@@ -468,9 +918,9 @@
         "id": "content.disc-library.capture-monitor-picker.assist",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 34,
+          "minimum_height_dip": 18,
           "minimum_width_dip": 220,
-          "order": 3,
+          "order": 5,
           "overflow": "clip",
           "placement": "fill",
           "slot": "content",
@@ -504,8 +954,8 @@
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 18,
-          "minimum_width_dip": 220,
-          "order": 4,
+          "minimum_width_dip": 180,
+          "order": 6,
           "overflow": "clip",
           "placement": "below_content",
           "slot": "status",
@@ -516,10 +966,16 @@
           "fields": [
             "focus",
             "crop",
-            "assist"
+            "assist",
+            "dpi_framing",
+            "region_mode",
+            "window_method",
+            "capture_cursor"
           ],
           "format": "labelled_values",
+          "keyboard_hint": "Enter: apply · Esc: reset",
           "label": "Capture status",
+          "move_hint": "Arrows: move · Shift+Arrows: size",
           "offset_dip": 6,
           "provenance": "required_for_displayed_values"
         },
@@ -544,9 +1000,9 @@
         "id": "action.disc-library.capture-monitor-picker.apply",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 5,
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 92,
+          "order": 7,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",
@@ -554,9 +1010,11 @@
         },
         "properties": {
           "anchor": "fill",
+          "binding": "cap_crop_apply",
           "command": "apply_crop",
           "icon": "controls",
-          "label": "Apply crop"
+          "label": "Apply crop",
+          "shortcut": "Enter"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
@@ -579,9 +1037,9 @@
         "id": "action.disc-library.capture-monitor-picker.reset",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 6,
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 50,
+          "order": 8,
           "overflow": "clip",
           "placement": "fill",
           "slot": "actions",
@@ -589,9 +1047,12 @@
         },
         "properties": {
           "anchor": "fill",
+          "binding": "cap_region_clear",
           "command": "reset_crop",
           "icon": "controls",
-          "label": "Reset crop"
+          "label": "Reset crop",
+          "short_text": "Reset",
+          "shortcut": "Escape"
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
@@ -608,12 +1069,120 @@
         "stable_id": "dd3e45d4-7206-4e1f-a906-4a89b6302d2f",
         "type": "component.v3.control.button",
         "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.capture-monitor-picker.detect",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 92,
+          "order": 9,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "binding": "cap_ai_detect",
+          "command": "detect_crop",
+          "icon": "controls",
+          "label": "Detect crop"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Measure the active content region and propose tightened crop bounds.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Detect crop",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "8a41e270-5c19-49d3-b247-3f809c164a5d",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.capture-monitor-picker.accept",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 18,
+          "minimum_width_dip": 92,
+          "order": 10,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "binding": "cap_ai_accept",
+          "command": "accept_crop",
+          "icon": "controls",
+          "label": "Use proposed"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Adopt the advisory content crop proposal onto the selected scope.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Use proposed",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "2c95f183-7d4b-4e62-89a1-6b340e72c9f0",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.capture-monitor-picker.refresh",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 20,
+          "minimum_width_dip": 76,
+          "order": 11,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "anchor": "fill",
+          "binding": "capture_refresh",
+          "command": "refresh_sources",
+          "icon": "controls",
+          "label": "Refresh"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Re-enumerate live displays, windows and capture sources.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Refresh",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "f360d492-1a8c-47b5-9c38-04e18b537a2e",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
       }
     ],
     "id": "widget.disc-library.capture-monitor-picker",
     "layout": {
       "container_queries": "required",
-      "minimum_height_dip": 360,
+      "minimum_height_dip": 148,
       "minimum_width_dip": 420,
       "order": 0,
       "overflow": "clip",
@@ -628,7 +1197,7 @@
     },
     "semantics": {
       "chart_or_scene_alternative": "not_applicable",
-      "description": "The controls that pick the monitors a capture focuses on and the area the capture crops.",
+      "description": "The controls that pick the monitors or window a capture focuses on and the area the capture crops.",
       "focusable": false,
       "keyboard_operation": "complete",
       "name": "Capture monitor picker",

@@ -45,7 +45,30 @@ pub fn cursor(hand: bool) {
 pub fn display_bounds_are_physical() -> bool {
     true
 }
+/// The desktop's current DPI in thousandths, read through the Win32 monitor path.
+pub fn surface_dpi_x1000() -> Option<u32> {
+    disc_os_ffi::capture_devices::desktop_dpi_x1000()
+}
+#[allow(dead_code)]
 pub fn start(hidden: bool) -> H {
+    ffi::co_initialize_apartment();
+    ffi::set_per_monitor_dpi_aware();
+    let dpi = (ffi::dpi_for_system() as f32).max(1.0);
+    let target = crate::layout_scaling::GuiLayoutTarget::resolve(
+        crate::layout_scaling::DESIGN_WIDTH as u32,
+        crate::layout_scaling::DESIGN_HEIGHT as u32,
+        dpi,
+        None,
+        24,
+    );
+    start_scaled(
+        hidden,
+        target.physical_width,
+        target.physical_height,
+        target.physical_margin,
+    )
+}
+pub fn start_scaled(hidden: bool, target_w: u32, target_h: u32, margin: u32) -> H {
     {
         ffi::co_initialize_apartment();
         ffi::set_per_monitor_dpi_aware();
@@ -61,19 +84,31 @@ pub fn start(hidden: bool) -> H {
             ffi::load_app_icon(inst),
             ffi::load_cursor_id(32512),
         );
-        let sw = ffi::system_metric(0);
-        let sh = ffi::system_metric(1);
-        let d = (ffi::dpi_for_system() as f32 / 96.0)
-            .min(sw as f32 / 1320.)
-            .min(sh as f32 / 900.);
-        let x = (1240. * d) as i32;
-        let y = (818. * d) as i32;
+        let sw = ffi::system_metric(0).max(1);
+        let sh = ffi::system_metric(1).max(1);
+        let (cw, ch) = crate::layout_scaling::fit_gui_window(
+            target_w.max(1),
+            target_h.max(1),
+            sw as u32,
+            sh as u32,
+            margin,
+        );
+        let style = 0xcf0000;
+        let mut r = Rect {
+            l: 0,
+            t: 0,
+            r: cw.max(1) as i32,
+            b: ch.max(1) as i32,
+        };
+        ffi::adjust_window_rect(&mut r, style);
+        let x = (r.r - r.l).min(sw).max(1);
+        let y = (r.b - r.t).min(sh).max(1);
         let w = ffi::create_window(
             &name,
             &wide("Disc Library"),
-            0xcf0000,
-            (sw - x) / 2,
-            (sh - y) / 2 - 15,
+            style,
+            ((sw - x) / 2).max(0),
+            ((sh - y) / 2 - 15).max(0),
             x,
             y,
             0,
@@ -84,6 +119,29 @@ pub fn start(hidden: bool) -> H {
         ffi::show_window(w, 1);
         w
     }
+}
+pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
+    if win == 0 {
+        return;
+    }
+    let sw = ffi::system_metric(0).max(1) as u32;
+    let sh = ffi::system_metric(1).max(1) as u32;
+    let (cw, ch) = crate::layout_scaling::fit_gui_window(
+        target_w.max(1),
+        target_h.max(1),
+        sw,
+        sh,
+        margin,
+    );
+    ffi::set_window_size(win, cw.max(1) as i32, ch.max(1) as i32, 0xcf0000);
+}
+pub fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    ffi::show_window(win, 9);
+    ffi::set_foreground_window(win);
+    ffi::set_focus(win);
 }
 pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
     {
@@ -127,22 +185,39 @@ impl Drop for Canvas {
 }
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
-        {
-            let dc = ffi::create_compatible_dc();
-            let (bitmap, pixels) = ffi::create_dib_section_32(dc, w, h);
-            assert!(!pixels.is_null());
-            let old = ffi::select_object(dc, bitmap);
-            ffi::set_bk_mode_transparent(dc);
-            Self {
-                w,
-                h,
-                scale: (w as f32 / 1200.).min(h as f32 / 750.),
-                dc,
-                bitmap,
-                old,
-                fonts: Default::default(),
-                pixels,
-            }
+        let scale = (w as f32 / crate::layout_scaling::DESIGN_WIDTH)
+            .min(h as f32 / crate::layout_scaling::DESIGN_HEIGHT)
+            .clamp(
+                crate::layout_scaling::MIN_LAYOUT_SCALE,
+                crate::layout_scaling::MAX_LAYOUT_SCALE,
+            );
+        Self::new_scaled(w, h, scale)
+    }
+    pub fn new_scaled(w: i32, h: i32, scale: f32) -> Self {
+        let w = w.max(1);
+        let h = h.max(1);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(
+                crate::layout_scaling::MIN_LAYOUT_SCALE,
+                crate::layout_scaling::MAX_LAYOUT_SCALE,
+            )
+        } else {
+            1.0
+        };
+        let dc = ffi::create_compatible_dc();
+        let (bitmap, pixels) = ffi::create_dib_section_32(dc, w, h);
+        assert!(!pixels.is_null());
+        let old = ffi::select_object(dc, bitmap);
+        ffi::set_bk_mode_transparent(dc);
+        Self {
+            w,
+            h,
+            scale,
+            dc,
+            bitmap,
+            old,
+            fonts: Default::default(),
+            pixels,
         }
     }
     pub fn px(&self, n: i32) -> i32 {
@@ -201,7 +276,7 @@ impl Canvas {
         align: u32,
     ) {
         {
-            let ht = self.px(size);
+            let ht = self.px(size).max(9);
             let weight = if bold { 620 } else { 400 };
             let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
                 ffi::create_font(-ht, weight, &wide("Segoe UI"))
@@ -218,6 +293,25 @@ impl Canvas {
             ffi::select_object(self.dc, prev);
             ffi::gdi_flush();
         }
+    }
+    /// Measure `s` in canvas buffer pixels using the same GDI font setup as [`Canvas::text`].
+    pub fn text_size(&mut self, s: &str, w: i32, size: i32, bold: bool) -> (i32, i32) {
+        let ht = self.px(size).max(9);
+        let weight = if bold { 620 } else { 400 };
+        let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
+            ffi::create_font(-ht, weight, &wide("Segoe UI"))
+        });
+        let prev = ffi::select_object(self.dc, font);
+        let mut r = Rect { l: 0, t: 0, r: 0, b: 0 };
+        let sample = if s.is_empty() { "|" } else { s };
+        ffi::draw_text(self.dc, &wide(sample), &mut r, 0x0400 | 32 | 2048);
+        ffi::select_object(self.dc, prev);
+        let tw = if s.is_empty() {
+            0
+        } else {
+            (r.r - r.l).clamp(0, self.px(w).max(1))
+        };
+        (tw, (r.b - r.t).max(ht))
     }
 }
 

@@ -308,6 +308,14 @@ fn data_object(data: &[u8], at: usize) -> Result<(&[u8], usize), String> {
 }
 
 fn packet_size(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
+    let length = packet_size_header(data, fixed)?;
+    if length > data.len() {
+        return Err("Invalid ASF packet length".into());
+    }
+    Ok(length)
+}
+
+fn packet_size_header(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
     let first = *data.first().ok_or("Truncated ASF packet")?;
     let mut at = 0usize;
     let length_flags;
@@ -337,7 +345,7 @@ fn packet_size(data: &[u8], fixed: Option<usize>) -> Result<usize, String> {
     } else {
         usize::try_from(encoded).map_err(|_| "ASF packet length overflow")?
     };
-    if length < at || length > data.len() {
+    if length < at {
         return Err("Invalid ASF packet length".into());
     }
     Ok(length)
@@ -347,6 +355,15 @@ fn extract_packet(
     packet: &[u8],
     samples: &mut Vec<Sample>,
     assemblies: &mut Vec<Assembly>,
+) -> Result<(), String> {
+    extract_packet_admitted(packet, samples, assemblies, &mut |_| Ok(()))
+}
+
+fn extract_packet_admitted(
+    packet: &[u8],
+    samples: &mut Vec<Sample>,
+    assemblies: &mut Vec<Assembly>,
+    admit: &mut impl FnMut(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let first = *packet.first().ok_or("Empty ASF packet")?;
     let mut at = 0usize;
@@ -430,8 +447,11 @@ fn extract_packet(
         at = replicated_end;
         let payload_end = if multiple && !legacy {
             let length = variable(packet, &mut at, payload_length_type)? as usize;
-            if length == 0 { return Err("ASF multiple-payload packet has an empty payload".into()); }
-            at.checked_add(length).ok_or("ASF payload length overflow")?
+            if length == 0 {
+                return Err("ASF multiple-payload packet has an empty payload".into());
+            }
+            at.checked_add(length)
+                .ok_or("ASF payload length overflow")?
         } else {
             packet_end
         };
@@ -447,13 +467,23 @@ fn extract_packet(
                 let size = usize::from(*packet.get(at).ok_or("Truncated ASF sub-payload size")?);
                 at += 1;
                 let finish = at.checked_add(size).ok_or("ASF sub-payload overflow")?;
-                if finish > payload_end { return Err("Truncated ASF sub-payload".into()); }
+                if finish > payload_end {
+                    return Err("Truncated ASF sub-payload".into());
+                }
                 let bytes = packet.get(at..finish).ok_or("Truncated ASF sub-payload")?;
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
+                let mut stored = Vec::new();
+                stored
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| "ASF sample allocation failed")?;
+                stored.extend_from_slice(bytes);
                 samples.push(Sample {
                     stream,
                     number: object_number.wrapping_add(sub_index),
                     timestamp: presentation.wrapping_add(sub_index.wrapping_mul(delta)),
-                    bytes: bytes.to_vec(),
+                    bytes: stored,
                 });
                 at = finish;
                 sub_index = sub_index.wrapping_add(1);
@@ -470,6 +500,10 @@ fn extract_packet(
                 expected = Some(size);
                 timestamp = u32le(replicated, 4)?;
             }
+            let assembly_bytes = assemblies
+                .iter()
+                .map(|assembly| assembly.bytes.capacity())
+                .sum::<usize>();
             let existing = assemblies.iter_mut().rev().find(|assembly| {
                 assembly.stream == stream
                     && assembly.number == object_number
@@ -484,6 +518,9 @@ fn extract_packet(
                 if offset != 0 {
                     return Err("ASF media object starts with a missing fragment".into());
                 }
+                assemblies
+                    .try_reserve(1)
+                    .map_err(|_| "ASF assembly index allocation failed")?;
                 assemblies.push(Assembly {
                     stream,
                     number: object_number,
@@ -501,11 +538,19 @@ fn extract_packet(
             {
                 return Err("ASF media object fragment exceeds its declared size".into());
             }
+            admit(assembly_bytes.saturating_add(bytes.len()))?;
+            assembly
+                .bytes
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| "ASF assembly allocation failed")?;
             assembly.bytes.extend_from_slice(bytes);
             if assembly
                 .expected
                 .is_some_and(|size| assembly.bytes.len() == size)
             {
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
                 samples.push(Sample {
                     stream: assembly.stream,
                     number: assembly.number,
@@ -514,6 +559,9 @@ fn extract_packet(
                 });
                 assembly.expected = Some(0);
             } else if assembly.expected.is_none() && offset == 0 {
+                samples
+                    .try_reserve(1)
+                    .map_err(|_| "ASF sample index allocation failed")?;
                 samples.push(Sample {
                     stream: assembly.stream,
                     number: assembly.number,
@@ -705,7 +753,12 @@ fn sample_rate(samples: &[Sample]) -> (u32, u32) {
     }
 }
 
-fn decode_bitmap(data: &[u8], width: usize, height: usize, depth: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_bitmap(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    depth: u16,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err("Invalid ASF bitmap dimensions".into());
     }
@@ -768,12 +821,29 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             }
             Soundtrack::new(format.rate, format.channels, pcm)
         }
+        0x0050 => {
+            let bytes = packets
+                .iter()
+                .flat_map(|packet| packet.bytes.iter().copied())
+                .collect::<Vec<_>>();
+            let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+            Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+        }
         0x00ff | 0x1601 => {
+            if format.tag == 0x00ff && format.private.len() >= 2 {
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(&format.private)?;
+            } else if format.tag == 0x1601 && format.private.len() >= 14 {
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(&format.private[12..])?;
+            }
             let frames = packets
                 .iter()
                 .map(|packet| packet.bytes.clone())
                 .collect::<Vec<_>>();
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x1600 => {
@@ -781,7 +851,11 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             for packet in &packets {
                 frames.extend(split_adts(&packet.bytes)?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x2000 => {
@@ -823,6 +897,10 @@ fn split_adts(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         if header[0] != 0xff || header[1] & 0xf6 != 0xf0 {
             return Err("Invalid ASF AAC ADTS sync word".into());
         }
+        let profile = (header[2] >> 6) & 0x03;
+        if profile != 1 {
+            return Err("Only AAC-LC audio is decodable".into());
+        }
         let header_size = if header[1] & 1 == 0 { 9usize } else { 7usize };
         let frame_size = (usize::from(header[3] & 3) << 11)
             | (usize::from(header[4]) << 3)
@@ -841,7 +919,255 @@ fn split_adts(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(frames)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
+#[cfg(test)]
+pub(crate) fn stream_video_samples(
+    bytes: &[u8],
+    mut emit: impl FnMut([u8; 4], usize, usize, u16, u32, &[u8], u32, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let (streams, header_end, minimum, maximum, declared_packets) = header(bytes)?;
+    let video = streams
+        .iter()
+        .find(|stream| matches!(stream.kind, StreamKind::Video(_)))
+        .ok_or("ASF file has no video stream")?;
+    let StreamKind::Video(format) = &video.kind else {
+        return Err("Invalid ASF video stream".into());
+    };
+    let (data_body, _) = data_object(bytes, header_end)?;
+    let declared = u64le(data_body, 16)?;
+    let count = if declared == 0 {
+        declared_packets
+    } else {
+        declared
+    };
+    let packet_bytes = data_body.get(26..).ok_or("Truncated ASF packet data")?;
+    let fixed = (minimum > 0 && minimum == maximum).then_some(minimum);
+    let mut samples = Vec::new();
+    let mut assemblies = Vec::new();
+    let mut at = 0usize;
+    let mut processed = 0u64;
+    let mut emitted = 0usize;
+    while at < packet_bytes.len() && (count == 0 || processed < count) {
+        let size = packet_size(&packet_bytes[at..], fixed)?;
+        let end = at.checked_add(size).ok_or("ASF packet offset overflow")?;
+        let packet = packet_bytes
+            .get(at..end)
+            .ok_or("Truncated ASF data packet")?;
+        emitted += process_video_packet(
+            packet,
+            video.number,
+            format,
+            &mut samples,
+            &mut assemblies,
+            &mut |_| Ok(()),
+            &mut emit,
+        )?;
+        at = end;
+        processed += 1;
+    }
+    if processed == 0 || (count != 0 && processed != count) {
+        return Err("ASF packet count does not match data object".into());
+    }
+    if assemblies.iter().any(|assembly| {
+        assembly
+            .expected
+            .is_some_and(|size| size != 0 && size != assembly.bytes.len())
+            || (assembly.expected.is_none() && !assembly.bytes.is_empty())
+    }) {
+        return Err("ASF data ends with an incomplete media object".into());
+    }
+    if emitted == 0 {
+        return Err("ASF video stream contains no complete media objects".into());
+    }
+    Ok(())
+}
+
+fn process_video_packet(
+    packet: &[u8],
+    stream: u8,
+    format: &VideoFormat,
+    samples: &mut Vec<Sample>,
+    assemblies: &mut Vec<Assembly>,
+    admit: &mut impl FnMut(usize) -> Result<(), String>,
+    emit: &mut impl FnMut([u8; 4], usize, usize, u16, u32, &[u8], u32, &[u8]) -> Result<(), String>,
+) -> Result<usize, String> {
+    extract_packet_admitted(packet, samples, assemblies, admit)?;
+    let mut emitted = 0;
+    for sample in samples.drain(..) {
+        if sample.stream == stream {
+            emit(
+                format.fourcc,
+                format.width,
+                format.height,
+                format.depth,
+                format.compression,
+                &format.private,
+                sample.timestamp,
+                &sample.bytes,
+            )?;
+            emitted += 1;
+        }
+    }
+    assemblies.retain(|assembly| assembly.expected != Some(0));
+    Ok(emitted)
+}
+
+pub(crate) fn stream_video_file<Rd: std::io::Read + std::io::Seek>(
+    file: &mut Rd,
+    file_len: u64,
+    mut admit: impl FnMut(usize, usize, usize) -> Result<(), String>,
+    mut poll: impl FnMut() -> Result<(), String>,
+    mut emit: impl FnMut(
+        [u8; 4],
+        usize,
+        usize,
+        u16,
+        u32,
+        &[u8],
+        u32,
+        &[u8],
+        usize,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    if file_len < 30 {
+        return Err("Truncated ASF header".into());
+    }
+    let mut first = [0u8; 30];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut first).map_err(|e| e.to_string())?;
+    let header_len = usize::try_from(u64le(&first, 16)?).map_err(|_| "ASF header size overflow")?;
+    if header_len < 30 || header_len as u64 > file_len {
+        return Err("Truncated ASF header object".into());
+    }
+    admit(header_len, 0, 0)?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len)
+        .map_err(|_| "ASF header allocation failed")?;
+    header_bytes.resize(header_len, 0);
+    header_bytes[..30].copy_from_slice(&first);
+    file.read_exact(&mut header_bytes[30..])
+        .map_err(|e| e.to_string())?;
+    let (streams, _, min_packet, max_packet, declared_packets) = header(&header_bytes)?;
+    let video = streams
+        .iter()
+        .find(|s| matches!(s.kind, StreamKind::Video(_)))
+        .ok_or("ASF file has no video stream")?;
+    let StreamKind::Video(format) = &video.kind else {
+        return Err("Invalid ASF video stream".into());
+    };
+    let mut object_at = header_len as u64;
+    let (data_start, data_end, declared) = loop {
+        if object_at.checked_add(24).is_none_or(|n| n > file_len) {
+            return Err("ASF file has no data object".into());
+        }
+        let mut object_header = [0u8; 24];
+        file.seek(SeekFrom::Start(object_at))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut object_header)
+            .map_err(|e| e.to_string())?;
+        let raw_size = u64le(&object_header, 16)?;
+        let object_end = if raw_size == 0 {
+            file_len
+        } else {
+            object_at
+                .checked_add(raw_size)
+                .ok_or("ASF object size overflow")?
+        };
+        if object_end > file_len || object_end < object_at + 24 {
+            return Err("ASF object exceeds file".into());
+        }
+        if object_header[..16] == DATA_OBJECT {
+            if object_at + 50 > object_end {
+                return Err("Truncated ASF data object".into());
+            }
+            let mut prefix = [0u8; 26];
+            file.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+            break (object_at + 50, object_end, u64le(&prefix, 16)?);
+        }
+        object_at = object_end;
+    };
+    let count = if declared == 0 {
+        declared_packets
+    } else {
+        declared
+    };
+    let fixed = (min_packet > 0 && min_packet == max_packet).then_some(min_packet);
+    let mut at = data_start;
+    let mut processed = 0u64;
+    let mut emitted = 0usize;
+    let mut samples = Vec::new();
+    let mut assemblies = Vec::new();
+    while at < data_end && (count == 0 || processed < count) {
+        poll()?;
+        let prefix_len = (data_end - at).min(24) as usize;
+        let mut prefix = [0u8; 24];
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut prefix[..prefix_len])
+            .map_err(|e| e.to_string())?;
+        let size = packet_size_header(&prefix[..prefix_len], fixed)?;
+        let end = at
+            .checked_add(size as u64)
+            .ok_or("ASF packet offset overflow")?;
+        if end > data_end {
+            return Err("Truncated ASF data packet".into());
+        }
+        admit(header_len, size, 0)?;
+        let mut packet = Vec::new();
+        packet
+            .try_reserve_exact(size)
+            .map_err(|_| "ASF packet allocation failed")?;
+        packet.resize(size, 0);
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+        let resident = std::cell::Cell::new(0usize);
+        emitted += process_video_packet(
+            &packet,
+            video.number,
+            format,
+            &mut samples,
+            &mut assemblies,
+            &mut |bytes| {
+                admit(header_len, size, bytes)?;
+                resident.set(resident.get().max(bytes));
+                Ok(())
+            },
+            &mut |codec, w, h, depth, compression, private, timestamp, sample| {
+                emit(
+                    codec,
+                    w,
+                    h,
+                    depth,
+                    compression,
+                    private,
+                    timestamp,
+                    sample,
+                    header_len
+                        .saturating_mul(2)
+                        .saturating_add(size.saturating_mul(64))
+                        .saturating_add(resident.get()),
+                )
+            },
+        )?;
+        at = end;
+        processed += 1;
+    }
+    if processed == 0 || (count != 0 && processed != count) {
+        return Err("ASF packet count does not match data object".into());
+    }
+    if assemblies.iter().any(|a| {
+        a.expected.is_some_and(|n| n != 0 && n != a.bytes.len())
+            || (a.expected.is_none() && !a.bytes.is_empty())
+    }) {
+        return Err("ASF data ends with an incomplete media object".into());
+    }
+    if emitted == 0 {
+        return Err("ASF video stream contains no complete media objects".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     let (streams, header_end, minimum, maximum, declared_packets) = header(bytes)?;
     let (data_body, _) = data_object(bytes, header_end)?;
     let packet_count =
@@ -1028,6 +1354,55 @@ mod tests {
         assert_eq!(clip.audio.len(), 1);
         assert_eq!(clip.audio[0].samples.len(), 2);
         assert!(clip.audio[0].samples[0] > 0.0);
+    }
+
+    #[test]
+    fn streams_video_objects_without_collecting_audio_packets() {
+        let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 16,
+            height: 16,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 1,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 128,
+        });
+        let bytes = file(&video, &[0x00, 0x40, 0x00, 0xc0], b"MPG2");
+        let mut seen = 0;
+        stream_video_samples(
+            &bytes,
+            |codec, width, height, _, _, _, timestamp, sample| {
+                assert_eq!(codec, *b"MPG2");
+                assert_eq!((width, height), (16, 16));
+                assert_eq!(timestamp, 0);
+                assert_eq!(sample, video);
+                seen += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, 1);
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let mut streamed = 0;
+        stream_video_file(
+            &mut cursor,
+            bytes.len() as u64,
+            |header, packet, assembly| {
+                assert!(header <= bytes.len());
+                assert!(packet <= bytes.len());
+                assert!(assembly <= bytes.len());
+                Ok(())
+            },
+            || Ok(()),
+            |codec, w, h, _, _, _, _, sample, _| {
+                assert_eq!((codec, w, h), (*b"MPG2", 16, 16));
+                assert_eq!(sample, video);
+                streamed += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed, seen);
     }
 
     #[test]

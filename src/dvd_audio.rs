@@ -79,6 +79,18 @@ pub(crate) fn pending_audio_check(job: &Path) -> bool {
     !job.join("encoded.json").exists()
         && !job.join("audio-failure.txt").exists()
         && decode_log(job) != DecodeStatus::Damage
+        // A render interrupted mid-write leaves scratch parts beside the
+        // target; the target is then an older, possibly mismatched encode.
+        && !fs::read_dir(job)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("encoded.mp4.part.")
+                })
+            })
+            .unwrap_or(false)
         && [
             "source.sha",
             "original.ac3",

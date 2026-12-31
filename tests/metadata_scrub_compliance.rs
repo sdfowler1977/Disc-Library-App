@@ -23,8 +23,6 @@
 //! encoder signature and the Media Foundation signature are refused and then
 //! stripped before they can reach a file.
 
-#[path = "../src/overrides.rs"]
-pub mod overrides;
 use std::fs;
 use std::path::Path;
 
@@ -33,6 +31,11 @@ use std::path::Path;
 // reaches the code the way the other tests in this directory do: each file
 // is included at the root of the test crate, and the modules reach each
 // other through `super::`, exactly as they reach each other in the product.
+// The encoder module reads the compute-thread resolution from the settings
+// resolver module, so the real resolver is pulled in by path as well; it
+// carries no crate:: references of its own.
+#[path = "../src/overrides.rs"]
+pub mod overrides;
 #[path = "../src/media_pipeline/types.rs"]
 mod types;
 #[path = "../src/media_pipeline/metadata.rs"]
@@ -45,8 +48,25 @@ mod h264_cabac;
 mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 mod h264;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_cdf.rs"]
+mod av1_cdf;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_dsp.rs"]
+mod av1_dsp;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+mod av1;
+// The hardware decoder travels with the analysis module it serves; this
+// harness exercises the analysis path, so the dead-code lint is scoped off
+// for this compilation of it.
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/hardware_decode.rs"]
+mod hardware_decode;
 #[path = "../src/media_pipeline/mp4.rs"]
 mod mp4;
+#[path = "../src/media_pipeline/mp2.rs"]
+mod mp2;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 mod mpeg2;
 #[path = "../src/media_pipeline/ac3.rs"]
@@ -60,8 +80,12 @@ mod source;
 mod profile;
 #[path = "../src/media_pipeline/containers.rs"]
 mod containers;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 mod ps;
+#[path = "../src/media_pipeline/analysis.rs"]
+mod analysis;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;
@@ -80,8 +104,10 @@ mod media_pipeline {
     pub(crate) use crate::mp4;
     pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
+    pub(crate) use crate::analysis;
     pub(crate) use crate::containers;
     pub(crate) use crate::ps;
+    pub(crate) use crate::transport;
 
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {

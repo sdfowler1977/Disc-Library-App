@@ -1279,12 +1279,15 @@ const IDLE_WAIT_MS: u64 = 25;
 pub trait JobHandler: Send + Sync {
     /// Run the job and write what it produces.
     fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String>;
+    /// Called once after the queue commits the final outcome, outside its mutex.
+    fn terminal(&self, _job: &RenderJob, _state: JobState) {}
 }
 
 /// What a handler is told while it runs.
 pub struct JobContext {
     output_path: PathBuf,
     cancel_path: PathBuf,
+    published: AtomicBool,
     progress: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     queue: Arc<Mutex<RenderQueue>>,
@@ -1326,6 +1329,12 @@ impl JobContext {
             job.frames = Some(frames as u64);
             let _ = queue.checkpoint();
         }
+    }
+
+    /// A handler that publishes atomically calls this after the final name
+    /// is bound. Later cancellation cannot retract the user's output.
+    pub fn record_publication(&self) {
+        self.published.store(true, Ordering::Relaxed);
     }
 
     /// Whether the job has been called off.
@@ -1609,6 +1618,13 @@ impl RenderExecutor {
         };
         if let Some(flag) = flag {
             flag.store(true, Ordering::Relaxed);
+            // Staged grades resolve the race at their final no-replace bind.
+            // Keep the job running until it confirms cancellation or delivery.
+            if lock(&self.queue).get(id).is_some_and(|job| {
+                job.state == JobState::Running && job.preset.settings.contains_key("color_scopes")
+            }) {
+                return true;
+            }
         }
         lock(&self.queue)
             .cancel(id, SystemTime::now(), "Cancelled by the consumer")
@@ -1794,6 +1810,7 @@ fn run_job(
     let context = JobContext {
         output_path: job.output_path(),
         cancel_path: cancel_path(lock(queue).path(), id),
+        published: AtomicBool::new(false),
         progress,
         cancelled,
         queue: Arc::clone(queue),
@@ -1801,7 +1818,7 @@ fn run_job(
     };
     let handler = lock(handlers).get(&job.preset.name);
     let started = Instant::now();
-    let outcome = match handler {
+    let outcome = match handler.as_ref() {
         Some(handler) => handler.run(&job, &context),
         None => Err(format!(
             "the pool carries no handler for the preset {:?}",
@@ -1809,7 +1826,7 @@ fn run_job(
         )),
     };
     let duration = started.elapsed();
-    {
+    let terminal = {
         let mut queue = lock(queue);
         let running = queue
             .get(id)
@@ -1818,7 +1835,7 @@ fn run_job(
         if running {
             match outcome {
                 Ok(outcome) => {
-                    if context.is_cancelled() {
+                    if context.is_cancelled() && !context.published.load(Ordering::Relaxed) {
                         let _ = queue.cancel(id, SystemTime::now(), "Cancelled by the consumer");
                     } else {
                         let _ = queue.complete(id, SystemTime::now(), duration);
@@ -1834,6 +1851,10 @@ fn run_job(
                 }
             }
         }
+        queue.get(id).filter(|_| running).map(|j| j.state)
+    };
+    if let (Some(handler), Some(state @ (JobState::Completed | JobState::DeadLettered))) = (handler, terminal) {
+        handler.terminal(&job, state);
     }
     forget(shared, id);
     shared.ready.notify_all();
@@ -1900,14 +1921,58 @@ pub fn cancel_path(checkpoint: &Path, id: u64) -> PathBuf {
 /// The manifest records media types and output measurements without source
 /// or destination file names.
 pub fn manifest_text(job: &RenderJob, output_path: &Path, output: &[u8], frames: usize) -> String {
+    manifest_measurements(
+        job,
+        output_path,
+        frames,
+        output.len() as u64,
+        digest_hex(output),
+    )
+}
+
+/// Hash a completed stream without retaining a second copy of the movie.
+pub fn file_manifest(
+    job: &RenderJob,
+    output_path: &Path,
+    frames: usize,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(output_path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 16384];
+    let mut bytes = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+        bytes += n as u64;
+    }
+    Ok(manifest_measurements(
+        job,
+        output_path,
+        frames,
+        bytes,
+        format!("{:x}", digest.finalize()),
+    ))
+}
+
+fn manifest_measurements(
+    job: &RenderJob,
+    output_path: &Path,
+    frames: usize,
+    bytes: u64,
+    hash: String,
+) -> String {
     json!({
         "job": job.id,
         "preset": job.preset.name,
         "source": job.source.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
         "output": output_path.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
         (if job.preset.name == "audio" { "audio_frames" } else { "video_frames" }): frames,
-        "output_bytes": output.len(),
-        "output_sha256": digest_hex(output),
+        "output_bytes": bytes,
+        "output_sha256": hash,
     })
     .to_string()
 }

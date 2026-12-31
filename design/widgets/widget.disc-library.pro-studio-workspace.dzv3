@@ -1,0 +1,1206 @@
+{
+  "acceptance_scenarios": [
+    {
+      "expected": [
+        "Dual Preview and Program monitors, Scenes, Sources, Audio Mixer, Transitions and Controls are visible.",
+        "Hybrid MP4 is the default Professional recording container."
+      ],
+      "id": "acceptance.pro_workspace.full_window_switch",
+      "statement": "Switching to Professional Mode opens the complete multi-pane studio workspace."
+    }
+  ],
+  "accessibility": {
+    "alternate_inputs": [
+      "screen_reader",
+      "braille",
+      "switch",
+      "voice",
+      "gaze",
+      "head_tracking",
+      "touch",
+      "pen",
+      "gamepad",
+      "spatial_ray",
+      "haptic_where_exposed"
+    ],
+    "focus_indicator_min_dip": 2,
+    "focus_order": "deterministic",
+    "high_contrast": "required",
+    "keyboard_operation": "complete",
+    "keyboard_trap": "prohibited",
+    "name_role_value": "required",
+    "native_projection": [
+      "UIA",
+      "AT-SPI"
+    ],
+    "non_drag_alternative": "required",
+    "pointer_target_min_dip": 24,
+    "reduced_motion": "required",
+    "status_announcements": "required",
+    "translation_safe": true,
+    "visual_alternatives": "required",
+    "web_projection": [
+      "native_html",
+      "ARIA_when_required"
+    ]
+  },
+  "actions": [],
+  "agent_contract": {
+    "authority_levels": [
+      "observe",
+      "propose",
+      "stage",
+      "execute_with_approval",
+      "execute_policy_bound"
+    ],
+    "consequential_action_fields": [
+      "actor",
+      "authority",
+      "delegation_chain",
+      "tool_use",
+      "evidence",
+      "uncertainty",
+      "approval",
+      "cancellation",
+      "rollback"
+    ],
+    "hidden_persistent_memory": false,
+    "proposal_flow": "agent_proposes_user_accepts_deterministic_engine_executes",
+    "provider_mutates_authority": false,
+    "selection_metadata": [
+      "domain",
+      "archetype",
+      "surface_class",
+      "intent_outcomes",
+      "risk_tier",
+      "target_profiles",
+      "resource_budgets"
+    ],
+    "selection_rationale": "required_and_machine_readable",
+    "stable_template_identity": "widget.disc-library.pro-studio-workspace"
+  },
+  "capabilities": {
+    "conditional_groups": [
+      "render.measured_acceleration",
+      "collaboration.network_sync",
+      "assist.optional_proposal",
+      "remote_web.authorized_projection",
+      "xr.openxr_adapter"
+    ],
+    "prohibited": [
+      "external_ui_toolkit",
+      "arbitrary_script_runtime",
+      "downloaded_plugin_runtime",
+      "hosted_service_baseline",
+      "unmeasured_success_claim",
+      "unbound_enabled_control",
+      "flattened_popup_field_dump",
+      "silent_engine_mutation_before_apply",
+      "hidden_persistent_agent_memory",
+      "provider_world_state_authority",
+      "package_owned_release_closure",
+      "capability_bit_as_execution_proof",
+      "receipt_only_activation_claim"
+    ],
+    "required_groups": [
+      "accessibility.complete_native",
+      "agent.machine_readable_metadata",
+      "automation.typed_local_tools",
+      "build.deterministic_bundle",
+      "data.typed_contracts",
+      "document.identity_history",
+      "host.versioned_universal",
+      "layout.responsive_constraints",
+      "observability.complete",
+      "platform.native_targets",
+      "property.typed_reactive",
+      "render.cpu_reference",
+      "resource.bounded_lifetime",
+      "security.strict_content",
+      "target.physical_8k_semantics",
+      "text.international_editing"
+    ]
+  },
+  "consumer_pack": "disc-library",
+  "consumer_policy_authorizes_web": false,
+  "content_digest": "sha256:b3d2a19893958b52b519bef7299748cbb8263d4a9e3ea34bfd740132248b1054",
+  "data_contracts": [
+    "product.mode",
+    "studio.workspace",
+    "studio.scenes",
+    "studio.audio.mixer",
+    "studio.controls"
+  ],
+  "declaration_kind": "widget",
+  "description": "Multi-pane studio workstation with dual Preview and Program monitors, calibrated signal scope, scenes, sources and layers, multi-track audio mixer with level meters, scene transitions, container and broadcast transport controls, NLE interchange controls and customizable dock layouts.",
+  "evidence_contract": {
+    "closure_effect": "NONE",
+    "content_bound_receipts": true,
+    "external_review_required": true,
+    "required_receipt_fields": [
+      "state_receipt"
+    ],
+    "validator_role": "diagnostic_only"
+  },
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "catalog": "slot_catalog.widget",
+      "ownership": "widget_owned",
+      "schema_version": 2,
+      "slots": [
+        "content",
+        "decoration",
+        "status",
+        "actions",
+        "future_extensions"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "widget.disc-library.pro-studio-workspace"
+  },
+  "i18n_contract": {
+    "bidi": true,
+    "cldr": "48.2.1",
+    "grapheme_safe": true,
+    "ime": true,
+    "locale_does_not_change_authoritative_units": true,
+    "text_expansion_percent": 100,
+    "unicode": "17.0",
+    "vertical_writing": "where_language_requires"
+  },
+  "id": "widget.disc-library.pro-studio-workspace",
+  "input_contract": {
+    "clipboard": true,
+    "drag_drop": true,
+    "focus_restore": true,
+    "keyboard_complete": true,
+    "minimum_focus_obscuration": "none",
+    "no_keyboard_trap": true,
+    "non_drag_alternative": true,
+    "pointer_complete": true,
+    "pointer_target_min_dip": 24,
+    "text_composition": true,
+    "visible_focus_min_dip": 2
+  },
+  "interoperability_contract": {
+    "a2a_authority": "transport_only",
+    "a2a_version": "1.0",
+    "extensions": "version_negotiated",
+    "mcp_core_version": "2026-07-28",
+    "mcp_transport": "stateless_request_response",
+    "provider_world_authority": false
+  },
+  "migration": {
+    "migration_policy": "native_v3_preserve_stable_ids",
+    "replacement": "none",
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
+  },
+  "object_tree": {
+    "children": [
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.decoration.docks",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 620,
+          "minimum_width_dip": 1160,
+          "order": 0,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "decoration",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "corner_radius_dip": 4,
+          "dock_header_dip": 24,
+          "enabled": true,
+          "gap_dip": 8,
+          "title": "Studio Dock Grid",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Structured multi-pane broadcast dock frame.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Studio Dock Grid",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "decoration",
+        "stable_id": "4fec5f28-e1ce-52cd-900e-f389e79fc8ac",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [],
+                "id": "widget.disc-library.pro-studio-workspace.content.modes.standard",
+                "layout": {
+                  "container_queries": "required",
+                  "minimum_height_dip": 28,
+                  "minimum_width_dip": 80,
+                  "order": 0,
+                  "overflow": "clip",
+                  "placement": "fill",
+                  "slot": "content",
+                  "translation_expansion_percent": 100
+                },
+                "properties": {
+                  "command": "capmode:standard",
+                  "label": "Standard Mode",
+                  "mode": "standard",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
+                  "summary": "Hands-free disc intake and standard MP4 capture.",
+                  "title": "Standard Mode"
+                },
+                "semantics": {
+                  "chart_or_scene_alternative": "not_applicable",
+                  "description": "Hands-free disc intake and standard MP4 capture.",
+                  "focusable": true,
+                  "keyboard_operation": "complete",
+                  "name": "Standard Mode",
+                  "non_drag_alternative": "required",
+                  "protected": false,
+                  "role": "button",
+                  "status_announcements": "required"
+                },
+                "slot": "content",
+                "stable_id": "471ba732-9c02-5f46-95f5-8e3a24fbe766",
+                "type": "component.v3.control.toggle",
+                "widget_class": "toggle"
+              },
+              {
+                "children": [],
+                "id": "widget.disc-library.pro-studio-workspace.content.modes.professional",
+                "layout": {
+                  "container_queries": "required",
+                  "minimum_height_dip": 28,
+                  "minimum_width_dip": 112,
+                  "order": 1,
+                  "overflow": "clip",
+                  "placement": "fill",
+                  "slot": "content",
+                  "translation_expansion_percent": 100
+                },
+                "properties": {
+                  "command": "capmode:professional",
+                  "label": "Professional Mode",
+                  "mode": "professional",
+                  "off_state": "Professional Mode off",
+                  "on_state": "Professional Mode on",
+                  "summary": "Full multi-pane broadcast and edit-ready studio workspace.",
+                  "title": "Professional Mode"
+                },
+                "semantics": {
+                  "chart_or_scene_alternative": "not_applicable",
+                  "description": "Full multi-pane broadcast and edit-ready studio workspace.",
+                  "focusable": true,
+                  "keyboard_operation": "complete",
+                  "name": "Professional Mode",
+                  "non_drag_alternative": "required",
+                  "protected": false,
+                  "role": "button",
+                  "status_announcements": "required"
+                },
+                "slot": "content",
+                "stable_id": "9cc8c5fd-31bf-51d5-86c2-bcdf75c87714",
+                "type": "component.v3.control.toggle",
+                "widget_class": "toggle"
+              }
+            ],
+            "id": "widget.disc-library.pro-studio-workspace.content.modes",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 30,
+              "minimum_width_dip": 198,
+              "order": 0,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "exclusive_pair",
+              "data_contract": "product.mode",
+              "enabled": true,
+              "label": "Operating mode",
+              "modes": [
+                "standard",
+                "professional"
+              ],
+              "title": "Operating mode",
+              "visible": true
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Exclusive segmented switch between Standard Mode and Professional Mode.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Operating mode",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "9efa5781-1d73-5946-9217-77160f58936e",
+            "type": "component.v3.layout.group",
+            "widget_class": "group"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.pro-studio-workspace.content.layout",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 340,
+              "order": 1,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "choice_list",
+              "data_contract": "studio.workspace",
+              "label": "Workspace Layout",
+              "options": [
+                "broadcast",
+                "edit_color",
+                "macros",
+                "compact"
+              ],
+              "title": "Workspace Layout"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Selects the active multi-pane dock arrangement.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Workspace Layout",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "c3392fd8-3e22-5fde-bb02-7e2b41cd74f7",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.pro-studio-workspace.content.stage",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 220,
+              "minimum_width_dip": 640,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "readout",
+              "data_contract": "studio.workspace",
+              "label": "Preview and Program Monitors",
+              "title": "Preview and Program Monitors"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Dual broadcast monitors with safe-area guides, tally state and timecode.",
+              "focusable": false,
+              "keyboard_operation": "not_applicable",
+              "name": "Preview and Program Monitors",
+              "non_drag_alternative": "not_applicable",
+              "protected": false,
+              "role": "status",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "fb028b15-275a-5278-9eab-4cc9b6288fee",
+            "type": "component.v3.data.readout",
+            "widget_class": "readout"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.pro-studio-workspace.content.scenes",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 200,
+              "minimum_width_dip": 196,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "studio.scenes",
+              "label": "Scenes Dock",
+              "title": "Scenes Dock"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Scene list, canvas size readout and scene creation.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Scenes Dock",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "79fd82a2-50db-5039-886e-a1ab4c861bac",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.pro-studio-workspace.content.mixer",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 200,
+              "minimum_width_dip": 310,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "bounded_collection",
+              "data_contract": "studio.audio.mixer",
+              "label": "Audio Mixer Dock",
+              "title": "Audio Mixer Dock"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Multi-track audio mixer with segmented PPM level meters, gain steppers, mute, solo and LUFS target.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Audio Mixer Dock",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "group",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "3d3f8fba-45d3-5825-ae1a-3a5edc28a5c1",
+            "type": "component.v3.control.bounded_collection",
+            "widget_class": "bounded_collection"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.pro-studio-workspace.content.container",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 24,
+              "minimum_width_dip": 320,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "control": "choice_list",
+              "data_contract": "studio.controls",
+              "label": "Recording Container",
+              "options": [
+                "hybrid_mp4",
+                "mp4",
+                "mkv",
+                "mov",
+                "ts"
+              ],
+              "title": "Recording Container"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Container format selector with Hybrid MP4 default in Professional Mode.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Recording Container",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "37c588bc-eb01-5dd6-94df-3b62fa34f7e9",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          }
+        ],
+        "id": "widget.disc-library.pro-studio-workspace.content",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 580,
+          "minimum_width_dip": 1140,
+          "order": 1,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "content",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "enabled": true,
+          "title": "Studio Panes",
+          "visible": true
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Monitors, scopes, scenes, sources, audio mixer, transitions and NLE dock.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Studio Panes",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "group",
+          "status_announcements": "required"
+        },
+        "slot": "content",
+        "stable_id": "d0f9fb77-f8df-5025-9c18-aaf2f638c1bb",
+        "type": "component.v3.layout.group",
+        "widget_class": "group"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.status",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 24,
+          "minimum_width_dip": 280,
+          "order": 2,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "status",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "data_contract": "studio.workspace",
+          "empty_state": "Standby",
+          "error_state": "Studio error",
+          "label": "Studio Telemetry",
+          "title": "Studio Telemetry"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Live mode, container, timing, color space and on-air readout.",
+          "focusable": false,
+          "keyboard_operation": "not_applicable",
+          "name": "Studio Telemetry",
+          "non_drag_alternative": "not_applicable",
+          "protected": false,
+          "role": "status",
+          "status_announcements": "required"
+        },
+        "slot": "status",
+        "stable_id": "615f7edf-8ddd-557d-b9b2-bda6599ce948",
+        "type": "component.v3.feedback.state_surface",
+        "widget_class": "state_surface"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.transition",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 24,
+          "minimum_width_dip": 106,
+          "order": 3,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:transition_exec",
+          "label": "Transition"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Push the staged Preview scene to Program.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Transition",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "1215d8ff-cb3f-5014-b882-e935b23ceece",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.studio_mode",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 24,
+          "minimum_width_dip": 104,
+          "order": 4,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:studio_mode",
+          "label": "Dual View"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Toggle dual Preview and Program monitors.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Dual View",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "86fb7b4d-e2c9-5095-aeb7-55e5a1efcfa2",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.scene_add",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 24,
+          "minimum_width_dip": 88,
+          "order": 5,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:scene_add",
+          "label": "New Scene"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Add a new scene to the active scene set.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "New Scene",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "6ad4c031-1169-5675-99c1-e296bdc93c58",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.record",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 6,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "capture_toggle",
+          "label": "Start Recording"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Start or stop studio recording.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Start Recording",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "be9a5397-0519-5706-a529-9f880b9e78e3",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.stream",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "cs_stream",
+          "label": "Start Streaming"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Start or stop live broadcast stream.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Start Streaming",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "029ed114-1c5d-5e0c-9feb-1096c6a4d28c",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.replay",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 8,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:replay_toggle",
+          "label": "Replay Buffer"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Arm or disarm the live replay ring.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Replay Buffer",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "6e39f7be-9f5e-5b00-b9d7-5020ea8bdb01",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.vcam",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 9,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:vcam_toggle",
+          "label": "Virtual Camera"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Enable or disable virtual camera output feed.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Virtual Camera",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "15575c53-4841-5592-9757-25d5bae3c81b",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.export",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 24,
+          "minimum_width_dip": 76,
+          "order": 10,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:export",
+          "label": "Export Bundle"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Export studio configuration bundle.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Export Bundle",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "0d5bda7d-ae88-5367-beb3-e1936c3f5e7f",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.chapter_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 11,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:chapter_marker",
+          "label": "Add Chapter Marker"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Drop a chapter marker on the recording that is running.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add Chapter Marker",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "df1fce46-099e-4db2-a784-38721f286d2f",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.split_recording",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 12,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:split_recording",
+          "label": "Split Recording"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Split the recording that is running at its current position.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Split Recording",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "4132692d-2d15-4ae1-8afa-665d4545684a",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      }
+    ],
+    "id": "widget.disc-library.pro-studio-workspace",
+    "layout": {
+      "container_queries": "required",
+      "minimum_height_dip": 620,
+      "minimum_width_dip": 1160,
+      "order": 0,
+      "overflow": "clip",
+      "placement": "fill",
+      "slot": "root",
+      "translation_expansion_percent": 100
+    },
+    "properties": {
+      "enabled": true,
+      "title": "Broadcast Studio Workspace",
+      "visible": true
+    },
+    "semantics": {
+      "chart_or_scene_alternative": "not_applicable",
+      "description": "Multi-pane studio workstation with dual Preview and Program monitors, calibrated signal scope, scenes, sources and layers, multi-track audio mixer with level meters, scene transitions, container and broadcast transport controls, NLE interchange controls and customizable dock layouts.",
+      "focusable": false,
+      "keyboard_operation": "not_applicable",
+      "name": "Broadcast Studio Workspace",
+      "non_drag_alternative": "not_applicable",
+      "protected": false,
+      "role": "group",
+      "status_announcements": "required"
+    },
+    "slot": "root",
+    "stable_id": "79708db3-4bb1-5cd9-a80e-26e5667e0721",
+    "type": "component.v3.layout.group",
+    "widget_class": "widget"
+  },
+  "observability_contract": {
+    "correlation_ids": [
+      "template",
+      "surface",
+      "document_generation",
+      "action",
+      "task",
+      "agent",
+      "tool",
+      "resource",
+      "runtime"
+    ],
+    "reference": "OpenTelemetry 1.60.0",
+    "telemetry_is_closure": false
+  },
+  "performance": {
+    "adaptive_quality": "protect_semantics_before_decoration",
+    "cpu_baseline": true,
+    "measured_acceleration": "optional_requires_current_receipt",
+    "memory_accounting": "fixed_and_streamable",
+    "pause_when_hidden": true,
+    "resident_budget": "host_policy",
+    "workload_bound_receipts": true
+  },
+  "security_contract": {
+    "bounded_resources": true,
+    "canonical_paths": true,
+    "deny_by_default": true,
+    "network_egress": "explicit_policy",
+    "root_containment": true,
+    "secret_serialization": "prohibited",
+    "web_dynamic_execution": "prohibited_by_default",
+    "zero_trust": true
+  },
+  "slots": [
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "content",
+      "max_count": 64,
+      "min_count": 0,
+      "optional": true,
+      "order": 0,
+      "type": "widget_content"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "decoration",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 1,
+      "type": "widget_decoration"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "status",
+      "max_count": 1,
+      "min_count": 0,
+      "optional": true,
+      "order": 2,
+      "type": "widget_status"
+    },
+    {
+      "allowed_nesting": [
+        "widget"
+      ],
+      "id": "actions",
+      "max_count": 32,
+      "min_count": 0,
+      "optional": true,
+      "order": 3,
+      "type": "widget_actions"
+    },
+    {
+      "allowed_nesting": [
+        "widget",
+        "resource"
+      ],
+      "id": "future_extensions",
+      "max_count": 16,
+      "min_count": 0,
+      "optional": true,
+      "order": 4,
+      "type": "future_extension_family"
+    }
+  ],
+  "stable_id": "79708db3-4bb1-5cd9-a80e-26e5667e0721",
+  "standard_contract": {
+    "effective_date": "2026-08-26",
+    "id": "universal-template-minimum",
+    "normative": true,
+    "reference": "UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "revision": "SOTA Baseline 8.0",
+    "runtime_authority": false
+  },
+  "state_matrix": [
+    "standard",
+    "professional",
+    "standby",
+    "recording",
+    "streaming",
+    "dual_view",
+    "single_view"
+  ],
+  "surface_class": "widget",
+  "target_contract": {
+    "caller_overrides": {},
+    "directions": [
+      "ltr",
+      "rtl"
+    ],
+    "dpi_percent": {
+      "max": 400,
+      "min": 50,
+      "reference_values": [
+        50,
+        100,
+        125,
+        150,
+        200,
+        250,
+        300,
+        400
+      ]
+    },
+    "extreme_scale_planning": {
+      "bounded": true,
+      "native_semantics_preserved": true,
+      "physical_capture_required": false,
+      "targets": [
+        "12K",
+        "16K",
+        "32K_wall",
+        "multi_display_mosaic",
+        "xr_per_eye"
+      ]
+    },
+    "layout_contract": "exact_runtime_geometry_at_every_required_target",
+    "modes": [
+      "light",
+      "dark",
+      "high_contrast",
+      "reduced_motion"
+    ],
+    "reference_resolutions": {
+      "dci_8k": [
+        8192,
+        4320
+      ],
+      "minimum": [
+        1280,
+        720
+      ],
+      "physical_8k": [
+        7680,
+        4320
+      ],
+      "uHD": [
+        3840,
+        2160
+      ]
+    },
+    "text_scales_percent": [
+      100,
+      150,
+      200
+    ],
+    "vertical_writing": "where_language_requires"
+  },
+  "theme_contract": {
+    "complete_family_count": 10,
+    "declared_complete_families": [
+      "clear",
+      "graphite",
+      "slate",
+      "paper",
+      "sand",
+      "ocean",
+      "forest",
+      "plum",
+      "amber",
+      "monochrome"
+    ],
+    "high_contrast_companion": true,
+    "minimum_complete_families": 10,
+    "reduced_motion_companion": true,
+    "sdr_companion_required": true,
+    "status": "declared_not_runtime_evidence"
+  },
+  "title": "Broadcast Studio Workspace",
+  "web_policy": "policy_required",
+  "widget_contract": {
+    "authority": "the operator owns mode, layout and studio.json setting edits; the engine validates every value",
+    "fallback": "refuses malformed changes with an explicit diagnostic and leaves the previous state standing",
+    "inputs": [
+      "layout_change",
+      "scene_switch",
+      "mixer_edit",
+      "transition_trigger",
+      "transport_control"
+    ],
+    "outputs": [
+      "program_output",
+      "scene_state",
+      "mixer_levels",
+      "bundle_export"
+    ],
+    "performance_evidence": "state and validation receipts",
+    "purpose": "Provides the complete multi-pane broadcast, mixing, NLE interchange and live production studio workspace.",
+    "risk": "bounded_by_typed_registry",
+    "side_effects": [
+      "switches live scene",
+      "updates audio mixer",
+      "starts recording or streaming",
+      "persists layout and container choices"
+    ]
+  }
+}

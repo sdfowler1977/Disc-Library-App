@@ -218,6 +218,17 @@ impl Drop for Server {
     }
 }
 #[test]
+fn served_audio_measurements_keep_cli_precision() {
+    // A result may pass through both the operation and the RPC envelope.
+    let peak = -15.405027966107253_f64;
+    let measurement = json!({"tracks": [{"true_peak_after_dbtp": peak}]});
+    let operation: Value = serde_json::from_str(&measurement.to_string()).unwrap();
+    let envelope = json!({"structuredContent": operation});
+    let reply: Value = serde_json::from_str(&envelope.to_string()).unwrap();
+    assert_eq!(reply["structuredContent"], measurement);
+}
+
+#[test]
 fn commands_and_served_operations_share_settings_and_results() {
     let dir = Path::new("bloat/tmp").join(format!(
         "disc-studio-{}-{}",
@@ -289,7 +300,7 @@ fn commands_and_served_operations_share_settings_and_results() {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     let rpc = |method: &str, params: Value| {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&addr).unwrap();
@@ -360,6 +371,18 @@ fn commands_and_served_operations_share_settings_and_results() {
             json!({"source":wav,"output":dir.join("restoration.wav")}),
         ),
         (
+            "audio_loudness",
+            json!({"source":wav,"output":dir.join("loudness.wav")}),
+        ),
+        (
+            "audio_mastering",
+            json!({"source":wav,"output":dir.join("mastered.wav")}),
+        ),
+        (
+            "audio_route",
+            json!({"sources":[{"source":wav}],"buses":[{"name":"master","channels":2}],"output":dir.join("route.wav")}),
+        ),
+        (
             "time_remap",
             json!({"source":wav,"output":dir.join("remap.wav"),"speed":2}),
         ),
@@ -424,6 +447,14 @@ fn commands_and_served_operations_share_settings_and_results() {
             assert_ne!(fs::read(path).unwrap(), fs::read(&picture).unwrap());
         }
         let mut served_input = input.clone();
+        if name == "audio_route" {
+            for bus in output["detail"]["buses"].as_array().into_iter().flatten() {
+                if let Some(stem_out) = bus["output"].as_str() {
+                    assert!(Path::new(stem_out).is_file(), "{stem_out}");
+                    fs::remove_file(stem_out).unwrap();
+                }
+            }
+        }
         let served_path = dir.join(format!(
             "{name}-served.{}",
             Path::new(path).extension().unwrap().to_str().unwrap()
@@ -437,13 +468,55 @@ fn commands_and_served_operations_share_settings_and_results() {
             name != "hotkey_macros",
         );
         let mut expected = output.clone();
+        let mut actual = served_output.clone();
         assert_eq!(
             fs::read(path).unwrap(),
             fs::read(&served_path).unwrap(),
             "{name}"
         );
         expected["output"] = json!(served_path);
-        assert_eq!(served_output, &expected, "{name}: {served}");
+        if let (Some(e_exec), Some(a_exec)) = (
+            expected
+                .pointer_mut("/detail/execution")
+                .and_then(Value::as_object_mut),
+            actual
+                .pointer_mut("/detail/execution")
+                .and_then(Value::as_object_mut),
+        ) {
+            for live_metric in [
+                "elapsed_us",
+                "process_working_set_bytes",
+                "process_peak_working_set_bytes",
+            ] {
+                if e_exec.contains_key(live_metric) || a_exec.contains_key(live_metric) {
+                    assert!(
+                        e_exec.get(live_metric).and_then(Value::as_u64).is_some(),
+                        "{name}: missing numeric {live_metric} in CLI receipt: {expected}"
+                    );
+                    assert!(
+                        a_exec.get(live_metric).and_then(Value::as_u64).is_some(),
+                        "{name}: missing numeric {live_metric} in served receipt: {actual}"
+                    );
+                    e_exec.insert(live_metric.into(), json!(0));
+                    a_exec.insert(live_metric.into(), json!(0));
+                }
+            }
+        }
+        assert_eq!(actual, expected, "{name}: {served}");
+        if name == "audio_loudness" {
+            // The output meter must describe the exact floating-point WAV
+            // samples that a subsequent operation reads back.
+            let measured = cli(&dir, &[
+                "--audio-loudness",
+                &json!({"source": served_path, "output": dir.join("measured.wav"),
+                    "dialogue": false, "limit": false}).to_string(),
+            ]);
+            let detail = &measured["detail"];
+            assert!(detail["true_peak_before_dbtp"].is_number());
+            assert!(detail["measured_lufs"].is_number());
+            assert_eq!(detail["true_peak_before_dbtp"], output["detail"]["true_peak_after_dbtp"]);
+            assert_eq!(detail["measured_lufs"], output["detail"]["output_lufs"]);
+        }
     }
     for track in [9, 10, 12, i64::MAX] {
         assert_eq!(call("audio_mute", json!({"track":track}))["isError"], false);

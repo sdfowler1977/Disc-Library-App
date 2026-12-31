@@ -1334,15 +1334,63 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
     Ok(plan)
 }
 
+/// Resolve an optional `request_file` path on a JSON request object.
+///
+/// When `request_file` names a JSON file on disk, its object provides the base
+/// request (including the disc inventory) and any non-empty or non-null fields
+/// supplied alongside `request_file` override the corresponding entries from
+/// the file. That lets the Operations panel, `--series-planner`, the served
+/// RPC surface and the Series Planner page all resolve a request file through
+/// one code path.
+fn resolve_request_value(value: &V) -> R<V> {
+    let Some(raw_file) = value.get("request_file") else {
+        return Ok(value.clone());
+    };
+    if raw_file.is_null() {
+        return Ok(value.clone());
+    }
+    let path = raw_file
+        .as_str()
+        .ok_or_else(|| "request_file must be a path".to_owned())?
+        .trim();
+    if path.is_empty() {
+        return Ok(value.clone());
+    }
+    let text = std::fs::read_to_string(path).map_err(|fault| format!("Read {path}: {fault}"))?;
+    let file_value: V =
+        serde_json::from_str(&text).map_err(|fault| format!("Parse {path}: {fault}"))?;
+    let mut merged = match file_value {
+        V::Object(map) => map,
+        _ => return Err(format!("The request file {path} must carry a JSON object.")),
+    };
+    if let Some(overrides) = value.as_object() {
+        for (key, item) in overrides {
+            if key == "request_file" || item.is_null() {
+                continue;
+            }
+            if matches!(key.as_str(), "show" | "destination" | "extension") {
+                if item.as_str().is_some_and(|s| s.trim().is_empty()) {
+                    continue;
+                }
+            }
+            merged.insert(key.clone(), item.clone());
+        }
+    }
+    Ok(V::Object(merged))
+}
+
 /// Read a request from its JSON form.
 ///
 /// The request carries the series name, the optional year, season,
 /// destination and extension, the optional episode titles keyed by episode
-/// number, and the discs. Every disc carries its label, its optional disc
-/// number and first episode, and its titles: every title carries a `title`
-/// number, an `expected_ms` runtime and, when the disc maps them, a `start_ms`
-/// list of chapter clocks.
+/// number, and the discs — either inline or loaded from `request_file` with
+/// any supplied fields overriding the file. Every disc carries its label, its
+/// optional disc number and first episode, and its titles: every title carries
+/// a `title` number, an `expected_ms` runtime and, when the disc maps them, a
+/// `start_ms` list of chapter clocks.
 pub(crate) fn request_of(value: &V) -> R<PlannerRequest> {
+    let resolved = resolve_request_value(value)?;
+    let value = &resolved;
     let show = value["show"].as_str().unwrap_or("").trim().to_owned();
     if show.is_empty() {
         return Err("Name the series".into());
@@ -2438,5 +2486,94 @@ mod tests {
         ])
         .expect_err("a fault is a refusal");
         assert!(fault.contains("Name the series"), "{fault}");
+    }
+
+    #[test]
+    fn operation_reads_request_file_and_applies_field_overrides() {
+        let scratch = ScratchDir::new("op-request-file");
+        let file = scratch.path.join("series.json");
+        let payload = json!({
+            "show": "Base Show",
+            "year": 2018,
+            "destination": "/library/base",
+            "extension": "mp4",
+            "discs": [{
+                "label": "BASE SHOW S01 D1",
+                "disc": 1,
+                "titles": [
+                    {"title": 1, "expected_ms": EPISODE_MS, "start_ms": [0, 60_000]},
+                    {"title": 2, "expected_ms": EPISODE_MS, "start_ms": [0, 58_000]}
+                ]
+            }]
+        });
+        std::fs::write(&file, payload.to_string()).unwrap();
+
+        // Operations-panel-shaped input carrying only request_file (plus blank
+        // optional fields) must plan the same library as the inline payload.
+        let inline_plan = operation(&payload).expect("inline payload plans");
+        let panel_plan = operation(&json!({
+            "request_file": file.to_string_lossy(),
+            "show": "",
+            "destination": "",
+            "extension": "   "
+        }))
+        .expect("request_file plans without inline discs");
+        assert_eq!(panel_plan, inline_plan);
+
+        // Explicit field values alongside request_file override the file.
+        let overridden = operation(&json!({
+            "request_file": file.to_string_lossy(),
+            "show": "Override Show",
+            "year": 2024,
+            "destination": "/library/override",
+            "extension": "mkv"
+        }))
+        .expect("overrides on top of request_file plan");
+        assert_eq!(overridden["show_folder"], "Override Show (2024)");
+        assert_eq!(overridden["destination"], "/library/override");
+        assert_eq!(
+            overridden["episodes"][0]["file"],
+            "Override Show - S01E01.mkv"
+        );
+
+        // Season override applies when the disc label does not name a season.
+        let seasonless = scratch.path.join("seasonless.json");
+        std::fs::write(
+            &seasonless,
+            json!({
+                "show": "Base Show",
+                "discs": [{
+                    "label": "BASE SHOW DISC 1",
+                    "disc": 1,
+                    "titles": [
+                        {"title": 1, "expected_ms": EPISODE_MS, "start_ms": [0, 60_000]}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let season_two = operation(&json!({
+            "request_file": seasonless.to_string_lossy(),
+            "season": 2
+        }))
+        .expect("season override plans");
+        assert_eq!(season_two["episodes"][0]["file"], "Base Show - S02E01.mp4");
+
+        // Missing or malformed request_file returns a scoped refusal naming it.
+        let missing = scratch.path.join("absent.json");
+        let err = operation(&json!({"request_file": missing.to_string_lossy()}))
+            .expect_err("missing request_file must be refused");
+        assert!(err.contains("absent.json"), "{err}");
+
+        let not_object = scratch.path.join("array.json");
+        std::fs::write(&not_object, "[1, 2, 3]").unwrap();
+        let err = operation(&json!({"request_file": not_object.to_string_lossy()}))
+            .expect_err("non-object request_file must be refused");
+        assert!(err.contains("JSON object"), "{err}");
+
+        let err = operation(&json!({"request_file": 42}))
+            .expect_err("non-string request_file must be refused");
+        assert!(err.contains("request_file"), "{err}");
     }
 }

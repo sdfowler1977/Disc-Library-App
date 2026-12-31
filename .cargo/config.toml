@@ -1,0 +1,6 @@
+# Build the locked Rust dependencies from their checked-in source archives.
+[source.crates-io]
+replace-with = "bundled"
+
+[source.bundled]
+local-registry = "crates/sources"

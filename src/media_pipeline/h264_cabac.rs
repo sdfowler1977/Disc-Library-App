@@ -185,6 +185,130 @@ pub const CABAC_INIT_PB0: [(i8, i8); 460] = [
     (60, 6), (61, 17), (55, 34), (42, 62),
 ];
 
+/// ITU-T H.264 Tables 9-12..9-33 context initialization (m, n) for P/B slices, cabac_init_idc = 1 (ctx 0..460).
+pub const CABAC_INIT_PB1: [(i8, i8); 460] = [
+    (20, -15), (2, 54), (3, 74), (20, -15), (2, 54), (3, 74), (-28, 127), (-23, 104),
+    (-6, 53), (-1, 54), (7, 51), (22, 25), (34, 0), (16, 0), (-2, 9), (4, 41),
+    (-29, 118), (2, 65), (-6, 71), (-13, 79), (5, 52), (9, 50), (-3, 70), (10, 54),
+    (26, 34), (19, 22), (40, 0), (57, 2), (41, 36), (26, 69), (-45, 127), (-15, 101),
+    (-4, 76), (-6, 71), (-13, 79), (5, 52), (6, 69), (-13, 90), (0, 52), (8, 43),
+    (-2, 69), (-5, 82), (-10, 96), (2, 59), (2, 75), (-3, 87), (-3, 100), (1, 56),
+    (-3, 74), (-6, 85), (0, 59), (-3, 81), (-7, 86), (-5, 95), (-1, 66), (-1, 77),
+    (1, 70), (-2, 86), (-5, 72), (0, 61), (0, 41), (0, 63), (0, 63), (0, 63),
+    (-9, 83), (4, 86), (0, 97), (-7, 72), (13, 41), (3, 62), (13, 15), (7, 51),
+    (2, 80), (-39, 127), (-18, 91), (-17, 96), (-26, 81), (-35, 98), (-24, 102), (-23, 97),
+    (-27, 119), (-24, 99), (-21, 110), (-18, 102), (-36, 127), (0, 80), (-5, 89), (-7, 94),
+    (-4, 92), (0, 39), (0, 65), (-15, 84), (-35, 127), (-2, 73), (-12, 104), (-9, 91),
+    (-31, 127), (3, 55), (7, 56), (7, 55), (8, 61), (-3, 53), (0, 68), (-7, 74),
+    (-9, 88), (-13, 103), (-13, 91), (-9, 89), (-14, 92), (-8, 76), (-12, 87), (-23, 110),
+    (-24, 105), (-10, 78), (-20, 112), (-17, 99), (-78, 127), (-70, 127), (-50, 127), (-46, 127),
+    (-4, 66), (-5, 78), (-4, 71), (-8, 72), (2, 59), (-1, 55), (-7, 70), (-6, 75),
+    (-8, 89), (-34, 119), (-3, 75), (32, 20), (30, 22), (-44, 127), (0, 54), (-5, 61),
+    (0, 58), (-1, 60), (-3, 61), (-8, 67), (-25, 84), (-14, 74), (-5, 65), (5, 52),
+    (2, 57), (0, 61), (-9, 69), (-11, 70), (18, 55), (-4, 71), (0, 58), (7, 61),
+    (9, 41), (18, 25), (9, 32), (5, 43), (9, 47), (0, 44), (0, 51), (2, 46),
+    (19, 38), (-4, 66), (15, 38), (12, 42), (9, 34), (0, 89), (4, 45), (10, 28),
+    (10, 31), (33, -11), (52, -43), (18, 15), (28, 0), (35, -22), (38, -25), (34, 0),
+    (39, -18), (32, -12), (102, -94), (0, 0), (56, -15), (33, -4), (29, 10), (37, -5),
+    (51, -29), (39, -9), (52, -34), (69, -58), (67, -63), (44, -5), (32, 7), (55, -29),
+    (32, 1), (0, 0), (27, 36), (33, -25), (34, -30), (36, -28), (38, -28), (38, -27),
+    (34, -18), (35, -16), (34, -14), (32, -8), (37, -6), (35, 0), (30, 10), (28, 18),
+    (26, 25), (29, 41), (0, 75), (2, 72), (8, 77), (14, 35), (18, 31), (17, 35),
+    (21, 30), (17, 45), (20, 42), (18, 45), (27, 26), (16, 54), (7, 66), (16, 56),
+    (11, 73), (10, 67), (-10, 116), (-23, 112), (-15, 71), (-7, 61), (0, 53), (-5, 66),
+    (-11, 77), (-9, 80), (-9, 84), (-10, 87), (-34, 127), (-21, 101), (-3, 39), (-5, 53),
+    (-7, 61), (-11, 75), (-15, 77), (-17, 91), (-25, 107), (-25, 111), (-28, 122), (-11, 76),
+    (-10, 44), (-10, 52), (-10, 57), (-9, 58), (-16, 72), (-7, 69), (-4, 69), (-5, 74),
+    (-9, 86), (2, 66), (-9, 34), (1, 32), (11, 31), (5, 52), (-2, 55), (-2, 67),
+    (0, 73), (-8, 89), (3, 52), (7, 4), (10, 8), (17, 8), (16, 19), (3, 37),
+    (-1, 61), (-5, 73), (-1, 70), (-4, 78), (0, 0), (-21, 126), (-23, 124), (-20, 110),
+    (-26, 126), (-25, 124), (-17, 105), (-27, 121), (-27, 117), (-17, 102), (-26, 117), (-27, 116),
+    (-33, 122), (-10, 95), (-14, 100), (-8, 95), (-17, 111), (-28, 114), (-6, 89), (-2, 80),
+    (-4, 82), (-9, 85), (-8, 81), (-1, 72), (5, 64), (1, 67), (9, 56), (0, 69),
+    (1, 69), (7, 69), (-7, 69), (-6, 67), (-16, 77), (-2, 64), (2, 61), (-6, 67),
+    (-3, 64), (2, 57), (-3, 65), (-3, 66), (0, 62), (9, 51), (-1, 66), (-2, 71),
+    (-2, 75), (-1, 70), (-9, 72), (14, 60), (16, 37), (0, 47), (18, 35), (11, 37),
+    (12, 41), (10, 41), (2, 48), (12, 41), (13, 41), (0, 59), (3, 50), (19, 40),
+    (3, 66), (18, 50), (19, -6), (18, -6), (14, 0), (26, -12), (31, -16), (33, -25),
+    (33, -22), (37, -28), (39, -30), (42, -30), (47, -42), (45, -36), (49, -34), (41, -17),
+    (32, 9), (69, -71), (63, -63), (66, -64), (77, -74), (54, -39), (52, -35), (41, -10),
+    (36, 0), (40, -1), (30, 14), (28, 26), (23, 37), (12, 55), (11, 65), (37, -33),
+    (39, -36), (40, -37), (38, -30), (46, -33), (42, -30), (40, -24), (49, -29), (38, -12),
+    (40, -10), (38, -3), (46, -5), (31, 20), (29, 30), (25, 44), (12, 48), (11, 49),
+    (26, 45), (22, 22), (23, 22), (27, 21), (33, 20), (26, 28), (30, 24), (27, 34),
+    (18, 42), (25, 39), (18, 50), (12, 70), (21, 54), (14, 71), (11, 83), (25, 32),
+    (21, 49), (21, 54), (-5, 85), (-6, 81), (-10, 77), (-7, 81), (-17, 80), (-18, 73),
+    (-4, 74), (-10, 83), (-9, 71), (-9, 67), (-1, 61), (-8, 66), (-14, 66), (0, 59),
+    (2, 59), (17, -10), (32, -13), (42, -9), (49, -5), (53, 0), (64, 3), (68, 10),
+    (66, 27), (47, 57), (-5, 71), (0, 24), (-1, 36), (-2, 42), (-2, 52), (-9, 57),
+    (-6, 63), (-4, 65), (-4, 67), (-7, 82), (-3, 81), (-3, 76), (-7, 72), (-6, 78),
+    (-12, 72), (-14, 68), (-3, 70), (-6, 76), (-5, 66), (-5, 62), (0, 57), (-4, 61),
+    (-9, 60), (1, 54), (2, 58), (17, -10), (32, -13), (42, -9), (49, -5), (53, 0),
+    (64, 3), (68, 10), (66, 27), (47, 57),
+];
+
+/// ITU-T H.264 Tables 9-12..9-33 context initialization (m, n) for P/B slices, cabac_init_idc = 2 (ctx 0..460).
+pub const CABAC_INIT_PB2: [(i8, i8); 460] = [
+    (20, -15), (2, 54), (3, 74), (20, -15), (2, 54), (3, 74), (-28, 127), (-23, 104),
+    (-6, 53), (-1, 54), (7, 51), (29, 16), (25, 0), (14, 0), (-10, 51), (-3, 62),
+    (-27, 99), (26, 16), (-4, 85), (-24, 102), (5, 57), (6, 57), (-17, 73), (14, 57),
+    (20, 40), (20, 10), (29, 0), (54, 0), (37, 42), (12, 97), (-32, 127), (-22, 117),
+    (-2, 74), (-4, 85), (-24, 102), (5, 57), (-6, 93), (-14, 88), (-6, 44), (4, 55),
+    (-11, 89), (-15, 103), (-21, 116), (19, 57), (20, 58), (4, 84), (6, 96), (1, 63),
+    (-5, 85), (-13, 106), (5, 63), (6, 75), (-3, 90), (-1, 101), (3, 55), (-4, 79),
+    (-2, 75), (-12, 97), (-7, 50), (1, 60), (0, 41), (0, 63), (0, 63), (0, 63),
+    (-9, 83), (4, 86), (0, 97), (-7, 72), (13, 41), (3, 62), (7, 34), (-9, 88),
+    (-20, 127), (-36, 127), (-17, 91), (-14, 95), (-25, 84), (-25, 86), (-12, 89), (-17, 91),
+    (-31, 127), (-14, 76), (-18, 103), (-13, 90), (-37, 127), (11, 80), (5, 76), (2, 84),
+    (5, 78), (-6, 55), (4, 61), (-14, 83), (-37, 127), (-5, 79), (-11, 104), (-11, 91),
+    (-30, 127), (0, 65), (-2, 79), (0, 72), (-4, 92), (-6, 56), (3, 68), (-8, 71),
+    (-13, 98), (-4, 86), (-12, 88), (-5, 82), (-3, 72), (-4, 67), (-8, 72), (-16, 89),
+    (-9, 69), (-1, 59), (5, 66), (4, 57), (-4, 71), (-2, 71), (2, 58), (-1, 74),
+    (-4, 44), (-1, 69), (0, 62), (-7, 51), (-4, 47), (-6, 42), (-3, 41), (-6, 53),
+    (8, 76), (-9, 78), (-11, 83), (9, 52), (0, 67), (-5, 90), (1, 67), (-15, 72),
+    (-5, 75), (-8, 80), (-21, 83), (-21, 64), (-13, 31), (-25, 64), (-29, 94), (9, 75),
+    (17, 63), (-8, 74), (-5, 35), (-2, 27), (13, 91), (3, 65), (-7, 69), (8, 77),
+    (-10, 66), (3, 62), (-3, 68), (-20, 81), (0, 30), (1, 7), (-3, 23), (-21, 74),
+    (16, 66), (-23, 124), (17, 37), (44, -18), (50, -34), (-22, 127), (4, 39), (0, 42),
+    (7, 34), (11, 29), (8, 31), (6, 37), (7, 42), (3, 40), (8, 33), (13, 43),
+    (13, 36), (4, 47), (3, 55), (2, 58), (6, 60), (8, 44), (11, 44), (14, 42),
+    (7, 48), (4, 56), (4, 52), (13, 37), (9, 49), (19, 58), (10, 48), (12, 45),
+    (0, 69), (20, 33), (8, 63), (35, -18), (33, -25), (28, -3), (24, 10), (27, 0),
+    (34, -14), (52, -44), (39, -24), (19, 17), (31, 25), (36, 29), (24, 33), (34, 15),
+    (30, 20), (22, 73), (20, 34), (19, 31), (27, 44), (19, 16), (15, 36), (15, 36),
+    (21, 28), (25, 21), (30, 20), (31, 12), (27, 16), (24, 42), (0, 93), (14, 56),
+    (15, 57), (26, 38), (-24, 127), (-24, 115), (-22, 82), (-9, 62), (0, 53), (0, 59),
+    (-14, 85), (-13, 89), (-13, 94), (-11, 92), (-29, 127), (-21, 100), (-14, 57), (-12, 67),
+    (-11, 71), (-10, 77), (-21, 85), (-16, 88), (-23, 104), (-15, 98), (-37, 127), (-10, 82),
+    (-8, 48), (-8, 61), (-8, 66), (-7, 70), (-14, 75), (-10, 79), (-9, 83), (-12, 92),
+    (-18, 108), (-4, 79), (-22, 69), (-16, 75), (-2, 58), (1, 58), (-13, 78), (-9, 83),
+    (-4, 81), (-13, 99), (-13, 81), (-6, 38), (-13, 62), (-6, 58), (-2, 59), (-16, 73),
+    (-10, 76), (-13, 86), (-9, 83), (-10, 87), (0, 0), (-22, 127), (-25, 127), (-25, 120),
+    (-27, 127), (-19, 114), (-23, 117), (-25, 118), (-26, 117), (-24, 113), (-28, 118), (-31, 120),
+    (-37, 124), (-10, 94), (-15, 102), (-10, 99), (-13, 106), (-50, 127), (-5, 92), (17, 57),
+    (-5, 86), (-13, 94), (-12, 91), (-2, 77), (0, 71), (-1, 73), (4, 64), (-7, 81),
+    (5, 64), (15, 57), (1, 67), (0, 68), (-10, 67), (1, 68), (0, 77), (2, 64),
+    (0, 68), (-5, 78), (7, 55), (5, 59), (2, 65), (14, 54), (15, 44), (5, 60),
+    (2, 70), (-2, 76), (-18, 86), (12, 70), (5, 64), (-12, 70), (11, 55), (5, 56),
+    (0, 69), (2, 65), (-6, 74), (5, 54), (7, 54), (-6, 76), (-11, 82), (-2, 77),
+    (-2, 77), (25, 42), (17, -13), (16, -9), (17, -12), (27, -21), (37, -30), (41, -40),
+    (42, -41), (48, -47), (39, -32), (46, -40), (52, -51), (46, -41), (52, -39), (43, -19),
+    (32, 11), (61, -55), (56, -46), (62, -50), (81, -67), (45, -20), (35, -2), (28, 15),
+    (34, 1), (39, 1), (30, 17), (20, 38), (18, 45), (15, 54), (0, 79), (36, -16),
+    (37, -14), (37, -17), (32, 1), (34, 15), (29, 15), (24, 25), (34, 22), (31, 16),
+    (35, 18), (31, 28), (33, 41), (36, 28), (27, 47), (21, 62), (18, 31), (19, 26),
+    (36, 24), (24, 23), (27, 16), (24, 30), (31, 29), (22, 41), (22, 42), (16, 60),
+    (15, 52), (14, 60), (3, 78), (-16, 123), (21, 53), (22, 56), (25, 61), (21, 33),
+    (19, 50), (17, 61), (-3, 78), (-8, 74), (-9, 72), (-10, 72), (-18, 75), (-12, 71),
+    (-11, 63), (-5, 70), (-17, 75), (-14, 72), (-16, 67), (-8, 53), (-14, 59), (-9, 52),
+    (-11, 68), (9, -2), (30, -10), (31, -4), (33, -1), (33, 7), (31, 12), (37, 23),
+    (31, 38), (20, 64), (-9, 71), (-7, 37), (-8, 44), (-11, 49), (-10, 56), (-12, 59),
+    (-8, 63), (-9, 67), (-6, 68), (-10, 79), (-3, 78), (-8, 74), (-9, 72), (-10, 72),
+    (-18, 75), (-12, 71), (-11, 63), (-5, 70), (-17, 75), (-14, 72), (-16, 67), (-8, 53),
+    (-14, 59), (-9, 52), (-11, 68), (9, -2), (30, -10), (31, -4), (33, -1), (33, 7),
+    (31, 12), (37, 23), (31, 38), (20, 64),
+];
+
 /// Single CABAC probability context model (6-bit state + 1-bit MPS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CabacCtx {
@@ -214,10 +338,21 @@ pub enum CabacSliceType {
 
 /// Initialize all 460 High-Profile CABAC contexts per ITU-T H.264 §9.3.1.1 (cabac_init_idc = 0).
 pub fn init_cabac_contexts(slice_type: CabacSliceType, slice_qp: u8) -> [CabacCtx; 460] {
+    init_cabac_contexts_with_idc(slice_type, 0, slice_qp)
+}
+
+/// Initialize all 460 High-Profile CABAC contexts per ITU-T H.264 §9.3.1.1 for `cabac_init_idc` in `0..=2`.
+pub fn init_cabac_contexts_with_idc(
+    slice_type: CabacSliceType,
+    cabac_init_idc: u32,
+    slice_qp: u8,
+) -> [CabacCtx; 460] {
     let qp = i32::from(slice_qp.min(51));
-    let table = match slice_type {
-        CabacSliceType::I => &CABAC_INIT_I,
-        CabacSliceType::P | CabacSliceType::B => &CABAC_INIT_PB0,
+    let table = match (slice_type, cabac_init_idc) {
+        (CabacSliceType::I, _) => &CABAC_INIT_I,
+        (CabacSliceType::P | CabacSliceType::B, 1) => &CABAC_INIT_PB1,
+        (CabacSliceType::P | CabacSliceType::B, 2) => &CABAC_INIT_PB2,
+        (CabacSliceType::P | CabacSliceType::B, _) => &CABAC_INIT_PB0,
     };
     let mut ctx = [CabacCtx { state: 0, mps: 0 }; 460];
     for (slot, &(m, n)) in ctx.iter_mut().zip(table.iter()) {
@@ -511,7 +646,7 @@ impl CabacEncoder {
         }
     }
 
-    /// Code an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    /// Code an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8, §9.3.2.1 FL LSB-first).
     pub fn encode_intra4x4_pred_mode(
         &mut self,
         ctx: &mut [CabacCtx; 460],
@@ -521,7 +656,7 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[68], u8::from(mode == predicted));
         if mode != predicted {
             let rem = if mode < predicted { mode } else { mode - 1 };
-            for shift in (0..3).rev() {
+            for shift in 0..3 {
                 self.encode_decision(&mut ctx[69], (rem >> shift) & 1);
             }
         }
@@ -743,6 +878,18 @@ pub struct CabacDecoder<'a> {
 }
 
 impl<'a> CabacDecoder<'a> {
+    /// After a terminating PCM bin, sample bytes begin at the next byte
+    /// boundary. Restart the arithmetic engine, retaining context models.
+    pub(super) fn pcm_bytes(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let start = self.bit_pos.div_ceil(8);
+        let end = start.checked_add(count).ok_or("PCM size overflow")?;
+        let samples = self.data.get(start..end).ok_or("Truncated H.264 PCM macroblock")?;
+        let rest = self.data.get(end..).filter(|r| r.len() >= 2)
+            .ok_or("Missing CABAC restart after PCM macroblock")?;
+        *self = Self::new(rest);
+        Ok(samples)
+    }
+
     pub fn new(data: &'a [u8]) -> Self {
         let mut d = Self {
             data,
@@ -823,16 +970,16 @@ impl<'a> CabacDecoder<'a> {
     #[inline]
     pub fn decode_eg_bypass(&mut self, mut k: u32) -> u32 {
         let mut val = 0u32;
-        while self.decode_bypass() != 0 {
-            val += 1u32 << k;
+        while k < 31 && self.decode_bypass() != 0 {
+            val = val.saturating_add(1u32 << k);
             k += 1;
         }
         let mut rem = 0u32;
-        while k > 0 {
-            k -= 1;
+        let bits = k.min(31);
+        for _ in 0..bits {
             rem = (rem << 1) | u32::from(self.decode_bypass());
         }
-        val + rem
+        val.saturating_add(rem)
     }
 
     pub fn decode_mb_skip_flag(
@@ -918,20 +1065,88 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Read the type of a macroblock in a B picture and return the reference
-    /// list it is predicted from.
-    ///
-    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
-    /// single reference list the bin strings "1 0 0" for the first list and
-    /// "1 0 1" for the second one.
-    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
-        if self.decode_decision(&mut ctx[27 + inc]) != 1 {
-            return Err("a direct macroblock in a B picture is not supported".to_string());
+    /// ITU-T H.264 §9.3.3.1.1.2: decode `mb_field_decoding_flag` (`ctxIdxOffset = 70`).
+    pub fn decode_mb_field_decoding_flag(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        left_field: bool,
+        top_field: bool,
+    ) -> bool {
+        let inc = usize::from(left_field) + usize::from(top_field);
+        self.decode_decision(&mut ctx[70 + inc]) != 0
+    }
+
+    /// ITU-T H.264 Table 9-37: decode full `mb_type` (`0..=48`) in a B slice (`ctxIdxOffset = 27` + suffix `32`).
+    pub fn decode_mb_type_b_full(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> u32 {
+        if self.decode_decision(&mut ctx[27 + inc.min(2)]) == 0 {
+            return 0; // B_Direct_16x16
         }
-        if self.decode_decision(&mut ctx[30]) != 0 {
-            return Err("a bi-predicted macroblock in a B picture is not supported".to_string());
+        if self.decode_decision(&mut ctx[30]) == 0 {
+            // 1 0 0 -> B_L0_16x16 (1), 1 0 1 -> B_L1_16x16 (2)
+            return 1 + u32::from(self.decode_decision(&mut ctx[32]));
         }
-        Ok(self.decode_decision(&mut ctx[32]))
+        if self.decode_decision(&mut ctx[31]) == 0 {
+            // 1 1 0 x x x -> 3..=10
+            let b3 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+            return 3 + ((b3 << 2) | (b4 << 1) | b5);
+        }
+        let b3 = u32::from(self.decode_decision(&mut ctx[32]));
+        let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+        let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+        let v = (b3 << 2) | (b4 << 1) | b5;
+        match v {
+            0..=4 => {
+                let b6 = u32::from(self.decode_decision(&mut ctx[32]));
+                12 + v * 2 + b6
+            }
+            5 => {
+                // Intra macroblock in B slice (23..=48), suffix ctxIdxOffset = 32
+                if self.decode_decision(&mut ctx[32]) == 0 {
+                    return 23; // I_NxN
+                }
+                if self.decode_terminate() != 0 {
+                    return 48; // I_PCM
+                }
+                let cbp_luma = u32::from(self.decode_decision(&mut ctx[33]));
+                let cbp_chroma = if self.decode_decision(&mut ctx[34]) == 0 {
+                    0
+                } else if self.decode_decision(&mut ctx[34]) == 0 {
+                    1
+                } else {
+                    2
+                };
+                let mode_hi = u32::from(self.decode_decision(&mut ctx[35]));
+                let mode_lo = u32::from(self.decode_decision(&mut ctx[35]));
+                let pred_mode = (mode_hi << 1) | mode_lo;
+                24 + pred_mode + 4 * cbp_chroma + 12 * cbp_luma
+            }
+            6 => 11, // B_L1_L0_8x16
+            _ => 22, // B_8x8
+        }
+    }
+
+    /// ITU-T H.264 Table 9-38: decode `sub_mb_type` (`0..=12`) in a B slice (`ctxIdxOffset = 36`).
+    pub fn decode_sub_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> u8 {
+        if self.decode_decision(&mut ctx[36]) == 0 {
+            return 0; // B_Direct_8x8
+        }
+        if self.decode_decision(&mut ctx[37]) == 0 {
+            return 1 + self.decode_decision(&mut ctx[39]); // 1: B_L0_8x8, 2: B_L1_8x8
+        }
+        if self.decode_decision(&mut ctx[38]) == 0 {
+            let b3 = self.decode_decision(&mut ctx[39]);
+            let b4 = self.decode_decision(&mut ctx[39]);
+            return 3 + ((b3 << 1) | b4); // 3..=6
+        }
+        if self.decode_decision(&mut ctx[39]) == 0 {
+            let b4 = self.decode_decision(&mut ctx[39]);
+            let b5 = self.decode_decision(&mut ctx[39]);
+            7 + ((b4 << 1) | b5) // 7..=10
+        } else {
+            11 + self.decode_decision(&mut ctx[39]) // 11..=12
+        }
     }
 
     pub fn decode_intra_chroma_pred_mode(
@@ -955,7 +1170,7 @@ impl<'a> CabacDecoder<'a> {
     }
 
 
-    /// Decode an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8).
+    /// Decode an Intra_4x4 or Intra_8x8 luma prediction mode (§9.3.3.1.1.8, §9.3.2.1 FL LSB-first).
     /// The predicted mode is the lesser of the available left and upper modes.
     pub fn decode_intra4x4_pred_mode(
         &mut self,
@@ -966,8 +1181,8 @@ impl<'a> CabacDecoder<'a> {
             return predicted;
         }
         let mut rem = 0u8;
-        for _ in 0..3 {
-            rem = (rem << 1) | self.decode_decision(&mut ctx[69]);
+        for bit in 0..3 {
+            rem |= self.decode_decision(&mut ctx[69]) << bit;
         }
         if rem < predicted { rem } else { rem + 1 }
     }
@@ -1073,9 +1288,23 @@ impl<'a> CabacDecoder<'a> {
         cond_a: u8,
         cond_b: u8,
     ) -> bool {
+        self.decode_residual_block_mode(ctx, cat, out, cond_a, cond_b, false)
+    }
+
+    pub fn decode_residual_block_mode(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        cat: usize,
+        out: &mut [i32],
+        cond_a: u8,
+        cond_b: u8,
+        is_field: bool,
+    ) -> bool {
         const CBF_OFF: [usize; 5] = [85, 89, 93, 97, 101];
-        const SIG_OFF: [usize; 5] = [105, 120, 134, 149, 152];
-        const LAST_OFF: [usize; 5] = [166, 181, 195, 210, 213];
+        const SIG_OFF_FRAME: [usize; 5] = [105, 120, 134, 149, 152];
+        const LAST_OFF_FRAME: [usize; 5] = [166, 181, 195, 210, 213];
+        const SIG_OFF_FIELD: [usize; 5] = [277, 292, 306, 321, 324];
+        const LAST_OFF_FIELD: [usize; 5] = [338, 353, 367, 382, 385];
         const ABS_OFF: [usize; 5] = [227, 237, 247, 257, 266];
 
         for v in out.iter_mut() {
@@ -1087,8 +1316,16 @@ impl<'a> CabacDecoder<'a> {
         }
 
         let n = out.len();
-        let sig_base = SIG_OFF[cat];
-        let last_base = LAST_OFF[cat];
+        let sig_base = if is_field {
+            SIG_OFF_FIELD[cat]
+        } else {
+            SIG_OFF_FRAME[cat]
+        };
+        let last_base = if is_field {
+            LAST_OFF_FIELD[cat]
+        } else {
+            LAST_OFF_FRAME[cat]
+        };
         let mut sig_positions = [0usize; 16];
         let mut sig_count = 0usize;
         let mut found_last = false;
@@ -1145,7 +1382,15 @@ pub const SIG_8X8_CTX_INC: [usize; 63] = [
     12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
 ];
 
-/// ITU-T H.264 Table 9-43: ctxIdxInc for last_significant_coeff_flag (8x8 frame scan, indices 0..63).
+/// ITU-T H.264 Table 9-43: ctxIdxInc for significant_coeff_flag (8x8 field scan, indices 0..63).
+pub const SIG_8X8_FIELD_CTX_INC: [usize; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5,
+    6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11,
+    9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14,
+];
+
+/// ITU-T H.264 Table 9-43: ctxIdxInc for last_significant_coeff_flag (8x8 frame & field scan, indices 0..63).
 pub const LAST_8X8_CTX_INC: [usize; 63] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -1208,15 +1453,21 @@ impl CabacEncoder {
 
 impl<'a> CabacDecoder<'a> {
 
-    /// ITU-T H.264 §9.3.3.1.1.6: decode ref_idx_l0 (for num_ref_idx_l0_active_minus1 == 1, single bin 0 or 1).
+
+    /// ITU-T H.264 §9.3.3.1.1.6: decode `ref_idx_l0` or `ref_idx_l1` (Unary binarization, `ctxIdxOffset = 54`).
     pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> u8 {
         let inc = usize::from(left_nz) + 2 * usize::from(top_nz);
         if self.decode_decision(&mut ctx[54 + inc]) == 0 {
-            0
-        } else {
-            let _ = self.decode_decision(&mut ctx[58]);
-            1
+            return 0;
         }
+        let mut val = 1u8;
+        if self.decode_decision(&mut ctx[58]) != 0 {
+            val += 1;
+            while val < 32 && self.decode_decision(&mut ctx[59]) != 0 {
+                val += 1;
+            }
+        }
+        val
     }
 
     pub fn decode_transform_size_8x8_flag(
@@ -1230,15 +1481,29 @@ impl<'a> CabacDecoder<'a> {
     }
 
     pub fn decode_residual_block_8x8(&mut self, ctx: &mut [CabacCtx; 460], out: &mut [i32; 64]) {
+        self.decode_residual_block_8x8_mode(ctx, out, false);
+    }
+
+    pub fn decode_residual_block_8x8_mode(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        out: &mut [i32; 64],
+        is_field: bool,
+    ) {
         *out = [0i32; 64];
         let mut sig_positions = [0usize; 64];
         let mut sig_count = 0usize;
         let mut found_last = false;
+        let (sig_base, sig_tab, last_base) = if is_field {
+            (436usize, &SIG_8X8_FIELD_CTX_INC, 451usize)
+        } else {
+            (402usize, &SIG_8X8_CTX_INC, 417usize)
+        };
         for i in 0..63 {
-            if self.decode_decision(&mut ctx[402 + SIG_8X8_CTX_INC[i]]) != 0 {
+            if self.decode_decision(&mut ctx[sig_base + sig_tab[i]]) != 0 {
                 sig_positions[sig_count] = i;
                 sig_count += 1;
-                if self.decode_decision(&mut ctx[417 + LAST_8X8_CTX_INC[i]]) != 0 {
+                if self.decode_decision(&mut ctx[last_base + LAST_8X8_CTX_INC[i]]) != 0 {
                     found_last = true;
                     break;
                 }

@@ -19,9 +19,11 @@ type R<T> = Result<T, String>;
 pub use crate::media_pipeline::source::Info;
 
 /// The rate control modes the machine's encoders offer.
-const MODES: [RateControlMode; 3] = [
+const MODES: [RateControlMode; 5] = [
     RateControlMode::ConstantBitrate,
     RateControlMode::VariableBitrate,
+    RateControlMode::VariableBitrateTwoPass,
+    RateControlMode::ConstantRateFactor,
     RateControlMode::ConstantQuality,
 ];
 
@@ -55,6 +57,7 @@ pub fn encoder_families() -> Vec<CodecSupport> {
         VideoCodec::Hevc => 0,
         VideoCodec::Av1 => 1,
         VideoCodec::H264 => 2,
+        _ => 3,
     });
     support.push(CodecSupport::baseline());
     support
@@ -135,9 +138,10 @@ pub fn encode(
 /// Show the first pictures of a source.
 pub fn preview(
     source: &Path,
+    start_ms: u64,
     mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
 ) -> R<()> {
-    media_pipeline::preview_stream(source, &mut frame)
+    media_pipeline::preview_stream_from(source, start_ms, &mut frame)
 }
 
 /// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).

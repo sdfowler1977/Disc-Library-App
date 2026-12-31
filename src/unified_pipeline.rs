@@ -26,7 +26,7 @@ use crate::hdr_dynamic_meta;
 use crate::hw_encoder_tuning::{
     self, EncoderPlatform, HardwareCapabilities, PictureFormat, PlanRequest, RateStep,
 };
-use crate::memory_budget::{self, BudgetPolicy, ResidencyLedger, ResourceMode};
+use crate::memory_budget::{self, ResidencyLedger, ResourceMode};
 use crate::quality_guard;
 use crate::recipe_history;
 use crate::media_pipeline::aac;
@@ -34,7 +34,7 @@ use crate::media_pipeline::ac3;
 use crate::media_pipeline::analysis;
 use crate::media_pipeline::color;
 use crate::media_pipeline::compute::ComputeTopology;
-use crate::media_pipeline::h264::{BaselineH264Decoder, RealH264Encoder};
+use crate::media_pipeline::h264::RealH264Encoder;
 use crate::media_pipeline::metadata;
 use crate::media_pipeline::mp4;
 use crate::media_pipeline::profile::{self, Profile};
@@ -241,6 +241,9 @@ pub struct Report {
     /// What the product's learned history says about this source and this
     /// job.
     pub history: Option<RecipeHistoryOutcome>,
+    /// What the audio says about the spoken language of the soundtracks,
+    /// when the operator asked for the reading.
+    pub spoken_language: Option<SpokenLanguageOutcome>,
 }
 
 /// What the quality guard measured of one delivery.
@@ -291,6 +294,27 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     };
     let allow_encoded = request.soundtrack == SoundtrackSource::Auto
         && !request.audio_adjustment_explicit && request.loudness == -23.0;
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
+    let preferred_langs = parse_preferred_language_codes(
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("disc.preferred_languages").ok())
+            .as_deref()
+            .unwrap_or("eng"),
+    );
+    let multi_lang_audio = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.multi_language_audio").ok())
+        .unwrap_or(true);
+    let keep_subtitles = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.keep_subtitles").ok())
+        .unwrap_or(true);
+    let subtitle_mode = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.subtitle_mode").ok())
+        .unwrap_or_else(|| "embedded".to_owned());
+
     let mut preserved_matroska = Vec::new();
     let clip = if fallback {
         match crate::footage::read(&request.source) {
@@ -299,44 +323,121 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                 && error.contains("Unsupported AAC ") => {
                 preserved_matroska = crate::legacy_footage::matroska_compressed_audio(&request.source)?
                     .ok_or(error)?;
-                preserved_matroska.sort_by_key(|track| track.spec.language_iso639_2 != *b"eng");
+                preserved_matroska.sort_by_key(|track| {
+                    language_rank(&track.spec.language_iso639_2, &preferred_langs)
+                });
+                if !multi_lang_audio && preserved_matroska.len() > 1 {
+                    preserved_matroska.truncate(1);
+                }
                 Some(crate::footage::read_picture_only(&request.source)?)
             }
             Err(error) => return Err(error),
         }
     } else { None };
+    let can_copy_aac = |track: &mp4::Mp4Track| {
+        track.codec == "mp4a" && track.sample_rate != 0 && track.sample_rate == track.timescale
+            && crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_ok()
+            && !track.sample_durations.contains(&0)
+            && track.sample_durations.len() == track.sizes.len()
+            && track.media_start < track.sample_durations.iter().map(|&n| u64::from(n)).sum()
+    };
     let mut preserved = Vec::new();
-    let soundtracks = match (&request.soundtrack, &clip) {
+    let mut soundtracks = match (&request.soundtrack, &clip) {
         (SoundtrackSource::None, _) => Vec::new(),
         (SoundtrackSource::Wave(path), _) => vec![audio_mastering::read_wave(path)?],
         (_, Some(clip)) if !clip.audio.is_empty() => {
             let mut tracks = clip.audio.clone();
-            tracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+            tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
             tracks
         }
         (SoundtrackSource::FromSource, Some(_)) => return Err("The source has no soundtrack to deliver".into()),
         (SoundtrackSource::Auto, Some(_)) => Vec::new(),
-        (_, None) => match read_soundtracks(request, kind) {
+        (_, None) => match read_soundtracks(request, kind, &preferred_langs) {
             Ok(tracks) => tracks,
             Err(error) if kind == SourceKind::Mp4
                 && allow_encoded
                 && error.contains("Unsupported AAC ") => {
                 preserved = mp4::read_tracks(&request.source)?.into_iter()
                     .filter(|track| track.handler == *b"soun").collect();
-                if preserved.is_empty() || preserved.iter().any(|track| track.codec != "mp4a"
-                    || track.sample_rate == 0 || track.sample_rate != track.timescale
-                    || track.audio_specific_config[0] >> 3 != 2
-                    || track.sample_durations.contains(&0)
-                    || track.sample_durations.len() != track.sizes.len()
-                    || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
+                if preserved.is_empty() || !preserved.iter().all(can_copy_aac) {
                     return Err(error);
                 }
-                preserved.sort_by_key(|track| track.language != *b"eng");
+                preserved.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
+                if !multi_lang_audio && preserved.len() > 1 {
+                    preserved.truncate(1);
+                }
                 Vec::new()
             }
             Err(error) => return Err(error),
         },
     };
+    // The spoken language of each soundtrack is read from the audio itself
+    // when the operator asked for it, so that a soundtrack which speaks
+    // another language than its tag is named instead of being delivered on
+    // the strength of the tag alone.
+    let spoken = read_spoken_languages(&soundtracks, runtime_reg.as_ref(), &preferred_langs);
+    if let Some(choice) = &spoken {
+        report(follower, Stage::Soundtrack, 0, 0, "Reading the spoken language");
+        let mut slots: Vec<Option<audio_mastering::Soundtrack>> =
+            soundtracks.drain(..).map(Some).collect();
+        for index in &choice.order {
+            if let Some(track) = slots.get_mut(*index).and_then(|slot| slot.take()) {
+                soundtracks.push(track);
+            }
+        }
+    }
+    if !multi_lang_audio && soundtracks.len() > 1 {
+        // A soundtrack is only dropped when the audio does not say it
+        // speaks another language than its tag. A disagreement is named and
+        // every soundtrack is kept until the operator chooses.
+        if spoken
+            .as_ref()
+            .map(|choice| choice.may_truncate)
+            .unwrap_or(true)
+        {
+            soundtracks.truncate(1);
+        }
+    }
+    // Preserve the original coding on automatic archival deliveries. Read
+    // and validate the source normally first. A language disagreement,
+    // reordering by speech, explicit mastering or an unrepresentable edit
+    // keeps the PCM path. An analysis that retained the original ordering
+    // can still be reported when we copy the source samples.
+    let unchanged_order = spoken.as_ref().is_none_or(|choice| {
+        choice.mismatched.is_empty() && choice.order.iter().copied().eq(0..choice.order.len())
+    });
+    if allow_encoded && request.profile == PlaybackProfile::ArchivalMaster
+        && unchanged_order && !soundtracks.is_empty()
+    {
+        let count = soundtracks.len();
+        match kind {
+            SourceKind::Mp4 => {
+                let mut tracks: Vec<_> = mp4::read_tracks(&request.source)?.into_iter()
+                    .filter(|track| track.handler == *b"soun").collect();
+                tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
+                tracks.truncate(count);
+                if tracks.len() == count && tracks.iter().all(can_copy_aac)
+                    && tracks.iter().zip(&soundtracks).all(|(a,b)| a.language == b.language)
+                {
+                    preserved = tracks;
+                    soundtracks.clear();
+                }
+            }
+            SourceKind::Matroska => {
+                if let Ok(Some(mut tracks)) = crate::legacy_footage::matroska_compressed_audio(&request.source) {
+                    tracks.sort_by_key(|track| language_rank(&track.spec.language_iso639_2, &preferred_langs));
+                    tracks.truncate(count);
+                    if tracks.len() == count && tracks.iter().zip(&soundtracks)
+                        .all(|(a,b)| a.spec.language_iso639_2 == b.language)
+                    {
+                        preserved_matroska = tracks;
+                        soundtracks.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let channels = soundtracks.first().map(|t| t.channels as u32)
         .or_else(|| preserved.first().map(|t| u32::from(t.channels)))
         .or_else(|| preserved_matroska.first().map(|t| u32::from(t.spec.channels))).unwrap_or(0);
@@ -348,7 +449,9 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let colour = colour_settings(request.profile, &source, measured_peak);
 
     report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
-    let policy = BudgetPolicy::new(request.resources, memory_budget::measure());
+    crate::engine_cli::sync_memory_budget_settings()?;
+    crate::engine_cli::sync_hardware_decode_settings()?;
+    let policy = memory_budget::policy_for(request.resources);
     let ceiling = policy.system_ceiling();
     let mut ledger = ResidencyLedger::new(policy);
     let load = match ledger.load("picture chain", resident_bytes(&source, &plan), 0) {
@@ -365,49 +468,69 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let mut delivery = Delivery::open(request, &source, &plan, &soundtracks, &preserved,
         &preserved_matroska, colour, follower)?;
 
-    delivery.deliver_pictures(follower, clip.as_ref())?;
-
+    // Prepare every soundtrack before picture delivery so each durable GOP
+    // fragment carries synchronized audio packets alongside its pictures. A
+    // crash or kill mid-delivery therefore preserves both video and audio.
     let mut mastering = None;
     for (index, track) in soundtracks.iter().enumerate() {
-            report(follower, Stage::Soundtrack, 0, 0, "Mastering the soundtrack");
-            let (mastered, measured) = match master_soundtrack(track, request, &plan) {
-                Ok((mastered, measured)) => (mastered, Some(measured)),
-                Err(error) if error == "The soundtrack is too quiet to measure" => {
-                    let target = match plan.audio.channels {
-                        6 => DownmixTarget::SurroundFive,
-                        _ => DownmixTarget::Stereo,
-                    };
-                    let mut folded = audio_mastering::downmix(
-                        track,
-                        target,
-                        audio_mastering::LowFrequencyRouting::Drop,
-                    );
-                    folded.language = track.language;
-                    folded.name = track.name.clone();
-                    (folded, None)
-                }
-                Err(error) => return Err(error),
-            };
-            delivery.deliver_soundtrack(index, &mastered)?;
-            report(
-                follower,
-                Stage::Soundtrack,
-                1,
-                1,
-                if measured.is_some() { "The soundtrack is mastered and coded" }
-                else { "The quiet soundtrack is coded without loudness adjustment" },
-            );
-            if index == 0 { mastering = measured; }
+        report(follower, Stage::Soundtrack, 0, 0, "Mastering the soundtrack");
+        let (mastered, measured) = match master_soundtrack(track, request, &plan) {
+            Ok((mastered, measured)) => (mastered, Some(measured)),
+            Err(error) if error == "The soundtrack is too quiet to measure" => {
+                let target = match plan.audio.channels {
+                    6 => DownmixTarget::SurroundFive,
+                    _ => DownmixTarget::Stereo,
+                };
+                let mut folded = audio_mastering::downmix(
+                    track,
+                    target,
+                    audio_mastering::LowFrequencyRouting::Drop,
+                );
+                folded.language = track.language;
+                folded.name = track.name.clone();
+                (folded, None)
+            }
+            Err(error) => return Err(error),
+        };
+        delivery.queue_mastered_soundtrack(index, &mastered)?;
+        report(
+            follower,
+            Stage::Soundtrack,
+            1,
+            1,
+            if measured.is_some() {
+                "The soundtrack is mastered and coded"
+            } else {
+                "The quiet soundtrack is coded without loudness adjustment"
+            },
+        );
+        if index == 0 {
+            mastering = measured;
+        }
     }
     if !preserved.is_empty() {
-        report(follower, Stage::Soundtrack, 0, preserved.len() as u64, "Preserving encoded AAC source samples without mastering");
-        delivery.preserve_soundtracks(&preserved, follower)?;
+        report(
+            follower,
+            Stage::Soundtrack,
+            0,
+            preserved.len() as u64,
+            "Preserving encoded AAC source samples without mastering",
+        );
+        delivery.queue_preserved_soundtracks(&preserved)?;
     }
     if !preserved_matroska.is_empty() {
-        report(follower, Stage::Soundtrack, 0, preserved_matroska.len() as u64,
-            "Preserving encoded AAC source samples without mastering");
-        delivery.preserve_matroska_soundtracks(&preserved_matroska, follower)?;
+        report(
+            follower,
+            Stage::Soundtrack,
+            0,
+            preserved_matroska.len() as u64,
+            "Preserving encoded AAC source samples without mastering",
+        );
+        delivery.queue_preserved_matroska_soundtracks(&preserved_matroska)?;
     }
+
+    delivery.deliver_pictures(follower, clip.as_ref())?;
+    delivery.flush_remaining_audio(follower)?;
 
     report(follower, Stage::Container, 0, 0, "Closing the container");
     let route = delivery.route;
@@ -416,6 +539,10 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let video_bytes = delivery.video_bytes;
     let audio_bytes = delivery.audio_bytes;
     let container = delivery.recorder.finish()?;
+    delivery.journal.finish();
+    if keep_subtitles && matches!(subtitle_mode.as_str(), "sidecar_srt" | "all") {
+        deliver_subtitle_sidecar(&request.source, kind, &delivery.output);
+    }
 
     report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
     verify_clean(&delivery.output)?;
@@ -439,6 +566,10 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
         metadata_clean: true,
         quality,
         history,
+        spoken_language: spoken.map(|choice| SpokenLanguageOutcome {
+            tracks: choice.tracks,
+            mismatched: choice.mismatched,
+        }),
     })
 }
 
@@ -446,18 +577,46 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
 // The delivery
 // ---------------------------------------------------------------------------
 
+/// One soundtrack scheduled for GOP-aligned interleaving into the container.
+struct InterleavedAudioTrack {
+    track_index: usize,
+    timescale: u32,
+    delivered_ticks: u64,
+    next_sample: usize,
+    preserved_report: bool,
+    source: InterleavedAudioSource,
+}
+
+enum InterleavedAudioSource {
+    Frames(Vec<(Vec<u8>, u32)>),
+    Mp4Track(mp4::Mp4Track),
+}
+
+impl InterleavedAudioTrack {
+    fn sample_count(&self) -> usize {
+        match &self.source {
+            InterleavedAudioSource::Frames(frames) => frames.len(),
+            InterleavedAudioSource::Mp4Track(track) => track.sample_durations.len(),
+        }
+    }
+}
+
 /// The container, the encoders and the picture engine of one run.
 struct Delivery {
     source: PathBuf,
     output: PathBuf,
     plan: DeliveryPlan,
     recorder: Recorder,
+    journal: crate::recording_recovery_prompt::Recording,
+    picture_clock: u32,
     picture_ticks: u32,
     encoder: RealH264Encoder,
     engine: upscale_rust::Engine,
     topology: ComputeTopology,
     colour: Option<(PictureSettings, PictureSettings)>,
     sound_count: usize,
+    interleaved_audio: Vec<InterleavedAudioTrack>,
+    preserved_mp4_file: Option<std::fs::File>,
     pictures: u64,
     video_bytes: u64,
     audio_bytes: u64,
@@ -553,12 +712,21 @@ impl Delivery {
         }
         let (clock, picture_ticks) = mp4::delayed_rate(fps, 1, tracks[0].start_delay_ms)?;
         tracks[0].timescale = clock;
+        let sound_count = soundtracks.len() + preserved.len() + preserved_matroska.len();
         let recorder = Recorder::create(&request.output, &tracks)?;
+        // The container must carry the picture track plus exactly one track
+        // per soundtrack. A disagreement would send a soundtrack's samples to
+        // the wrong track instead of failing here.
+        if recorder.track_count() != sound_count + 1 {
+            return Err("The container does not carry one track per soundtrack".into());
+        }
+        let journal = crate::recording_recovery_prompt::Recording::start(&request.output, "mp4");
         report(follower, Stage::Pictures, 0, 0, "The container is open");
         let topology = ComputeTopology::discover(
             match request.resources {
                 ResourceMode::Standard => MemoryPolicy::Standard,
                 ResourceMode::Performance => MemoryPolicy::Performance,
+                ResourceMode::Yolo => MemoryPolicy::Yolo,
             },
             request.hardware,
         );
@@ -567,18 +735,33 @@ impl Delivery {
             output: request.output.clone(),
             plan: plan.clone(),
             recorder,
+            journal,
+            picture_clock: clock,
             picture_ticks,
             encoder,
             engine,
             topology,
             colour,
-            sound_count: soundtracks.len() + preserved.len() + preserved_matroska.len(),
+            sound_count,
+            interleaved_audio: Vec::new(),
+            preserved_mp4_file: None,
             pictures: 0,
             video_bytes: 0,
             audio_bytes: 0,
             route: Route::Software,
             engine_report: String::new(),
         })
+    }
+
+    /// Offer one sample to the container, making what is already waiting
+    /// durable first when it would grow past the ceiling the run was fitted
+    /// into. A very long group of pictures must not hold more resident memory
+    /// than the budget allows.
+    fn feed(&mut self, track: usize, sample: &Sample) -> R<()> {
+        if self.recorder.pending_bytes() as u64 >= self.topology.memory.resident_ceiling_bytes {
+            self.recorder.flush_fragment()?;
+        }
+        self.recorder.add_sample(track, sample)
     }
 
     /// Deliver every picture of the source into the container.
@@ -632,15 +815,12 @@ impl Delivery {
                     .iter()
                     .find(|t| t.is_video())
                     .ok_or("The source has no picture track")?;
-                if video.codec != "avc1" {
-                    return Err("The source does not hold H.264 pictures".into());
+                if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+                    return Err("The source does not hold H.264 or AV1 pictures".into());
                 }
-                let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                 let mut file = std::fs::File::open(&source)
                     .map_err(|e| format!("Cannot read the source: {e}"))?;
-                for index in 0..video.sizes.len() {
-                    let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = decoder.decode_avcc_sample(&sample)?;
+                crate::media_pipeline::video_track::stream_ordered_platform_video_frames(&mut file, video, |_, frame| {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
@@ -656,7 +836,8 @@ impl Delivery {
                         0,
                         "Delivering the pictures",
                     );
-                }
+                    Ok(true)
+                })?;
             }
             _ => return Err("The source cannot be read as a program".into()),
         }
@@ -715,21 +896,29 @@ impl Delivery {
         let keyframe = index % u64::from(self.plan.gop.interval_frames.max(1)) == 0;
         let (frame, _receipt) =
             self.encoder
-                .encode_yuv420p(&self.topology, &y, &u, &v, pts_us, keyframe);
+                .try_encode_yuv420p(&self.topology, &y, &u, &v, pts_us, keyframe)?;
         let sample = Sample {
             data: &frame.avcc_sample,
             duration: self.picture_ticks,
             is_key: frame.keyframe,
             composition_offset: 0,
         };
-        self.recorder.add_sample(0, &sample)?;
+        // A group of pictures ends where the next keyframe begins. Interleave
+        // every soundtrack up to the completed group's presentation clock before
+        // flushing, so a crash mid-run leaves durable fragments carrying both
+        // pictures and synchronized audio samples on every track.
+        if keyframe && index > 0 && self.recorder.pending_samples(0) > 0 {
+            self.interleave_audio_up_to_video()?;
+            self.recorder.flush_fragment()?;
+        }
+        self.feed(0, &sample)?;
         self.pictures += 1;
         self.video_bytes += frame.avcc_sample.len() as u64;
         Ok(())
     }
 
-    /// Code the mastered soundtrack into the container.
-    fn deliver_soundtrack(&mut self, index: usize, track: &Soundtrack) -> R<()> {
+    /// Encode one mastered soundtrack and schedule it for GOP-aligned interleaving.
+    fn queue_mastered_soundtrack(&mut self, index: usize, track: &Soundtrack) -> R<()> {
         if index >= self.sound_count {
             return Err("The delivery carries no soundtrack".into());
         }
@@ -750,55 +939,195 @@ impl Delivery {
             )
         };
         let sound = aac::AacEncoder::with_config(config);
-        let frames = sound.encode_pcm(&pcm, 0);
-        for frame in &frames {
-            let sample = Sample {
-                data: &frame.data,
-                duration: frame.samples_per_channel,
-                is_key: true,
-                composition_offset: 0,
-            };
-            self.recorder.add_sample(index + 1, &sample)?;
-            self.audio_bytes += frame.data.len() as u64;
-        }
+        let frames: Vec<(Vec<u8>, u32)> = sound
+            .encode_pcm(&pcm, 0)
+            .into_iter()
+            .map(|frame| (frame.data, frame.samples_per_channel))
+            .collect();
+        self.interleaved_audio.push(InterleavedAudioTrack {
+            track_index: index + 1,
+            timescale: config.sample_rate,
+            delivered_ticks: 0,
+            next_sample: 0,
+            preserved_report: false,
+            source: InterleavedAudioSource::Frames(frames),
+        });
         Ok(())
     }
 
-    fn preserve_soundtracks(&mut self, tracks: &[mp4::Mp4Track], follower: &mut dyn Follower) -> R<()> {
-        let mut file = std::fs::File::open(&self.source).map_err(|e| e.to_string())?;
-        for (track_index, track) in tracks.iter().enumerate() {
-            for (sample_index, &duration) in track.sample_durations.iter().enumerate() {
-                if duration == 0 { return Err("The source AAC sample has zero duration".into()); }
-                let mut data = mp4::read_sample(&mut file, track, sample_index)?;
-                mp4::clean_aac_sample(&mut data)?;
-                self.recorder.add_sample(track_index + 1, &Sample {
-                    data: &data, duration, is_key: true, composition_offset: 0,
-                })?;
-                self.audio_bytes += data.len() as u64;
+    fn queue_preserved_soundtracks(&mut self, tracks: &[mp4::Mp4Track]) -> R<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        for track in tracks {
+            if track.sample_durations.contains(&0) {
+                return Err("The source AAC sample has zero duration".into());
             }
-            report(follower, Stage::Soundtrack, (track_index + 1) as u64, tracks.len() as u64,
-                "Encoded AAC source track preserved without mastering");
+        }
+        let file = std::fs::File::open(&self.source).map_err(|e| e.to_string())?;
+        self.preserved_mp4_file = Some(file);
+        for (track_index, track) in tracks.iter().enumerate() {
+            self.interleaved_audio.push(InterleavedAudioTrack {
+                track_index: track_index + 1,
+                timescale: track.timescale.max(1),
+                delivered_ticks: 0,
+                next_sample: 0,
+                preserved_report: true,
+                source: InterleavedAudioSource::Mp4Track(track.clone()),
+            });
         }
         Ok(())
     }
 
-    fn preserve_matroska_soundtracks(&mut self, tracks: &[crate::footage::CompressedAudioTrack],
-        follower: &mut dyn Follower) -> R<()> {
+    fn queue_preserved_matroska_soundtracks(
+        &mut self,
+        tracks: &[crate::footage::CompressedAudioTrack],
+    ) -> R<()> {
         for (track_index, track) in tracks.iter().enumerate() {
             if track.samples.len() != track.durations.len() || track.samples.is_empty() {
                 return Err("Matroska AAC sample durations are incomplete".into());
             }
+            let mut frames = Vec::with_capacity(track.samples.len());
             for (data, &duration) in track.samples.iter().zip(&track.durations) {
-                if duration == 0 { return Err("The source AAC sample has zero duration".into()); }
-                let mut data = data.clone();
-                mp4::clean_aac_sample(&mut data)?;
-                self.recorder.add_sample(track_index + 1, &Sample {
-                    data: &data, duration, is_key: true, composition_offset: 0,
-                })?;
-                self.audio_bytes += data.len() as u64;
+                if duration == 0 {
+                    return Err("The source AAC sample has zero duration".into());
+                }
+                let mut cleaned = data.clone();
+                mp4::clean_aac_sample(&mut cleaned)?;
+                frames.push((cleaned, duration));
             }
-            report(follower, Stage::Soundtrack, (track_index + 1) as u64, tracks.len() as u64,
-                "Encoded AAC source track preserved without mastering");
+            self.interleaved_audio.push(InterleavedAudioTrack {
+                track_index: track_index + 1,
+                timescale: track.spec.sample_rate.max(1),
+                delivered_ticks: 0,
+                next_sample: 0,
+                preserved_report: true,
+                source: InterleavedAudioSource::Frames(frames),
+            });
+        }
+        Ok(())
+    }
+
+    /// Feed queued audio samples up to the video presentation time reached so far
+    /// into the current fragment before it is flushed to disk.
+    fn interleave_audio_up_to_video(&mut self) -> R<()> {
+        if self.interleaved_audio.is_empty() {
+            return Ok(());
+        }
+        let video_ticks = u128::from(self.pictures) * u128::from(self.picture_ticks);
+        let video_clock = u128::from(self.picture_clock.max(1));
+        for track in &mut self.interleaved_audio {
+            let audio_clock = u128::from(track.timescale.max(1));
+            let total = track.sample_count();
+            while track.next_sample < total
+                && u128::from(track.delivered_ticks) * video_clock < video_ticks * audio_clock
+            {
+                let idx = track.next_sample;
+                match &track.source {
+                    InterleavedAudioSource::Frames(frames) => {
+                        let (ref data, duration) = frames[idx];
+                        self.recorder.add_sample(
+                            track.track_index,
+                            &Sample {
+                                data,
+                                duration,
+                                is_key: true,
+                                composition_offset: 0,
+                            },
+                        )?;
+                        track.delivered_ticks = track.delivered_ticks.saturating_add(u64::from(duration));
+                        self.audio_bytes += data.len() as u64;
+                    }
+                    InterleavedAudioSource::Mp4Track(mp4_track) => {
+                        let duration = mp4_track.sample_durations[idx];
+                        if duration == 0 {
+                            return Err("The source AAC sample has zero duration".into());
+                        }
+                        let file = self
+                            .preserved_mp4_file
+                            .as_mut()
+                            .ok_or_else(|| "Source MP4 handle was not opened".to_string())?;
+                        let mut data = mp4::read_sample(file, mp4_track, idx)?;
+                        mp4::clean_aac_sample(&mut data)?;
+                        self.recorder.add_sample(
+                            track.track_index,
+                            &Sample {
+                                data: &data,
+                                duration,
+                                is_key: true,
+                                composition_offset: 0,
+                            },
+                        )?;
+                        track.delivered_ticks = track.delivered_ticks.saturating_add(u64::from(duration));
+                        self.audio_bytes += data.len() as u64;
+                    }
+                }
+                track.next_sample += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Feed all audio samples that remain after the final picture has been delivered.
+    fn flush_remaining_audio(&mut self, follower: &mut dyn Follower) -> R<()> {
+        let preserved_total = self
+            .interleaved_audio
+            .iter()
+            .filter(|t| t.preserved_report)
+            .count() as u64;
+        let mut preserved_done = 0u64;
+        let tracks = std::mem::take(&mut self.interleaved_audio);
+        let mut mp4_file = self.preserved_mp4_file.take();
+        for track in tracks {
+            let total = track.sample_count();
+            for idx in track.next_sample..total {
+                match &track.source {
+                    InterleavedAudioSource::Frames(frames) => {
+                        let (ref data, duration) = frames[idx];
+                        self.feed(
+                            track.track_index,
+                            &Sample {
+                                data,
+                                duration,
+                                is_key: true,
+                                composition_offset: 0,
+                            },
+                        )?;
+                        self.audio_bytes += data.len() as u64;
+                    }
+                    InterleavedAudioSource::Mp4Track(mp4_track) => {
+                        let duration = mp4_track.sample_durations[idx];
+                        if duration == 0 {
+                            return Err("The source AAC sample has zero duration".into());
+                        }
+                        let file = mp4_file
+                            .as_mut()
+                            .ok_or_else(|| "Source MP4 handle was not opened".to_string())?;
+                        let mut data = mp4::read_sample(file, mp4_track, idx)?;
+                        mp4::clean_aac_sample(&mut data)?;
+                        self.feed(
+                            track.track_index,
+                            &Sample {
+                                data: &data,
+                                duration,
+                                is_key: true,
+                                composition_offset: 0,
+                            },
+                        )?;
+                        self.audio_bytes += data.len() as u64;
+                    }
+                }
+            }
+            if track.preserved_report {
+                preserved_done += 1;
+                report(
+                    follower,
+                    Stage::Soundtrack,
+                    preserved_done,
+                    preserved_total,
+                    "Encoded AAC source track preserved without mastering",
+                );
+            }
         }
         Ok(())
     }
@@ -940,25 +1269,13 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
             else {
                 return None;
             };
-            if video.codec != "avc1" {
+            if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
                 return None;
             }
-            let Ok(mut decoder) = BaselineH264Decoder::from_avcc(&video.avcc_record) else {
-                return None;
-            };
             let Ok(mut file) = std::fs::File::open(source) else {
                 return None;
             };
-            for index in 0..video.sizes.len() {
-                if pictures.len() >= limit {
-                    break;
-                }
-                let Ok(sample) = mp4::read_sample(&mut file, video, index) else {
-                    break;
-                };
-                let Ok(frame) = decoder.decode_avcc_sample(&sample) else {
-                    break;
-                };
+            let _ = crate::media_pipeline::video_track::stream_ordered_platform_video_frames(&mut file, video, |_, frame| {
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,
@@ -966,7 +1283,8 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
                     u: frame.u,
                     v: frame.v,
                 });
-            }
+                Ok(pictures.len() < limit)
+            });
         }
         _ => {}
     }
@@ -1078,7 +1396,7 @@ fn measure_delivery(
 ) -> R<QualityGuardReport> {
     let reference = source_pictures(source, kind, MEASURED_PICTURES)
         .ok_or("The delivery cannot be measured: the source carries no pictures")?;
-    let delivered = analysis::decode_video(output)?;
+    let delivered = crate::media_pipeline::video_track::decode_video(output)?;
     let width = delivered.width;
     let height = delivered.height;
     let count = reference.len().min(delivered.frames.len());
@@ -1269,8 +1587,276 @@ fn source_transfer(source: &Profile) -> Option<TransferFunction> {
 // The soundtrack
 // ---------------------------------------------------------------------------
 
+fn parse_preferred_language_codes(raw: &str) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', ' ']) {
+        let trimmed = part.trim().to_ascii_lowercase();
+        let code: Option<[u8; 3]> = match trimmed.as_str() {
+            "en" | "eng" | "english" => Some(*b"eng"),
+            "es" | "spa" | "spanish" => Some(*b"spa"),
+            "fr" | "fra" | "fre" | "french" => Some(*b"fra"),
+            "de" | "deu" | "ger" | "german" => Some(*b"deu"),
+            "ja" | "jpn" | "japanese" => Some(*b"jpn"),
+            "it" | "ita" | "italian" => Some(*b"ita"),
+            "pt" | "por" | "portuguese" => Some(*b"por"),
+            s if s.len() == 3 && s.bytes().all(|b| b.is_ascii_lowercase()) => {
+                let b = s.as_bytes();
+                Some([b[0], b[1], b[2]])
+            }
+            _ => None,
+        };
+        if let Some(c) = code {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(*b"eng");
+    }
+    out
+}
+
+fn language_rank(code: &[u8; 3], preferred: &[[u8; 3]]) -> usize {
+    let lower = [
+        code[0].to_ascii_lowercase(),
+        code[1].to_ascii_lowercase(),
+        code[2].to_ascii_lowercase(),
+    ];
+    preferred
+        .iter()
+        .position(|p| *p == lower)
+        .unwrap_or(preferred.len())
+}
+
+// The spoken language of the soundtracks
+// ---------------------------------------------------------------------------
+
+/// What one soundtrack sounds like.
+#[derive(Clone, Debug)]
+pub struct SpokenLanguageTrack {
+    /// The language the container claims for the track.
+    pub declared: String,
+    /// The language the audio itself supports.
+    pub spoken: String,
+    /// The share of the belief the reading holds.
+    pub confidence: f64,
+    /// Whether the reading was too weak to be trusted.
+    pub uncertain: bool,
+}
+
+/// What the audio says about the language of the delivered soundtracks.
+#[derive(Clone, Debug)]
+pub struct SpokenLanguageOutcome {
+    /// What each soundtrack sounds like, in the order the soundtracks were
+    /// read.
+    pub tracks: Vec<SpokenLanguageTrack>,
+    /// The soundtracks whose spoken language disagrees with their container
+    /// tag.
+    pub mismatched: Vec<usize>,
+}
+
+/// What the spoken-language reading decided about the soundtracks.
+struct SpokenChoice {
+    /// The soundtrack indexes in the order they are delivered.
+    order: Vec<usize>,
+    /// The soundtracks whose spoken language disagrees with their tag.
+    mismatched: Vec<usize>,
+    /// Whether the delivery may drop the other soundtracks.
+    may_truncate: bool,
+    /// What each soundtrack sounds like.
+    tracks: Vec<SpokenLanguageTrack>,
+}
+
+/// Read the spoken language of every soundtrack and decide the order the
+/// soundtracks are delivered in.
+///
+/// The reading is taken from the audio itself, never from the container
+/// tag, so a track that speaks another language than its tag is named
+/// rather than delivered on the strength of the tag alone. A soundtrack
+/// whose language could not be read keeps the place the container gave it,
+/// and the delivery only drops a soundtrack when the audio does not say it
+/// speaks another language than its tag.
+///
+/// Nothing is read when the operator turned the reading off, and the
+/// soundtracks keep the order the container gave them.
+fn read_spoken_languages(
+    soundtracks: &[audio_mastering::Soundtrack],
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+    preferred: &[[u8; 3]],
+) -> Option<SpokenChoice> {
+    let registry = registry?;
+    if !registry
+        .get_bool("disc.spoken_language_check")
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    if soundtracks.is_empty() {
+        return None;
+    }
+    let minimum_confidence = registry
+        .get_float("disc.spoken_language_minimum_confidence")
+        .unwrap_or_else(|_| disc_library::spoken_language::default_minimum_confidence());
+    let analysis_seconds = registry
+        .get_float("disc.spoken_language_analysis_seconds")
+        .unwrap_or(60.0);
+    let window_seconds = registry
+        .get_float("disc.spoken_language_window_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_SECONDS);
+    let window_hop_seconds = registry
+        .get_float("disc.spoken_language_window_hop_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_HOP_SECONDS);
+    let min_speech_seconds = registry
+        .get_float("disc.spoken_language_min_speech_seconds")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SECONDS);
+    let min_speech_share = registry
+        .get_float("disc.spoken_language_min_speech_share")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SHARE);
+    let requested_workers = registry
+        .get_int("disc.spoken_language_workers")
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let policy_name = registry
+        .get_text("disc.spoken_language_mismatch_policy")
+        .unwrap_or_else(|_| disc_library::spoken_language::selection::DEFAULT_MISMATCH_POLICY.to_owned());
+    let policy = disc_library::spoken_language::selection::policy_from_name(&policy_name)
+        .unwrap_or(disc_library::spoken_language::selection::MismatchPolicy::PreserveAll);
+    let wanted: Vec<String> = preferred
+        .iter()
+        .map(|code| String::from_utf8_lossy(code).trim().to_owned())
+        .collect();
+
+    let effective_workers = disc_library::spoken_language::resolve_workers(requested_workers, None);
+    let track_threads = effective_workers.max(1).min(soundtracks.len());
+    let inner_workers = (effective_workers / track_threads).max(1);
+
+    let analyze_one = |index: usize| -> (SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage) {
+        let soundtrack = &soundtracks[index];
+        let channels = soundtrack.channels.max(1);
+        let window = if analysis_seconds > 0.0 {
+            let frames = (analysis_seconds * soundtrack.sample_rate as f64) as usize;
+            let samples = frames.saturating_mul(channels);
+            &soundtrack.samples[..samples.min(soundtrack.samples.len())]
+        } else {
+            &soundtrack.samples[..]
+        };
+        let config = disc_library::spoken_language::AnalysisConfig {
+            minimum_confidence,
+            window_seconds,
+            window_hop_seconds,
+            min_speech_seconds,
+            min_speech_share,
+            workers: inner_workers,
+            resource_mode: None,
+        };
+        let report = disc_library::spoken_language::analyze_samples_with_config(
+            window,
+            channels,
+            soundtrack.sample_rate,
+            config,
+        );
+        let declared = String::from_utf8_lossy(&soundtrack.language).trim().to_owned();
+        (
+            SpokenLanguageTrack {
+                declared: declared.clone(),
+                spoken: report.language.to_owned(),
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+            disc_library::spoken_language::TrackLanguage {
+                track: index,
+                declared,
+                detected: report.language,
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+        )
+    };
+
+    let indices: Vec<usize> = (0..soundtracks.len()).collect();
+    let pairs: Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)> =
+        if track_threads <= 1 {
+            indices.into_iter().map(analyze_one).collect()
+        } else {
+            let chunk_size = indices.len().div_ceil(track_threads);
+            let batches: Vec<Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(track_threads);
+                    for chunk in indices.chunks(chunk_size) {
+                        let analyze = &analyze_one;
+                        handles.push(scope.spawn(move || {
+                            chunk.iter().map(|&idx| analyze(idx)).collect::<Vec<_>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .expect("unified pipeline spoken-language worker panicked")
+                        })
+                        .collect()
+                });
+            batches.into_iter().flatten().collect()
+        };
+
+    let mut readings = Vec::with_capacity(pairs.len());
+    let mut tracks = Vec::with_capacity(pairs.len());
+    for (track, reading) in pairs {
+        tracks.push(track);
+        readings.push(reading);
+    }
+    let choice = disc_library::spoken_language::selection::choose_track(
+        &readings,
+        &wanted,
+        policy,
+        minimum_confidence,
+    );
+    Some(SpokenChoice {
+        order: choice.order,
+        mismatched: choice.mismatched,
+        may_truncate: choice.may_truncate,
+        tracks,
+    })
+}
+
+fn deliver_subtitle_sidecar(source: &Path, kind: SourceKind, output: &Path) {
+    let sidecar_in = source.with_extension("srt");
+    let mut cues = Vec::new();
+    if let Ok(raw_srt) = std::fs::read_to_string(&sidecar_in) {
+        if let Ok(parsed) = crate::subtitles_chapters::srt_parse(&raw_srt) {
+            cues = parsed;
+        }
+    } else if kind == SourceKind::ProgramStream {
+        if let Ok(bytes) = std::fs::read(source) {
+            for (idx, pkt) in crate::subtitles_chapters::scan_subpicture_pes(&bytes)
+                .into_iter()
+                .enumerate()
+            {
+                let start_ms = pkt.pts_ms.unwrap_or((idx as u64) * 2_000);
+                cues.push(crate::subtitles_chapters::Cue {
+                    start_ms,
+                    end_ms: start_ms + 1_800,
+                    text: format!("Subpicture cue {}", idx + 1),
+                });
+            }
+        }
+    }
+    if !cues.is_empty() {
+        let rendered = crate::subtitles_chapters::srt_render(&cues);
+        let sidecar_out = output.with_extension("srt");
+        let _ = std::fs::write(sidecar_out, rendered);
+    }
+}
+
 /// Read the soundtrack the delivery carries.
-fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
+fn read_soundtracks(
+    request: &Request,
+    kind: SourceKind,
+    preferred_langs: &[[u8; 3]],
+) -> R<Vec<Soundtrack>> {
     match &request.soundtrack {
         SoundtrackSource::None => Ok(Vec::new()),
         SoundtrackSource::Wave(path) => Ok(vec![audio_mastering::read_wave(path)?]),
@@ -1280,8 +1866,11 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 let mut streams = std::collections::BTreeMap::<u8, Vec<u8>>::new();
                 while let Some(chunk) = demuxer.next_chunk()? {
                     if chunk.kind == EsKind::Audio {
-                        streams.entry(chunk.substream_id.unwrap_or(chunk.stream_id))
-                            .or_default().extend_from_slice(&chunk.data);
+                        let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                        if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                            continue;
+                        }
+                        streams.entry(id).or_default().extend_from_slice(&chunk.data);
                     }
                 }
                 if streams.is_empty() {
@@ -1290,14 +1879,19 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 }
                 let mut tracks = Vec::new();
                 for (id, bytes) in streams {
-                    let mut track = dolby_track(&bytes)?;
+                    let mut track = if (0xC0..=0xDF).contains(&id) {
+                        let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+                    } else {
+                        dolby_track(&bytes)?
+                    };
                     track.name = format!("Sound {id:02x}");
                     if let Some(language) = crate::footage::dvd_language(&request.source, id) {
                         track.language = language;
                     }
                     tracks.push(track);
                 }
-                tracks.sort_by_key(|track| track.language != *b"eng");
+                tracks.sort_by_key(|track| language_rank(&track.language, preferred_langs));
                 Ok(tracks)
             }
             SourceKind::Mp4 => {
@@ -1306,8 +1900,22 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 for track in mp4::read_tracks(&request.source)?.iter().filter(|t| t.handler == *b"soun") {
                     let samples = (0..track.sizes.len()).map(|i| mp4::read_sample(&mut file, track, i)).collect::<R<Vec<_>>>()?;
                     let mut sound = if track.codec == "mp4a" {
-                        let channels = usize::from(track.channels);
-                        Soundtrack::new(track.sample_rate, channels, crate::media_pipeline::decode_audio(&samples, channels)?)
+                        let (rate, channels) =
+                            crate::media_pipeline::aac_lc::validate_aac_lc_config(
+                                track.aac_config(),
+                            )?;
+                        Soundtrack::new(
+                            rate,
+                            usize::from(channels),
+                            crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                                &samples,
+                                usize::from(channels),
+                                rate,
+                            )?,
+                        )
+                    } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+                        let pcm = crate::media_pipeline::mp2::decode_pcm(&samples.concat())?;
+                        Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
                     } else if track.is_ac3 {
                         dolby_track(&samples.concat())?
                     } else {
@@ -1321,7 +1929,7 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                     return if request.soundtrack == SoundtrackSource::Auto { Ok(Vec::new()) }
                         else { Err("The source has no soundtrack to deliver".into()) };
                 }
-                tracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+                tracks.sort_by_key(|track| language_rank(&track.language, preferred_langs));
                 Ok(tracks)
             }
             _ if request.soundtrack == SoundtrackSource::Auto => Ok(Vec::new()),
@@ -1421,9 +2029,10 @@ fn aac_config(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
 
 /// Check that the delivered file carries nothing about its author.
 fn verify_clean(output: &Path) -> R<()> {
+    // Only the metadata boxes are proved. Scanning the media payload for
+    // short strings mistakes a random compressed byte sequence for a tag.
     let header = header_bytes(output)?;
     metadata::verify_clean_metadata(&header)?;
-    scan_forbidden(output)?;
     Ok(())
 }
 
@@ -1458,6 +2067,7 @@ fn header_bytes(output: &Path) -> R<Vec<u8>> {
 
 /// Read the delivered file in pieces and refuse any string that names a
 /// tool or an author.
+#[cfg(test)]
 fn scan_forbidden(output: &Path) -> R<()> {
     use std::io::Read;
     let mut file = std::fs::File::open(output)
@@ -1894,6 +2504,52 @@ mod tests {
     }
 
     #[test]
+    fn the_spoken_language_of_the_soundtracks_is_read_from_the_audio() {
+        let soundtracks = vec![
+            spoken_soundtrack("english_speech.mp3", *b"spa"),
+            spoken_soundtrack("spanish_speech.mp3", *b"eng"),
+        ];
+        let registry = crate::settings_registry::SettingsRegistry::new();
+        let choice = read_spoken_languages(&soundtracks, Some(&registry), &[*b"spa"])
+            .expect("the language is read from the audio");
+        assert_eq!(choice.tracks.len(), 2, "every soundtrack is read");
+        assert_eq!(choice.tracks[0].declared, "spa", "the tag is carried through");
+        assert_eq!(choice.tracks[1].declared, "eng", "the tag is carried through");
+        assert_ne!(
+            choice.tracks[0].spoken, "und",
+            "speech is not left without a language"
+        );
+        assert_ne!(
+            choice.tracks[1].spoken, "und",
+            "speech is not left without a language"
+        );
+        assert_eq!(
+            choice.order,
+            vec![0, 1],
+            "the container order is kept while every track is delivered"
+        );
+        for index in &choice.mismatched {
+            let track = &choice.tracks[*index];
+            assert_ne!(
+                track.spoken, track.declared,
+                "only a track that speaks another language than its tag is named"
+            );
+        }
+    }
+
+    /// A soundtrack built from a real recording of speech, carrying the
+    /// language tag the container would give it.
+    fn spoken_soundtrack(name: &str, language: [u8; 3]) -> Soundtrack {
+        let path = Path::new("tests/fixtures/spoken_language").join(name);
+        let bytes = std::fs::read(&path).expect("the fixture is there");
+        let pcm = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)
+            .expect("the fixture decodes");
+        let mut track = Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples);
+        track.language = language;
+        track
+    }
+
+    #[test]
     fn a_picture_route_names_itself() {
         assert_eq!(PictureRoute::Software.label(), "software");
         assert_eq!(
@@ -1990,7 +2646,9 @@ impl Intermediate {
 }
 impl Drop for Intermediate {
     fn drop(&mut self) {
-        for extension in ["mp4", "mpg", "wav", "ppm"] {
+        for extension in ["mpg", "ppm"].into_iter().chain(
+            disc_library::audio_codecs::FORMAT_CHOICES.iter().copied().filter(|ext| *ext != "auto")
+        ) {
             let _ = std::fs::remove_file(self.path(extension));
         }
         let _ = std::fs::remove_dir(&self.0);
@@ -2002,7 +2660,11 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
     if plan.is_empty() { return Err("Select at least one media operation".into()); }
     if !source.is_file() { return Err("A media source file is required".into()); }
     let output_extension = output.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
+    if let Some(("live_voice_chain", options)) = plan.last() {
+        disc_library::audio_codecs::AudioFormat::resolve_output(
+            output, options.get("format").and_then(serde_json::Value::as_str),
+        )?;
+    } else if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
         return Err("Media delivery requires an MP4 or WAV output".into());
     }
     if output.try_exists().map_err(|e| e.to_string())? { return Err("Media output already exists".into()); }
@@ -2012,11 +2674,22 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
     let count = plan.len();
     for (i, (name, mut options)) in plan.into_iter().enumerate() {
         let temporary = (i+1 < count).then(|| Intermediate::new(output)).transpose()?;
-        let extension = match current.extension().and_then(|s| s.to_str()) {
+        let mut extension = match current.extension().and_then(|s| s.to_str()) {
             Some(s) if s.eq_ignore_ascii_case("wav") || s.eq_ignore_ascii_case("ac3") => "wav",
             Some(s) if s.eq_ignore_ascii_case("ppm") => "ppm",
             _ => "mp4",
         };
+        if name == "live_voice_chain" && temporary.is_some() {
+            use disc_library::audio_codecs::AudioFormat;
+            let format = options.get("format").and_then(serde_json::Value::as_str).unwrap_or("auto");
+            extension = match AudioFormat::parse_option(format)? {
+                Some(format) => format.extension(),
+                None if AudioFormat::from_path(&current).is_some_and(|f| !f.supports_video()
+                    && !f.supports_multi_track()) => "wav",
+                None => "mp4",
+            };
+            options.insert("format".into(), serde_json::json!(extension));
+        }
         let target = temporary.as_ref().map_or_else(|| output.to_owned(), |f| f.path(extension));
         if name == "media_organizer" {
             options.entry("tag_source").or_insert_with(|| serde_json::json!(source));
@@ -2027,7 +2700,17 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
             .map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
         let bytes = target.metadata().map_err(|e| format!("{name} output: {e}"))?.len();
         if bytes == 0 { return Err(format!("{name} produced no media")); }
-        if extension == "mp4" && source::detect(&current)? == SourceKind::Mp4 {
+        // A requested extraction or downmix intentionally changes track
+        // count. Preserve the MP4 integrity check for full-program delivery.
+        let verify_tracks = name != "live_voice_chain" || (
+            disc_library::audio_codecs::AudioFormat::from_path(&target)
+                == Some(disc_library::audio_codecs::AudioFormat::Mp4)
+            && disc_library::audio_codecs::AudioFormat::from_path(&current)
+                == Some(disc_library::audio_codecs::AudioFormat::Mp4)
+            && !result["detail"]["track_selection"].is_number()
+            && result["detail"]["downmix"] != true
+        );
+        if verify_tracks && extension == "mp4" && source::detect(&current)? == SourceKind::Mp4 {
             let delivered = mp4::read_tracks(&target)?;
             let source_tracks = mp4::read_tracks(&current)?;
             let source_audio: Vec<_> = source_tracks.iter().filter(|t| t.handler == *b"soun").collect();
@@ -2045,7 +2728,8 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
                 }
             }
         }
-        results.push(serde_json::json!({"operation":name,"bytes":bytes,"frames":result["frames"]}));
+        let frames = result.get("frames").or_else(|| result.get("video_frames"));
+        results.push(serde_json::json!({"operation":name,"bytes":bytes,"frames":frames}));
         current = target;
         drop(std::mem::replace(&mut previous, temporary));
     }

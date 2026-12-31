@@ -14,7 +14,7 @@ pub struct Report {
 
 #[cfg(not(windows))]
 pub fn probe() -> Report {
-    let reason = "CDSP FastRPC requires an installed Windows CDSP driver".to_string();
+    let reason = "CDSP RPC requires an installed Windows CDSP driver".to_string();
     Report {
         request: 2,
         file: Err(reason.clone()),
@@ -29,7 +29,7 @@ pub fn probe() -> Report {
 
 #[cfg(not(windows))]
 pub fn dispatch(_: &[f32], _: usize, _: usize, _: usize) -> Result<Vec<f32>, String> {
-    Err("CDSP FastRPC requires an installed Windows CDSP driver".to_string())
+    Err("CDSP RPC requires an installed Windows CDSP driver".to_string())
 }
 
 #[cfg(windows)]
@@ -47,6 +47,7 @@ mod windows_driver {
     // stop new DSP submissions so retained resources cannot accumulate.
     static RETIRED: AtomicBool = AtomicBool::new(false);
     static DSP_LOCK: Mutex<()> = Mutex::new(());
+    static CACHED_DRIVER_PACKAGE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     type Handle = *mut c_void;
     const PRESENT: u32 = 2;
@@ -55,7 +56,7 @@ mod windows_driver {
     const GLOBAL: u32 = 1;
     const DRIVER_KEY: u32 = 2;
     const KEY_READ: u32 = 0x20019;
-    // Published FastRPC remote.h assigns unsigned-module control request 2.
+    // Published DSP RPC remote.h assigns unsigned-module control request 2.
     // Request 8 is PD dump in current headers; no verified OEM override exists.
     const UNSIGNED_MODULE: u32 = 2;
     const CDSP: i32 = 3;
@@ -172,6 +173,16 @@ mod windows_driver {
         String::from_utf16(&data[..len]).ok()
     }
     fn driver_package() -> Result<PathBuf, String> {
+        {
+            let guard = CACHED_DRIVER_PACKAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.join("libcdsprpc.dll").is_file() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         // SAFETY: SetupAPI owns the device-set handle until DestroyDeviceInfoList.
         let set =
             unsafe { SetupDiGetClassDevsW(null(), null(), null_mut(), PRESENT | ALL_CLASSES) };
@@ -236,7 +247,11 @@ mod windows_driver {
                 continue;
             }
             let hardware = String::from_utf16_lossy(&ids).to_ascii_uppercase();
-            if !hardware.contains("ACPI\\QCOM0D0A") && !hardware.contains("ACPI\\QCOM0C5C") {
+            let cdsp_8380 = hardware.contains("ACPI\\QCOM0D0A")
+                || hardware.contains("ACPI\\VEN_QCOM&DEV_0D0A");
+            let other_device = hardware.contains("ACPI\\QCOM0C5C")
+                || hardware.contains("ACPI\\VEN_QCOM&DEV_0C5C");
+            if !cdsp_8380 && !other_device {
                 index = match index.checked_add(1) {
                     Some(n) => n,
                     None => break,
@@ -312,8 +327,18 @@ mod windows_driver {
             // location. Package filenames vary between hardware revisions.
             if !path.parent().is_some_and(|dir| {
                 dir.is_absolute()
+                    && (!cdsp_8380
+                        || path.file_name().and_then(|name| name.to_str())
+                            .is_some_and(|name| name.eq_ignore_ascii_case("qcnspmcdm8380.inf")))
+                    && dir.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy().to_ascii_lowercase();
+                        if cdsp_8380 {
+                            name.starts_with("qcnspmcdm8380.inf_")
+                        } else {
+                            name.starts_with("qcnspmcdm")
+                        }
+                    })
                     && dir.join("libcdsprpc.dll").is_file()
-                    && dir.join("CDSP").join("fastrpc_shell_unsigned_3").is_file()
             })
             {
                 index = match index.checked_add(1) {
@@ -322,13 +347,120 @@ mod windows_driver {
                 };
                 continue;
             }
-            found = path.parent().map(Path::to_path_buf);
-            break;
+            if cdsp_8380 {
+                found = path.parent().map(Path::to_path_buf);
+                break;
+            }
+            if found.is_none() {
+                found = path.parent().map(Path::to_path_buf);
+            }
         }
         unsafe {
             SetupDiDestroyDeviceInfoList(set);
         }
-        found.ok_or_else(|| "matching installed CDSP driver package unavailable".into())
+        let dir =
+            found.ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
+        let mut guard = CACHED_DRIVER_PACKAGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(dir.clone());
+        Ok(dir)
+    }
+    fn shell_path(root: &Path) -> Result<PathBuf, String> {
+        let direct = root.join("CDSP").join("fastrpc_shell_unsigned_3");
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let suffix = name
+            .strip_prefix("qcnspmcdm")
+            .and_then(|s| s.split_once(".inf_"))
+            .ok_or("unrecognized installed CDSP package")?;
+        let arch = suffix.1.split('_').next().unwrap_or_default();
+        if suffix.0.is_empty() || arch.is_empty() || !suffix.0.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("unrecognized installed CDSP package".into());
+        }
+        let mut candidates = Vec::new();
+        for entry in std::fs::read_dir(root.parent().ok_or("CDSP store directory unavailable")?)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let rank = ["qcnspmcdm_ext_cdsp", "qcsubsys_ext_cdsp"]
+                .iter()
+                .position(|prefix| name.starts_with(&format!("{prefix}{}.inf_{arch}_", suffix.0)));
+            if let Some(rank) = rank {
+                let shell = entry.path().join("CDSP").join("fastrpc_shell_unsigned_3");
+                if shell.is_file() {
+                    candidates.push((rank, shell));
+                }
+            }
+        }
+        candidates.sort();
+        candidates
+            .into_iter()
+            .next()
+            .map(|(_, path)| path)
+            .ok_or_else(|| "matching installed CDSP shell unavailable".into())
+    }
+    struct SearchPath {
+        adsp: Option<std::ffi::OsString>,
+        cdsp: Option<std::ffi::OsString>,
+    }
+    impl SearchPath {
+        fn install(root: &Path) -> Result<Self, String> {
+            let shell = shell_path(root)?;
+            let module = std::env::current_exe().map_err(|e| e.to_string())?;
+            let dir = module.parent().ok_or("executable directory unavailable")?;
+            let dir = std::iter::once(dir)
+                .chain(
+                    dir.parent()
+                        .filter(|_| dir.file_name().is_some_and(|n| n == "deps")),
+                )
+                .find(|p| {
+                    let Ok(parent) = p.canonicalize() else { return false };
+                    ["libdisc_signal.so", "libdisc_signal.cat"].iter().all(|name| {
+                        let file = p.join(name);
+                        file.is_file() && file.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf)) == Some(parent.clone())
+                    })
+                })
+                .ok_or("signed CDSP module and catalog unavailable")?;
+            let path = std::env::join_paths([
+                dir,
+                shell.parent().ok_or("CDSP shell directory unavailable")?,
+            ])
+            .map_err(|e| e.to_string())?;
+            let previous = Self {
+                adsp: std::env::var_os("ADSP_LIBRARY_PATH"),
+                cdsp: std::env::var_os("CDSP_LIBRARY_PATH"),
+            };
+            std::env::set_var("ADSP_LIBRARY_PATH", &path);
+            std::env::set_var("CDSP_LIBRARY_PATH", &path);
+            if std::env::var_os("ADSP_LIBRARY_PATH").as_ref() != Some(&path)
+                || std::env::var_os("CDSP_LIBRARY_PATH").as_ref() != Some(&path)
+            {
+                return Err("CDSP search path unavailable".into());
+            }
+            Ok(previous)
+        }
+    }
+    impl Drop for SearchPath {
+        fn drop(&mut self) {
+            if let Some(old) = &self.adsp {
+                std::env::set_var("ADSP_LIBRARY_PATH", old);
+            } else {
+                std::env::remove_var("ADSP_LIBRARY_PATH");
+            }
+            if let Some(old) = &self.cdsp {
+                std::env::set_var("CDSP_LIBRARY_PATH", old);
+            } else {
+                std::env::remove_var("CDSP_LIBRARY_PATH");
+            }
+        }
     }
     struct Library(Handle, Cell<bool>);
     impl Drop for Library {
@@ -347,8 +479,22 @@ mod windows_driver {
             let handle =
                 unsafe { LoadLibraryExW(path.as_ptr(), null_mut(), 0x00000100 | 0x00000800) };
             if handle.is_null() {
-                Err("installed libcdsprpc.dll could not load".into())
+                Err(format!(
+                    "installed libcdsprpc.dll could not load: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
+                // This export distinguishes the CDSP transport from the ADSP-only
+                // sibling package. A matching filename alone is insufficient.
+                if unsafe { GetProcAddress(handle, c"IsQcnspmcdmDll".as_ptr().cast()) }.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    unsafe {
+                        FreeLibrary(handle);
+                    }
+                    return Err(format!(
+                        "installed library is not a CDSP transport: {error}"
+                    ));
+                }
                 Ok(Self(handle, Cell::new(false)))
             }
         }
@@ -360,11 +506,35 @@ mod windows_driver {
             let ptr = GetProcAddress(self.0, name.as_ptr().cast());
             if ptr.is_null() {
                 return Err(format!(
-                    "OEM FastRPC export {} missing",
+                    "OEM DSP RPC export {} missing",
                     name.to_string_lossy()
                 ));
             }
             Ok(std::mem::transmute_copy(&ptr))
+        }
+    }
+    pub(crate) struct VerifiedCdspLibrary {
+        _library: Library,
+    }
+    pub(crate) fn resolve_cdsp_dll_path() -> Result<PathBuf, String> {
+        let root = driver_package()?;
+        Ok(root.join("libcdsprpc.dll"))
+    }
+    pub(crate) fn open_verified_cdsp_library(
+        dll_path: &Path,
+    ) -> Result<VerifiedCdspLibrary, String> {
+        let _guard = DSP_LOCK
+            .lock()
+            .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
+        match Library::open(dll_path) {
+            Ok(library) => Ok(VerifiedCdspLibrary { _library: library }),
+            Err(err) => {
+                let mut cached = CACHED_DRIVER_PACKAGE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *cached = None;
+                Err(err)
+            }
         }
     }
     type SessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> i32;
@@ -466,13 +636,13 @@ mod windows_driver {
         if bytes == 0 || bytes > i32::MAX as usize {
             return Err("CDSP buffer size unsupported".into());
         }
-        // SAFETY: symbol ABIs are fixed by FastRPC headers; library outlives Shared.
+        // SAFETY: symbol ABIs are fixed by DSP RPC headers; library outlives Shared.
         let alloc: RpcmemAlloc = unsafe { library.symbol(c"rpcmem_alloc")? };
         let free: RpcmemFree = unsafe { library.symbol(c"rpcmem_free")? };
         let to_fd: RpcmemFd = unsafe { library.symbol(c"rpcmem_to_fd")? };
         let mmap: FastMap = unsafe { library.symbol(c"fastrpc_mmap")? };
         let munmap: FastUnmap = unsafe { library.symbol(c"fastrpc_munmap")? };
-        // System heap and default flags are FastRPC's published constants.
+        // System heap and default flags are DSP RPC's published constants.
         let ptr = unsafe { alloc(25, 1, bytes as i32) };
         if ptr.is_null() {
             return Err("OEM rpcmem allocation failed".into());
@@ -504,7 +674,7 @@ mod windows_driver {
         })
     }
     fn session(library: &Library) -> Result<(), String> {
-        // SAFETY: signatures match the OEM FastRPC C ABI; symbol lifetime is bounded by library.
+        // SAFETY: signatures match the OEM DSP RPC C ABI; symbol lifetime is bounded by library.
         let init: RpcmemInit = unsafe { library.symbol(c"rpcmem_init")? };
         let control: SessionControl = unsafe { library.symbol(c"remote_session_control")? };
         unsafe {
@@ -682,11 +852,7 @@ mod windows_driver {
         } else {
             Err("installed CDSP library file missing".into())
         };
-        let shell = if package
-            .join("CDSP")
-            .join("fastrpc_shell_unsigned_3")
-            .is_file()
-        {
+        let shell = if shell_path(&package).is_ok() {
             Ok("installed CDSP unsigned shell present".into())
         } else {
             Err("installed CDSP unsigned shell unavailable".into())
@@ -713,6 +879,7 @@ mod windows_driver {
                 if RETIRED.load(Ordering::Acquire) {
                     Err("CDSP ownership unresolved; DSP submissions retired".into())
                 } else {
+                    let _search = SearchPath::install(&package)?;
                     session(&library)
                 }
             })
@@ -813,7 +980,7 @@ mod windows_driver {
             .iter()
             .any(|&n| n > i32::MAX as usize)
         {
-            return Err("CDSP convolution buffer exceeds FastRPC ABI".into());
+            return Err("CDSP convolution buffer exceeds DSP RPC ABI".into());
         }
         let _guard = DSP_LOCK
             .lock()
@@ -822,31 +989,28 @@ mod windows_driver {
             return Err("CDSP mapping ownership unresolved; DSP submissions retired".into());
         }
         let package = driver_package()?;
-        if !package
-            .join("CDSP")
-            .join("fastrpc_shell_unsigned_3")
-            .is_file()
-        {
-            return Err("installed CDSP unsigned shell unavailable".into());
-        }
+        shell_path(&package)?;
         let own_dir = std::env::current_exe()
             .map_err(|err| format!("product executable path unavailable: {err}"))?
             .parent()
             .ok_or("product executable directory unavailable")?
             .to_path_buf();
-        let has_skeleton = own_dir.join("disc_signal.so").is_file()
+        let has_skeleton = own_dir.join("libdisc_signal.so").is_file()
             || (own_dir.file_name().is_some_and(|n| n == "deps")
-                && own_dir.parent().is_some_and(|p| p.join("disc_signal.so").is_file()));
+                && own_dir
+                    .parent()
+                    .is_some_and(|p| p.join("libdisc_signal.so").is_file()));
         if !has_skeleton {
             return Err("product CDSP skeleton is not installed beside the executable".into());
         }
+        let _search = SearchPath::install(&package)?;
         let library = Library::open(&package.join("libcdsprpc.dll"))?;
         session(&library)?;
-        // SAFETY: signatures follow the installed FastRPC ABI; library outlives the handle.
+        // SAFETY: signatures follow the installed DSP RPC ABI; library outlives the handle.
         let open: RemoteOpen = unsafe { library.symbol(c"remote_handle64_open")? };
         let invoke: RemoteInvoke = unsafe { library.symbol(c"remote_handle64_invoke")? };
         let close: RemoteClose = unsafe { library.symbol(c"remote_handle64_close")? };
-        let uri = b"file:///disc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp\0";
+        let uri = b"file:///libdisc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp&_session=0\0";
         let mut handle = 0u64;
         let code = unsafe { open(uri.as_ptr(), &mut handle) };
         if code != 0 || handle == 0 {
@@ -1040,31 +1204,26 @@ mod windows_driver {
             return Err("CDSP input dimensions or pixels invalid".into());
         }
         let package = driver_package()?;
-        if !package
-            .join("CDSP")
-            .join("fastrpc_shell_unsigned_3")
-            .is_file()
-        {
-            return Err("installed CDSP unsigned shell unavailable".into());
-        }
+        shell_path(&package)?;
         let own_dir = std::env::current_exe()
             .map_err(|err| format!("product executable path unavailable: {err}"))?
             .parent()
             .ok_or("product executable directory unavailable")?
             .to_path_buf();
-        let skeleton = if own_dir.join("disc_signal.so").is_file() {
-            own_dir.join("disc_signal.so")
+        let skeleton = if own_dir.join("libdisc_signal.so").is_file() {
+            own_dir.join("libdisc_signal.so")
         } else if own_dir.file_name().is_some_and(|n| n == "deps") {
             own_dir
                 .parent()
-                .map(|p| p.join("disc_signal.so"))
-                .unwrap_or_else(|| own_dir.join("disc_signal.so"))
+                .map(|p| p.join("libdisc_signal.so"))
+                .unwrap_or_else(|| own_dir.join("libdisc_signal.so"))
         } else {
-            own_dir.join("disc_signal.so")
+            own_dir.join("libdisc_signal.so")
         };
-        if !skeleton.is_file() {
+        if !skeleton.is_file() || !skeleton.with_extension("cat").is_file() {
             return Err("product CDSP skeleton is not installed beside the executable".into());
         }
+        let _search = SearchPath::install(&package)?;
         let owned = if prepared.is_none() {
             Some(Library::open(&package.join("libcdsprpc.dll"))?)
         } else {
@@ -1080,7 +1239,7 @@ mod windows_driver {
         let open: RemoteOpen = unsafe { library.symbol(c"remote_handle64_open")? };
         let invoke: RemoteInvoke = unsafe { library.symbol(c"remote_handle64_invoke")? };
         let close: RemoteClose = unsafe { library.symbol(c"remote_handle64_close")? };
-        let uri = b"file:///disc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp\0";
+        let uri = b"file:///libdisc_signal.so?disc_signal_skel_handle_invoke&_modver=1.0&_dom=cdsp&_session=0\0";
         let mut handle = 0u64;
         let code = unsafe { open(uri.as_ptr(), &mut handle) };
         if code != 0 || handle == 0 {
@@ -1183,7 +1342,7 @@ mod windows_driver {
                 return Err(format!("OEM CDSP invocation failed: {code:#x}"));
             }
         }
-        // SAFETY: synchronous FastRPC invocation has completed and output remains allocated.
+        // SAFETY: synchronous DSP RPC invocation has completed and output remains allocated.
         let result = unsafe { std::slice::from_raw_parts(output.ptr.cast::<u16>(), out_count) }
             .iter()
             .map(|&x| crate::compute::half::from_f16(x))
@@ -1214,8 +1373,12 @@ pub fn convolve(
     _: usize,
     _: &[f32],
 ) -> Result<Vec<f32>, String> {
-    Err("CDSP FastRPC requires an installed Windows CDSP driver".into())
+    Err("CDSP RPC requires an installed Windows CDSP driver".into())
 }
 
 #[cfg(windows)]
 pub use windows_driver::{convolve, dispatch, probe};
+#[cfg(windows)]
+pub(crate) use windows_driver::{
+    open_verified_cdsp_library, resolve_cdsp_dll_path, VerifiedCdspLibrary,
+};

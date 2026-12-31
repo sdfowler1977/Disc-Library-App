@@ -501,6 +501,768 @@ pub fn deblock_frame_yuv420p(
     }
 }
 
+/// Per-macroblock metadata with per-4x4-subblock motion & reference picture identity
+/// for general progressive, multi-slice, B-frame, PAFF, and MBAFF deblocking.
+#[derive(Debug, Clone)]
+pub struct DecodedMbDeblock {
+    pub is_intra: bool,
+    pub is_field: bool,
+    pub qp: u8,
+    pub chroma_qp_offset_u: i32,
+    pub chroma_qp_offset_v: i32,
+    pub disable_deblock: u32,
+    pub alpha_offset: i32,
+    pub beta_offset: i32,
+    pub slice_id: u32,
+    pub transform_8x8: bool,
+    pub nz_luma_mask: u16,
+    pub mv_l0: [(i16, i16); 16],
+    pub ref_id_l0: [i32; 16],
+    pub mv_l1: [(i16, i16); 16],
+    pub ref_id_l1: [i32; 16],
+}
+
+impl Default for DecodedMbDeblock {
+    fn default() -> Self {
+        Self {
+            is_intra: false,
+            is_field: false,
+            qp: 26,
+            chroma_qp_offset_u: 0,
+            chroma_qp_offset_v: 0,
+            disable_deblock: 0,
+            alpha_offset: 0,
+            beta_offset: 0,
+            slice_id: 0,
+            transform_8x8: false,
+            nz_luma_mask: 0,
+            mv_l0: [(0, 0); 16],
+            ref_id_l0: [-1; 16],
+            mv_l1: [(0, 0); 16],
+            ref_id_l1: [-1; 16],
+        }
+    }
+}
+
+#[inline]
+fn compute_bs_subblock(
+    p_mb: &DecodedMbDeblock,
+    q_mb: &DecodedMbDeblock,
+    p_blk: usize,
+    q_blk: usize,
+    is_mb_edge: bool,
+    strong_intra_edge: bool,
+) -> u8 {
+    if p_mb.is_intra || q_mb.is_intra {
+        return if is_mb_edge && strong_intra_edge { 4 } else { 3 };
+    }
+    let p_nz = (p_mb.nz_luma_mask >> p_blk) & 1 != 0;
+    let q_nz = (q_mb.nz_luma_mask >> q_blk) & 1 != 0;
+    if p_nz || q_nz {
+        return 2;
+    }
+    let pr0 = p_mb.ref_id_l0[p_blk];
+    let qr0 = q_mb.ref_id_l0[q_blk];
+    let pr1 = p_mb.ref_id_l1[p_blk];
+    let qr1 = q_mb.ref_id_l1[q_blk];
+    let pm0 = p_mb.mv_l0[p_blk];
+    let qm0 = q_mb.mv_l0[q_blk];
+    let pm1 = p_mb.mv_l1[p_blk];
+    let qm1 = q_mb.mv_l1[q_blk];
+
+    let mv_close = |a: (i16, i16), b: (i16, i16)| -> bool {
+        (i32::from(a.0) - i32::from(b.0)).abs() < 4 && (i32::from(a.1) - i32::from(b.1)).abs() < 4
+    };
+
+    let same_direct = pr0 == qr0
+        && pr1 == qr1
+        && (pr0 < 0 || mv_close(pm0, qm0))
+        && (pr1 < 0 || mv_close(pm1, qm1));
+    if same_direct {
+        return 0;
+    }
+    let same_swapped = pr0 == qr1
+        && pr1 == qr0
+        && pr0 >= 0
+        && pr1 >= 0
+        && mv_close(pm0, qm1)
+        && mv_close(pm1, qm0);
+    if same_swapped { 0 } else { 1 }
+}
+
+/// Apply ITU-T H.264 §8.7 deblocking to a decoded frame or field picture, including MBAFF pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn deblock_decoded_picture(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    w: usize,
+    h: usize,
+    mbs: &[DecodedMbDeblock],
+    mbaff: bool,
+    is_field_pic: bool,
+) {
+    let mb_w = w / 16;
+    let cw = w / 2;
+    let ch = h / 2;
+    let has_chroma = !u.is_empty() && !v.is_empty();
+    if mb_w == 0 || h < 16 {
+        return;
+    }
+
+    let chroma_qpc = |qp: u8, off: i32| -> i32 {
+        i32::from(QPC_TABLE[(i32::from(qp) + off).clamp(0, 51) as usize])
+    };
+
+    if !mbaff {
+        let mb_h = h / 16;
+        if mbs.len() < mb_w * mb_h {
+            return;
+        }
+        for mby in 0..mb_h {
+            for mbx in 0..mb_w {
+                let q_idx = mby * mb_w + mbx;
+                let q_mb = &mbs[q_idx];
+                if q_mb.disable_deblock == 1 {
+                    continue;
+                }
+                let alpha_offset = q_mb.alpha_offset;
+                let beta_offset = q_mb.beta_offset;
+
+                for edge in 0..4usize {
+                    if edge == 0 && mbx == 0 {
+                        continue;
+                    }
+                    if q_mb.transform_8x8 && (edge == 1 || edge == 3) {
+                        continue;
+                    }
+                    let is_mb_edge = edge == 0;
+                    let p_mb = if is_mb_edge { &mbs[q_idx - 1] } else { q_mb };
+                    if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id {
+                        continue;
+                    }
+                    let qp_av = ((i32::from(p_mb.qp) + i32::from(q_mb.qp) + 1) >> 1).clamp(0, 51);
+                    let idx_a = (qp_av + alpha_offset).clamp(0, 51) as usize;
+                    let idx_b = (qp_av + beta_offset).clamp(0, 51) as usize;
+                    let alpha = ALPHA_TABLE[idx_a];
+                    let beta = BETA_TABLE[idx_b];
+                    let x_edge = mbx * 16 + edge * 4;
+
+                    for blk_y in 0..4usize {
+                        let p_bx = if is_mb_edge { 3 } else { edge - 1 };
+                        let bs = compute_bs_subblock(
+                            p_mb,
+                            q_mb,
+                            blk_y * 4 + p_bx,
+                            blk_y * 4 + edge,
+                            is_mb_edge,
+                            true,
+                        );
+                        if bs == 0 {
+                            continue;
+                        }
+                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        for dy in 0..4usize {
+                            let py = mby * 16 + blk_y * 4 + dy;
+                            let row = py * w;
+                            let mut p = [
+                                y[row + x_edge - 1],
+                                y[row + x_edge - 2],
+                                y[row + x_edge - 3],
+                                y[row + x_edge - 4],
+                            ];
+                            let mut q = [
+                                y[row + x_edge],
+                                y[row + x_edge + 1],
+                                y[row + x_edge + 2],
+                                y[row + x_edge + 3],
+                            ];
+                            filter_luma_edge_sample(&mut p, &mut q, bs, alpha, beta, tc0);
+                            y[row + x_edge - 1] = p[0];
+                            y[row + x_edge - 2] = p[1];
+                            y[row + x_edge - 3] = p[2];
+                            y[row + x_edge - 4] = p[3];
+                            y[row + x_edge] = q[0];
+                            y[row + x_edge + 1] = q[1];
+                            y[row + x_edge + 2] = q[2];
+                            y[row + x_edge + 3] = q[3];
+                        }
+                    }
+
+                    if has_chroma && (edge == 0 || edge == 2) {
+                        let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
+                            + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
+                            + 1)
+                            >> 1)
+                            .clamp(0, 51);
+                        let qpc_v = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_v)
+                            + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_v)
+                            + 1)
+                            >> 1)
+                            .clamp(0, 51);
+                        let u_ia = (qpc_u + alpha_offset).clamp(0, 51) as usize;
+                        let u_ib = (qpc_u + beta_offset).clamp(0, 51) as usize;
+                        let v_ia = (qpc_v + alpha_offset).clamp(0, 51) as usize;
+                        let v_ib = (qpc_v + beta_offset).clamp(0, 51) as usize;
+                        let cx_edge = mbx * 8 + (edge / 2) * 4;
+                        for blk_y in 0..4usize {
+                            let p_bx = if is_mb_edge { 3 } else { edge - 1 };
+                            let bs = compute_bs_subblock(
+                                p_mb,
+                                q_mb,
+                                blk_y * 4 + p_bx,
+                                blk_y * 4 + edge,
+                                is_mb_edge,
+                                true,
+                            );
+                            if bs == 0 {
+                                continue;
+                            }
+                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
+                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            for dy in 0..2usize {
+                                let cy = mby * 8 + blk_y * 2 + dy;
+                                let crow = cy * cw;
+                                let (mut up0, up1, mut uq0, uq1) = (
+                                    u[crow + cx_edge - 1],
+                                    u[crow + cx_edge - 2],
+                                    u[crow + cx_edge],
+                                    u[crow + cx_edge + 1],
+                                );
+                                filter_chroma_edge_sample(
+                                    &mut up0,
+                                    up1,
+                                    &mut uq0,
+                                    uq1,
+                                    bs,
+                                    ALPHA_TABLE[u_ia],
+                                    BETA_TABLE[u_ib],
+                                    u_tc0,
+                                );
+                                u[crow + cx_edge - 1] = up0;
+                                u[crow + cx_edge] = uq0;
+
+                                let (mut vp0, vp1, mut vq0, vq1) = (
+                                    v[crow + cx_edge - 1],
+                                    v[crow + cx_edge - 2],
+                                    v[crow + cx_edge],
+                                    v[crow + cx_edge + 1],
+                                );
+                                filter_chroma_edge_sample(
+                                    &mut vp0,
+                                    vp1,
+                                    &mut vq0,
+                                    vq1,
+                                    bs,
+                                    ALPHA_TABLE[v_ia],
+                                    BETA_TABLE[v_ib],
+                                    v_tc0,
+                                );
+                                v[crow + cx_edge - 1] = vp0;
+                                v[crow + cx_edge] = vq0;
+                            }
+                        }
+                    }
+                }
+
+                for edge in 0..4usize {
+                    if edge == 0 && mby == 0 {
+                        continue;
+                    }
+                    if q_mb.transform_8x8 && (edge == 1 || edge == 3) {
+                        continue;
+                    }
+                    let is_mb_edge = edge == 0;
+                    let p_mb = if is_mb_edge { &mbs[q_idx - mb_w] } else { q_mb };
+                    if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id {
+                        continue;
+                    }
+                    let qp_av = ((i32::from(p_mb.qp) + i32::from(q_mb.qp) + 1) >> 1).clamp(0, 51);
+                    let idx_a = (qp_av + alpha_offset).clamp(0, 51) as usize;
+                    let idx_b = (qp_av + beta_offset).clamp(0, 51) as usize;
+                    let alpha = ALPHA_TABLE[idx_a];
+                    let beta = BETA_TABLE[idx_b];
+                    let y_edge = mby * 16 + edge * 4;
+                    let strong = !is_field_pic;
+
+                    for blk_x in 0..4usize {
+                        let p_by = if is_mb_edge { 3 } else { edge - 1 };
+                        let bs = compute_bs_subblock(
+                            p_mb,
+                            q_mb,
+                            p_by * 4 + blk_x,
+                            edge * 4 + blk_x,
+                            is_mb_edge,
+                            strong,
+                        );
+                        if bs == 0 {
+                            continue;
+                        }
+                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        for dx in 0..4usize {
+                            let px = mbx * 16 + blk_x * 4 + dx;
+                            let mut p = [
+                                y[(y_edge - 1) * w + px],
+                                y[(y_edge - 2) * w + px],
+                                y[(y_edge - 3) * w + px],
+                                y[(y_edge - 4) * w + px],
+                            ];
+                            let mut q = [
+                                y[y_edge * w + px],
+                                y[(y_edge + 1) * w + px],
+                                y[(y_edge + 2) * w + px],
+                                y[(y_edge + 3) * w + px],
+                            ];
+                            filter_luma_edge_sample(&mut p, &mut q, bs, alpha, beta, tc0);
+                            y[(y_edge - 1) * w + px] = p[0];
+                            y[(y_edge - 2) * w + px] = p[1];
+                            y[(y_edge - 3) * w + px] = p[2];
+                            y[(y_edge - 4) * w + px] = p[3];
+                            y[y_edge * w + px] = q[0];
+                            y[(y_edge + 1) * w + px] = q[1];
+                            y[(y_edge + 2) * w + px] = q[2];
+                            y[(y_edge + 3) * w + px] = q[3];
+                        }
+                    }
+
+                    if has_chroma && (edge == 0 || edge == 2) {
+                        let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
+                            + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
+                            + 1)
+                            >> 1)
+                            .clamp(0, 51);
+                        let qpc_v = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_v)
+                            + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_v)
+                            + 1)
+                            >> 1)
+                            .clamp(0, 51);
+                        let u_ia = (qpc_u + alpha_offset).clamp(0, 51) as usize;
+                        let u_ib = (qpc_u + beta_offset).clamp(0, 51) as usize;
+                        let v_ia = (qpc_v + alpha_offset).clamp(0, 51) as usize;
+                        let v_ib = (qpc_v + beta_offset).clamp(0, 51) as usize;
+                        let cy_edge = mby * 8 + (edge / 2) * 4;
+                        for blk_x in 0..4usize {
+                            let p_by = if is_mb_edge { 3 } else { edge - 1 };
+                            let bs = compute_bs_subblock(
+                                p_mb,
+                                q_mb,
+                                p_by * 4 + blk_x,
+                                edge * 4 + blk_x,
+                                is_mb_edge,
+                                strong,
+                            );
+                            if bs == 0 {
+                                continue;
+                            }
+                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
+                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            for dx in 0..2usize {
+                                let cx = mbx * 8 + blk_x * 2 + dx;
+                                let (mut up0, up1, mut uq0, uq1) = (
+                                    u[(cy_edge - 1) * cw + cx],
+                                    u[(cy_edge - 2) * cw + cx],
+                                    u[cy_edge * cw + cx],
+                                    u[(cy_edge + 1) * cw + cx],
+                                );
+                                filter_chroma_edge_sample(
+                                    &mut up0,
+                                    up1,
+                                    &mut uq0,
+                                    uq1,
+                                    bs,
+                                    ALPHA_TABLE[u_ia],
+                                    BETA_TABLE[u_ib],
+                                    u_tc0,
+                                );
+                                u[(cy_edge - 1) * cw + cx] = up0;
+                                u[cy_edge * cw + cx] = uq0;
+
+                                let (mut vp0, vp1, mut vq0, vq1) = (
+                                    v[(cy_edge - 1) * cw + cx],
+                                    v[(cy_edge - 2) * cw + cx],
+                                    v[cy_edge * cw + cx],
+                                    v[(cy_edge + 1) * cw + cx],
+                                );
+                                filter_chroma_edge_sample(
+                                    &mut vp0,
+                                    vp1,
+                                    &mut vq0,
+                                    vq1,
+                                    bs,
+                                    ALPHA_TABLE[v_ia],
+                                    BETA_TABLE[v_ib],
+                                    v_tc0,
+                                );
+                                v[(cy_edge - 1) * cw + cx] = vp0;
+                                v[cy_edge * cw + cx] = vq0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // MBAFF pair-order deblocking: preserves field scanline separation on field-coded pairs.
+    let pair_h = h / 32;
+    if mbs.len() < mb_w * pair_h * 2 {
+        return;
+    }
+    let locate_mbaff = |px_pair: usize, py_pair: usize, frame_y_in_pair: usize| -> (usize, usize) {
+        let base_addr = 2 * (py_pair * mb_w + px_pair);
+        if mbs[base_addr].is_field {
+            let bot = frame_y_in_pair & 1;
+            let local_y = frame_y_in_pair / 2;
+            (base_addr + bot, local_y / 4)
+        } else if frame_y_in_pair < 16 {
+            (base_addr, frame_y_in_pair / 4)
+        } else {
+            (base_addr + 1, (frame_y_in_pair - 16) / 4)
+        }
+    };
+
+    for py_pair in 0..pair_h {
+        for px_pair in 0..mb_w {
+            let base_addr = 2 * (py_pair * mb_w + px_pair);
+            for bot in 0..2usize {
+                let q_addr = base_addr + bot;
+                let q_mb = &mbs[q_addr];
+                if q_mb.disable_deblock == 1 {
+                    continue;
+                }
+                let alpha_offset = q_mb.alpha_offset;
+                let beta_offset = q_mb.beta_offset;
+                let is_field = q_mb.is_field;
+                let row_step = if is_field { 2 } else { 1 };
+
+                // Vertical edges
+                for edge in 0..4usize {
+                    if edge == 0 && px_pair == 0 {
+                        continue;
+                    }
+                    if q_mb.transform_8x8 && (edge == 1 || edge == 3) {
+                        continue;
+                    }
+                    let is_mb_edge = edge == 0;
+                    let x_edge = px_pair * 16 + edge * 4;
+                    for dy in 0..16usize {
+                        let y_in_pair = if is_field { 2 * dy + bot } else { bot * 16 + dy };
+                        let fy = py_pair * 32 + y_in_pair;
+                        if fy >= h {
+                            continue;
+                        }
+                        let (p_addr, p_by) = if is_mb_edge {
+                            locate_mbaff(px_pair - 1, py_pair, y_in_pair)
+                        } else {
+                            (q_addr, dy / 4)
+                        };
+                        let p_mb = &mbs[p_addr];
+                        if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id {
+                            continue;
+                        }
+                        let p_bx = if is_mb_edge { 3 } else { edge - 1 };
+                        let bs = compute_bs_subblock(
+                            p_mb,
+                            q_mb,
+                            p_by * 4 + p_bx,
+                            (dy / 4) * 4 + edge,
+                            is_mb_edge,
+                            true,
+                        );
+                        if bs == 0 {
+                            continue;
+                        }
+                        let qp_av =
+                            ((i32::from(p_mb.qp) + i32::from(q_mb.qp) + 1) >> 1).clamp(0, 51);
+                        let idx_a = (qp_av + alpha_offset).clamp(0, 51) as usize;
+                        let idx_b = (qp_av + beta_offset).clamp(0, 51) as usize;
+                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        let row = fy * w;
+                        let mut p = [
+                            y[row + x_edge - 1],
+                            y[row + x_edge - 2],
+                            y[row + x_edge - 3],
+                            y[row + x_edge - 4],
+                        ];
+                        let mut q = [
+                            y[row + x_edge],
+                            y[row + x_edge + 1],
+                            y[row + x_edge + 2],
+                            y[row + x_edge + 3],
+                        ];
+                        filter_luma_edge_sample(
+                            &mut p,
+                            &mut q,
+                            bs,
+                            ALPHA_TABLE[idx_a],
+                            BETA_TABLE[idx_b],
+                            tc0,
+                        );
+                        y[row + x_edge - 1] = p[0];
+                        y[row + x_edge - 2] = p[1];
+                        y[row + x_edge - 3] = p[2];
+                        y[row + x_edge - 4] = p[3];
+                        y[row + x_edge] = q[0];
+                        y[row + x_edge + 1] = q[1];
+                        y[row + x_edge + 2] = q[2];
+                        y[row + x_edge + 3] = q[3];
+                    }
+
+                    if has_chroma && (edge == 0 || edge == 2) {
+                        let cx_edge = px_pair * 8 + (edge / 2) * 4;
+                        for cdy in 0..8usize {
+                            let cy_in_pair = if is_field { 2 * cdy + bot } else { bot * 8 + cdy };
+                            let fcy = py_pair * 16 + cy_in_pair;
+                            if fcy >= ch {
+                                continue;
+                            }
+                            let y_in_pair = cy_in_pair * 2;
+                            let (p_addr, p_by) = if is_mb_edge {
+                                locate_mbaff(px_pair - 1, py_pair, y_in_pair)
+                            } else {
+                                (q_addr, cdy / 2)
+                            };
+                            let p_mb = &mbs[p_addr];
+                            if is_mb_edge
+                                && q_mb.disable_deblock == 2
+                                && p_mb.slice_id != q_mb.slice_id
+                            {
+                                continue;
+                            }
+                            let p_bx = if is_mb_edge { 3 } else { edge - 1 };
+                            let bs = compute_bs_subblock(
+                                p_mb,
+                                q_mb,
+                                p_by * 4 + p_bx,
+                                (cdy / 2) * 4 + edge,
+                                is_mb_edge,
+                                true,
+                            );
+                            if bs == 0 {
+                                continue;
+                            }
+                            let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
+                                + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
+                                + 1)
+                                >> 1)
+                                .clamp(0, 51);
+                            let qpc_v = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_v)
+                                + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_v)
+                                + 1)
+                                >> 1)
+                                .clamp(0, 51);
+                            let u_ia = (qpc_u + alpha_offset).clamp(0, 51) as usize;
+                            let u_ib = (qpc_u + beta_offset).clamp(0, 51) as usize;
+                            let v_ia = (qpc_v + alpha_offset).clamp(0, 51) as usize;
+                            let v_ib = (qpc_v + beta_offset).clamp(0, 51) as usize;
+                            let u_tc0 = if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
+                            let v_tc0 = if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                            let crow = fcy * cw;
+                            let (mut up0, up1, mut uq0, uq1) = (
+                                u[crow + cx_edge - 1],
+                                u[crow + cx_edge - 2],
+                                u[crow + cx_edge],
+                                u[crow + cx_edge + 1],
+                            );
+                            filter_chroma_edge_sample(
+                                &mut up0,
+                                up1,
+                                &mut uq0,
+                                uq1,
+                                bs,
+                                ALPHA_TABLE[u_ia],
+                                BETA_TABLE[u_ib],
+                                u_tc0,
+                            );
+                            u[crow + cx_edge - 1] = up0;
+                            u[crow + cx_edge] = uq0;
+
+                            let (mut vp0, vp1, mut vq0, vq1) = (
+                                v[crow + cx_edge - 1],
+                                v[crow + cx_edge - 2],
+                                v[crow + cx_edge],
+                                v[crow + cx_edge + 1],
+                            );
+                            filter_chroma_edge_sample(
+                                &mut vp0,
+                                vp1,
+                                &mut vq0,
+                                vq1,
+                                bs,
+                                ALPHA_TABLE[v_ia],
+                                BETA_TABLE[v_ib],
+                                v_tc0,
+                            );
+                            v[crow + cx_edge - 1] = vp0;
+                            v[crow + cx_edge] = vq0;
+                        }
+                    }
+                }
+
+                // Horizontal edges (stepping by row_step = 2 for field MBs, 1 for frame MBs)
+                for edge in 0..4usize {
+                    if q_mb.transform_8x8 && (edge == 1 || edge == 3) {
+                        continue;
+                    }
+                    let is_mb_edge = edge == 0;
+                    let q_fy0 = py_pair * 32
+                        + if is_field {
+                            2 * (edge * 4) + bot
+                        } else {
+                            bot * 16 + edge * 4
+                        };
+                    if q_fy0 < 4 * row_step || q_fy0 + 3 * row_step >= h {
+                        continue;
+                    }
+                    let p_fy = q_fy0 - row_step;
+                    let (p_addr, p_by) = if is_mb_edge {
+                        locate_mbaff(px_pair, p_fy / 32, p_fy % 32)
+                    } else {
+                        (q_addr, edge - 1)
+                    };
+                    let p_mb = &mbs[p_addr];
+                    if is_mb_edge && q_mb.disable_deblock == 2 && p_mb.slice_id != q_mb.slice_id {
+                        continue;
+                    }
+                    let strong = !is_field && !p_mb.is_field;
+                    let qp_av = ((i32::from(p_mb.qp) + i32::from(q_mb.qp) + 1) >> 1).clamp(0, 51);
+                    let idx_a = (qp_av + alpha_offset).clamp(0, 51) as usize;
+                    let idx_b = (qp_av + beta_offset).clamp(0, 51) as usize;
+
+                    for blk_x in 0..4usize {
+                        let bs = compute_bs_subblock(
+                            p_mb,
+                            q_mb,
+                            p_by * 4 + blk_x,
+                            edge * 4 + blk_x,
+                            is_mb_edge,
+                            strong,
+                        );
+                        if bs == 0 {
+                            continue;
+                        }
+                        let tc0 = if bs < 4 { TC0_TABLE[idx_a][(bs - 1) as usize] } else { 0 };
+                        for dx in 0..4usize {
+                            let px = px_pair * 16 + blk_x * 4 + dx;
+                            let mut p = [
+                                y[(q_fy0 - row_step) * w + px],
+                                y[(q_fy0 - 2 * row_step) * w + px],
+                                y[(q_fy0 - 3 * row_step) * w + px],
+                                y[(q_fy0 - 4 * row_step) * w + px],
+                            ];
+                            let mut q = [
+                                y[q_fy0 * w + px],
+                                y[(q_fy0 + row_step) * w + px],
+                                y[(q_fy0 + 2 * row_step) * w + px],
+                                y[(q_fy0 + 3 * row_step) * w + px],
+                            ];
+                            filter_luma_edge_sample(
+                                &mut p,
+                                &mut q,
+                                bs,
+                                ALPHA_TABLE[idx_a],
+                                BETA_TABLE[idx_b],
+                                tc0,
+                            );
+                            y[(q_fy0 - row_step) * w + px] = p[0];
+                            y[(q_fy0 - 2 * row_step) * w + px] = p[1];
+                            y[(q_fy0 - 3 * row_step) * w + px] = p[2];
+                            y[(q_fy0 - 4 * row_step) * w + px] = p[3];
+                            y[q_fy0 * w + px] = q[0];
+                            y[(q_fy0 + row_step) * w + px] = q[1];
+                            y[(q_fy0 + 2 * row_step) * w + px] = q[2];
+                            y[(q_fy0 + 3 * row_step) * w + px] = q[3];
+                        }
+                    }
+
+                    if has_chroma && (edge == 0 || edge == 2) {
+                        let q_fcy0 = py_pair * 16
+                            + if is_field {
+                                2 * ((edge / 2) * 4) + bot
+                            } else {
+                                bot * 8 + (edge / 2) * 4
+                            };
+                        if q_fcy0 >= 2 * row_step && q_fcy0 + row_step < ch {
+                            let qpc_u = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_u)
+                                + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_u)
+                                + 1)
+                                >> 1)
+                                .clamp(0, 51);
+                            let qpc_v = ((chroma_qpc(p_mb.qp, p_mb.chroma_qp_offset_v)
+                                + chroma_qpc(q_mb.qp, q_mb.chroma_qp_offset_v)
+                                + 1)
+                                >> 1)
+                                .clamp(0, 51);
+                            let u_ia = (qpc_u + alpha_offset).clamp(0, 51) as usize;
+                            let u_ib = (qpc_u + beta_offset).clamp(0, 51) as usize;
+                            let v_ia = (qpc_v + alpha_offset).clamp(0, 51) as usize;
+                            let v_ib = (qpc_v + beta_offset).clamp(0, 51) as usize;
+                            for blk_x in 0..4usize {
+                                let bs = compute_bs_subblock(
+                                    p_mb,
+                                    q_mb,
+                                    p_by * 4 + blk_x,
+                                    edge * 4 + blk_x,
+                                    is_mb_edge,
+                                    strong,
+                                );
+                                if bs == 0 {
+                                    continue;
+                                }
+                                let u_tc0 =
+                                    if bs < 4 { TC0_TABLE[u_ia][(bs - 1) as usize] } else { 0 };
+                                let v_tc0 =
+                                    if bs < 4 { TC0_TABLE[v_ia][(bs - 1) as usize] } else { 0 };
+                                for dx in 0..2usize {
+                                    let cx = px_pair * 8 + blk_x * 2 + dx;
+                                    let (mut up0, up1, mut uq0, uq1) = (
+                                        u[(q_fcy0 - row_step) * cw + cx],
+                                        u[(q_fcy0 - 2 * row_step) * cw + cx],
+                                        u[q_fcy0 * cw + cx],
+                                        u[(q_fcy0 + row_step) * cw + cx],
+                                    );
+                                    filter_chroma_edge_sample(
+                                        &mut up0,
+                                        up1,
+                                        &mut uq0,
+                                        uq1,
+                                        bs,
+                                        ALPHA_TABLE[u_ia],
+                                        BETA_TABLE[u_ib],
+                                        u_tc0,
+                                    );
+                                    u[(q_fcy0 - row_step) * cw + cx] = up0;
+                                    u[q_fcy0 * cw + cx] = uq0;
+
+                                    let (mut vp0, vp1, mut vq0, vq1) = (
+                                        v[(q_fcy0 - row_step) * cw + cx],
+                                        v[(q_fcy0 - 2 * row_step) * cw + cx],
+                                        v[q_fcy0 * cw + cx],
+                                        v[(q_fcy0 + row_step) * cw + cx],
+                                    );
+                                    filter_chroma_edge_sample(
+                                        &mut vp0,
+                                        vp1,
+                                        &mut vq0,
+                                        vq1,
+                                        bs,
+                                        ALPHA_TABLE[v_ia],
+                                        BETA_TABLE[v_ib],
+                                        v_tc0,
+                                    );
+                                    v[(q_fcy0 - row_step) * cw + cx] = vp0;
+                                    v[q_fcy0 * cw + cx] = vq0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

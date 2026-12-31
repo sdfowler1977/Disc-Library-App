@@ -29,8 +29,10 @@
 // playback retiming stage that does not exist yet, and they stay in place
 // for it rather than being removed.
 
-use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
-use crate::media_pipeline::types::MemoryPolicy;
+use crate::media_pipeline::compute::parallel_map;
+use disc_library::audio_restoration::{
+    interpolation_phases, LIMITER_GUARD, OVERSAMPLE_HALF, OVERSAMPLE_PHASES, OVERSAMPLE_WIDTH,
+};
 use std::collections::VecDeque;
 
 const PI: f64 = std::f64::consts::PI;
@@ -50,6 +52,7 @@ const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
 const LOUDNESS_OFFSET: f64 = -0.691;
 
 /// The weight a surround channel carries in a loudness measurement.
+#[cfg(test)]
 const SURROUND_WEIGHT: f64 = 1.41;
 
 /// The absolute gate of the measurement, in loudness units.
@@ -77,66 +80,10 @@ const PUBLISHED_RUMBLE: [f64; 5] = [
     0.99007225036621,
 ];
 
-/// The four-times oversampled peak kernel: a symmetric windowed interpolation
-/// with a half-width of this many taps, a Kaiser shaping of this strength and
-/// a support radius slightly wider than the taps so the window tapers away
-/// before it is cut.
-const OVERSAMPLE_HALF: usize = 14;
-const OVERSAMPLE_WIDTH: usize = 2 * OVERSAMPLE_HALF + 1;
-const OVERSAMPLE_WINDOW: f64 = 10.0;
-const OVERSAMPLE_RADIUS: f64 = 15.4;
-
-/// The ticks of the programme stream clock in one second, and the modulus a
+/// The clock the programme stream clock ticks in, and the modulus a
 /// presentation timestamp wraps at.
 const CLOCK_TICKS_PER_SECOND: i64 = 90000;
 const CLOCK_MODULUS: i64 = 1i64 << 33;
-
-/// The modified Bessel function of the first kind at zero order, by its
-/// series. It shapes the interpolation kernel.
-fn bessel_zero(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    for step in 1..80 {
-        term *= x * x / (4.0 * (step * step) as f64);
-        sum += term;
-    }
-    sum
-}
-
-/// The four interpolation phases of the true-peak kernel.
-///
-/// Each phase holds one quarter-sample position between two samples, so the
-/// four together cover every position a codec can put a peak. The kernel is a
-/// sinc shaped by a window so the taps stay finite, and each phase is scaled
-/// to sum to one so a steady signal reconstructs exactly.
-fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; 4] {
-    let scale = bessel_zero(OVERSAMPLE_WINDOW);
-    let mut phases = [[0.0f64; OVERSAMPLE_WIDTH]; 4];
-    for (phase_index, row) in phases.iter_mut().enumerate() {
-        let phase = phase_index as f64 / 4.0;
-        let mut sum = 0.0;
-        for (index, tap) in row.iter_mut().enumerate() {
-            let offset = OVERSAMPLE_HALF as f64 - index as f64;
-            let argument = offset + phase;
-            let sinc = if argument == 0.0 {
-                1.0
-            } else {
-                (PI * argument).sin() / (PI * argument)
-            };
-            let edge = (offset / OVERSAMPLE_RADIUS).abs().min(1.0);
-            let window =
-                bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
-            *tap = sinc * window;
-            sum += *tap;
-        }
-        if sum != 0.0 {
-            for tap in row.iter_mut() {
-                *tap /= sum;
-            }
-        }
-    }
-    phases
-}
 
 /// One two-pole section of the weighting filter, in direct form one.
 struct TwoPole {
@@ -246,18 +193,10 @@ impl KWeighting {
 }
 
 /// The part one channel plays in a measurement, by the number of channels the
-/// soundtrack carries. A front channel counts once, a surround channel counts
-/// at the published surround weight and the low-frequency effects channel
-/// counts not at all.
+/// soundtrack carries (ITU-R BS.1770-4 / SMPTE / WAVEFORMATEXTENSIBLE order).
+/// Fronts and centre carry 1.0, surrounds/backs carry 1.41, and LFE carries 0.0.
 fn measurement_weights(channels: usize) -> R<Vec<f64>> {
-    let weights = match channels {
-        1 => vec![1.0],
-        2 => vec![1.0, 1.0],
-        3 => vec![1.0, 1.0, 0.0],
-        4 => vec![1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        6 => vec![1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        other => vec![1.0; other],
-    };
+    let weights = disc_library::audio_restoration::measurement_weights(channels);
     Ok(weights)
 }
 
@@ -333,7 +272,7 @@ pub fn measure_soundtrack(
     let weights = measurement_weights(channels)?;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let (traces, _) = parallel_map(&topology, "audio-loudness-measure", &indices, |&index| {
         measure_channel(samples, channels, index, sample_rate, &phases)
     });
@@ -347,7 +286,7 @@ fn measure_channel(
     channels: usize,
     index: usize,
     sample_rate: u32,
-    phases: &[[f64; OVERSAMPLE_WIDTH]; 4],
+    phases: &[[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES],
 ) -> ChannelTrace {
     let frames = samples.len() / channels;
     let block_len = (sample_rate as usize / 10).max(1);
@@ -370,9 +309,6 @@ fn measure_channel(
             sum = 0.0;
             count = 0;
         }
-    }
-    if count > 0 {
-        windows.push(sum / count as f64);
     }
     let channel: Vec<f64> = (0..frames).map(|f| samples[f * channels + index]).collect();
     let true_peaks = true_peaks(&channel, phases);
@@ -438,20 +374,18 @@ fn sliding_loudness_max(combined: &[f64], window: usize) -> Option<f64> {
     Some(best)
 }
 
-/// Group the tenth-of-a-second blocks into four-tenths-of-a-second gate
-/// blocks. A trailing partial group is averaged over the blocks it holds.
+/// Group the tenth-of-a-second blocks into ITU-R BS.1770-4 400 ms gating
+/// blocks with 75% overlap (100 ms hop), dropping incomplete trailing blocks.
 fn group_blocks(combined: &[f64], group: usize) -> Vec<f64> {
-    let mut groups = Vec::new();
-    let mut chunk: Vec<f64> = Vec::with_capacity(group);
-    for &mean_square in combined {
-        chunk.push(mean_square);
-        if chunk.len() == group {
-            groups.push(chunk.iter().sum::<f64>() / group as f64);
-            chunk.clear();
-        }
+    if group == 0 || combined.len() < group {
+        return Vec::new();
     }
-    if !chunk.is_empty() {
-        groups.push(chunk.iter().sum::<f64>() / chunk.len() as f64);
+    let mut groups = Vec::with_capacity(combined.len() - group + 1);
+    let mut running: f64 = combined[..group].iter().sum();
+    groups.push(running / group as f64);
+    for end in group..combined.len() {
+        running += combined[end] - combined[end - group];
+        groups.push((running / group as f64).max(0.0));
     }
     groups
 }
@@ -484,15 +418,11 @@ fn gated_integrated(groups: &[f64]) -> (Option<f64>, usize) {
 }
 
 /// The local true-peak at every position of one channel.
-///
-/// The reconstruction reads the samples around each position, so the first and
-/// last few positions see a shortened kernel and read low. That is a small
-/// edge of a long programme and never the loudest place.
-fn true_peaks(channel: &[f64], phases: &[[f64; OVERSAMPLE_WIDTH]; 4]) -> Vec<f64> {
+fn true_peaks(channel: &[f64], phases: &[[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES]) -> Vec<f64> {
     let n = channel.len();
     let mut out = vec![0.0f64; n];
     for (position, slot) in out.iter_mut().enumerate() {
-        let mut peak = 0.0f64;
+        let mut peak = channel[position].abs();
         for phase in phases.iter() {
             let mut sum = 0.0f64;
             for (index, &tap) in phase.iter().enumerate() {
@@ -538,12 +468,48 @@ impl Default for LimiterSettings {
     }
 }
 
-/// Hold a true-peak ceiling on one interleaved soundtrack.
-///
-/// The detector reads the oversampled peak of every position and looks ahead,
-/// so the gain closes before a peak reaches the output. The ceiling is the
-/// largest oversampled peak the output may show, in decibels relative to full
-/// scale.
+/// Compute one multichannel-linked look-ahead gain curve from the per-frame
+/// maximum oversampled peak across all channels.
+fn compute_linked_gains(
+    linked_peaks: &[f64],
+    guard_ceiling: f64,
+    lookahead: usize,
+    attack: f64,
+    release: f64,
+) -> Vec<f64> {
+    let frames = linked_peaks.len();
+    if frames == 0 {
+        return Vec::new();
+    }
+    let envelope = window_peak(linked_peaks, OVERSAMPLE_HALF, lookahead);
+    let sinc_env = window_peak(linked_peaks, OVERSAMPLE_HALF, OVERSAMPLE_HALF);
+    let mut applied = if envelope[0] > guard_ceiling {
+        guard_ceiling / envelope[0]
+    } else {
+        1.0
+    };
+    let mut gains = Vec::with_capacity(frames);
+    for position in 0..frames {
+        let future = envelope[position];
+        let target = if future > guard_ceiling {
+            guard_ceiling / future
+        } else {
+            1.0
+        };
+        let coefficient = if target < applied { attack } else { release };
+        applied += coefficient * (target - applied);
+        let local = sinc_env[position];
+        if local > guard_ceiling {
+            applied = applied.min(guard_ceiling / local);
+        }
+        gains.push(applied);
+    }
+    gains
+}
+
+/// Hold a true-peak ceiling on one interleaved soundtrack using a multichannel-
+/// linked look-ahead envelope so stereo/surround image balance is preserved at
+/// every sample.
 pub fn limit_to_ceiling(
     samples: &[f64],
     channels: usize,
@@ -552,54 +518,124 @@ pub fn limit_to_ceiling(
     settings: &LimiterSettings,
 ) -> R<Vec<f64>> {
     validate_soundtrack(samples, channels, sample_rate)?;
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return Ok(Vec::new());
+    }
     let ceiling = 10f64.powf(ceiling_db / 20.0);
+    let guard_ceiling = ceiling * LIMITER_GUARD;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let (limited, _) = parallel_map(
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+
+    // Deinterleave and measure 8x oversampled peak envelopes in parallel per channel.
+    let (ch_and_peaks, _) = parallel_map(
+        &topology,
+        "audio-true-peak-detect",
+        &indices,
+        |&index| {
+            let channel: Vec<f64> = (0..frames).map(|f| samples[f * channels + index]).collect();
+            let peaks = true_peaks(&channel, &phases);
+            (channel, peaks)
+        },
+    );
+
+    let mut linked_peaks = vec![0.0f64; frames];
+    let mut max_peak = 0.0f64;
+    for (_, peaks) in &ch_and_peaks {
+        for (dst, &p) in linked_peaks.iter_mut().zip(peaks.iter()) {
+            if p > *dst {
+                *dst = p;
+            }
+            if p > max_peak {
+                max_peak = p;
+            }
+        }
+    }
+    if max_peak <= guard_ceiling {
+        return Ok(samples.to_vec());
+    }
+
+    let rate = sample_rate as f64;
+    let clamped_la_ms = settings.lookahead_ms.clamp(0.0, 1000.0);
+    let lookahead = ((rate * clamped_la_ms / 1000.0).round() as usize).max(OVERSAMPLE_HALF);
+    let attack = one_pole(settings.attack_ms.clamp(1e-4, 10_000.0), rate);
+    let release = one_pole(settings.release_ms.clamp(1e-4, 60_000.0), rate);
+
+    let gains1 = compute_linked_gains(&linked_peaks, guard_ceiling, lookahead, attack, release);
+    let raw_channels: Vec<Vec<f64>> = ch_and_peaks.into_iter().map(|(c, _)| c).collect();
+
+    // Pass 1: apply identical linked gain across all channels and measure post peaks.
+    let (pass1, _) = parallel_map(
         &topology,
         "audio-true-peak-limit",
         &indices,
-        |&index| limit_channel(samples, channels, index, sample_rate, ceiling, &phases, settings),
+        |&index| {
+            let out: Vec<f64> = raw_channels[index]
+                .iter()
+                .zip(gains1.iter())
+                .map(|(&v, &g)| v * g)
+                .collect();
+            let peaks = true_peaks(&out, &phases);
+            (out, peaks)
+        },
     );
-    Ok(interleave(limited, channels))
-}
 
-/// Hold a true-peak ceiling on one channel of an interleaved soundtrack.
-fn limit_channel(
-    samples: &[f64],
-    channels: usize,
-    index: usize,
-    sample_rate: u32,
-    ceiling: f64,
-    phases: &[[f64; OVERSAMPLE_WIDTH]; 4],
-    settings: &LimiterSettings,
-) -> Vec<f64> {
-    let frames = samples.len() / channels;
-    let rate = sample_rate as f64;
-    let lookahead = ((rate * settings.lookahead_ms / 1000.0).round() as usize).max(1);
-    let attack = one_pole(settings.attack_ms.max(f64::EPSILON), rate);
-    let release = one_pole(settings.release_ms.max(f64::EPSILON), rate);
-    let channel: Vec<f64> = (0..frames).map(|f| samples[f * channels + index]).collect();
-    let peaks = true_peaks(&channel, phases);
-    let envelope = forward_peak(&peaks, lookahead);
-    let mut applied = 1.0f64;
-    let mut out = Vec::with_capacity(frames);
-    for (position, &value) in channel.iter().enumerate() {
-        let future = envelope[position];
-        let mut target = 1.0f64;
-        if future > ceiling {
-            target = ceiling / future;
+    let mut post_linked = vec![0.0f64; frames];
+    let mut post_max = 0.0f64;
+    for (_, peaks) in &pass1 {
+        for (dst, &p) in post_linked.iter_mut().zip(peaks.iter()) {
+            if p > *dst {
+                *dst = p;
+            }
+            if p > post_max {
+                post_max = p;
+            }
         }
-        let coefficient = if target < applied { attack } else { release };
-        applied += coefficient * (target - applied);
-        out.push(value * applied);
     }
-    out
+
+    let mut final_channels: Vec<Vec<f64>> = pass1.into_iter().map(|(c, _)| c).collect();
+
+    // Pass 2: localized linked envelope for any transient FM sideband overshoot,
+    // avoiding global attenuation of the entire programme.
+    if post_max > ceiling * 0.995 {
+        let gains2 =
+            compute_linked_gains(&post_linked, guard_ceiling, lookahead, attack, release);
+        let (pass2, _) = parallel_map(
+            &topology,
+            "audio-true-peak-refine",
+            &indices,
+            |&index| {
+                let out: Vec<f64> = final_channels[index]
+                    .iter()
+                    .zip(gains2.iter())
+                    .map(|(&v, &g)| v * g)
+                    .collect();
+                let pk = true_peaks(&out, &phases)
+                    .iter()
+                    .copied()
+                    .fold(0.0f64, f64::max);
+                (out, pk)
+            },
+        );
+        post_max = pass2.iter().map(|(_, pk)| *pk).fold(0.0f64, f64::max);
+        final_channels = pass2.into_iter().map(|(c, _)| c).collect();
+    }
+
+    // Final shared safety trim preserves exact multichannel balance.
+    if post_max > ceiling * 0.998 {
+        let trim = (ceiling * 0.995) / post_max;
+        for channel in &mut final_channels {
+            for value in channel.iter_mut() {
+                *value *= trim;
+            }
+        }
+    }
+    Ok(interleave(final_channels, channels))
 }
 
-/// The largest value in each forward window of the given span.
-fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
+/// The largest value in each sliding window `[pos - behind ..= pos + ahead]`.
+fn window_peak(values: &[f64], behind: usize, ahead: usize) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![0.0f64; n];
     if n == 0 {
@@ -608,7 +644,7 @@ fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
     let mut deque: VecDeque<usize> = VecDeque::new();
     let mut filled = 0usize;
     for position in 0..n {
-        let limit = (position + span).min(n - 1);
+        let limit = (position + ahead).min(n - 1);
         while filled <= limit {
             while let Some(&back) = deque.back() {
                 if values[back] <= values[filled] {
@@ -620,8 +656,9 @@ fn forward_peak(values: &[f64], span: usize) -> Vec<f64> {
             deque.push_back(filled);
             filled += 1;
         }
+        let min_keep = position.saturating_sub(behind);
         while let Some(&front) = deque.front() {
-            if front < position {
+            if front < min_keep {
                 deque.pop_front();
             } else {
                 break;
@@ -696,7 +733,9 @@ fn compression_gain_db(level_db: f64, settings: &CompressionSettings) -> f64 {
     }
 }
 
-/// Apply the dialogue compressor to one interleaved soundtrack.
+/// Apply the dialogue compressor to one interleaved soundtrack using a
+/// multichannel-linked envelope detector so stereo/surround balance is
+/// preserved across every frame.
 pub fn compress(
     samples: &[f64],
     channels: usize,
@@ -704,35 +743,23 @@ pub fn compress(
     settings: &CompressionSettings,
 ) -> R<Vec<f64>> {
     validate_soundtrack(samples, channels, sample_rate)?;
-    let indices: Vec<usize> = (0..channels).collect();
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let (compressed, _) = parallel_map(
-        &topology,
-        "audio-dialogue-compress",
-        &indices,
-        |&index| compress_channel(samples, channels, index, sample_rate, settings),
-    );
-    Ok(interleave(compressed, channels))
-}
-
-/// Apply the dialogue compressor to one channel of an interleaved soundtrack.
-fn compress_channel(
-    samples: &[f64],
-    channels: usize,
-    index: usize,
-    sample_rate: u32,
-    settings: &CompressionSettings,
-) -> Vec<f64> {
     let frames = samples.len() / channels;
     let rate = sample_rate as f64;
     let attack = one_pole(settings.attack_ms.max(f64::EPSILON), rate);
     let release = one_pole(settings.release_ms.max(f64::EPSILON), rate);
     let makeup = 10f64.powf(settings.makeup_db / 20.0);
+
     let mut envelope = 0.0f64;
-    let mut out = Vec::with_capacity(frames);
+    let mut gains = Vec::with_capacity(frames);
     for frame in 0..frames {
-        let value = samples[frame * channels + index];
-        let magnitude = value.abs();
+        let mut magnitude = 0.0f64;
+        let base = frame * channels;
+        for ch in 0..channels {
+            let v = samples[base + ch].abs();
+            if v > magnitude {
+                magnitude = v;
+            }
+        }
         let coefficient = if magnitude > envelope { attack } else { release };
         envelope += coefficient * (magnitude - envelope);
         let level_db = if envelope > 0.0 {
@@ -740,10 +767,22 @@ fn compress_channel(
         } else {
             f64::NEG_INFINITY
         };
-        let gain = 10f64.powf(compression_gain_db(level_db, settings) / 20.0) * makeup;
-        out.push(value * gain);
+        gains.push(10f64.powf(compression_gain_db(level_db, settings) / 20.0) * makeup);
     }
-    out
+
+    let indices: Vec<usize> = (0..channels).collect();
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+    let (compressed, _) = parallel_map(
+        &topology,
+        "audio-dialogue-compress",
+        &indices,
+        |&index| {
+            (0..frames)
+                .map(|frame| samples[frame * channels + index] * gains[frame])
+                .collect::<Vec<f64>>()
+        },
+    );
+    Ok(interleave(compressed, channels))
 }
 
 /// One observed alignment between the sound and picture clocks.
@@ -1010,15 +1049,36 @@ pub fn normalize_soundtrack(
         Some(loudness) => settings.target_lufs - loudness,
         None => 0.0,
     };
-    let worked = match &settings.dialogue {
+    let (worked, total_gain_db) = match &settings.dialogue {
         Some(dialogue) => {
             let mut compression = dialogue.clone();
             compression.makeup_db = gain_db;
-            compress(samples, channels, sample_rate, &compression)?
+            let compressed = compress(samples, channels, sample_rate, &compression)?;
+            // The make-up gain was measured against the uncompressed
+            // programme; dynamic material loses crest factor to the
+            // compressor, so re-measure and apply the residual to land on the
+            // target instead of a few LU below it.
+            let residual_db = match measure_soundtrack(&compressed, channels, sample_rate)?
+                .integrated
+            {
+                Some(loudness) => settings.target_lufs - loudness,
+                None => 0.0,
+            };
+            let residual = 10f64.powf(residual_db / 20.0);
+            (
+                compressed
+                    .iter()
+                    .map(|&value| value * residual)
+                    .collect::<Vec<f64>>(),
+                gain_db + residual_db,
+            )
         }
         None => {
             let linear = 10f64.powf(gain_db / 20.0);
-            samples.iter().map(|&value| value * linear).collect()
+            (
+                samples.iter().map(|&value| value * linear).collect(),
+                gain_db,
+            )
         }
     };
     let limited = limit_to_ceiling(
@@ -1032,7 +1092,7 @@ pub fn normalize_soundtrack(
     let report = NormalizationReport {
         measured_lufs: before.integrated,
         target_lufs: settings.target_lufs,
-        applied_gain_db: gain_db,
+        applied_gain_db: total_gain_db,
         true_peak_before: before.true_peak,
         true_peak_after: after.true_peak,
         compressed: settings.dialogue.is_some(),
@@ -1234,19 +1294,51 @@ mod audio_loudness_tests {
     fn the_channel_weights_match_the_arrangements() {
         assert_eq!(measurement_weights(1).unwrap(), vec![1.0]);
         assert_eq!(measurement_weights(2).unwrap(), vec![1.0, 1.0]);
+        assert_eq!(measurement_weights(3).unwrap(), vec![1.0, 1.0, 1.0]);
+        assert_eq!(
+            measurement_weights(4).unwrap(),
+            vec![1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT]
+        );
+        assert_eq!(
+            measurement_weights(5).unwrap(),
+            vec![1.0, 1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT]
+        );
         assert_eq!(
             measurement_weights(6).unwrap(),
             vec![1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT]
         );
-        assert_eq!(measurement_weights(4).unwrap().len(), 4);
-        assert_eq!(measurement_weights(8).unwrap().len(), 8);
+        assert_eq!(
+            measurement_weights(7).unwrap(),
+            vec![
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                SURROUND_WEIGHT,
+                SURROUND_WEIGHT,
+                SURROUND_WEIGHT
+            ]
+        );
+        assert_eq!(
+            measurement_weights(8).unwrap(),
+            vec![
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                SURROUND_WEIGHT,
+                SURROUND_WEIGHT,
+                SURROUND_WEIGHT,
+                SURROUND_WEIGHT
+            ]
+        );
     }
 
     #[test]
     fn a_uniform_programme_measures_its_own_loudness() {
-        // A one kilohertz tone at a steady level: every block reads the same,
-        // so the integrated loudness is that level and nothing is gated out.
-        // Four seconds gives a whole number of gate blocks.
+        // A one kilohertz tone at a steady level: every 75%-overlapping 400 ms
+        // block reads the same, so the integrated loudness is that level and
+        // all `blocks - 3` overlapping blocks pass both gates.
         let signal = tone(48000 * 4, 48000, 1000.0, 0.3);
         let report = measure_soundtrack(&signal, 1, 48000).unwrap();
         let expected =
@@ -1256,7 +1348,7 @@ mod audio_loudness_tests {
             (integrated - expected).abs() < 0.1,
             "the integrated loudness reads {integrated}, expected {expected}"
         );
-        assert_eq!(report.gated_blocks, report.blocks / 4);
+        assert_eq!(report.gated_blocks, report.blocks - 3);
         assert!(report.max_momentary.is_some());
         assert!(report.max_short_term.is_some());
     }
@@ -1272,10 +1364,11 @@ mod audio_loudness_tests {
 
     #[test]
     fn the_absolute_gate_drops_a_very_quiet_tail() {
-        // Two loud seconds followed by near silence. The loud part fills a
-        // whole number of gate blocks, the quiet blocks fall below the
-        // absolute floor, and the transition transient is more than ten units
-        // below the gated average, so the relative gate drops it too.
+        // Two loud seconds followed by one second of near silence. Under
+        // ITU-R BS.1770-4 75%-overlapping 400 ms blocks (100 ms hop), the
+        // 7 pure-quiet blocks fall below -70 LUFS while the 3 boundary overlap
+        // blocks sit within 6 dB of the loud tone and survive (matching
+        // ffmpeg -af ebur128 at ~-9.4 LUFS vs -9.06 LUFS loud-only).
         let loud = tone(48000 * 2, 48000, 1000.0, 0.5);
         let quiet = vec![1e-4f64; 48000];
         let mut signal = loud;
@@ -1285,17 +1378,19 @@ mod audio_loudness_tests {
         let loud_only =
             loudness_of(k_weighting_magnitude(1000.0, 48000.0).powi(2) * 0.5f64.powi(2) / 2.0);
         assert!(
-            (integrated - loud_only).abs() < 0.15,
+            (integrated - (loud_only - 0.34)).abs() < 0.1,
             "the quiet tail moved the integrated loudness to {integrated}, \
-             the loud part alone reads {loud_only}"
+             expected ~{:.3} (loud_only {loud_only:.3})",
+            loud_only - 0.34
         );
-        assert!(report.gated_blocks < report.blocks / 4);
+        assert!(report.gated_blocks < report.blocks - 3);
     }
 
     #[test]
     fn the_relative_gate_drops_a_block_ten_loudbelow_below_the_average() {
-        // A loud block and a much quieter block: the relative gate sits ten
-        // units below the average of the survivors and drops the quiet one.
+        // Two loud seconds followed by two seconds 15 dB quieter: under 75%
+        // overlap all pure-quiet blocks sit below the -10 LU relative gate and
+        // are dropped, leaving the loud blocks and the three boundary overlaps.
         let loud = tone(48000 * 2, 48000, 1000.0, 0.5);
         let quiet = tone(48000 * 2, 48000, 1000.0, 0.5 * 10f64.powf(-0.75));
         let mut signal = loud;
@@ -1306,9 +1401,138 @@ mod audio_loudness_tests {
             k_weighting_magnitude(1000.0, 48000.0).powi(2) * 0.5f64.powi(2) / 2.0,
         );
         assert!(
-            (integrated - loud_only).abs() < 0.2,
+            (integrated - (loud_only - 0.33)).abs() < 0.12,
             "the relative gate left the integrated loudness at {integrated}, \
-             the loud part alone reads {loud_only}"
+             expected ~{:.3} (loud_only {loud_only:.3})",
+            loud_only - 0.33
+        );
+        assert!(report.gated_blocks < report.blocks - 3);
+    }
+
+    #[test]
+    fn seventy_five_percent_overlap_matches_burst_straddling_grid() {
+        // 3x (0.2s silence + 0.4s 1 kHz tone at amp 0.5 + 0.6s silence) mono.
+        // Without 75% overlap this reads ~-9.02 LUFS; BS.1770-4 / ebur128 reads ~-8.37 LUFS.
+        let mut signal = Vec::new();
+        for _ in 0..3 {
+            signal.extend(std::iter::repeat_n(0.0, 4800 * 2));
+            signal.extend(tone(4800 * 4, 48000, 1000.0, 0.5));
+            signal.extend(std::iter::repeat_n(0.0, 4800 * 6));
+        }
+        let stereo: Vec<f64> = signal.iter().flat_map(|&v| [v, v]).collect();
+        let report = measure_soundtrack(&stereo, 2, 48000).unwrap();
+        let integrated = report.integrated.expect("bursts pass gating");
+        assert!(
+            (integrated - (-8.35)).abs() < 0.15,
+            "straddling bursts read {integrated:.3} LUFS, expected ~-8.35 LUFS"
+        );
+    }
+
+    #[test]
+    fn three_point_zero_center_and_seven_point_one_lfe_follow_bs1770() {
+        let frames = 48000 * 2;
+        let center_tone = tone(frames, 48000, 1000.0, 0.25);
+        let mono_lufs = measure_soundtrack(&center_tone, 1, 48000)
+            .unwrap()
+            .integrated
+            .expect("mono measured");
+        // 3.0 Center-only (L=0, R=0, C=0.25) must match mono (weight 1.0).
+        let mut ch3 = vec![0.0f64; frames * 3];
+        for f in 0..frames {
+            ch3[f * 3 + 2] = center_tone[f];
+        }
+        let c3_lufs = measure_soundtrack(&ch3, 3, 48000)
+            .unwrap()
+            .integrated
+            .expect("3.0 center must not be zero-weighted");
+        assert!(
+            (c3_lufs - mono_lufs).abs() < 1e-6,
+            "3.0 center {c3_lufs} != mono {mono_lufs}"
+        );
+
+        // 7.1 LFE-only (ch3=0.5 @ 60 Hz) must be excluded (weight 0.0 -> None).
+        let lfe_tone = tone(frames, 48000, 60.0, 0.5);
+        let mut ch8_lfe = vec![0.0f64; frames * 8];
+        for f in 0..frames {
+            ch8_lfe[f * 8 + 3] = lfe_tone[f];
+        }
+        assert_eq!(
+            measure_soundtrack(&ch8_lfe, 8, 48000).unwrap().integrated,
+            None,
+            "7.1 LFE-only signal must be excluded from integrated loudness"
+        );
+
+        // 7.1 surround channel (ch6 = Lsb) carries +1.49 dB (1.41 power weight).
+        let mut ch8_sur = vec![0.0f64; frames * 8];
+        for f in 0..frames {
+            ch8_sur[f * 8 + 6] = center_tone[f];
+        }
+        let sur_lufs = measure_soundtrack(&ch8_sur, 8, 48000)
+            .unwrap()
+            .integrated
+            .expect("7.1 surround measured");
+        let expected_sur = mono_lufs + 10.0 * SURROUND_WEIGHT.log10();
+        assert!(
+            (sur_lufs - expected_sur).abs() < 1e-3,
+            "7.1 surround {sur_lufs} != expected {expected_sur}"
+        );
+    }
+
+    #[test]
+    fn linked_limiter_and_compressor_preserve_stereo_balance() {
+        let frames = 48000;
+        let mut stereo = Vec::with_capacity(frames * 2);
+        // 50 ms asymmetric Left-only transient (L/R = 4.750) surrounded by steady tone.
+        let transient_start = 12000;
+        let transient_end = 12000 + 2400;
+        for f in 0..frames {
+            let phase = (2.0 * PI * 1000.0 * f as f64 / 48000.0).sin();
+            let (l_amp, r_amp) = if (transient_start..transient_end).contains(&f) {
+                (0.95, 0.20)
+            } else {
+                (0.20, 0.20)
+            };
+            stereo.push(l_amp * phase);
+            stereo.push(r_amp * phase);
+        }
+
+        let limited = limit_to_ceiling(
+            &stereo,
+            2,
+            48000,
+            -6.0,
+            &LimiterSettings::default(),
+        )
+        .unwrap();
+        let mut l_peak = 0.0f64;
+        let mut r_peak = 0.0f64;
+        for f in transient_start..transient_end {
+            l_peak = l_peak.max(limited[f * 2].abs());
+            r_peak = r_peak.max(limited[f * 2 + 1].abs());
+        }
+        assert!(
+            ((l_peak / r_peak) - 4.75).abs() < 1e-5,
+            "linked limiter shifted stereo balance: L/R = {:.6} (L={l_peak:.5}, R={r_peak:.5})",
+            l_peak / r_peak
+        );
+
+        let compressed = compress(
+            &stereo,
+            2,
+            48000,
+            &CompressionSettings::legacy_dialogue(),
+        )
+        .unwrap();
+        let mut cl_peak = 0.0f64;
+        let mut cr_peak = 0.0f64;
+        for f in transient_start..transient_end {
+            cl_peak = cl_peak.max(compressed[f * 2].abs());
+            cr_peak = cr_peak.max(compressed[f * 2 + 1].abs());
+        }
+        assert!(
+            ((cl_peak / cr_peak) - 4.75).abs() < 1e-5,
+            "linked compressor shifted stereo balance: L/R = {:.6}",
+            cl_peak / cr_peak
         );
     }
 

@@ -5,11 +5,15 @@ fn main() {
     println!("cargo:rerun-if-changed=design");
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
+        // Without an execution level, Windows can misidentify test names
+        // such as media_dispatch as installers and refuse an ordinary run.
+        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-tests=/MANIFESTUAC:level='asInvoker'");
     }
-    // Compile Dazzle slot names and labels into the native renderer. The rest
+    // Compile UI slot names and labels into the native renderer. The rest
     // of each design file is editable layout and accessibility metadata.
     let mut code = String::new();
-    for page in ["import", "review", "connections", "preview", "settings", "operations", "series"] {
+    for page in ["import", "review", "connections", "preview", "settings", "operations", "studio", "restore", "series"] {
         let def =
             fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.dzv3"))).unwrap();
         let line = def
@@ -53,19 +57,26 @@ fn main() {
     // the Windows host CPU. Discovery still requires a matching driver.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let source = root.join("crates/disc-os-ffi/dsp/disc_signal.so");
+        let catalog = root.join("crates/disc-os-ffi/dsp/libdisc_signal.cat");
         println!("cargo:rerun-if-changed={}", source.display());
-        if source.is_file() {
+        println!("cargo:rerun-if-changed={}", catalog.display());
+        if source.is_file() && catalog.is_file() {
             let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             let profile = out
                 .ancestors()
                 .find(|p| p.file_name().is_some_and(|n| n == "build"))
                 .and_then(|p| p.parent())
                 .unwrap_or_else(|| out.ancestors().nth(3).expect("Cargo output profile"));
-            fs::copy(&source, profile.join("disc_signal.so"))
+            fs::copy(&source, profile.join("libdisc_signal.so"))
                 .expect("copy DSP kernel beside Windows executable");
+            fs::copy(&catalog, profile.join("libdisc_signal.cat"))
+                .expect("copy DSP catalog beside Windows executable");
             let deps = profile.join("deps");
             if deps.is_dir() {
-                let _ = fs::copy(&source, deps.join("disc_signal.so"));
+                fs::copy(&source, deps.join("libdisc_signal.so"))
+                    .expect("copy DSP kernel beside Windows dependencies");
+                fs::copy(&catalog, deps.join("libdisc_signal.cat"))
+                    .expect("copy DSP catalog beside Windows dependencies");
             }
         }
     }

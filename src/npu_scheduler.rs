@@ -1,8 +1,8 @@
-//! Tile-batching compute scheduler for Hexagon NPU, GPU and CPU execution.
+//! Tile-batching compute scheduler for NPU, GPU and CPU execution.
 //!
 //! The scheduler splits work tensors into owned tiles, carries INT8 and
-//! FP16 quantization descriptors, routes each job across the Hexagon NPU,
-//! DirectML, Vulkan and CPU engines, sizes batches against the R16 memory
+//! FP16 quantization descriptors, routes each job across the NPU,
+//! GPU, Vulkan and CPU engines, sizes batches against the R16 memory
 //! budgets, and falls back to deterministic CPU execution when an engine is
 //! absent, unsupported or failed.
 //!
@@ -848,16 +848,18 @@ fn convert_sample_owned(
 // ---------------------------------------------------------------------------
 
 /// One of the execution engines the scheduler routes across. The variant
-/// order is the default dispatch preference: the Hexagon NPU first, the CPU
+/// order is the default dispatch preference: the NPU first, the CPU
 /// baseline last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Engine {
-    /// The Hexagon neural processor: quantized graph execution.
-    HexagonNpu,
-    /// The DirectML graphics-compute path.
-    DirectMl,
+    /// The neural processor: quantized graph execution.
+    Npu,
+    /// The graphics-compute path.
+    Gpu,
     /// The Vulkan compute path.
     Vulkan,
+    /// Graphics compute through the platform's actual device backend.
+    Graphics,
     /// The general-purpose CPU baseline.
     Cpu,
 }
@@ -866,9 +868,10 @@ impl Engine {
     /// The user-facing engine label.
     pub fn label(self) -> &'static str {
         match self {
-            Engine::HexagonNpu => "Hexagon NPU",
-            Engine::DirectMl => "DirectML",
+            Engine::Npu => "NPU",
+            Engine::Gpu => "GPU",
             Engine::Vulkan => "Vulkan",
+            Engine::Graphics => "GPU compute",
             Engine::Cpu => "CPU",
         }
     }
@@ -888,6 +891,7 @@ pub enum MemoryPool {
 /// What one discovered device reports to the router.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceProfile {
+    pub device_id: Option<String>,
     /// The engine the device offers.
     pub engine: Engine,
     /// Whether the device was discovered on this system.
@@ -911,6 +915,7 @@ impl DeviceProfile {
     /// routing must always have a last resort.
     pub fn cpu() -> Self {
         Self {
+            device_id: None,
             engine: Engine::Cpu,
             present: true,
             enabled: true,
@@ -925,6 +930,7 @@ impl DeviceProfile {
     /// as device and system memory.
     pub fn accelerator(engine: Engine, format_mask: u8, device_bytes: u64, unified: bool) -> Self {
         Self {
+            device_id: None,
             engine,
             present: true,
             enabled: true,
@@ -969,7 +975,7 @@ pub fn os_accelerators() -> Vec<OsAccelerator> {
 /// to claim a path the system does not offer.
 pub fn engine_for(accelerator: &OsAccelerator) -> Option<Engine> {
     match accelerator.device.kind {
-        OsKind::Npu => Some(Engine::HexagonNpu),
+        OsKind::Npu => Some(Engine::Npu),
         OsKind::Gpu if accelerator.compute => Some(graphics_engine()),
         OsKind::Gpu => None,
     }
@@ -979,11 +985,11 @@ pub fn engine_for(accelerator: &OsAccelerator) -> Option<Engine> {
 fn graphics_engine() -> Engine {
     #[cfg(windows)]
     {
-        Engine::DirectMl
+        Engine::Gpu
     }
     #[cfg(not(windows))]
     {
-        Engine::Vulkan
+        Engine::Graphics
     }
 }
 
@@ -991,7 +997,7 @@ fn graphics_engine() -> Engine {
 fn formats_for(engine: Engine) -> u8 {
     match engine {
         // The neural path executes quantized graphs.
-        Engine::HexagonNpu => FORMAT_INT8,
+        Engine::Npu => FORMAT_INT8,
         // The graphics-compute paths carry half-precision and quantized
         // tensors.
         _ => FORMAT_ALL,
@@ -1004,8 +1010,8 @@ fn formats_for(engine: Engine) -> u8 {
 /// The system's compute preference sets the order: the adapter it ranks
 /// first for compute work comes first, so a discrete graphics adapter
 /// governs the graphics-compute engine ahead of an integrated one. The
-/// first profile reported for an engine governs that engine, so the order
-/// of the report is the order of the profiles.
+/// router checks every profile in preference order, including additional
+/// devices of a class when an earlier candidate cannot admit a sample.
 pub fn device_profiles(report: &[OsAccelerator]) -> Vec<DeviceProfile> {
     let mut ordered: Vec<&OsAccelerator> = report.iter().collect();
     ordered.sort_by_key(|accelerator| match accelerator.preference {
@@ -1017,12 +1023,17 @@ pub fn device_profiles(report: &[OsAccelerator]) -> Vec<DeviceProfile> {
         .into_iter()
         .filter_map(|accelerator| {
             let engine = engine_for(accelerator)?;
-            Some(DeviceProfile::accelerator(
+            if accelerator.backing == disc_os_ffi::accel::MemoryBacking::Unknown {
+                return None;
+            }
+            let mut profile = DeviceProfile::accelerator(
                 engine,
                 formats_for(engine),
                 accelerator.device_bytes,
                 accelerator.unified,
-            ))
+            );
+            profile.device_id = accelerator.dispatch_id();
+            Some(profile)
         })
         .collect()
 }
@@ -1126,6 +1137,7 @@ pub struct Relocation {
 /// every engine the route passed over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteDecision {
+    pub device_id: Option<String>,
     /// The chosen engine.
     pub engine: Engine,
     /// The batch size the budget allows, at least one.
@@ -1222,7 +1234,7 @@ pub fn largest_batch(per_sample_bytes: u64, budget_bytes: u64, max_batch: u32) -
 /// The dispatch router: device profiles plus the R16 budget policy.
 ///
 /// Routing is a pure function of those inputs and the request. Engines are
-/// considered in their fixed order - Hexagon NPU, DirectML, Vulkan, CPU -
+/// considered in their fixed order - NPU, GPU, Vulkan, CPU -
 /// and an engine is eligible when it is present, enabled, carries both the
 /// job's input and output formats, and its budget holds at least one
 /// sample. The same inputs always produce the same decision.
@@ -1255,28 +1267,33 @@ impl ComputeRouter {
     }
 
     /// The budget an engine's batch is sized against: the ceiling of the
-    /// pool the engine draws from, additionally capped by the device's
-    /// measured memory when it reports any. A coherent pool is counted
-    /// once, as the single combined ceiling.
+    /// pool the engine draws from, additionally bounded by the mode-governed
+    /// per-device share (`device_ceiling(measured)`: 50% in Standard,
+    /// reserve-preserving in Performance, full measured memory in YOLO). A
+    /// coherent pool is counted once, as the single combined ceiling. When
+    /// the accelerator pool aggregate is genuinely unmeasured
+    /// (`accelerator_total == 0`) but the device itself reports memory, the
+    /// device's own mode-governed share stands in so an unmeasured aggregate
+    /// never starves a real device while still enforcing R16's 50% Standard
+    /// ceiling and Performance reserve.
     fn engine_budget(&self, profile: &DeviceProfile) -> u64 {
-        let ceiling = match profile.pool {
+        let pool_ceiling = match profile.pool {
             MemoryPool::System => self.policy.system_ceiling(),
             MemoryPool::Accelerator => self.policy.accelerator_ceiling(),
-            MemoryPool::Unified => self.policy.combined_ceiling(),
+            MemoryPool::Unified => self.policy.system_ceiling(),
         };
         match profile.device_bytes {
-            0 => ceiling,
-            measured => ceiling.min(measured),
-        }
-    }
-
-    /// The profile governing one engine. When no CPU device was reported,
-    /// the CPU baseline profile stands in.
-    fn profile_for(&self, engine: Engine) -> Option<DeviceProfile> {
-        match self.devices.iter().find(|profile| profile.engine == engine) {
-            Some(profile) => Some(profile.clone()),
-            None if engine == Engine::Cpu => Some(DeviceProfile::cpu()),
-            None => None,
+            0 => pool_ceiling,
+            measured => {
+                let device_share = self.policy.device_ceiling(measured);
+                if profile.pool == MemoryPool::Accelerator
+                    && self.policy.capacity.accelerator_total == 0
+                {
+                    device_share
+                } else {
+                    pool_ceiling.min(device_share)
+                }
+            }
         }
     }
 
@@ -1284,6 +1301,21 @@ impl ComputeRouter {
     /// always produce the same decision.
     pub fn route(&self, request: &ComputeRequest) -> Result<RouteDecision, RouteError> {
         self.route_inner(request, None)
+    }
+
+    /// Route only to a named physical accelerator.
+    pub fn route_for_device(
+        &self,
+        request: &ComputeRequest,
+        id: &str,
+    ) -> Result<RouteDecision, RouteError> {
+        let profiles = self
+            .devices
+            .iter()
+            .filter(|p| p.device_id.as_deref() == Some(id))
+            .cloned()
+            .collect();
+        Self::new(profiles, self.policy.clone()).route(request)
     }
 
     /// Route one job after the named engine failed or was withdrawn. The
@@ -1320,11 +1352,13 @@ impl ComputeRouter {
             .map_err(RouteError::Invalid)?;
 
         let mut skipped: Vec<Skipped> = Vec::new();
-        let mut candidates: Vec<(Engine, u32, u64)> = Vec::new();
+        let mut candidates = Vec::new();
+        let cpu = DeviceProfile::cpu();
         for engine in [
-            Engine::HexagonNpu,
-            Engine::DirectMl,
+            Engine::Npu,
+            Engine::Gpu,
             Engine::Vulkan,
+            Engine::Graphics,
             Engine::Cpu,
         ] {
             if excluded == Some(engine) {
@@ -1334,51 +1368,41 @@ impl ComputeRouter {
                 });
                 continue;
             }
-            let profile = match self.profile_for(engine) {
-                Some(profile) => profile,
-                None => {
-                    skipped.push(Skipped {
-                        engine,
-                        reason: SkipReason::NotPresent,
-                    });
-                    continue;
-                }
-            };
-            if !profile.present {
+            let mut profiles = self
+                .devices
+                .iter()
+                .filter(|p| p.engine == engine)
+                .peekable();
+            let absent = profiles.peek().is_none();
+            // Legacy inventories use the explicit graphics API profile instead.
+            if absent && engine == Engine::Graphics {
+                continue;
+            }
+            if absent && engine != Engine::Cpu {
                 skipped.push(Skipped {
                     engine,
                     reason: SkipReason::NotPresent,
                 });
                 continue;
             }
-            if !profile.enabled {
-                skipped.push(Skipped {
-                    engine,
-                    reason: SkipReason::Disabled,
-                });
-                continue;
-            }
-            if !profile.supports(request.input.quant.format())
-                || !profile.supports(request.output.quant.format())
-            {
-                skipped.push(Skipped {
-                    engine,
-                    reason: SkipReason::FormatUnsupported,
-                });
-                continue;
-            }
-            let budget = self.engine_budget(&profile);
-            let batch = match largest_batch(per_sample, budget, request.max_batch) {
-                Some(batch) => batch,
-                None => {
-                    skipped.push(Skipped {
-                        engine,
-                        reason: SkipReason::OverBudget,
-                    });
+            for profile in profiles.chain((absent && engine == Engine::Cpu).then_some(&cpu)) {
+                let budget = self.engine_budget(profile);
+                let reason = if !profile.present {
+                    SkipReason::NotPresent
+                } else if !profile.enabled {
+                    SkipReason::Disabled
+                } else if !profile.supports(request.input.quant.format())
+                    || !profile.supports(request.output.quant.format())
+                {
+                    SkipReason::FormatUnsupported
+                } else if let Some(batch) = largest_batch(per_sample, budget, request.max_batch) {
+                    candidates.push((engine, batch, budget, profile.device_id.clone()));
                     continue;
-                }
-            };
-            candidates.push((engine, batch, budget));
+                } else {
+                    SkipReason::OverBudget
+                };
+                skipped.push(Skipped { engine, reason });
+            }
         }
 
         if candidates.is_empty() {
@@ -1398,8 +1422,9 @@ impl ComputeRouter {
             }
             _ => 0,
         };
-        let (engine, batch, budget) = candidates[selected];
+        let (engine, batch, budget, device_id) = candidates.swap_remove(selected);
         Ok(RouteDecision {
+            device_id,
             engine,
             batch,
             per_sample_bytes: per_sample,
@@ -1438,6 +1463,7 @@ pub struct TilePlan {
 /// The execution plan for one routed job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionPlan {
+    pub device_id: Option<String>,
     /// The job the plan carries.
     pub job: u64,
     /// The routed engine.
@@ -1635,6 +1661,7 @@ impl Scheduler {
                 PlanError::Shape("tile dispatch count overflows 64 bits".to_string())
             })?;
         Ok(ExecutionPlan {
+            device_id: decision.device_id.clone(),
             job: request.id,
             engine: decision.engine,
             batch: decision.batch,
@@ -1709,6 +1736,356 @@ impl Scheduler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The workload scheduler operation: the CLI and the serve bridge drive it
+/// to report how the machine places compute across its accelerators.
+///
+/// The input names the representative plane the scheduler is asked to place;
+/// every field is optional:
+/// * `action` — "schedule" (the default) or "status". A schedule call places
+///   one representative job and reports where it lands under the saved
+///   preference and under every engine the router holds; a status call
+///   reports the machine as it stands, without placing a job.
+/// * `width`, `height` — the plane size in pixels; 1920 by 1080 by default.
+/// * `channels` — the plane's channels; 3 by default.
+/// * `preferred` — "auto" (the default; the saved accelerator setting),
+///   "npu", "gpu" or "cpu".
+///
+const WORKLOAD_SCHEDULER_FIELDS: [&str; 5] = [
+    "action",
+    "width",
+    "height",
+    "channels",
+    "preferred",
+];
+
+fn scheduler_text<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn scheduler_positive_u32(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Number(num)) => {
+            let raw = num
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let parsed = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit geometry"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+/// Validate persisted `workload_scheduler` defaults against the strict saved
+/// field allowlist and lowercase accelerator modes.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 4] = ["width", "height", "channels", "preferred"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let _ = scheduler_positive_u32(map, "width")?;
+    let _ = scheduler_positive_u32(map, "height")?;
+    let _ = scheduler_positive_u32(map, "channels")?;
+    match scheduler_text(map, "preferred")? {
+        None | Some("auto" | "npu" | "gpu" | "cpu") => Ok(()),
+        Some(other) => Err(format!("Unknown accelerator {other:?}")),
+    }
+}
+
+/// The report carries the accelerators the operating system exposes, the
+/// compute and signal paths the platform reports, the saved scheduler
+/// configuration, and — for a schedule call — the placement of the
+/// representative job, so the queue across NPU, GPU and CPU is visible.
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "workload_scheduler: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !WORKLOAD_SCHEDULER_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let action = match scheduler_text(map, "action")? {
+        None | Some("schedule") => "schedule",
+        Some("status") => "status",
+        Some(other) => return Err(format!("Unknown action {other:?}")),
+    };
+    let width = scheduler_positive_u32(map, "width")?.unwrap_or(1920);
+    let height = scheduler_positive_u32(map, "height")?.unwrap_or(1080);
+    let channels = scheduler_positive_u32(map, "channels")?.unwrap_or(3);
+    let saved = crate::overrides::accelerator_options()?;
+    let selected = crate::overrides::get_cli_override("accelerator")
+        .map(|(_, value)| value)
+        .unwrap_or(saved.0);
+    let requested = match scheduler_text(map, "preferred")? {
+        None | Some("auto") => match selected.split(':').next() {
+            Some(name @ ("npu" | "gpu" | "cpu")) => name,
+            _ => "auto",
+        },
+        Some(name @ ("npu" | "gpu" | "cpu")) => name,
+        Some(other) => return Err(format!("Unknown accelerator {other:?}")),
+    };
+    let (tile, halo) = scheduler_geometry(saved.1, saved.2, width, height)?;
+    let policy = crate::memory_budget::shared_policy();
+    let system_ceiling = policy.system_ceiling();
+    let report = disc_os_ffi::compute::probe();
+    let signal = disc_os_ffi::signal::probe();
+    let accelerators = disc_os_ffi::accel::accelerators();
+    let capacity = policy.capacity;
+    let mut out = serde_json::json!({
+        "operation": "workload_scheduler",
+        "action": action,
+        "requested": requested,
+        "configuration": {
+            "tile": tile.width,
+            "halo": halo,
+            "budget_ms": saved.3,
+        },
+        "devices": {
+            "accelerators": accelerators
+                .iter()
+                .map(|accelerator| serde_json::json!({
+                    "kind": accelerator.device.kind.label(),
+                    "name": accelerator.device.name,
+                    "path": accelerator.device.path,
+                    "device_id": accelerator.dispatch_identity,
+                    "headroom_bytes": accelerator.headroom_bytes,
+                    "headroom_source": accelerator.headroom_source(),
+                    "backing": accelerator.backing.label(),
+                    "device_bytes": accelerator.device_bytes,
+                    "available_bytes": accelerator.available_bytes,
+                    "shared_bytes": accelerator.shared_bytes,
+                    "vector_bytes": accelerator.vector_bytes,
+                    "workgroup": [
+                        accelerator.workgroup.0,
+                        accelerator.workgroup.1,
+                        accelerator.workgroup.2,
+                    ],
+                    "unified": accelerator.unified,
+                    "compute": accelerator.compute,
+                    "preference": match accelerator.preference {
+                        disc_os_ffi::accel::ComputePreference::HighPerformance => "high_performance",
+                        disc_os_ffi::accel::ComputePreference::MinimumPower => "minimum_power",
+                        disc_os_ffi::accel::ComputePreference::Unspecified => "unspecified",
+                    },
+                    "ml_engines": accelerator.ml.as_ref().map_or(0, |ml| ml.engines.len() as u64),
+                }))
+                .collect::<Vec<_>>(),
+            "compute": {
+                "adapters": report.adapters,
+                "device_count": report.devices.len() as u64,
+                "npu": report.npu.as_ref().err().cloned(),
+                "gpu": report.gpu.as_ref().err().cloned(),
+                "direct_ml": report.direct_ml.as_ref().err().cloned(),
+            },
+            "dsp": {
+                "request": signal.request,
+                "file": signal.file.as_ref().err().cloned(),
+                "library": signal.library.as_ref().err().cloned(),
+                "shell": signal.shell.as_ref().err().cloned(),
+                "session": signal.session.as_ref().err().cloned(),
+                "queue": signal.queue.as_ref().err().cloned(),
+                "transport": signal.transport.as_ref().err().cloned(),
+                "unsigned": signal.unsigned.as_ref().err().cloned(),
+            },
+        },
+        "workload": {
+            "width": width,
+            "height": height,
+            "channels": channels,
+            "format": ElementFormat::Float16.label(),
+        },
+        "budget": {
+            "mode": policy.mode.key(),
+            "system_total_bytes": capacity.system_total,
+            "system_available_bytes": capacity.system_available,
+            "system_ceiling_bytes": system_ceiling,
+            "accelerator_total_bytes": capacity.accelerator_total,
+            "accelerator_available_bytes": capacity.accelerator_available,
+            "accelerator_ceiling_bytes": policy.accelerator_ceiling(),
+            "unified": capacity.unified,
+        },
+    });
+    if action == "status" {
+        return Ok(out);
+    }
+    let gpu_engine = graphics_engine();
+    let mut profiles =
+        scheduler_device_profiles(&accelerators, report.npu.is_ok(), report.gpu.is_ok());
+    for profile in profiles.iter_mut().filter(|p| p.engine != Engine::Cpu) {
+        let Some(id) = profile.device_id.as_deref() else {
+            profile.enabled = false;
+            continue;
+        };
+        let verified = report.devices.iter().any(|device| {
+            let pin = format!("{}:{}", device.backend, device.id);
+            accelerators.iter().any(|a| {
+                a.dispatch_identity.as_deref() == Some(id)
+                    && a.dispatch_id_matches(&pin)
+                    && (!selected.contains(':') || a.dispatch_id_matches(&selected))
+            })
+        });
+        profile.enabled &= verified && !matches!(selected.as_str(), "cpu" | "dsp");
+    }
+    let scheduler = Scheduler::new(ComputeRouter::new(profiles, policy), tile, halo);
+    let spec = TensorSpec::new(
+        TensorShape::new(vec![channels, width, height]),
+        QuantizationDescriptor::float16(),
+    );
+    let preferred = match requested {
+        "npu" => Some(Engine::Npu),
+        "gpu" => Some(gpu_engine),
+        "cpu" => Some(Engine::Cpu),
+        _ => None,
+    };
+    let request = ComputeRequest {
+        id: 0,
+        input: spec.clone(),
+        output: spec,
+        max_batch: 1,
+        preferred,
+    };
+    let decision = scheduler
+        .router()
+        .route(&request)
+        .map_err(|error| error.to_string())?;
+    let plan = scheduler
+        .plan(&request)
+        .map_err(|error| error.to_string())?;
+    let mut placements = Vec::new();
+    for engine in [Engine::Npu, gpu_engine, Engine::Cpu] {
+        let placed = ComputeRequest {
+            id: 0,
+            input: request.input.clone(),
+            output: request.output.clone(),
+            max_batch: 1,
+            preferred: Some(engine),
+        };
+        let placement_decision = match scheduler.router().route(&placed) {
+            Ok(decision) => decision,
+            Err(error) => {
+                placements.push(serde_json::json!({
+                    "preferred": engine.label(),
+                    "placed": false,
+                    "error": error.to_string(),
+                }));
+                continue;
+            }
+        };
+        let placement_plan = scheduler
+            .plan(&placed)
+            .map_err(|error| error.to_string())?;
+        placements.push(serde_json::json!({
+            "preferred": engine.label(),
+            "placed": true,
+            "engine": placement_decision.engine.label(),
+            "device_id": placement_decision.device_id,
+            "batch": placement_decision.batch,
+            "total_dispatches": placement_plan.total_dispatches,
+            "preferred_honored": placement_decision.engine == engine,
+            "skipped": placement_decision
+                .skipped
+                .iter()
+                .map(|skipped| serde_json::json!({
+                    "engine": skipped.engine.label(),
+                    "reason": skipped.reason.label(),
+                }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    let honored = preferred.is_some_and(|pref| pref == decision.engine);
+    out["selected"] = serde_json::json!(decision.engine.label());
+    out["schedule"] = serde_json::json!({
+        "engine": plan.engine.label(),
+        "device_id": plan.device_id,
+        "batch": plan.batch,
+        "per_sample_bytes": plan.per_sample_bytes,
+        "budget_bytes": plan.budget_bytes,
+        "tiles": {
+            "slices": plan.tiles.slices,
+            "columns": plan.tiles.columns,
+            "rows": plan.tiles.rows,
+            "tiles_per_sample": plan.tiles.tiles_per_sample,
+            "tile": {
+                "width": plan.tiles.tile.width,
+                "height": plan.tiles.tile.height,
+            },
+            "halo": plan.tiles.halo,
+        },
+        "total_dispatches": plan.total_dispatches,
+        "relocated": plan.relocated.map(|relocation| serde_json::json!({
+            "from": relocation.from.label(),
+            "to": relocation.to.label(),
+            "cause": format!("{:?}", relocation.cause),
+        })),
+        "preferred_honored": honored,
+        "skipped": decision
+            .skipped
+            .iter()
+            .map(|skipped| serde_json::json!({
+                "engine": skipped.engine.label(),
+                "reason": skipped.reason.label(),
+            }))
+            .collect::<Vec<_>>(),
+        "describe": plan.describe(),
+    });
+    out["placements"] = serde_json::json!(placements);
+    Ok(out)
+}
+
+/// The picture graph submits half-precision tensors, including the neural
+/// path. The separate quantized graph router keeps its INT8 contract.
+fn scheduler_device_profiles(
+    accelerators: &[OsAccelerator],
+    npu_ok: bool,
+    gpu_ok: bool,
+) -> Vec<DeviceProfile> {
+    let mut profiles = device_profiles(accelerators);
+    profiles.retain(|p| {
+        if p.engine == Engine::Npu {
+            npu_ok
+        } else {
+            gpu_ok
+        }
+    });
+    for profile in &mut profiles {
+        profile.format_mask = FORMAT_FLOAT16;
+    }
+    profiles.push(DeviceProfile::cpu());
+    profiles
+}
+
+/// The tile and halo the scheduler plans with, clamped to the plane.
+fn scheduler_geometry(tile: usize, halo: usize, width: u32, height: u32) -> R<(TileShape, u32)> {
+    let tile = TileShape::new(
+        tile.min(width as usize) as u32,
+        tile.min(height as usize) as u32,
+    )?;
+    let halo = u32::try_from(halo.min(width.max(height) as usize))
+        .map_err(|_| "halo exceeds scheduler geometry".to_string())?;
+    Ok((tile, halo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,8 +2146,8 @@ mod tests {
     /// One accelerator per non-CPU engine, all formats, generous memory.
     fn all_devices() -> Vec<DeviceProfile> {
         vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 8u64 << 30, false),
             DeviceProfile::accelerator(Engine::Vulkan, FORMAT_ALL, 4u64 << 30, false),
         ]
     }
@@ -1804,8 +2181,14 @@ mod tests {
             },
             vendor_id: 0,
             device_id: 0,
+            dispatch_identity: None,
             device_bytes,
+            available_bytes: 0,
+            headroom_bytes: None,
+            backing: disc_os_ffi::accel::MemoryBacking::Device,
             shared_bytes: 0,
+            vector_bytes: 0,
+            workgroup: (0, 0, 0),
             unified: false,
             compute,
             preference,
@@ -1816,7 +2199,7 @@ mod tests {
     #[test]
     fn the_report_maps_onto_the_product_engines() {
         let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
-        assert_eq!(engine_for(&npu), Some(Engine::HexagonNpu));
+        assert_eq!(engine_for(&npu), Some(Engine::Npu));
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
         assert_eq!(engine_for(&gpu), Some(graphics_engine()));
         // A graphics device the system does not expose for compute work
@@ -1831,7 +2214,7 @@ mod tests {
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::Unspecified, true, 8u64 << 30);
         let profiles = device_profiles(&[npu, gpu]);
         assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].engine, Engine::HexagonNpu);
+        assert_eq!(profiles[0].engine, Engine::Npu);
         assert_eq!(profiles[0].format_mask, FORMAT_INT8);
         assert_eq!(profiles[1].engine, graphics_engine());
         assert_eq!(profiles[1].format_mask, FORMAT_ALL);
@@ -1869,7 +2252,7 @@ mod tests {
         let quantized = router
             .route(&request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
             .unwrap();
-        assert_eq!(quantized.engine, Engine::HexagonNpu);
+        assert_eq!(quantized.engine, Engine::Npu);
     }
 
     #[test]
@@ -1880,7 +2263,7 @@ mod tests {
             .unwrap();
         assert_eq!(decision.engine, Engine::Cpu);
         assert!(decision.skipped.iter().any(|skipped| {
-            skipped.engine == Engine::HexagonNpu && skipped.reason == SkipReason::NotPresent
+            skipped.engine == Engine::Npu && skipped.reason == SkipReason::NotPresent
         }));
     }
 
@@ -1891,6 +2274,139 @@ mod tests {
         let profiles = device_profiles(&[npu]);
         assert_eq!(profiles[0].pool, MemoryPool::Unified);
         assert_eq!(profiles[0].device_bytes, 0);
+    }
+
+    #[test]
+    fn a_standard_policy_routes_a_reported_accelerator_instead_of_skipping_it_over_budget() {
+        // The operating system reports an 8 GB discrete accelerator, but the
+        // policy's accelerator aggregate is unmeasured (`accelerator_total == 0`).
+        // The device's own mode-governed share stands in: 4 GiB (50%) in
+        // Standard, 6 GiB (with 2 GiB reserve) in Performance, and 8 GiB in YOLO.
+        let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        let unmeasured = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 0, 0, false);
+        let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
+
+        let std_router =
+            ComputeRouter::from_os_report(std::slice::from_ref(&gpu), BudgetPolicy::new(ResourceMode::Standard, unmeasured));
+        let std_decision = std_router.route(&req).unwrap();
+        assert_eq!(std_decision.engine, graphics_engine());
+        assert_eq!(std_decision.budget_bytes, 4u64 << 30);
+        assert!(!std_decision.skipped.iter().any(|skip| {
+            skip.engine == graphics_engine() && skip.reason == SkipReason::OverBudget
+        }));
+
+        let perf_router = ComputeRouter::from_os_report(
+            std::slice::from_ref(&gpu),
+            BudgetPolicy::new(ResourceMode::Performance, unmeasured),
+        );
+        let perf_decision = perf_router.route(&req).unwrap();
+        assert_eq!(perf_decision.engine, graphics_engine());
+        assert_eq!(perf_decision.budget_bytes, 6u64 << 30);
+
+        let yolo_router = ComputeRouter::from_os_report(
+            std::slice::from_ref(&gpu),
+            BudgetPolicy::new(ResourceMode::Yolo, unmeasured),
+        );
+        let yolo_decision = yolo_router.route(&req).unwrap();
+        assert_eq!(yolo_decision.engine, graphics_engine());
+        assert_eq!(yolo_decision.budget_bytes, 8u64 << 30);
+    }
+
+    #[test]
+    fn multi_gpu_host_honors_per_device_50_percent_standard_cap_and_performance_reserve() {
+        // Dual 24 GiB RTX 3090 workstation: aggregate accelerator_total = 48 GiB.
+        // Each 24 GiB GPU must still be capped at 12 GiB (50%) in Standard and
+        // 22 GiB (2 GiB reserve) in Performance, lifting to 24 GiB in YOLO.
+        let gpu0 = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 24u64 << 30);
+        let gpu1 = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 24u64 << 30);
+        let dual_cap = MemoryCapacity::new(128u64 << 30, 96u64 << 30, 48u64 << 30, 40u64 << 30, false);
+        let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
+
+        let std_decision = ComputeRouter::from_os_report(
+            &[gpu0.clone(), gpu1.clone()],
+            BudgetPolicy::new(ResourceMode::Standard, dual_cap),
+        )
+        .route(&req)
+        .unwrap();
+        assert_eq!(std_decision.engine, graphics_engine());
+        assert_eq!(std_decision.budget_bytes, 12u64 << 30);
+
+        let perf_decision = ComputeRouter::from_os_report(
+            &[gpu0.clone(), gpu1.clone()],
+            BudgetPolicy::new(ResourceMode::Performance, dual_cap),
+        )
+        .route(&req)
+        .unwrap();
+        assert_eq!(perf_decision.budget_bytes, 22u64 << 30);
+
+        let yolo_decision = ComputeRouter::from_os_report(
+            &[gpu0, gpu1],
+            BudgetPolicy::new(ResourceMode::Yolo, dual_cap),
+        )
+        .route(&req)
+        .unwrap();
+        assert_eq!(yolo_decision.budget_bytes, 24u64 << 30);
+
+        // Genuine tiny measured accelerator pool (1 byte -> 1 / 2 == 0 in
+        // Standard) must NOT be conflated with an unmeasured aggregate.
+        let tiny_measured = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 1, 1, false);
+        let gpu_big = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        let tiny_decision = ComputeRouter::from_os_report(
+            &[gpu_big],
+            BudgetPolicy::new(ResourceMode::Standard, tiny_measured),
+        )
+        .route(&req)
+        .unwrap();
+        assert_eq!(tiny_decision.engine, Engine::Cpu);
+        assert!(tiny_decision.skipped.iter().any(|skip| {
+            skip.engine == graphics_engine() && skip.reason == SkipReason::OverBudget
+        }));
+    }
+
+    #[test]
+    fn hybrid_topology_keeps_discrete_gpu_on_accelerator_pool_not_unified() {
+        let mut igpu = os_accelerator(OsKind::Gpu, OsPreference::MinimumPower, true, 0);
+        igpu.unified = true;
+        igpu.shared_bytes = 32u64 << 30;
+        let dgpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 16u64 << 30);
+        let mut npu = os_accelerator(OsKind::Npu, OsPreference::Unspecified, false, 0);
+        npu.unified = true;
+        npu.shared_bytes = 32u64 << 30;
+
+        let profiles = scheduler_device_profiles(&[igpu, dgpu, npu], true, true);
+        let npu_profile = profiles
+            .iter()
+            .find(|p| p.engine == Engine::Npu)
+            .expect("NPU profile");
+        let gpu_profile = profiles
+            .iter()
+            .find(|p| p.engine == graphics_engine())
+            .expect("GPU profile");
+        assert_eq!(npu_profile.pool, MemoryPool::Unified);
+        assert_eq!(gpu_profile.pool, MemoryPool::Accelerator);
+        assert_eq!(gpu_profile.device_bytes, 16u64 << 30);
+    }
+
+    #[test]
+    fn yolo_lifts_the_accelerator_share_to_the_full_device_memory() {
+        // The same reported 8 GB accelerator under Standard and YOLO.
+        // Standard keeps the accelerator within half its measured memory;
+        // YOLO lifts the software share so the batch is sized against the
+        // full measured device memory.
+        let report = [os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            true,
+            8u64 << 30,
+        )];
+        let capacity = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false);
+        let standard =
+            ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Standard, capacity));
+        let yolo =
+            ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Yolo, capacity));
+        let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
+        assert_eq!(standard.route(&req).unwrap().budget_bytes, 4u64 << 30);
+        assert_eq!(yolo.route(&req).unwrap().budget_bytes, 8u64 << 30);
     }
 
     #[test]
@@ -1919,13 +2435,13 @@ mod tests {
 
     #[test]
     fn engines_carry_labels_and_a_fixed_preference_order() {
-        assert_eq!(Engine::HexagonNpu.label(), "Hexagon NPU");
-        assert_eq!(Engine::DirectMl.label(), "DirectML");
+        assert_eq!(Engine::Npu.label(), "NPU");
+        assert_eq!(Engine::Gpu.label(), "GPU");
         assert_eq!(Engine::Vulkan.label(), "Vulkan");
         assert_eq!(Engine::Cpu.label(), "CPU");
         // The variant order is the default dispatch preference.
-        assert!(Engine::HexagonNpu < Engine::DirectMl);
-        assert!(Engine::DirectMl < Engine::Vulkan);
+        assert!(Engine::Npu < Engine::Gpu);
+        assert!(Engine::Gpu < Engine::Vulkan);
         assert!(Engine::Vulkan < Engine::Cpu);
     }
 
@@ -2442,7 +2958,7 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(decision.batch, 8);
         assert_eq!(decision.per_sample_bytes, 144);
         // The accelerator ceiling is half of the measured 8GB.
@@ -2460,11 +2976,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::NotPresent
             }]
         );
@@ -2475,11 +2991,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::Disabled
             }]
         );
@@ -2497,11 +3013,11 @@ mod tests {
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
-                    engine: Engine::DirectMl,
+                    engine: Engine::Gpu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
@@ -2521,11 +3037,11 @@ mod tests {
         let decision = router
             .route(&request(fp16_spec(8, 6), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::FormatUnsupported
             }]
         );
@@ -2534,24 +3050,38 @@ mod tests {
         let decision = router
             .route(&request(fp16_spec(8, 6), int8_spec(8, 6, 0.5)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(decision.skipped.len(), 1);
         assert_eq!(decision.skipped[0].reason, SkipReason::FormatUnsupported);
     }
 
     #[test]
     fn routing_sizes_the_batch_against_the_device_budget() {
-        // The measured device memory caps the budget below the pool ceiling.
+        // The measured device memory caps the budget below the pool ceiling:
+        // Standard mode applies R16's 50% share (1000 / 2 = 500 bytes -> 3 samples),
+        // while YOLO lifts the share to the full measured 1000 bytes (6 samples).
         let mut devices = all_devices();
         devices[0].device_bytes = 1000;
-        let router = ComputeRouter::new(devices, standard_policy());
+        let router = ComputeRouter::new(devices.clone(), standard_policy());
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
-        assert_eq!(decision.budget_bytes, 1000);
-        // floor(1000 / 144) = 6 samples fit.
-        assert_eq!(decision.batch, 6);
+        assert_eq!(decision.engine, Engine::Npu);
+        assert_eq!(decision.budget_bytes, 500);
+        // floor(500 / 144) = 3 samples fit in Standard mode.
+        assert_eq!(decision.batch, 3);
+
+        let yolo_policy = BudgetPolicy::new(
+            ResourceMode::Yolo,
+            MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false),
+        );
+        let yolo_decision = ComputeRouter::new(devices, yolo_policy)
+            .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
+            .unwrap();
+        assert_eq!(yolo_decision.engine, Engine::Npu);
+        assert_eq!(yolo_decision.budget_bytes, 1000);
+        // floor(1000 / 144) = 6 samples fit in YOLO mode.
+        assert_eq!(yolo_decision.batch, 6);
     }
 
     #[test]
@@ -2562,11 +3092,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::OverBudget
             }]
         );
@@ -2575,8 +3105,8 @@ mod tests {
     #[test]
     fn routing_reports_when_no_engine_can_carry_the_job() {
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 100, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 100, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 100, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 100, false),
             DeviceProfile::accelerator(Engine::Vulkan, FORMAT_ALL, 100, false),
             {
                 let mut cpu = DeviceProfile::cpu();
@@ -2603,14 +3133,89 @@ mod tests {
             ResourceMode::Standard,
             MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, true),
         );
-        let npu = DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 0, true);
+        let npu = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, true);
         let router = ComputeRouter::new(vec![npu], policy);
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         // The coherent pool budgets as the single system ceiling, 16GB.
         assert_eq!(decision.budget_bytes, 16u64 << 30);
+    }
+
+    #[test]
+    fn hybrid_shared_device_cannot_borrow_discrete_heap() {
+        for mode in [
+            ResourceMode::Standard,
+            ResourceMode::Performance,
+            ResourceMode::Yolo,
+        ] {
+            let capacity =
+                MemoryCapacity::new(32u64 << 30, 32u64 << 30, 16u64 << 30, 16u64 << 30, false);
+            let policy = BudgetPolicy::new(mode, capacity);
+            let mut shared = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, true);
+            shared.device_id = Some("npu:shared".into());
+            let mut local =
+                DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 16u64 << 30, false);
+            local.device_id = Some("gpu:local".into());
+            for devices in [
+                vec![shared.clone(), local.clone()],
+                vec![local.clone(), shared.clone()],
+            ] {
+                let router = ComputeRouter::new(devices, policy.clone());
+                let request = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
+                let shared_decision = router.route_for_device(&request, "npu:shared").unwrap();
+                let local_decision = router.route_for_device(&request, "gpu:local").unwrap();
+                assert_eq!(shared_decision.device_id.as_deref(), Some("npu:shared"));
+                assert_eq!(shared_decision.budget_bytes, policy.system_ceiling());
+                assert_eq!(
+                    local_decision.budget_bytes,
+                    policy.device_ceiling(16u64 << 30)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_pin_never_uses_another_device_or_format() {
+        let capacity =
+            MemoryCapacity::new(32u64 << 30, 32u64 << 30, 24u64 << 30, 24u64 << 30, false);
+        let policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let mut small =
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 8u64 << 30, false);
+        small.device_id = Some("gpu:small".into());
+        let mut large =
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_FLOAT16, 16u64 << 30, false);
+        large.device_id = Some("gpu:large".into());
+        let mut quantized = DeviceProfile::accelerator(Engine::Npu, FORMAT_INT8, 0, true);
+        quantized.device_id = Some("npu:quantized".into());
+        let mut req = request(fp16_spec(1, 1), fp16_spec(1, 1));
+        for order in [
+            vec![small.clone(), large.clone(), quantized.clone()],
+            vec![quantized.clone(), large.clone(), small.clone()],
+        ] {
+            req.preferred = Some(Engine::Gpu);
+            let router = ComputeRouter::new(order, policy.clone());
+            let first = router.route_for_device(&req, "gpu:small").unwrap();
+            let second = router.route_for_device(&req, "gpu:large").unwrap();
+            assert_eq!(first.device_id.as_deref(), Some("gpu:small"));
+            assert_eq!(first.budget_bytes, 4u64 << 30);
+            assert_eq!(second.device_id.as_deref(), Some("gpu:large"));
+            assert_eq!(second.budget_bytes, 8u64 << 30);
+            assert_eq!(
+                router
+                    .route_for_device(&req, "npu:quantized")
+                    .unwrap()
+                    .engine,
+                Engine::Cpu
+            );
+            assert_eq!(
+                router.route_for_device(&req, "gpu:missing").unwrap().engine,
+                Engine::Cpu
+            );
+            req.preferred = Some(Engine::Cpu);
+            assert_eq!(router.route(&req).unwrap().engine, Engine::Cpu);
+        }
     }
 
     #[test]
@@ -2620,12 +3225,12 @@ mod tests {
             MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false),
         );
         let expected = policy.accelerator_ceiling();
-        let npu = DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 0, false);
+        let npu = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, false);
         let router = ComputeRouter::new(vec![npu], policy);
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(decision.budget_bytes, expected);
         // Performance keeps the reservation but never sits below Standard.
         assert!(expected > 4u64 << 30, "{expected}");
@@ -2647,9 +3252,9 @@ mod tests {
     fn a_preference_matching_the_default_is_not_counted_as_honored() {
         let router = ComputeRouter::new(all_devices(), standard_policy());
         let mut req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
-        req.preferred = Some(Engine::HexagonNpu);
+        req.preferred = Some(Engine::Npu);
         let decision = router.route(&req).unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert!(!decision.preferred_honored);
         assert!(decision.skipped.is_empty());
     }
@@ -2660,14 +3265,14 @@ mod tests {
         devices[0].present = false;
         let router = ComputeRouter::new(devices, standard_policy());
         let mut req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
-        req.preferred = Some(Engine::HexagonNpu);
+        req.preferred = Some(Engine::Npu);
         let decision = router.route(&req).unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert!(!decision.preferred_honored);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::NotPresent
             }]
         );
@@ -2687,11 +3292,11 @@ mod tests {
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
-                    engine: Engine::DirectMl,
+                    engine: Engine::Gpu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
@@ -2727,25 +3332,23 @@ mod tests {
     }
 
     #[test]
-    fn the_first_profile_reported_for_an_engine_governs() {
+    fn incompatible_first_profile_does_not_hide_other_devices() {
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_INT8, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 8u64 << 30, false),
         ];
         let router = ComputeRouter::new(devices, standard_policy());
         let decision = router
             .route(&request(fp16_spec(8, 6), fp16_spec(8, 6)))
             .unwrap();
-        // The second NPU profile carries FP16 but is ignored: the first
-        // profile governs, and it carries INT8 only. Vulkan is not
-        // reported at all.
-        assert_eq!(decision.engine, Engine::DirectMl);
+        // Format refusal belongs to the first device, not the whole class.
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::FormatUnsupported
                 },
                 Skipped {
@@ -2761,35 +3364,35 @@ mod tests {
         let router = ComputeRouter::new(all_devices(), standard_policy());
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let first = router.route(&req).unwrap();
-        assert_eq!(first.engine, Engine::HexagonNpu);
+        assert_eq!(first.engine, Engine::Npu);
         assert!(first.relocated.is_none());
         let fallback = router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::ExecutionFailed)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::ExecutionFailed)
             .unwrap();
-        assert_eq!(fallback.engine, Engine::DirectMl);
+        assert_eq!(fallback.engine, Engine::Gpu);
         assert_eq!(
             fallback.relocated,
             Some(Relocation {
-                from: Engine::HexagonNpu,
-                to: Engine::DirectMl,
+                from: Engine::Npu,
+                to: Engine::Gpu,
                 cause: RelocationCause::ExecutionFailed
             })
         );
         assert_eq!(
             fallback.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::Excluded
             }]
         );
         // The same failure always produces the same decision.
         let again = router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::ExecutionFailed)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::ExecutionFailed)
             .unwrap();
         assert_eq!(fallback, again);
         assert!(fallback
             .describe()
-            .contains("relocated from Hexagon NPU (execution failed)"));
+            .contains("relocated from NPU (execution failed)"));
     }
 
     #[test]
@@ -2797,13 +3400,13 @@ mod tests {
         let mut cpu = DeviceProfile::cpu();
         cpu.present = false;
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
             cpu,
         ];
         let router = ComputeRouter::new(devices, standard_policy());
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         match router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::Withdrawn)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::Withdrawn)
             .unwrap_err()
         {
             RouteError::NoEligibleEngine { skipped } => {
@@ -2811,11 +3414,11 @@ mod tests {
                     skipped,
                     vec![
                         Skipped {
-                            engine: Engine::HexagonNpu,
+                            engine: Engine::Npu,
                             reason: SkipReason::Excluded
                         },
                         Skipped {
-                            engine: Engine::DirectMl,
+                            engine: Engine::Gpu,
                             reason: SkipReason::NotPresent
                         },
                         Skipped {
@@ -2863,10 +3466,10 @@ mod tests {
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
         let text = decision.describe();
-        assert!(text.contains("DirectML batch 8"), "{text}");
+        assert!(text.contains("GPU batch 8"), "{text}");
         assert!(text.contains("144 bytes per sample"), "{text}");
         assert!(text.contains("4294967296 bytes budget"), "{text}");
-        assert!(text.contains("skipped Hexagon NPU (not present)"), "{text}");
+        assert!(text.contains("skipped NPU (not present)"), "{text}");
     }
 
     // -----------------------------------------------------------------------
@@ -2905,7 +3508,7 @@ mod tests {
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let plan = scheduler.plan(&req).unwrap();
         assert_eq!(plan.job, 7);
-        assert_eq!(plan.engine, Engine::HexagonNpu);
+        assert_eq!(plan.engine, Engine::Npu);
         assert_eq!(plan.batch, 8);
         assert_eq!(plan.per_sample_bytes, 144);
         assert_eq!(plan.budget_bytes, 4u64 << 30);
@@ -2919,7 +3522,7 @@ mod tests {
         assert_eq!(plan.total_dispatches, 64);
         assert!(plan.relocated.is_none());
         let text = plan.describe();
-        assert!(text.contains("job 7 on Hexagon NPU"), "{text}");
+        assert!(text.contains("job 7 on NPU"), "{text}");
         assert!(text.contains("64 tile dispatches"), "{text}");
     }
 
@@ -2929,21 +3532,21 @@ mod tests {
         let scheduler = Scheduler::new(router, TileShape::new(2, 3).unwrap(), 0);
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let plan = scheduler
-            .plan_after_failure(&req, Engine::HexagonNpu, RelocationCause::Withdrawn)
+            .plan_after_failure(&req, Engine::Npu, RelocationCause::Withdrawn)
             .unwrap();
-        assert_eq!(plan.engine, Engine::DirectMl);
+        assert_eq!(plan.engine, Engine::Gpu);
         assert_eq!(plan.batch, 8);
         assert_eq!(
             plan.relocated,
             Some(Relocation {
-                from: Engine::HexagonNpu,
-                to: Engine::DirectMl,
+                from: Engine::Npu,
+                to: Engine::Gpu,
                 cause: RelocationCause::Withdrawn
             })
         );
         assert_eq!(plan.total_dispatches, 64);
         let text = plan.describe();
-        assert!(text.contains("relocated from Hexagon NPU"), "{text}");
+        assert!(text.contains("relocated from NPU"), "{text}");
     }
 
     #[test]
@@ -3181,5 +3784,118 @@ mod tests {
             }
         }
         assert!(!product.contains("extern crate"));
+    }
+
+    #[test]
+    fn scheduler_respects_standard_performance_and_yolo_policies() {
+        let host = MemoryCapacity::new(128 << 30, 120 << 30, 0, 0, false);
+        let tile = TileShape::new(256, 256).unwrap();
+
+        // ~90.5 GiB per-sample workload (3 x 90000 x 90000 FP16 input+output = 97.2 GB):
+        // refused by Standard (64 GiB), admitted by Performance (126 GiB) and YOLO (unbounded).
+        let mid_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 90_000, 90_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let mid_req = ComputeRequest {
+            id: 1,
+            input: mid_spec.clone(),
+            output: mid_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        // 480 GB per-sample workload (3 x 200000 x 200000 FP16 input+output):
+        // refused by Standard and Performance, admitted by YOLO.
+        let huge_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 200_000, 200_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let huge_req = ComputeRequest {
+            id: 2,
+            input: huge_spec.clone(),
+            output: huge_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        let std_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Standard, host)),
+            tile,
+            4,
+        );
+        assert!(std_sched.plan(&mid_req).is_err(), "Standard 50% ceiling must refuse mid workload");
+        let std_huge = std_sched.plan(&huge_req).unwrap_err().to_string();
+        assert!(std_huge.contains("over budget"), "{std_huge}");
+
+        let perf_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Performance, host)),
+            tile,
+            4,
+        );
+        let perf_mid = perf_sched.plan(&mid_req).expect("Performance must admit mid workload");
+        assert_eq!(perf_mid.engine, Engine::Cpu);
+        assert!(perf_sched.plan(&huge_req).is_err(), "Performance ceiling must still refuse 480 GB workload");
+
+        let yolo_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Yolo, host)),
+            tile,
+            4,
+        );
+        let yolo_mid = yolo_sched.plan(&mid_req).expect("YOLO must admit mid workload");
+        assert_eq!(yolo_mid.engine, Engine::Cpu);
+        let yolo_huge = yolo_sched.plan(&huge_req).expect("YOLO must admit 200000x200000 workload");
+        assert_eq!(yolo_huge.engine, Engine::Cpu);
+        assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
+        assert!(yolo_huge.total_dispatches > 0);
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for pref in ["auto", "npu", "gpu", "cpu"] {
+            let valid = serde_json::json!({
+                "width": 640,
+                "height": 360,
+                "channels": 3,
+                "preferred": pref,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "status" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "channels": 0 }),
+            serde_json::json!({ "channels": -1 }),
+            serde_json::json!({ "channels": null }),
+            serde_json::json!({ "preferred": "CPU" }),
+            serde_json::json!({ "preferred": "NPU" }),
+            serde_json::json!({ "preferred": "GPU" }),
+            serde_json::json!({ "preferred": "AUTO" }),
+            serde_json::json!({ "preferred": "YOLO" }),
+            serde_json::json!({ "preferred": "dsp" }),
+            serde_json::json!({ "preferred": 123 }),
+            serde_json::json!({ "preferred": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
+        }
     }
 }

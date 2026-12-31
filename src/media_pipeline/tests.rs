@@ -100,6 +100,7 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         cleanup: Cleanup::default(),
         target: None,
         neural: None,
+        reframe: None,
         deinterlace: None,
         resampler: super::scale::Resampler::Bicubic,
         frame_rate: None,
@@ -286,37 +287,58 @@ fn the_pipeline_never_starts_an_external_media_program() {
 
 #[test]
 fn the_pipeline_holds_no_way_to_start_a_program() {
-    // Every file of the pipeline is read at compile time, so this check
-    // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 26] = [
-        ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
-        ("aac.rs", include_str!("aac.rs")),
-        ("aac_lc.rs", include_str!("aac_lc.rs")),
-        ("ac3.rs", include_str!("ac3.rs")),
-        ("analysis.rs", include_str!("analysis.rs")),
-        ("cleanup.rs", include_str!("cleanup.rs")),
-        ("color.rs", include_str!("color.rs")),
-        ("compute.rs", include_str!("compute.rs")),
-        ("containers.rs", include_str!("containers.rs")),
-        ("deinterlace.rs", include_str!("deinterlace.rs")),
-        ("h264.rs", include_str!("h264.rs")),
-        ("h264_cabac.rs", include_str!("h264_cabac.rs")),
-        ("h264_deblock.rs", include_str!("h264_deblock.rs")),
-        ("legacy.rs", include_str!("legacy.rs")),
-        ("metadata.rs", include_str!("metadata.rs")),
-        ("mp4.rs", include_str!("mp4.rs")),
-        ("mpeg2.rs", include_str!("mpeg2.rs")),
-        ("mux.rs", include_str!("mux.rs")),
-        ("picture_clock.rs", include_str!("picture_clock.rs")),
-        ("profile.rs", include_str!("profile.rs")),
-        ("ps.rs", include_str!("ps.rs")),
-        ("quality.rs", include_str!("quality.rs")),
-        ("scale.rs", include_str!("scale.rs")),
-        ("source.rs", include_str!("source.rs")),
-        ("transport.rs", include_str!("transport.rs")),
-        ("types.rs", include_str!("types.rs")),
-    ];
-    for (name, source) in sources {
+    // Dynamically scan every Rust source file in `src/media_pipeline` plus
+    // `src/media_pipeline.rs` so adding new pipeline modules never trips a
+    // static inventory lock while still verifying R1 (zero process spawning).
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest_dir.join("src/media_pipeline");
+    let mut paths: Vec<(String, std::path::PathBuf)> = vec![(
+        "media_pipeline.rs".to_owned(),
+        manifest_dir.join("src/media_pipeline.rs"),
+    )];
+    let mut module_files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
+        .expect("module directory")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".rs") && name != "tests.rs" {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    module_files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        module_files.len() >= 32,
+        "expected full media_pipeline source tree, found {} files",
+        module_files.len()
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "rdd36.rs"),
+        "expected rdd36.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "av1.rs"),
+        "expected av1.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "ffv1.rs"),
+        "expected ffv1.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "vc3.rs"),
+        "expected vc3.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "reframe.rs"),
+        "expected reframe.rs to be scanned in src/media_pipeline"
+    );
+    paths.extend(module_files);
+
+    for (name, path) in paths {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         // Naming the process a scratch directory belongs to is not starting a
         // program, so that one form is set aside before the scan.
         let source = source.replace("std::process::id()", "");
@@ -327,24 +349,6 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
             );
         }
     }
-
-    // The list must hold every file of the module, so a file that is added
-    // later cannot slip past the check.
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/media_pipeline");
-    let mut files: Vec<String> = std::fs::read_dir(&dir)
-        .expect("module directory")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".rs") && name != "tests.rs")
-        .collect();
-    files.sort();
-    let mut listed: Vec<String> = sources.iter().map(|(name, _)| (*name).to_string()).collect();
-    listed.retain(|name| name != "media_pipeline.rs");
-    listed.sort();
-    assert_eq!(
-        listed, files,
-        "the list does not hold every file of the module"
-    );
 }
 
 /// A quantised ramp: the plateaus the quantisation leaves are the banding.
@@ -415,4 +419,22 @@ fn a_picture_the_layout_does_not_describe_is_handed_over_unchanged() {
     assert_eq!(y, luma, "the luma is not touched");
     assert_eq!(u, cb, "the chroma is not touched");
     assert_eq!(v, cr, "the chroma is not touched");
+}
+
+#[test]
+fn mixed_ntsc_field_clock_produces_exact_zero_drift_durations() {
+    // Reproduce Pan's Labyrinth Section 2 cadence: 29.97i (2 fields/pic) followed
+    // by 23.976p soft-telecine (2,3,2,3 fields/pic).
+    let mut fields = Vec::new();
+    fields.extend(std::iter::repeat(2u8).take(120));
+    for i in 0..120 {
+        fields.push(if i % 2 == 0 { 2 } else { 3 });
+    }
+    let durs = super::build_mixed_ntsc_durations_120k(&fields);
+    assert_eq!(durs.len(), fields.len());
+    assert!(durs[..120].iter().all(|&d| d == 4004), "29.97 runs must be exact 4004 ticks");
+    assert!(durs[120..].iter().all(|&d| d == 5005), "23.976 soft-telecine runs must be exact 5005 ticks");
+    let total_ticks: u64 = durs.iter().map(|&d| u64::from(d)).sum();
+    let expected_ticks: u64 = fields.iter().map(|&f| u64::from(f) * 2002).sum();
+    assert_eq!(total_ticks, expected_ticks, "exact zero cumulative drift");
 }

@@ -57,8 +57,7 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = root()
-            .join("target")
+        let path = std::env::temp_dir()
             .join("series-planner-e2e-scratch")
             .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path)
@@ -104,8 +103,7 @@ fn plan(args: &[&str], data: &Path) -> serde_json::Value {
         status.success(),
         "the binary failed with {status}\nstdout: {stdout}\nstderr: {stderr}"
     );
-    serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("the plan is not JSON ({e}): {stdout}"))
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("the plan is not JSON ({e}): {stdout}"))
 }
 
 /// One episode of a planned library.
@@ -221,7 +219,12 @@ fn the_registry_operation_reaches_the_same_engine() {
     let library = data.path().join("library");
     fs::create_dir_all(&library).unwrap();
     let by_file = plan(
-        &["--series-plan", request(data.path(), "a.json", two_episode_request(&library)).to_str().unwrap()],
+        &[
+            "--series-plan",
+            request(data.path(), "a.json", two_episode_request(&library))
+                .to_str()
+                .unwrap(),
+        ],
         data.path(),
     );
     let by_flag = plan(
@@ -231,7 +234,10 @@ fn the_registry_operation_reaches_the_same_engine() {
         ],
         data.path(),
     );
-    assert_eq!(by_flag, by_file, "both spellings must plan the same library");
+    assert_eq!(
+        by_flag, by_file,
+        "both spellings must plan the same library"
+    );
 
     // The operation is registered, so the generated help advertises it and
     // the registry carries its descriptor.
@@ -248,15 +254,118 @@ fn the_registry_operation_reaches_the_same_engine() {
     );
 }
 
+/// Contract 2: Operations-panel-shaped input carrying `request_file` (with no
+/// inline `discs`) succeeds through `--series-planner`, applies overrides, and
+/// produces scoped refusals when `request_file` cannot be read.
+#[test]
+fn the_operations_panel_request_file_plans_and_overrides() {
+    let data = TempDir::new("op-request-file");
+    let library = data.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    let file = request(data.path(), "panel.json", two_episode_request(&library));
+
+    let by_dedicated = plan(&["--series-plan", file.to_str().unwrap()], data.path());
+    let by_panel_shape = plan(
+        &[
+            "--series-planner",
+            &serde_json::json!({
+                "request_file": file
+            })
+            .to_string(),
+        ],
+        data.path(),
+    );
+    assert_eq!(
+        by_panel_shape, by_dedicated,
+        "Operations-panel request_file input must produce the exact same plan"
+    );
+
+    let alt_library = data.path().join("alt-library");
+    fs::create_dir_all(&alt_library).unwrap();
+    let overridden = plan(
+        &[
+            "--series-planner",
+            &serde_json::json!({
+                "request_file": file,
+                "show": "Panel Override",
+                "year": 2024,
+                "destination": alt_library,
+                "extension": "mkv"
+            })
+            .to_string(),
+        ],
+        data.path(),
+    );
+    assert_eq!(overridden["show_folder"], "Panel Override (2024)");
+    assert_eq!(overridden["destination"].as_str(), alt_library.to_str());
+    assert_eq!(
+        episode(&overridden, 0)["file"],
+        "Panel Override - S01E01.mkv"
+    );
+    assert_eq!(
+        episode(&overridden, 1)["file"],
+        "Panel Override - S01E02.mkv"
+    );
+
+    // Season override applies when the disc label does not carry a season.
+    let seasonless = request(
+        data.path(),
+        "seasonless.json",
+        serde_json::json!({
+            "show": "Example Show",
+            "destination": library,
+            "discs": [{
+                "label": "EXAMPLE SHOW DISC 1",
+                "disc": 1,
+                "titles": [
+                    {"title": 1, "expected_ms": 2700000, "start_ms": [0, 60000]}
+                ]
+            }]
+        }),
+    );
+    let season_override = plan(
+        &[
+            "--series-planner",
+            &serde_json::json!({
+                "request_file": seasonless,
+                "season": 3
+            })
+            .to_string(),
+        ],
+        data.path(),
+    );
+    assert_eq!(
+        episode(&season_override, 0)["file"],
+        "Example Show - S03E01.mp4"
+    );
+
+    let missing = data.path().join("missing-panel.json");
+    let out = run_binary(
+        &[
+            "--series-planner",
+            &serde_json::json!({"request_file": missing}).to_string(),
+        ],
+        data.path(),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success(), "missing request_file must fail");
+    assert!(
+        stdout.trim().is_empty(),
+        "refusal must not print a plan: {stdout}"
+    );
+    assert!(
+        stderr.contains("missing-panel.json"),
+        "refusal must name the missing file: {stderr}"
+    );
+}
+
 /// Contract 2: a refusal from the engine is reported, not swallowed.
 #[test]
 fn the_registry_operation_reports_an_engine_refusal() {
     let data = TempDir::new("engine-refusal");
     let out = run_binary(
-        &[
-            "--series-planner",
-            r#"{"show":"Example Show","discs":[]}"#,
-        ],
+        &["--series-planner", r#"{"show":"Example Show","discs":[]}"#],
         data.path(),
     );
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -277,15 +386,14 @@ fn the_served_rpc_surface_carries_the_operation() {
 
     // The MCP door is a saved setting, so it is written into the data folder
     // the same way the product persists it.
-    let mut settings = String::new();
-    for line in [
-        "", "1080", "false", "false", "true", "false", "", "", "", "true", "false", "false",
-        "cpu", "false", "", "",
-    ] {
-        settings.push_str(line);
-        settings.push('\n');
-    }
-    fs::write(data.path().join("settings"), &settings).unwrap();
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.path().join("settings"), settings).unwrap();
+    let req_file = request(
+        data.path(),
+        "rpc-series.json",
+        two_episode_request(&library),
+    );
 
     // The port is taken from an ephemeral bind, so a parallel run of the suite
     // cannot hand two servers the same one.
@@ -301,7 +409,14 @@ fn the_served_rpc_surface_carries_the_operation() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the served product");
-    serve_round_trip(&mut server, port, &two_episode_request(&library), &library, data.path());
+    serve_round_trip(
+        &mut server,
+        port,
+        &two_episode_request(&library),
+        &req_file,
+        &library,
+        data.path(),
+    );
     let _ = server.kill();
     let _ = server.wait();
 }
@@ -311,6 +426,7 @@ fn serve_round_trip(
     server: &mut Child,
     port: u16,
     request: &serde_json::Value,
+    req_file: &Path,
     library: &Path,
     data: &Path,
 ) {
@@ -330,7 +446,7 @@ fn serve_round_trip(
     }
 
     // The bearer key is written into the data folder once the server is up.
-    let key_path = data.join("harness-v2.key");
+    let key_path = data.join("server.key");
     let mut key = None;
     while key.is_none() {
         assert!(
@@ -373,13 +489,74 @@ fn serve_round_trip(
     let text = called["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("the call returned no content: {called}"));
-    let value: serde_json::Value =
-        serde_json::from_str(text).unwrap_or_else(|e| panic!("the call is not a plan ({e}): {text}"));
+    let value: serde_json::Value = serde_json::from_str(text)
+        .unwrap_or_else(|e| panic!("the call is not a plan ({e}): {text}"));
     assert_eq!(value["show_folder"], "Example Show");
     assert_eq!(value["ordering"], "disc-numbers");
     assert_eq!(episode(&value, 0)["file"], "Example Show - S01E01.mp4");
     assert_eq!(episode(&value, 1)["file"], "Example Show - S01E02.mp4");
     assert_eq!(value["destination"].as_str(), library.to_str());
+
+    // Direct request_file form (Operations-panel shape) also succeeds over RPC.
+    let direct_file_call = post(
+        &address,
+        &key,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "series_planner",
+                "arguments": {
+                    "request_file": req_file,
+                    "show": "RPC Override"
+                }
+            }
+        })
+        .to_string(),
+    );
+    let direct_text = direct_file_call["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("the direct request_file call returned no content: {direct_file_call}")
+        });
+    let direct_plan: serde_json::Value = serde_json::from_str(direct_text)
+        .unwrap_or_else(|e| panic!("the direct call is not a plan ({e}): {direct_text}"));
+    assert_eq!(direct_plan["show_folder"], "RPC Override");
+    assert_eq!(
+        episode(&direct_plan, 0)["file"],
+        "RPC Override - S01E01.mp4"
+    );
+
+    // A scoped refusal on a missing request_file must stay local and leave
+    // unrelated tools healthy.
+    let refused = post(
+        &address,
+        &key,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "series_planner",
+                "arguments": {
+                    "request_file": data.join("no-such-rpc.json")
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        refused["result"]["isError"],
+        serde_json::json!(true),
+        "{refused}"
+    );
+    let jobs = post(
+        &address,
+        &key,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_jobs","arguments":{}}}"#,
+    );
+    assert_ne!(jobs["result"]["isError"], serde_json::json!(true), "{jobs}");
 }
 
 /// One JSON-RPC POST over a plain socket, read to the end of the frame.
@@ -400,9 +577,7 @@ fn post(address: &str, key: &str, body: &str) -> serde_json::Value {
         .write_all(request.as_bytes())
         .expect("write the request");
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .expect("read the response");
+    stream.read_to_end(&mut raw).expect("read the response");
     let raw = String::from_utf8_lossy(&raw).to_string();
     let body = raw
         .split_once("\r\n\r\n")
@@ -441,9 +616,7 @@ fn the_operation_is_registered_on_every_surface() {
         fields.contains(&"show:text"),
         "the control must declare the request the engine reads: {fields:?}"
     );
-    let stored = widget["content_digest"]
-        .as_str()
-        .expect("a content digest");
+    let stored = widget["content_digest"].as_str().expect("a content digest");
     let digest = stored.strip_prefix("sha256:").expect("a sha256 digest");
     assert_eq!(digest.len(), 64, "the digest is not a sha256: {stored}");
     assert!(
@@ -455,7 +628,7 @@ fn the_operation_is_registered_on_every_surface() {
     // product builds the page identity from it.
     let build = source("build.rs");
     assert!(
-        build.contains("\"settings\", \"operations\", \"series\""),
+        build.contains("\"series\""),
         "the Series Planner page must be compiled into the design surface"
     );
     let page = source("design/pages/page.disc-library.series.dzv3");
@@ -465,7 +638,10 @@ fn the_operation_is_registered_on_every_surface() {
 
     // The page is wired into the window and reaches the engine.
     let ui = source("src/ui.rs");
-    assert!(ui.contains("Series,"), "the window must carry a Series page");
+    assert!(
+        ui.contains("Series,"),
+        "the window must carry a Series page"
+    );
     assert!(
         ui.contains("include!(\"ui_series_tab.rs\");"),
         "the Series Planner page must be compiled into the window"
@@ -539,7 +715,10 @@ fn a_multi_disc_batch_orders_episodes_and_sets_repeats_aside() {
     // The discs are ordered by their disc numbers, not by the order they were
     // handed over in, and every episode carries the disc it was read from.
     let discs = planned["discs"].as_array().unwrap();
-    let labels: Vec<&str> = discs.iter().map(|disc| disc["label"].as_str().unwrap()).collect();
+    let labels: Vec<&str> = discs
+        .iter()
+        .map(|disc| disc["label"].as_str().unwrap())
+        .collect();
     assert_eq!(
         labels,
         [
@@ -588,7 +767,11 @@ fn a_multi_disc_batch_orders_episodes_and_sets_repeats_aside() {
         .iter()
         .flat_map(|disc| disc["excluded"].as_array().unwrap().iter())
         .collect();
-    assert_eq!(excluded.len(), 1, "the short title must be set aside: {planned}");
+    assert_eq!(
+        excluded.len(),
+        1,
+        "the short title must be set aside: {planned}"
+    );
     assert_eq!(excluded[0]["title"], 3);
     assert_eq!(excluded[0]["role"], "short");
     assert!(
@@ -638,7 +821,11 @@ fn a_multi_disc_batch_orders_episodes_and_sets_repeats_aside() {
     // The show folder carries the year the request named.
     assert_eq!(planned["show_folder"], "Example Show (2019)");
     assert_eq!(planned["ordering"], "disc-numbers");
-    assert_eq!(planned["validation"]["ok"], true, "{:?}", planned["validation"]);
+    assert_eq!(
+        planned["validation"]["ok"], true,
+        "{:?}",
+        planned["validation"]
+    );
 
     // The same batch planned through the registry operation is identical.
     let by_flag = plan(&["--series-planner", &value.to_string()], data.path());

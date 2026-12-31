@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc,
@@ -88,6 +88,13 @@ fn live_watch_renders_a_file_arriving_after_start_and_stops() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("watch process starts");
+    let stderr_drain = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut drained = Vec::new();
+            let _ = pipe.read_to_end(&mut drained);
+            drained
+        })
+    });
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -135,7 +142,10 @@ fn live_watch_renders_a_file_arriving_after_start_and_stops() {
     }
     child.stdin.as_mut().unwrap().write_all(b"stop\n").unwrap();
     let status = child.wait().unwrap();
-    assert!(status.success());
+    let stderr = stderr_drain
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
     assert!(observed, "watch did not render a settled arriving source");
     assert!(fs::metadata(output).unwrap().len() > 44);
     assert!(fs::metadata(second).unwrap().len() > 44);

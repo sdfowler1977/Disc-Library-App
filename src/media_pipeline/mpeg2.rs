@@ -387,6 +387,7 @@ pub struct DecodedFrame {
     pub cr: Vec<u8>,
     pub top_field_first: bool,
     pub repeat_first_field: bool,
+    pub progressive_frame: bool,
 }
 
 fn read_vlc_dc_size(br: &mut BitReader, luma: bool) -> Result<u8, String> {
@@ -691,6 +692,7 @@ fn read_block(
     qscale: i32,
     alternate: bool,
     table_one: bool,
+    mut ac: Option<&mut [u64; 64]>,
 ) -> Result<[i16; 64], String> {
     let mut coeff = [0i32; 64];
     if intra {
@@ -714,6 +716,13 @@ fn read_block(
         } else {
             ZIGZAG[scan_pos]
         };
+        if idx != 0 {
+            if let Some(hist) = ac.as_deref_mut() {
+                if let Some(bin) = hist.get_mut(level.unsigned_abs() as usize) {
+                    *bin += 1;
+                }
+            }
+        }
         coeff[idx] = inverse_quantize(level, matrix[idx], qscale, intra);
         count += 1;
         if count > 64 {
@@ -897,6 +906,9 @@ pub struct SequenceInfo {
     pub aspect: VideoAspect,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
 }
 
 /// The frame rates MPEG-2 can signal, as numerator and denominator.
@@ -964,6 +976,9 @@ impl Sequence {
                 aspect,
                 frame_rate_num,
                 frame_rate_den,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [intra, inter],
@@ -984,6 +999,19 @@ impl Sequence {
         b.skip(9)?;
         self.info.frame_rate_num *= 1 + b.bits(2)?;
         self.info.frame_rate_den *= 1 + b.bits(5)?;
+        Ok(())
+    }
+    fn display_extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
+        let _video_format = b.bits(3)?;
+        let colour_description = b.bit()? != 0;
+        if colour_description {
+            let primaries = b.bits(8)? as u8;
+            let transfer = b.bits(8)? as u8;
+            let matrix = b.bits(8)? as u8;
+            self.info.color_primaries = Some(primaries);
+            self.info.transfer_characteristics = Some(transfer);
+            self.info.matrix_coefficients = Some(matrix);
+        }
         Ok(())
     }
     fn size(&self) -> VideoResult<(usize, usize)> {
@@ -1010,6 +1038,7 @@ struct Picture {
     table: bool,
     alternate: bool,
     repeat: bool,
+    progressive_frame: bool,
 }
 impl Picture {
     fn parse(data: &[u8]) -> VideoResult<Self> {
@@ -1050,7 +1079,8 @@ impl Picture {
         self.table = b.bit()? != 0;
         self.alternate = b.bit()? != 0;
         self.repeat = b.bit()? != 0;
-        b.skip(2)?;
+        let _chroma_420_type = b.bit()?;
+        self.progressive_frame = b.bit()? != 0;
         if b.bit()? != 0 {
             b.skip(20)?
         }
@@ -1059,11 +1089,10 @@ impl Picture {
     fn field(&self) -> bool {
         self.structure != 3
     }
-    fn display_extension(&self, b: &mut BitReader, progressive_sequence: bool) -> VideoResult<()> {
-        if self.structure == 0 {
-            return Err("picture display extension before picture coding extension".into());
-        }
-        let offsets = if progressive_sequence {
+    // Display offsets count whole frames in a progressive sequence, fields
+    // otherwise. This is also the presentation duration of this picture.
+    fn display_offsets(&self, progressive_sequence: bool) -> u8 {
+        if progressive_sequence {
             if self.repeat {
                 if self.top { 3 } else { 2 }
             } else {
@@ -1075,8 +1104,13 @@ impl Picture {
             3
         } else {
             2
-        };
-        for _ in 0..offsets {
+        }
+    }
+    fn display_extension(&self, b: &mut BitReader, progressive_sequence: bool) -> VideoResult<()> {
+        if self.structure == 0 {
+            return Err("picture display extension before picture coding extension".into());
+        }
+        for _ in 0..self.display_offsets(progressive_sequence) {
             b.bits(16)?; // signed horizontal offset
             if b.bit()? != 1 {
                 return Err("missing picture display marker".into());
@@ -1205,6 +1239,19 @@ impl Motion {
 }
 
 type Pixels = [u8; 384];
+/// The prediction direction and first vector a decoded macroblock used, kept
+/// so a neighbouring macroblock lost to damage can borrow its motion.
+type MbMotion = Option<(usize, Vector)>;
+fn mb_motion(m: &Motion) -> MbMotion {
+    let d = if m.dirs & FORWARD != 0 {
+        0
+    } else if m.dirs & BACKWARD != 0 {
+        1
+    } else {
+        return None;
+    };
+    Some((d, m.vectors[d][0]))
+}
 struct Reconstruction<'a> {
     seq: &'a Sequence,
     pic: &'a Picture,
@@ -1368,7 +1415,16 @@ impl Reconstruction<'_> {
         }
         Ok(dst)
     }
-    fn slice(&self, row: usize, data: &[u8]) -> SliceResult<(usize, Vec<Pixels>)> {
+    fn slice(&self, row: usize, data: &[u8]) -> SliceResult<(usize, Vec<Pixels>, Vec<MbMotion>)> {
+        self.slice_with_coding(row, data, None)
+    }
+
+    fn slice_with_coding(
+        &self,
+        row: usize,
+        data: &[u8],
+        mut coding: Option<&mut MpegCodingStats>,
+    ) -> SliceResult<(usize, Vec<Pixels>, Vec<MbMotion>)> {
         let p = self.pic;
         let mut b = BitReader::new(data);
         if self.seq.info.height > 2800 {
@@ -1401,6 +1457,7 @@ impl Reconstruction<'_> {
             ));
         }
         let mut blocks = Vec::new();
+        let mut motions: Vec<MbMotion> = Vec::new();
         if row >= self.rows {
             return Err("slice outside picture".into());
         }
@@ -1489,6 +1546,12 @@ impl Reconstruction<'_> {
                 } else {
                     0
                 };
+                let mut histogram = coding.as_deref_mut().map(|stats| {
+                    *stats.scales.entry(q as u8).or_default() += 1;
+                    stats.intra += u64::from(intra);
+                    stats.residual += u64::from(pattern & 60 != 0);
+                    stats.ac.entry((q as u8, intra)).or_insert([0; 64])
+                });
                 for k in 0..6 {
                     if pattern & (32 >> k) == 0 {
                         continue;
@@ -1505,6 +1568,7 @@ impl Reconstruction<'_> {
                         q,
                         p.alternate,
                         p.table,
+                        if k < 4 { histogram.as_deref_mut() } else { None },
                     )?;
                     let (offset, stride) = if k >= 4 {
                         (256 + 64 * (k - 4), 8)
@@ -1526,6 +1590,7 @@ impl Reconstruction<'_> {
                 slice_context(error, data, b.pos, addr % self.cols + 1, row + 1)
             })?;
             blocks.push(pixels);
+            motions.push(if flags & INTRA != 0 { None } else { mb_motion(&m) });
             previous_coded = Some((addr, current_address_pos, type_pos));
             if addr + 1 == limit {
                 break;
@@ -1557,6 +1622,9 @@ impl Reconstruction<'_> {
                 ));
             }
             if inc > 1 {
+                if let Some(stats) = coding.as_deref_mut() {
+                    stats.skipped += (inc - 1) as u64;
+                }
                 // P skips reset to zero displacement. B skips retain the last
                 // directions and predictors, with frame or same-parity sampling.
                 dc = base;
@@ -1583,26 +1651,227 @@ impl Reconstruction<'_> {
                 for i in 1..inc {
                     blocks.push(self.predict(addr + i, &skipped).map_err(|e| {
                         slice_context(e, data, b.pos, (addr + i) % self.cols + 1, row + 1)
-                    })?)
+                    })?);
+                    motions.push(mb_motion(&skipped));
                 }
             }
         }
-        Ok((start, blocks))
+        Ok((start, blocks, motions))
     }
 
-    fn render(&self, slices: &[(usize, &[u8])], out: &mut DecodedFrame) -> SliceResult<()> {
+    fn put_mb(&self, out: &mut DecodedFrame, addr: usize, mb: &Pixels) {
+        let step = 1 + usize::from(self.pic.field());
+        for (plane, (side, offset)) in [&mut out.y, &mut out.cb, &mut out.cr]
+            .into_iter()
+            .zip([(16, 0), (8, 256), (8, 320)])
+        {
+            let width = self.cols * side;
+            let base = (addr / self.cols * side * step + self.pic.parity()) * width
+                + addr % self.cols * side;
+            for y in 0..side {
+                plane[base + y * step * width..][..side]
+                    .copy_from_slice(&mb[offset + y * side..][..side]);
+            }
+        }
+    }
+
+    /// Error-resilient reconstruction for damaged discs.
+    ///
+    /// Every slice that decodes cleanly is kept. A slice that fails its syntax
+    /// check is discarded whole (the bits before the detected error may already
+    /// be desynchronised), and every macroblock left uncovered, whether from a
+    /// failed slice or from slices lost with unreadable sectors, is concealed:
+    /// temporally from the reference picture along the motion of the nearest
+    /// decoded neighbours, or, when no reference exists, by vertical
+    /// interpolation between the nearest intact macroblocks. Returns the number
+    /// of concealed macroblocks.
+    fn render_resilient(
+        &self,
+        slices: &[(usize, &[u8])],
+        out: &mut DecodedFrame,
+    ) -> SliceResult<usize> {
+        type Decoded = SliceResult<(usize, Vec<Pixels>, Vec<MbMotion>)>;
+        let total = self.cols * self.rows;
+        let results: Vec<Decoded> = if slices.is_empty() {
+            Vec::new()
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8)
+                .min(slices.len());
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = slices
+                    .chunks(slices.len().div_ceil(workers))
+                    .map(|chunk| {
+                        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            chunk.iter().map(|&(r, d)| self.slice(r, d)).collect::<Vec<_>>()
+                        });
+                        (chunk, worker)
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(slices.len());
+                for (chunk, worker) in handles {
+                    match worker {
+                        Ok(handle) => match handle.join() {
+                            Ok(list) => all.extend(list),
+                            Err(_) => all.push(Err("slice worker failed".into())),
+                        },
+                        Err(_) => all.extend(chunk.iter().map(|&(r, d)| self.slice(r, d))),
+                    }
+                }
+                all
+            })
+        };
+        // A missing reference is a stream-position question (leading B or a
+        // random-access P), never damage. Keep the established handling.
+        if let Some(Err(SliceError::MissingReference(message))) = results
+            .iter()
+            .find(|r| matches!(r, Err(SliceError::MissingReference(_))))
+        {
+            return Err(SliceError::MissingReference(message.clone()));
+        }
+        let mut decoded = vec![false; total];
+        let mut motion: Vec<MbMotion> = vec![None; total];
+        for (start, blocks, motions) in results.into_iter().flatten() {
+            let end = start + blocks.len();
+            if blocks.is_empty()
+                || end > total
+                || motions.len() != blocks.len()
+                || decoded[start..end].iter().any(|&d| d)
+            {
+                continue;
+            }
+            for (i, mb) in blocks.iter().enumerate() {
+                self.put_mb(out, start + i, mb);
+            }
+            decoded[start..end].fill(true);
+            motion[start..end].copy_from_slice(&motions);
+        }
+        let mut known = decoded.clone();
+        let mut spatial = Vec::new();
+        let mut concealed = 0;
+        for addr in 0..total {
+            if decoded[addr] {
+                continue;
+            }
+            concealed += 1;
+            match self.conceal_temporal(addr, &decoded, &motion) {
+                Some(mb) => {
+                    self.put_mb(out, addr, &mb);
+                    known[addr] = true;
+                }
+                None => spatial.push(addr),
+            }
+        }
+        for addr in spatial {
+            self.conceal_spatial(out, addr, &known);
+        }
+        Ok(concealed)
+    }
+
+    /// Predict a lost macroblock from the reference along the median motion of
+    /// the nearest decoded neighbours in its column and row.
+    fn conceal_temporal(&self, addr: usize, decoded: &[bool], motion: &[MbMotion]) -> Option<Pixels> {
+        let (col, row) = (addr % self.cols, addr / self.cols);
+        let up = (0..row).rev().map(|r| r * self.cols + col).find(|&a| decoded[a]);
+        let down = (row + 1..self.rows).map(|r| r * self.cols + col).find(|&a| decoded[a]);
+        let left = (col > 0).then(|| addr - 1).filter(|&a| decoded[a]);
+        let right = (col + 1 < self.cols).then(|| addr + 1).filter(|&a| decoded[a]);
+        let found: Vec<(usize, Vector)> = [up, down, left, right]
+            .into_iter()
+            .flatten()
+            .filter_map(|a| motion[a])
+            .filter(|&(d, _)| self.refs[d].is_some())
+            .collect();
+        let forward = found.iter().filter(|f| f.0 == 0).count();
+        let dir = if found.is_empty() {
+            if self.refs[0].is_some() {
+                0
+            } else if self.refs[1].is_some() {
+                1
+            } else {
+                return None;
+            }
+        } else if forward * 2 >= found.len() {
+            0
+        } else {
+            1
+        };
+        let vectors: Vec<Vector> = found.iter().filter(|f| f.0 == dir).map(|f| f.1).collect();
+        let median = |axis: usize| -> i32 {
+            let mut v: Vec<i32> = vectors.iter().map(|m| m[axis]).collect();
+            v.sort_unstable();
+            match v.len() {
+                0 => 0,
+                n if n % 2 == 1 => v[n / 2],
+                n => (v[n / 2 - 1] + v[n / 2]) / 2,
+            }
+        };
+        let v = [median(0), median(1)];
+        let mut m = Motion {
+            dirs: FORWARD << dir,
+            mode: if self.pic.field() { 1 } else { 2 },
+            select: [[self.pic.parity(); 2]; 2],
+            ..Motion::default()
+        };
+        m.vectors[dir] = [v, v];
+        self.predict(addr, &m).ok()
+    }
+
+    /// Fill a lost macroblock with no usable reference by interpolating each
+    /// column between the nearest intact lines above and below it.
+    fn conceal_spatial(&self, out: &mut DecodedFrame, addr: usize, known: &[bool]) {
+        let step = 1 + usize::from(self.pic.field());
+        let parity = self.pic.parity();
+        let (col, row) = (addr % self.cols, addr / self.cols);
+        let above = (0..row).rev().find(|&r| known[r * self.cols + col]);
+        let below = (row + 1..self.rows).find(|&r| known[r * self.cols + col]);
+        for (plane, side) in [(&mut out.y, 16usize), (&mut out.cb, 8), (&mut out.cr, 8)] {
+            let width = self.cols * side;
+            let at = |line: usize, x: usize| (line * step + parity) * width + col * side + x;
+            let top = above.map(|r| (r + 1) * side - 1);
+            let bottom = below.map(|r| r * side);
+            for x in 0..side {
+                let a = top.map(|l| i32::from(plane[at(l, x)]));
+                let b = bottom.map(|l| i32::from(plane[at(l, x)]));
+                for y in 0..side {
+                    let line = row * side + y;
+                    let value = match (top.zip(a), bottom.zip(b)) {
+                        (Some((ta, a)), Some((tb, b))) => {
+                            let span = (tb - ta) as i32;
+                            let t = (line - ta) as i32;
+                            (a * (span - t) + b * t + span / 2) / span
+                        }
+                        (Some((_, a)), None) => a,
+                        (None, Some((_, b))) => b,
+                        (None, None) => 128,
+                    };
+                    plane[at(line, x)] = value.clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+
+    fn render(
+        &self,
+        slices: &[(usize, &[u8])],
+        out: &mut DecodedFrame,
+        mut coding: Option<&mut CodingQueue>,
+    ) -> SliceResult<()> {
         let total = self.cols * self.rows;
         if slices.is_empty() || slices.len() > total {
             return Err("invalid number of picture slices".into());
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8)
-            .min(slices.len());
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let measure = coding.is_some();
+        let workers = coding.as_ref().map_or(cpus.min(8), |q| q.workers).min(slices.len());
         let mut next = 0;
-        let mut publish = |(start, blocks): (usize, Vec<Pixels>)| -> SliceResult<()> {
+        let mut publish = |(start, blocks, stats): (usize, Vec<Pixels>, Option<MpegCodingStats>)| -> SliceResult<()> {
             if start != next {
                 return Err(format!("slice discontinuity at {start}, expected {next}").into());
+            }
+            if let (Some(queue), Some(stats)) = (coding.as_deref_mut(), stats) {
+                queue.field.add_slice(stats);
             }
             for mb in blocks {
                 let step = 1 + usize::from(self.pic.field());
@@ -1624,7 +1893,13 @@ impl Reconstruction<'_> {
         };
         std::thread::scope(|scope| -> SliceResult<()> {
             let decode = |&(r, data): &(usize, &[u8])| {
-                self.slice(r, data).map_err(|e| match e {
+                let mut stats = measure.then(MpegCodingStats::default);
+                self.slice_with_coding(r, data, stats.as_mut()).map(|(start, blocks, _)| {
+                    if let Some(stats) = &mut stats {
+                        stats.slice_bytes = data.len() as u64;
+                    }
+                    (start, blocks, stats)
+                }).map_err(|e| match e {
                     SliceError::Syntax(msg) => {
                         SliceError::Syntax(format!("slice {}: {msg}", r + 1))
                     }
@@ -1642,12 +1917,12 @@ impl Reconstruction<'_> {
                         chunk
                             .iter()
                             .map(|s| {
-                                let (start, blocks) = decode(s)?;
+                                let (start, blocks, stats) = decode(s)?;
                                 if expected.is_some_and(|i| i != start) {
                                     return Err("overlapping or missing slice".into());
                                 }
                                 expected = Some(start + blocks.len());
-                                Ok((start, blocks))
+                                Ok((start, blocks, stats))
                             })
                             .collect::<SliceResult<Vec<_>>>()
                     })
@@ -1679,8 +1954,28 @@ impl Reconstruction<'_> {
     }
 }
 
-fn visible(frame: &DecodedFrame, info: SequenceInfo) -> DecodedFrame {
-    let mut out = frame.clone();
+fn picture_plane(len: usize, source: Option<&[u8]>) -> VideoResult<Vec<u8>> {
+    let mut plane = Vec::new();
+    plane.try_reserve_exact(len).map_err(|_| "Cannot allocate MPEG picture plane")?;
+    if let Some(bytes) = source {
+        plane.extend_from_slice(bytes);
+    } else {
+        plane.resize(len, 0);
+    }
+    Ok(plane)
+}
+
+fn picture_copy(frame: &DecodedFrame) -> VideoResult<DecodedFrame> {
+    Ok(DecodedFrame {
+        y: picture_plane(frame.y.len(), Some(&frame.y))?,
+        cb: picture_plane(frame.cb.len(), Some(&frame.cb))?,
+        cr: picture_plane(frame.cr.len(), Some(&frame.cr))?,
+        ..*frame
+    })
+}
+
+fn visible(frame: &DecodedFrame, info: SequenceInfo) -> VideoResult<DecodedFrame> {
+    let mut out = picture_copy(frame)?;
     for (plane, scale) in [(&mut out.y, 1), (&mut out.cb, 2), (&mut out.cr, 2)] {
         let w = info.width.div_ceil(scale);
         let h = info.height.div_ceil(scale);
@@ -1694,11 +1989,115 @@ fn visible(frame: &DecodedFrame, info: SequenceInfo) -> DecodedFrame {
     }
     out.width = info.width;
     out.height = info.height;
-    out
+    Ok(out)
+}
+
+/// What error concealment repaired while decoding a damaged stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mpeg2Damage {
+    /// Macroblocks reconstructed from the bitstream.
+    pub decoded_macroblocks: u64,
+    /// Macroblocks rebuilt by concealment instead.
+    pub concealed_macroblocks: u64,
+    /// Pictures that needed any concealment.
+    pub damaged_pictures: u64,
+    /// Lost pictures replaced by repeating the last shown picture, so the
+    /// picture count (and therefore A/V sync) is preserved.
+    pub inserted_pictures: u64,
+    /// Picture packets whose headers were too damaged to decode at all.
+    pub skipped_packets: u64,
+    /// Program stream packets skipped while resynchronising on a pack header.
+    pub resynced_packets: u64,
+}
+impl Mpeg2Damage {
+    pub fn any(&self) -> bool {
+        self.concealed_macroblocks + self.inserted_pictures + self.skipped_packets + self.resynced_packets > 0
+    }
+}
+static PUBLISHED_DAMAGE: std::sync::Mutex<Mpeg2Damage> = std::sync::Mutex::new(Mpeg2Damage {
+    decoded_macroblocks: 0,
+    concealed_macroblocks: 0,
+    damaged_pictures: 0,
+    inserted_pictures: 0,
+    skipped_packets: 0,
+    resynced_packets: 0,
+});
+/// Record what a finished delivery decode concealed, for the caller that
+/// verifies the delivered picture count against the source.
+pub fn publish_damage(damage: Mpeg2Damage) {
+    if let Ok(mut slot) = PUBLISHED_DAMAGE.lock() {
+        *slot = damage;
+    }
+}
+/// Take (and clear) the report of the last finished delivery decode.
+pub fn take_published_damage() -> Mpeg2Damage {
+    PUBLISHED_DAMAGE.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default()
+}
+impl std::fmt::Display for Mpeg2Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MPEG-2 error concealment: {} of {} macroblocks concealed in {} damaged pictures, {} lost pictures filled, {} unreadable picture packets, {} program stream resyncs",
+            self.concealed_macroblocks,
+            self.decoded_macroblocks + self.concealed_macroblocks,
+            self.damaged_pictures,
+            self.inserted_pictures,
+            self.skipped_packets,
+            self.resynced_packets
+        )
+    }
+}
+/// The longest run of lost pictures filled within one group of pictures.
+const MAX_FILLED_GAP: u32 = 6;
+/// Consecutive pictures more than half concealed before the source is
+/// declared too damaged to deliver (three seconds of film).
+const MAX_HEAVY_RUN: u32 = 90;
+/// Picture packets that may be skipped before the source is declared damaged.
+const MAX_SKIPPED_PACKETS: u64 = 240;
+
+/// Macroblock quantizers and payload sizes, paired with the displayed picture
+/// across B-picture reordering and across the two fields of a frame.
+#[derive(Default)]
+pub struct MpegCodingStats {
+    pub scales: std::collections::BTreeMap<u8, u64>,
+    pub ac: std::collections::BTreeMap<(u8, bool), [u64; 64]>,
+    pub intra: u64,
+    pub skipped: u64,
+    pub residual: u64,
+    pub slice_bytes: u64,
+    pub frame_rate: (u32, u32),
+    pub display_fields: u8,
+}
+
+impl MpegCodingStats {
+    fn add_slice(&mut self, slice: Self) {
+        self.slice_bytes += slice.slice_bytes;
+        self.intra += slice.intra;
+        self.skipped += slice.skipped;
+        self.residual += slice.residual;
+        for (scale, count) in slice.scales {
+            *self.scales.entry(scale).or_default() += count;
+        }
+        for (key, hist) in slice.ac {
+            let total = self.ac.entry(key).or_insert([0; 64]);
+            for (bin, count) in total.iter_mut().zip(hist) {
+                *bin += count;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodingQueue {
+    workers: usize,
+    field: MpegCodingStats,
+    anchor: Option<MpegCodingStats>,
+    displayed: Vec<MpegCodingStats>,
 }
 
 #[derive(Default)]
 struct Decoder {
+    coding: Option<Box<CodingQueue>>,
     anchor: u32,
     picture_index: usize,
     seq: Option<Sequence>,
@@ -1707,20 +2106,118 @@ struct Decoder {
     pending: Option<(Picture, DecodedFrame)>,
     dropped_field: Option<(u32, usize)>,
     geometry: Option<SequenceInfo>,
+    resilient: bool,
+    damage: Mpeg2Damage,
+    gop: u64,
+    latest_meta: (u64, u32),
+    previous_meta: (u64, u32),
+    last_emitted: Option<((u64, u32), DecodedFrame)>,
+    heavy_run: u32,
 }
 impl Decoder {
+    /// Hand a picture to the caller in display order. In resilient mode a
+    /// temporal-reference gap inside one group of pictures means pictures were
+    /// lost with unreadable data (ISO/IEC 13818-2 increments temporal_reference
+    /// by one per frame); repeat the last shown picture for each so the picture
+    /// count, and therefore audio/video sync, is preserved.
+    fn emit(&mut self, out: &mut Vec<DecodedFrame>, frame: DecodedFrame, meta: (u64, u32)) {
+        if self.resilient {
+            if let Some((last, shown)) = &self.last_emitted {
+                if last.0 == meta.0
+                    && meta.1 > last.1 + 1
+                    && meta.1 - last.1 - 1 <= MAX_FILLED_GAP
+                {
+                    let gap = meta.1 - last.1 - 1;
+                    eprintln!("Warning: refilled {gap} MPEG-2 picture(s) lost before picture {}", self.picture_index);
+                    for _ in 0..gap {
+                        out.push(shown.clone());
+                    }
+                    self.damage.inserted_pictures += u64::from(gap);
+                }
+            }
+            self.last_emitted = Some((meta, frame.clone()));
+        }
+        out.push(frame);
+    }
+    /// Drop a picture packet whose headers cannot be decoded (resilient mode).
+    fn skip_damaged_packet(&mut self, error: &str) -> VideoResult<()> {
+        self.pending = None;
+        self.dropped_field = None;
+        self.damage.skipped_packets += 1;
+        if self.damage.skipped_packets > MAX_SKIPPED_PACKETS {
+            return Err(format!(
+                "Damaged DVD picture or sound. {} MPEG-2 picture packets were unreadable; last near picture {}: {error}",
+                self.damage.skipped_packets, self.picture_index
+            ));
+        }
+        if self.damage.skipped_packets <= 20 {
+            eprintln!("Warning: concealed an unreadable MPEG-2 picture packet near picture {} ({error})", self.picture_index);
+        }
+        Ok(())
+    }
+    /// Account one concealed picture and refuse a source too damaged to deliver.
+    fn record_concealment(&mut self, concealed: usize, total: usize, kind: u8) -> VideoResult<()> {
+        self.damage.decoded_macroblocks += (total - concealed) as u64;
+        self.damage.concealed_macroblocks += concealed as u64;
+        if concealed == 0 {
+            self.heavy_run = 0;
+            return Ok(());
+        }
+        self.damage.damaged_pictures += 1;
+        if self.damage.damaged_pictures <= 20 {
+            let label = match kind {
+                1 => "I",
+                2 => "P",
+                _ => "B",
+            };
+            eprintln!(
+                "Warning: concealed {concealed} of {total} damaged macroblocks in picture {} ({label})",
+                self.picture_index
+            );
+        }
+        self.heavy_run = if concealed * 2 > total { self.heavy_run + 1 } else { 0 };
+        let seen = self.damage.decoded_macroblocks + self.damage.concealed_macroblocks;
+        if self.heavy_run > MAX_HEAVY_RUN
+            || (self.damage.damaged_pictures >= 60
+                && seen >= total as u64 * 1800
+                && self.damage.concealed_macroblocks * 50 > seen)
+        {
+            return Err(format!(
+                "Damaged DVD picture or sound. Too much of the MPEG-2 picture is unreadable to conceal near picture {} ({}).",
+                self.picture_index, self.damage
+            ));
+        }
+        Ok(())
+    }
     fn flush(&mut self, out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
         self.dropped_field = None;
         if self.pending.is_some() {
-            return Err("missing second field".into());
+            if !self.resilient {
+                return Err("missing second field".into());
+            }
+            // A lone first field whose partner was lost with damaged data.
+            self.pending = None;
+            self.damage.skipped_packets += 1;
         }
         if let (Some(frame), Some(info)) = (self.latest.take(), self.geometry.take()) {
-            out.push(visible(&frame, info))
+            let shown = visible(&frame, info)?;
+            if let Some(q) = &mut self.coding {
+                if let Some(stats) = q.anchor.take() {
+                    q.displayed.push(stats);
+                }
+            }
+            let meta = self.latest_meta;
+            self.emit(out, shown, meta);
         }
         self.previous = None;
         Ok(())
     }
-    fn packet(&mut self, bytes: &[u8], out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
+    fn packet(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<DecodedFrame>,
+        admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    ) -> VideoResult<()> {
         let mut pic = None;
         let mut slices = Vec::new();
         let mut offset = 0;
@@ -1733,6 +2230,7 @@ impl Decoder {
             offset += 4 + len;
             match code {
                 0xb8 if self.seq.is_some() => {
+                    self.gop += 1;
                     let mut b = BitReader::new(data);
                     b.skip(24)?;
                     b.skip(2)?;
@@ -1758,6 +2256,9 @@ impl Decoder {
                         1 if !extended => {
                             seq.extension(&mut b)?;
                             extended = true
+                        }
+                        2 => {
+                            let _ = seq.display_extension(&mut b);
                         }
                         3 => {
                             // Table 7-5 assigns both 4:2:0 components the luma
@@ -1791,6 +2292,14 @@ impl Decoder {
                     } else {
                         0
                     };
+                    if slices.len() == slices.capacity() {
+                        let next = slices.capacity().max(4).checked_mul(2)
+                            .ok_or("MPEG slice table overflow")?;
+                        admit(next.checked_mul(std::mem::size_of::<(usize, &[u8])>())
+                            .ok_or("MPEG slice table overflow")?, None)?;
+                        slices.try_reserve_exact(next - slices.len())
+                            .map_err(|_| "Cannot allocate MPEG slice index")?;
+                    }
                     slices.push(((extension << 7) + code as usize - 1, data));
                 }
                 _ => {}
@@ -1800,6 +2309,15 @@ impl Decoder {
         self.picture_index += 1;
         let seq = self.seq.as_ref().unwrap();
         let (w, h) = seq.size()?;
+        // Use the coded, padded dimensions after the sequence extension. The
+        // container's display rectangle is not an upper bound for this work.
+        let coded = w.checked_mul(h).ok_or("MPEG coded picture size overflow")?;
+        let index_bytes = slices.capacity() * std::mem::size_of::<(usize, &[u8])>();
+        // Two anchors, fields, reconstruction and output copies, plus at
+        // most eight independently reconstructed slice groups and RGB.
+        let workspace = coded.checked_mul(40).and_then(|n| n.checked_add(index_bytes))
+            .ok_or("MPEG picture workspace overflow")?;
+        admit(workspace, Some(seq.info))?;
         if p.structure == 0 || seq.progressive && p.field() {
             return Err("invalid or missing picture coding extension".into());
         }
@@ -1813,7 +2331,6 @@ impl Decoder {
         {
             self.flush(out)?;
         }
-        let seq = self.seq.as_ref().unwrap();
         if let Some((time, structure)) = self.dropped_field.take() {
             if p.kind == 2 && p.field() && p.time == time && p.structure != structure {
                 return Ok(());
@@ -1829,9 +2346,16 @@ impl Decoder {
                 || (p.kind == 3) != (a.kind == 3)
                 || (a.kind == 2 && p.kind == 1)
             {
-                return Err("unpaired MPEG-2 fields".into());
+                if !self.resilient {
+                    return Err("unpaired MPEG-2 fields".into());
+                }
+                // The partner field was lost with damaged data. Drop the lone
+                // field and decode this picture on its own.
+                self.pending = None;
+                self.damage.skipped_packets += 1;
             }
         }
+        let seq = self.seq.as_ref().unwrap();
         if self.pending.is_none() && self.latest.is_none() && p.kind == 3 {
             return Ok(());
         }
@@ -1844,32 +2368,44 @@ impl Decoder {
                 .as_ref()
                 .is_none_or(|(first, _)| first.kind == 2);
         let first = self.pending.as_ref().map(|(_, f)| f);
-        let mut frame = first.cloned().unwrap_or_else(|| DecodedFrame {
+        let mut frame = if let Some(field) = first { picture_copy(field)? } else { DecodedFrame {
             coding_type: p.kind,
             width: w,
             height: h,
-            y: vec![0; w * h],
-            cb: vec![0; w * h / 4],
-            cr: vec![0; w * h / 4],
+            y: picture_plane(coded, None)?,
+            cb: picture_plane(coded / 4, None)?,
+            cr: picture_plane(coded / 4, None)?,
             top_field_first: if p.field() { p.parity() == 0 } else { p.top },
             repeat_first_field: p.repeat,
-        });
+            progressive_frame: p.progressive_frame,
+        }};
         let refs = if p.kind == 3 {
             [self.previous.as_ref(), self.latest.as_ref()]
         } else {
             [self.latest.as_ref(), None]
         };
-        let result = Reconstruction {
+        let recon = Reconstruction {
             seq,
             pic: &p,
             refs,
             first,
             cols: w / 16,
             rows: h / if p.field() { 32 } else { 16 },
-        }
-        .render(&slices, &mut frame);
+        };
+        let total = recon.cols * recon.rows;
+        let info = seq.info;
+        let progressive = seq.progressive;
+        let result = if self.resilient {
+            recon.render_resilient(&slices, &mut frame)
+        } else {
+            recon.render(&slices, &mut frame, self.coding.as_deref_mut()).map(|()| 0)
+        };
         match result {
-            Ok(()) => {}
+            Ok(concealed) => {
+                if self.resilient {
+                    self.record_concealment(concealed, total, p.kind)?;
+                }
+            }
             Err(SliceError::MissingReference(_))
                 if p.kind == 3 && self.previous.is_none() && p.time < self.anchor =>
             {
@@ -1894,22 +2430,39 @@ impl Decoder {
                 return Err(format!("picture {} ({kind}): {msg}", self.picture_index));
             }
         }
+        if let Some(q) = &mut self.coding {
+            q.field.frame_rate = (info.frame_rate_num, info.frame_rate_den);
+            q.field.display_fields += p.display_offsets(progressive) * if progressive { 2 } else { 1 };
+            if !p.field() || self.pending.is_some() {
+                let stats = std::mem::take(&mut q.field);
+                if p.kind == 3 {
+                    q.displayed.push(stats);
+                } else if let Some(prev) = q.anchor.replace(stats) {
+                    q.displayed.push(prev);
+                }
+            }
+        }
         if p.field() && self.pending.is_none() {
             self.pending = Some((p, frame));
             return Ok(());
         }
         self.pending = None;
         if p.kind == 3 {
-            out.push(visible(&frame, seq.info))
+            let shown = visible(&frame, info)?;
+            let meta = (self.gop, p.time);
+            self.emit(out, shown, meta);
         } else {
             self.anchor = p.time;
             // An anchor is displayed once all B pictures that precede it
             // have arrived. Both padded anchors remain available for prediction.
             self.previous = self.latest.replace(frame);
+            self.previous_meta = std::mem::replace(&mut self.latest_meta, (self.gop, p.time));
             if let Some(prev) = &self.previous {
-                out.push(visible(prev, seq.info))
+                let shown = visible(prev, info)?;
+                let meta = self.previous_meta;
+                self.emit(out, shown, meta);
             }
-            self.geometry = Some(seq.info);
+            self.geometry = Some(info);
         }
         Ok(())
     }
@@ -1928,61 +2481,121 @@ enum StreamInput {
 
 /// Append complete video PES payloads only. Packet boundaries can fall inside
 /// any video syntax element, including the three bytes of a start code.
+///
+/// With `resync`, a damaged packet (unreadable sectors are often returned
+/// zero-filled or as garbage) is skipped by searching forward for the next
+/// MPEG-2 pack header instead of failing the whole stream; each skip is
+/// counted. A scrambled payload is never skipped: it is protection, not damage.
 fn video_payloads(
     packets: &mut Vec<u8>,
     video_id: &mut Option<u8>,
     es: &mut Vec<u8>,
     eof: bool,
+    admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    mut resync: Option<&mut u64>,
 ) -> VideoResult<()> {
     let mut pos = 0;
     while let Some(header) = packets.get(pos..pos + 4) {
-        if header[..3] != [0, 0, 1] {
-            return Err("invalid program stream packet prefix".into());
-        }
-        let id = header[3];
         let rest = &packets[pos..];
-        let size = match id {
-            0xb9 => 4,
-            0xba => {
-                if rest.len() < 14 {
-                    break;
+        let mut admit_error: Option<String> = None;
+        let step: Result<Option<usize>, &'static str> = (|| {
+            if header[..3] != [0, 0, 1] {
+                return Err("invalid program stream packet prefix");
+            }
+            let id = header[3];
+            let size = match id {
+                0xb9 => 4,
+                0xba => {
+                    if rest.len() < 14 {
+                        return Ok(None);
+                    }
+                    if rest[4] >> 6 != 1 {
+                        return Err("expected MPEG-2 pack header");
+                    }
+                    14 + usize::from(rest[13] & 7)
                 }
-                if rest[4] >> 6 != 1 {
-                    return Err("expected MPEG-2 pack header".into());
+                0xbb..=0xff => {
+                    if rest.len() < 6 {
+                        return Ok(None);
+                    }
+                    // Includes system headers, maps, padding and both private streams.
+                    // Never search their contents for a packet or picture prefix.
+                    6 + usize::from(u16::from_be_bytes([rest[4], rest[5]]))
                 }
-                14 + usize::from(rest[13] & 7)
-            }
-            0xbb..=0xff => {
-                if rest.len() < 6 {
-                    break;
+                _ => return Err("unexpected elementary start code between packets"),
+            };
+            let Some(packet) = rest.get(..size) else {
+                return Ok(None);
+            };
+            if (0xe0..=0xef).contains(&id) && *video_id.get_or_insert(id) == id {
+                if packet.len() < 9 || packet[6] >> 6 != 2 {
+                    return Err("invalid MPEG-2 video PES header");
                 }
-                // Includes system headers, maps, padding and both private streams.
-                // Never search their contents for a packet or picture prefix.
-                6 + usize::from(u16::from_be_bytes([rest[4], rest[5]]))
+                if packet[6] & 0x30 != 0 {
+                    return Err("scrambled video PES payload");
+                }
+                // PES_header_data_length covers timestamps, extensions and stuffing.
+                let payload = packet
+                    .get(9 + usize::from(packet[8])..)
+                    .ok_or("video PES header exceeds packet length")?;
+                let total = match es.len().checked_add(payload.len()) {
+                    Some(v) => v,
+                    None => {
+                        admit_error = Some("MPEG packet size overflow".into());
+                        return Ok(None);
+                    }
+                };
+                if total > es.capacity() {
+                    let needed = match total.checked_add(packets.capacity()) {
+                        Some(v) => v,
+                        None => {
+                            admit_error = Some("MPEG input size overflow".into());
+                            return Ok(None);
+                        }
+                    };
+                    if let Err(err) = admit(needed, None) {
+                        admit_error = Some(err);
+                        return Ok(None);
+                    }
+                    if es.try_reserve_exact(payload.len()).is_err() {
+                        admit_error = Some("Cannot allocate MPEG payload".into());
+                        return Ok(None);
+                    }
+                }
+                es.extend_from_slice(payload);
             }
-            _ => return Err("unexpected elementary start code between packets".into()),
-        };
-        let Some(packet) = rest.get(..size) else {
-            break;
-        };
-        if (0xe0..=0xef).contains(&id) && *video_id.get_or_insert(id) == id {
-            if packet.len() < 9 || packet[6] >> 6 != 2 {
-                return Err("invalid MPEG-2 video PES header".into());
-            }
-            if packet[6] & 0x30 != 0 {
-                return Err("scrambled video PES payload".into());
-            }
-            // PES_header_data_length covers timestamps, extensions and stuffing.
-            let payload = packet
-                .get(9 + usize::from(packet[8])..)
-                .ok_or("video PES header exceeds packet length")?;
-            es.extend_from_slice(payload);
+            Ok(Some(size))
+        })();
+        if let Some(err) = admit_error {
+            return Err(err);
         }
-        pos += size;
+        match step {
+            Ok(Some(size)) => pos += size,
+            Ok(None) => break,
+            Err(error) => {
+                let Some(count) = resync.as_deref_mut().filter(|_| error != "scrambled video PES payload")
+                else {
+                    return Err(error.into());
+                };
+                *count += 1;
+                match packets[pos + 1..].windows(4).position(|w| w == [0, 0, 1, 0xba]) {
+                    Some(i) => pos += 1 + i,
+                    None => {
+                        pos = packets.len().saturating_sub(3).max(pos);
+                        break;
+                    }
+                }
+            }
+        }
     }
     packets.drain(..pos);
     if eof && !packets.is_empty() {
-        return Err("truncated MPEG-2 program stream packet".into());
+        if let Some(count) = resync {
+            *count += 1;
+            packets.clear();
+        } else {
+            return Err("truncated MPEG-2 program stream packet".into());
+        }
     }
     Ok(())
 }
@@ -1995,10 +2608,40 @@ pub struct Mpeg2Reader {
     decoder: Decoder,
     eof: bool,
     scan: usize,
+    decoded_any: bool,
 }
 impl Mpeg2Reader {
+    pub fn with_coding_stats(workers: usize) -> Self {
+        let mut reader = Self::new();
+        let workers = if workers == 0 {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            workers
+        };
+        reader.decoder.coding = Some(Box::new(CodingQueue { workers, ..CodingQueue::default() }));
+        reader
+    }
+
+    pub fn take_coding_stats(&mut self) -> Vec<MpegCodingStats> {
+        self.decoder.coding.as_mut().map(|q| std::mem::take(&mut q.displayed)).unwrap_or_default()
+    }
+
     pub fn new() -> Self {
         Self::default()
+    }
+    /// A decoder for delivery encodes from optical discs: damaged slices and
+    /// unreadable sectors are concealed (and counted) instead of aborting the
+    /// whole movie, while lost pictures are refilled so the picture count and
+    /// audio sync are preserved. A source too damaged to conceal still fails
+    /// with a "Damaged DVD picture or sound" error so the salvage path runs.
+    pub fn resilient() -> Self {
+        let mut reader = Self::default();
+        reader.decoder.resilient = true;
+        reader
+    }
+    /// What concealment has repaired so far (all zero for a clean source).
+    pub fn damage(&self) -> Mpeg2Damage {
+        self.decoder.damage
     }
     pub fn push(&mut self, bytes: &[u8]) {
         match &mut self.input {
@@ -2006,10 +2649,60 @@ impl Mpeg2Reader {
             _ => self.buffer.extend_from_slice(bytes),
         }
     }
+
+    /// Admit a new packet against both compressed buffers before either can
+    /// grow. A packet can be split at any byte, even inside a start code.
+    pub fn try_push(&mut self, bytes: &[u8], admit: impl FnOnce(usize) -> VideoResult<()>) -> VideoResult<()> {
+        let (target, other) = match &mut self.input {
+            StreamInput::Program { packets, .. } => (packets, self.buffer.capacity()),
+            _ => (&mut self.buffer, 0),
+        };
+        let next = target.len().checked_add(bytes.len()).ok_or("MPEG input size overflow")?;
+        admit(next.max(target.capacity()).checked_add(other).ok_or("MPEG input size overflow")?)?;
+        target.try_reserve_exact(bytes.len()).map_err(|_| "Cannot allocate MPEG input packet")?;
+        target.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn input_bytes(&self) -> usize {
+        self.buffer.capacity() + match &self.input {
+            StreamInput::Program { packets, .. } => packets.capacity(),
+            _ => 0,
+        }
+    }
     pub fn finish(&mut self) {
         self.eof = true
     }
     pub fn next_pictures(&mut self) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_eof_tolerant(false)
+    }
+
+    /// Like [`Self::next_pictures`], but when `allow_eof_truncation` is true and
+    /// [`Self::finish`] has been called, a truncated trailing packet right at EOF
+    /// (common when a damaged DVD section stops at a physical disc scratch) flushes
+    /// any buffered complete reference frame and finishes cleanly instead of failing.
+    pub fn next_pictures_eof_tolerant(
+        &mut self,
+        allow_eof_truncation: bool,
+    ) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_inner(allow_eof_truncation, 16, &mut |_, _| Ok(()))
+    }
+
+    /// Deliver one display step, checking packet and coded-picture allocations
+    /// with the caller. A paired-field or end-of-stream flush may return two.
+    pub fn next_pictures_admitted(
+        &mut self,
+        mut admit: impl FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    ) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_inner(false, 1, &mut admit)
+    }
+
+    fn next_pictures_inner(
+        &mut self,
+        allow_eof_truncation: bool,
+        limit: usize,
+        admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    ) -> VideoResult<Vec<DecodedFrame>> {
         // Decide once, before scanning pictures. Already demultiplexed video
         // must never be reclassified at an arbitrary input chunk boundary.
         if matches!(self.input, StreamInput::Unknown) {
@@ -2026,21 +2719,35 @@ impl Mpeg2Reader {
             }
         }
         if let StreamInput::Program { packets, video_id } = &mut self.input {
-            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof) {
-                // Do not replay a partially appended packet batch on the next call.
-                *self = Self::default();
-                return Err(error);
+            let resync = if self.decoder.resilient {
+                Some(&mut self.decoder.damage.resynced_packets)
+            } else {
+                None
+            };
+            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof, admit, resync) {
+                if allow_eof_truncation && self.eof && self.decoded_any {
+                    packets.clear();
+                } else {
+                    // Do not replay a partially appended packet batch on the next call.
+                    *self = Self::default();
+                    return Err(error);
+                }
             }
         }
         let mut out = Vec::new();
         let mut consumed = 0;
-        while consumed < self.buffer.len() && out.len() < 16 {
+        let input = self.input_bytes();
+        while consumed < self.buffer.len() && out.len() < limit {
             let buf = &self.buffer[consumed..];
             if buf.len() < 4 || buf[..3] != [0, 0, 1] {
                 let skip = prefix(buf).unwrap_or_else(|| buf.len().saturating_sub(2));
                 if skip == 0 {
                     if self.eof {
                         if buf == [0, 0, 1] {
+                            if allow_eof_truncation && (self.decoded_any || !out.is_empty()) {
+                                consumed = self.buffer.len();
+                                break;
+                            }
                             return Err("truncated start code".into());
                         }
                         consumed = self.buffer.len()
@@ -2071,7 +2778,31 @@ impl Mpeg2Reader {
                 break;
             }
             self.scan = 0;
-            if let Err(e) = self.decoder.packet(&buf[..end], &mut out) {
+            if let Err(e) = self.decoder.packet(&buf[..end], &mut out, &mut |size, info| {
+                admit(input.checked_add(size).ok_or("MPEG decode size overflow")?, info)
+            }) {
+                let is_eof_tail = allow_eof_truncation
+                    && self.eof
+                    && (self.decoded_any || !out.is_empty())
+                    && consumed + end >= self.buffer.len();
+                let is_truncation = e.contains("unexpected end of MPEG-2 stream")
+                    || e.contains("next bits unavailable at EOF")
+                    || e.contains("truncated");
+                if is_eof_tail && is_truncation {
+                    eprintln!("Warning: ignoring truncated trailing MPEG-2 picture at EOF ({e})");
+                    consumed = self.buffer.len();
+                    break;
+                }
+                if self.decoder.resilient && !e.starts_with("Damaged DVD picture") {
+                    // A picture whose headers are unreadable: keep the stream
+                    // state and continue with the next picture.
+                    if let Err(fatal) = self.decoder.skip_damaged_packet(&e) {
+                        self.buffer.drain(..consumed + end);
+                        return Err(fatal);
+                    }
+                    consumed += end;
+                    continue;
+                }
                 self.buffer.drain(..consumed + end);
                 self.decoder = Decoder::default();
                 return Err(e);
@@ -2080,7 +2811,14 @@ impl Mpeg2Reader {
         }
         self.buffer.drain(..consumed);
         if self.eof && self.buffer.is_empty() {
-            self.decoder.flush(&mut out)?
+            if allow_eof_truncation && (self.decoded_any || !out.is_empty()) {
+                let _ = self.decoder.flush(&mut out);
+            } else {
+                self.decoder.flush(&mut out)?;
+            }
+        }
+        if !out.is_empty() {
+            self.decoded_any = true;
         }
         Ok(out)
     }
@@ -2146,6 +2884,145 @@ pub fn picture_starts(es: &[u8]) -> Vec<(usize, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn concealment_clip() -> Vec<u8> {
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 12,
+            aspect: VideoAspect::Ratio16x9,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        })
+    }
+
+    fn decode_resilient(es: &[u8]) -> (Vec<DecodedFrame>, Mpeg2Damage) {
+        let mut reader = Mpeg2Reader::resilient();
+        reader.push(es);
+        reader.finish();
+        let mut out = Vec::new();
+        loop {
+            let batch = reader.next_pictures().expect("resilient decode");
+            if batch.is_empty() {
+                break;
+            }
+            out.extend(batch);
+        }
+        (out, reader.damage())
+    }
+
+    fn same_pictures(a: &[DecodedFrame], b: &[DecodedFrame]) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!((&x.y, &x.cb, &x.cr), (&y.y, &y.cb, &y.cr));
+        }
+    }
+
+    #[test]
+    fn resilient_decoder_conceals_a_damaged_slice_without_losing_pictures() {
+        let clean_es = concealment_clip();
+        let clean = decode_mpeg2(&clean_es).unwrap();
+        let pictures = picture_starts(&clean_es);
+        let (at, kind) = pictures[3];
+        assert_eq!(kind, 2);
+        let slice = clean_es[at..pictures[4].0]
+            .windows(4)
+            .position(|w| w == [0, 0, 1, 2])
+            .unwrap()
+            + at;
+        let mut damaged = clean_es.clone();
+        damaged[slice + 4] = 0; // quantiser_scale_code 0 is a syntax error
+        assert!(decode_mpeg2(&damaged).is_err(), "strict decoding still reports damage");
+        let (frames, damage) = decode_resilient(&damaged);
+        assert_eq!(damage.damaged_pictures, 1);
+        assert_eq!(damage.concealed_macroblocks, 4, "exactly the damaged slice row");
+        assert_eq!(damage.inserted_pictures, 0);
+        // The clip's P pictures repeat their reference with zero motion, so
+        // motion-guided temporal concealment reconstructs the row exactly.
+        same_pictures(&frames, &clean);
+    }
+
+    #[test]
+    fn resilient_decoder_refills_pictures_lost_with_unreadable_sectors() {
+        let clean_es = concealment_clip();
+        let clean = decode_mpeg2(&clean_es).unwrap();
+        let pictures = picture_starts(&clean_es);
+        // A run of unreadable sectors removes picture 5 and the first half of
+        // picture 6, leaving the tail of picture 6 behind picture 4.
+        let cut = pictures[6].0 + (pictures[7].0 - pictures[6].0) / 2;
+        let mut damaged = clean_es[..pictures[5].0].to_vec();
+        damaged.extend_from_slice(&clean_es[cut..]);
+        assert!(decode_mpeg2(&damaged).is_err() || decode_mpeg2(&damaged).unwrap().len() != clean.len());
+        let (frames, damage) = decode_resilient(&damaged);
+        assert_eq!(damage.inserted_pictures, 2, "both lost pictures are refilled");
+        same_pictures(&frames, &clean);
+    }
+
+    #[test]
+    fn resilient_program_stream_skips_zero_filled_and_garbage_sectors() {
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            frame_count: 24,
+            aspect: VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 16,
+        });
+        let clean = decode_mpeg2(&es).unwrap();
+        // Wrap the elementary stream in DVD packs.
+        let mut packs = Vec::new();
+        for chunk in es.chunks(2048 - 14 - 9) {
+            let mut pack = vec![0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xc3, 0xf8];
+            let len = (3 + chunk.len()) as u16;
+            pack.extend_from_slice(&[0, 0, 1, 0xe0]);
+            pack.extend_from_slice(&len.to_be_bytes());
+            pack.extend_from_slice(&[0x80, 0, 0]);
+            pack.extend_from_slice(chunk);
+            packs.push(pack);
+        }
+        assert!(packs.len() >= 3);
+        // A zero-filled and a garbage sector, as a marginal disc area returns them.
+        let garbage: Vec<u8> = (0..2048u32).map(|i| (i * 37 % 251) as u8 | 1).collect();
+        packs.insert(1, vec![0; 2048]);
+        packs.insert(2, garbage);
+        let damaged = packs.concat();
+        let mut strict = Mpeg2Reader::new();
+        strict.push(&damaged);
+        strict.finish();
+        assert!(strict.next_pictures().is_err());
+        let mut reader = Mpeg2Reader::resilient();
+        reader.push(&damaged);
+        reader.finish();
+        let mut frames = Vec::new();
+        loop {
+            let batch = reader.next_pictures().expect("resilient program stream");
+            if batch.is_empty() {
+                break;
+            }
+            frames.extend(batch);
+        }
+        assert!(reader.damage().resynced_packets >= 1);
+        same_pictures(&frames, &clean);
+    }
+
+    #[test]
+    fn concealment_budget_refuses_an_unreadable_source() {
+        let mut decoder = Decoder { resilient: true, ..Decoder::default() };
+        let mut result = Ok(());
+        for _ in 0..=MAX_HEAVY_RUN {
+            result = decoder.record_concealment(1350, 1350, 2);
+        }
+        let error = result.unwrap_err();
+        assert!(error.starts_with("Damaged DVD picture or sound"), "{error}");
+        let mut fine = Decoder { resilient: true, ..Decoder::default() };
+        for _ in 0..5000 {
+            fine.record_concealment(0, 1350, 2).unwrap();
+        }
+        fine.record_concealment(45, 1350, 2).unwrap();
+        assert_eq!(fine.damage.damaged_pictures, 1);
+    }
 
     fn intra_blocks(w: &mut BitWriter, y: i32, table_one: bool, dc: &mut [i32; 3]) {
         for k in 0..6 {
@@ -2324,6 +3201,7 @@ mod tests {
         w.write_bits(2, 2);
         let bytes = w.finish();
         for alternate in [false, true] {
+            let mut ac = [0; 64];
             let block = read_block(
                 &mut BitReader::new(&bytes),
                 true,
@@ -2334,8 +3212,11 @@ mod tests {
                 32,
                 alternate,
                 false,
+                Some(&mut ac),
             )
             .unwrap();
+            assert_eq!(ac[1], 1);
+            assert_eq!(ac.iter().sum::<u64>(), 1);
             let mut expected = [0; 64];
             expected[0] = 1024;
             expected[if alternate { 8 } else { 1 }] = 32;
@@ -2617,6 +3498,34 @@ mod tests {
         let data = w.finish();
         assert!(decode_mpeg2(&data).is_err());
     }
+    #[test]
+    fn generation_loss_captures_mid_slice_quantizer_changes_without_altering_pixels() {
+        let mut w = BitWriter::new();
+        write_sequence_header(&mut w, &Mpeg2ClipSpec {
+            width: 32, height: 16, aspect: VideoAspect::Ratio4x3, frame_count: 1,
+            telecined: false, letterboxed: false, luma_level: 16,
+        });
+        picture_with_flags(&mut w, 1, 0, 3, true, false, true);
+        let mut dc = [128; 3];
+        w.write_bits(0b11, 2); // first address, intra
+        intra_blocks(&mut w, 40, true, &mut dc);
+        w.write_bits(0b101, 3); // next address, intra with quantizer update
+        w.write_bits(12, 5);
+        intra_blocks(&mut w, 80, true, &mut dc);
+        w.write_start_code(0xb7);
+        let es = w.finish();
+        let ordinary = decode_mpeg2(&es).unwrap();
+        let mut reader = Mpeg2Reader::with_coding_stats(2);
+        reader.push(&es);
+        reader.finish();
+        let measured = reader.next_pictures().unwrap();
+        assert_eq!(measured[0].y, ordinary[0].y);
+        let stats = reader.take_coding_stats();
+        assert_eq!(stats[0].scales, [(16, 1), (24, 1)].into_iter().collect());
+        assert_eq!(stats[0].ac[&(16, true)][1], 1);
+        assert_eq!(stats[0].ac[&(24, true)][1], 0);
+    }
+
     #[test]
     fn intra_table_one_keeps_following_macroblock_aligned() {
         let spec = Mpeg2ClipSpec {
@@ -2921,6 +3830,54 @@ mod tests {
     }
 
     #[test]
+    fn eof_tolerant_reader_flushes_clean_frames_before_truncated_tail() {
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 5,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        });
+        // Cut the final picture mid-slice (simulating a damaged DVD stopping at a scratch).
+        let cut = &es[..es.len().saturating_sub(16)];
+
+        let mut strict = Mpeg2Reader::new();
+        strict.push(cut);
+        strict.finish();
+        let mut saw_err = false;
+        loop {
+            match strict.next_pictures() {
+                Ok(v) if v.is_empty() => break,
+                Ok(_) => {}
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "strict next_pictures() must still report truncated EOF picture");
+
+        let mut tolerant = Mpeg2Reader::new();
+        tolerant.push(cut);
+        tolerant.finish();
+        let mut recovered = Vec::new();
+        loop {
+            let batch = tolerant.next_pictures_eof_tolerant(true).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            recovered.extend(batch);
+        }
+        assert!(
+            recovered.len() >= 4,
+            "EOF-tolerant reader must preserve all clean frames before trailing scratch, got {}",
+            recovered.len()
+        );
+    }
+
+    #[test]
     fn dvd_packet_loss_reproduces_b_slice_offsets() {
         let spec = Mpeg2ClipSpec {
             width: 192,
@@ -3024,6 +3981,9 @@ mod tests {
                 aspect: VideoAspect::Ratio4x3,
                 frame_rate_num: 25,
                 frame_rate_den: 1,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [[16; 64]; 2],
@@ -3044,6 +4004,7 @@ mod tests {
             cr: vec![128; 96 * 40],
             top_field_first: true,
             repeat_first_field: false,
+            progressive_frame: true,
         };
         let reconstruction = Reconstruction {
             seq: &seq,
@@ -3091,7 +4052,7 @@ mod tests {
             check.pos = 261;
             assert_eq!(check.peek(16).unwrap(), 0b0000001000011011);
             if valid_coefficient {
-                let (start, blocks) = match reconstruction.slice(4, &data) {
+                let (start, blocks, _) = match reconstruction.slice(4, &data) {
                     Ok(result) => result,
                     Err(SliceError::Syntax(error) | SliceError::MissingReference(error)) => {
                         panic!("valid coefficient failed: {error}")

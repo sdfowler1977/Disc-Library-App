@@ -8,9 +8,7 @@
 //! seconds up past an hour with canvas resize, the export digest, a playbook
 //! run, the structured event stream and the auth rejection.
 //!
-//! The capture paths stay platform-honest: the studio spawns its worker
-//! either way, and a platform without a video encoder reports the reason
-//! when the capture stops instead of pretending to have recorded.
+//! Capture uses a generated MPEG-2 file and the software recording path.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,6 +20,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
+
+#[path = "support/transition_frames.rs"]
+mod transition_frames;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -76,6 +77,7 @@ struct Harness {
     key: String,
     data: PathBuf,
     child: Child,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Harness {
@@ -91,24 +93,39 @@ impl Harness {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
+        let stderr_drain = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut drained = Vec::new();
+                let _ = pipe.read_to_end(&mut drained);
+                drained
+            })
+        });
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
         stdout.read_line(&mut line).expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = stderr_drain
+                .and_then(|handle| handle.join().ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
         assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
-        Harness { port, key, data, child }
+        Harness {
+            port,
+            key,
+            data,
+            child,
+            stderr_drain,
+        }
     }
 
     fn post(&self, auth: bool, body: &V) -> (u16, V) {
@@ -251,6 +268,9 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
         let _ = fs::remove_dir_all(&self.data);
     }
 }
@@ -325,10 +345,15 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Check actual capabilities: a duplicated entry must not conceal an
+    // omitted operation, and every shared, desktop, and registered operation
+    // tool must be uniquely present.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 21 + 4 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let mut unique = std::collections::BTreeSet::new();
+    for name in &names {
+        assert!(unique.insert(*name), "duplicate tool {name}");
+    }
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
         "accelerator.probe",
@@ -363,15 +388,37 @@ fn stream_deck_rpc_harness() {
         "plan_dvd_restoration",
         "probe_worker",
         "studio_status",
+        "guided_start",
+        "studio_hotkey",
+        "studio_camera",
+        "stream_start",
+        "stream_stop",
+        "radio_capture",
+        "radio_catalog",
+        "radio_wishlist",
+        "podcast_subscriptions",
+        "studio_set_mode",
+        "settings_get",
+        "settings_set",
+        "settings_describe",
         "capture_start",
         "capture_stop",
+        "capture_pause",
+        "capture_resume",
         "scene_switch",
+        "studio_transition",
+        "studio_transition_override",
+        "studio_transition_frame",
         "scene_new",
         "source_switch",
+        "layer_transform",
         "audio_mute",
+        "audio_solo",
         "audio_gain",
+        "recover_recording",
         "encode_profile",
         "replay_save",
+        "tray_replay",
         "studio_export",
         "playbook_run",
         "playbook_list",
@@ -384,6 +431,14 @@ fn stream_deck_rpc_harness() {
         "organizer_ingest",
         "studio_events",
         "dvd_nav",
+        "display_list",
+        "window_list",
+        "capture_select_source",
+        "capture_region_detect",
+        "capture_region_set",
+        "capture_settings",
+        "capture_display",
+        "disc_mastering",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -414,7 +469,7 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status["audio_tracks"].as_array().expect("the mixer").len(), 8);
     assert_eq!(
         status["audio_tracks"][0],
-        json!({"track":1,"muted":false,"gain_db":0.0})
+        json!({"track":1,"label":"Program Mix","muted":false,"solo":false,"gain_db":0.0,"level":0.0,"peak":0.0})
     );
     assert_eq!(status["encoder"], json!({"codec":"h264","preference":"auto"}));
     assert_eq!(status["replay"]["retention_ms"], json!(30000));
@@ -446,7 +501,7 @@ fn stream_deck_rpc_harness() {
 
     // -- The audio mixer ------------------------------------------------------
     let muted = server.ok("audio_mute", json!({"track":1}));
-    assert_eq!(muted, json!({"track":1,"muted":true,"gain_db":0.0}));
+    assert_eq!(muted, json!({"track":1,"muted":true,"solo":false,"gain_db":0.0}));
     let gain = server.ok("audio_gain", json!({"track":1,"gain_db":"-3"}));
     assert_eq!(gain["gain_db"].as_f64(), Some(-3.0));
     assert_eq!(gain["muted"], json!(true));
@@ -464,7 +519,9 @@ fn stream_deck_rpc_harness() {
     let scene = server.ok("scene_new", json!({"name":"harness","width":1280,"height":720}));
     assert_eq!(scene, json!({"active":1,"name":"harness","width":1280,"height":720}));
     let switched = server.ok("scene_switch", json!({"scene":"Untitled"}));
-    assert_eq!(switched, json!({"active":0,"name":"Untitled","count":2}));
+    assert_eq!(switched["active"], json!(0));
+    assert_eq!(switched["name"], json!("Untitled"));
+    assert_eq!(switched["count"], json!(2));
     let by_index = server.ok("scene_switch", json!({"scene":"1"}));
     assert_eq!(by_index["name"], "harness");
     assert!(server.fails("scene_switch", json!({"scene":"9"})).contains("2 scenes"));
@@ -490,35 +547,42 @@ fn stream_deck_rpc_harness() {
 
     let before = server.ok("studio_status", json!({}));
     let layers_before = before["scene"]["scenes"][0]["layers"].as_array().expect("the layers").len();
-    let source = server.ok("source_switch", json!({"kind":"media"}));
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    let path = server.data.join("studio.m2v");
+    let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 128, height: 96, aspect: VideoAspect::Ratio4x3, frame_count: 8,
+        telecined: false, letterboxed: false, luma_level: 110,
+    });
+    fs::write(&path, video).unwrap();
+    assert!(server.fails("source_switch", json!({"kind":"media"})).contains("file path"));
+    let source = server.ok("source_switch", json!({"kind":"media","id":path}));
     assert_eq!(source["scene"], "Untitled");
     let layers_after = source["layers"].as_array().expect("the layers");
     assert_eq!(layers_after.len(), layers_before + 1);
-    assert_eq!(layers_after[layers_after.len() - 1], json!({"name":"media","source":"media","kind":"media"}));
+    assert_eq!(layers_after[layers_after.len() - 1], json!({"name":"media","source":path,"kind":"media"}));
     let named = server.ok("source_switch", json!({"kind":"color","id":"c1","layer":"backdrop"}));
     assert_eq!(named["layers"].as_array().expect("the layers").last().unwrap(), &json!({"name":"backdrop","source":"c1","kind":"color"}));
     assert!(server.fails("source_switch", json!({"kind":"hologram"})).contains("kind"));
     assert!(server.fails("source_switch", json!({"kind":"media","scene":"nope"})).contains("does not exist"));
 
     // -- The capture paths ------------------------------------------------------
+    server.ok("scene_new", json!({"name":"living-room","width":128,"height":96}));
+    server.ok("source_switch", json!({"kind":"media","id":path}));
+    server.ok("encode_profile", json!({"codec":"h264","preference":"software"}));
     let started = server.ok("capture_start", json!({"name":"harness-cap"}));
     assert_eq!(started["running"], json!(true));
     assert_eq!(started["name"], "harness-cap");
     assert_eq!(started["mode"], "Studio");
     assert!(server.fails("capture_start", json!({})).contains("already"));
     let status = server.ok("studio_status", json!({}));
-    assert_eq!(status["capture"]["running"], json!(true));
     assert_eq!(status["capture"]["name"], "harness-cap");
-    let stopped = server.call("capture_stop", json!({}));
-    if stopped["isError"] == json!(true) {
-        // This platform has no video encoder; the stop report carries the
-        // reason and the studio stops honestly.
-        let text = stopped["content"][0]["text"].as_str().expect("the error text");
-        assert!(!text.is_empty());
-    } else {
-        assert_eq!(stopped["structuredContent"]["stopped"], json!(true));
-        assert_eq!(stopped["structuredContent"]["name"], "harness-cap");
-    }
+    assert_eq!(status["capture"]["running"], true, "{status}");
+    let stopped = server.ok("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["name"], "harness-cap");
+    assert!(stopped["frames"].as_u64().unwrap() > 0);
+    assert!(fs::metadata(stopped["output"].as_str().unwrap()).unwrap().len() > 0);
+    server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["capture"]["running"], json!(false));
     assert!(server.fails("capture_stop", json!({})).contains("No capture"));
@@ -599,6 +663,101 @@ audio_gain track=2 gain_db=\"-6\"
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["replay"]["retention_ms"], json!(5400000));
 
+    // -- Optical disc mastering & burn RPC --------------------------------------
+    let burners = server.ok("disc_mastering", json!({"action":"list_burners"}));
+    assert!(burners["burners"].is_array(), "list_burners returns burners array");
+    let rpc_iso = server.data.join("rpc-archive.iso");
+    let iso_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "master_iso",
+            "sources": [{"source": server.data.join("audio.wav"), "disc_path": "Audio/track.wav"}],
+            "output": rpc_iso,
+            "volume_label": "RPC_ARCHIVE",
+            "filesystem": "iso9660_udf250",
+            "finalize_disc": true
+        }),
+    );
+    assert_eq!(iso_res["verified"], json!(true));
+    assert_eq!(iso_res["file_count"], json!(1));
+    let iso_bytes = fs::read(&rpc_iso).expect("RPC ISO written");
+    assert_eq!(&iso_bytes[16 * 2048 + 1..16 * 2048 + 6], b"CD001");
+    assert_eq!(&iso_bytes[18 * 2048 + 1..18 * 2048 + 6], b"BEA01");
+    assert_eq!(&iso_bytes[19 * 2048 + 1..19 * 2048 + 6], b"NSR03");
+    assert_eq!(&iso_bytes[20 * 2048 + 1..20 * 2048 + 6], b"TEA01");
+    let verify_res = server.ok("disc_mastering", json!({"action":"verify","path":rpc_iso}));
+    assert_eq!(verify_res["verified"], json!(true));
+    assert_eq!(verify_res["udf_nsr"], json!("NSR03"));
+    let rpc_joliet_iso = server.data.join("rpc-joliet.iso");
+    let j_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "master_iso",
+            "sources": [{"source": server.data.join("audio.wav"), "disc_path": "My Long Folder/My Long File Name With Spaces.wav"}],
+            "output": rpc_joliet_iso,
+            "volume_label": "RPC_JOLIET",
+            "filesystem": "iso9660",
+            "finalize_disc": true
+        }),
+    );
+    assert_eq!(j_res["verified"], json!(true));
+    let j_verify = server.ok("disc_mastering", json!({"action":"verify","path":rpc_joliet_iso}));
+    assert_eq!(j_verify["verified"], json!(true));
+    assert_eq!(j_verify["has_joliet_svd"], json!(true));
+    assert_eq!(j_verify["joliet_file_count"], json!(1));
+    let rpc_cue = server.data.join("rpc-album.cue");
+    let cdda_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "author_cdda",
+            "album_title": "RPC Session",
+            "album_performer": "Studio Ensemble",
+            "output": rpc_cue,
+            "tracks": [{"source": server.data.join("audio.wav"), "title": "Opening", "performer": "Ensemble"}]
+        }),
+    );
+    assert_eq!(cdda_res["verified"], json!(true));
+    assert!(Path::new(cdda_res["bin_path"].as_str().unwrap()).is_file());
+    let rpc_mp3_iso = server.data.join("rpc-mp3-cd.iso");
+    let mp3_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "author_mp3_cd",
+            "album_title": "RPC MP3 Disc",
+            "album_performer": "Studio Ensemble",
+            "volume_label": "RPC_MP3_CD",
+            "mp3_bitrate_kbps": 192,
+            "output": rpc_mp3_iso,
+            "tracks": [{"source": server.data.join("audio.wav"), "title": "Track One", "performer": "Ensemble"}]
+        }),
+    );
+    assert_eq!(mp3_res["verified"], json!(true));
+    assert_eq!(mp3_res["track_count"], json!(1));
+    assert_eq!(mp3_res["bitrate_kbps"], json!(192));
+    assert_eq!(mp3_res["playlist_written"], json!(true));
+    assert_eq!(
+        server.ok("disc_mastering", json!({"action":"verify","path":rpc_mp3_iso}))["verified"],
+        json!(true)
+    );
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"burn_audio_cd","image":rpc_cue,"device":"/dev/nonexistent-optical-unit"})
+        )
+        .contains("does not exist"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"burn_disc","image":rpc_iso,"device":"/dev/nonexistent-optical-unit"})
+        )
+        .contains("does not exist"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"verify","path":server.data.join("audio.wav")})
+        )
+        .contains("Unsupported"));
+
     // -- The export ---------------------------------------------------------------
     let export = server.ok("studio_export", json!({}));
     let export_path = Path::new(export["exported"].as_str().expect("the export path"));
@@ -670,4 +829,133 @@ audio_gain track=2 gain_db=\"-6\"
     let (status, _) = server.post(true, &body);
     assert_eq!(status, 200, "the unsubscription is accepted");
     drop(stream);
+}
+
+#[test]
+fn capture_start_and_studio_status_stay_consistent_on_real_and_failed_starts() {
+    let server = Harness::start("capture-start-status-consistency");
+
+    // Match the harness encode profile with a real media clip + live color backdrop.
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    let clip_path = server.data.join("consistent-source.m2v");
+    let clip = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 128,
+        height: 96,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 8,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 110,
+    });
+    fs::write(&clip_path, clip).expect("write real media clip");
+    server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
+    server.ok("scene_new", json!({"name":"Consistent","width":128,"height":96}));
+    server.ok("source_switch", json!({"kind":"media","id":clip_path,"scene":"Consistent"}));
+    server.ok(
+        "source_switch",
+        json!({"kind":"color","id":"c1","layer":"backdrop","scene":"Consistent"}),
+    );
+
+    // 1. Successful start must immediately be visible as running=true on studio_status
+    // and produce a real MP4 recording on capture_stop.
+    let started = server.ok("capture_start", json!({"name":"consistent-cap"}));
+    assert_eq!(started["running"], json!(true));
+    assert_eq!(started["name"], "consistent-cap");
+    assert!(server.fails("capture_start", json!({})).contains("already"));
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], json!(true));
+    assert_eq!(status["capture"]["name"], "consistent-cap");
+    let stopped = server.ok("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], json!(true));
+    assert_eq!(stopped["name"], "consistent-cap");
+    let recorded_path = PathBuf::from(
+        stopped["output"]
+            .as_str()
+            .expect("stopped capture reports output path"),
+    );
+    let recorded_bytes = fs::read(&recorded_path).expect("recorded MP4 exists on disk");
+    assert!(recorded_bytes.windows(4).any(|w| w == b"ftyp"));
+    assert!(recorded_bytes.windows(4).any(|w| w == b"moov"));
+    assert!(recorded_bytes.windows(4).any(|w| w == b"mdat"));
+    assert_eq!(
+        server.ok("studio_status", json!({}))["capture"]["running"],
+        json!(false)
+    );
+    assert!(server.fails("capture_stop", json!({})).contains("No capture"));
+
+    // 2. Corrupted explicit bound media file on the active scene must refuse
+    // capture_start honestly rather than returning running=true with a dead
+    // worker, keep studio_status.capture.running == false, and leave no bogus
+    // capture_started event.
+    let corrupt_path = server.data.join("corrupt-source.mp4");
+    fs::write(&corrupt_path, b"corrupted non-mp4 bytes").expect("write corrupt fixture");
+    server.ok("scene_new", json!({"name":"Broken","width":320,"height":180}));
+    server.ok(
+        "source_switch",
+        json!({"kind":"media","id":corrupt_path,"layer":"bad-clip","scene":"Broken"}),
+    );
+    let last_seq = server.ok("studio_events", json!({}))["events"]
+        .as_array()
+        .and_then(|events| events.last())
+        .and_then(|event| event["seq"].as_u64())
+        .unwrap_or(0);
+    let err = server.fails(
+        "capture_start",
+        json!({"name":"should-not-start","scene":"Broken"}),
+    );
+    assert!(!err.is_empty(), "failed capture_start must carry a reason");
+    let status = server.ok("studio_status", json!({}));
+    assert_eq!(
+        status["capture"]["running"],
+        json!(false),
+        "studio_status must agree with failed capture_start: {status}"
+    );
+    assert!(server.fails("capture_stop", json!({})).contains("No capture"));
+    let new_events = server.ok("studio_events", json!({"after": last_seq}))["events"]
+        .as_array()
+        .expect("events array")
+        .clone();
+    assert!(
+        !new_events
+            .iter()
+            .any(|e| e["kind"] == json!("capture_started")),
+        "failed capture_start must not emit capture_started: {new_events:?}"
+    );
+
+    // 3. Scoped-failure & inactive-scene isolation: with `Broken` still present
+    // as an inactive scene, starting capture on a valid scene backed by real
+    // recorded media succeeds immediately and reports running=true.
+    let real_clip = server.ok(
+        "replay_save",
+        json!({
+            "duration_seconds": 60,
+            "width": 160,
+            "height": 90,
+            "name": "real-source-fixture",
+            "source_wav": server.data.join("audio.wav"),
+        }),
+    );
+    let real_mp4 = real_clip["saved"]
+        .as_str()
+        .expect("saved fixture path")
+        .to_owned();
+    server.ok("scene_new", json!({"name":"LiveReal","width":160,"height":90}));
+    server.ok(
+        "source_switch",
+        json!({"kind":"media","id":real_mp4,"layer":"clip","scene":"LiveReal"}),
+    );
+    let live = server.ok(
+        "capture_start",
+        json!({"name":"real-media-cap","scene":"LiveReal"}),
+    );
+    assert_eq!(live["running"], json!(true));
+    let live_status = server.ok("studio_status", json!({}));
+    assert_eq!(live_status["capture"]["running"], json!(true));
+    assert_eq!(live_status["capture"]["name"], "real-media-cap");
+    let live_stop = server.ok("capture_stop", json!({}));
+    assert_eq!(live_stop["stopped"], json!(true));
+    assert_eq!(
+        server.ok("studio_status", json!({}))["capture"]["running"],
+        json!(false)
+    );
 }

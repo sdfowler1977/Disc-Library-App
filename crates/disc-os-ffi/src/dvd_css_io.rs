@@ -46,7 +46,6 @@ mod imp {
             flags: u32,
             tmpl: Handle,
         ) -> Handle;
-        fn CloseHandle(h: Handle) -> i32;
         fn DeviceIoControl(
             h: Handle,
             code: u32,
@@ -67,6 +66,7 @@ mod imp {
         ) -> i32;
         fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -131,7 +131,7 @@ mod imp {
             let more = ok == 0 && err.raw_os_error() == Some(234); // ERROR_MORE_DATA
             if ok == 0 && !more {
                 // SAFETY: h is a valid handle owned by this function.
-                unsafe { CloseHandle(h) };
+                unsafe { CloseHandle(h as *mut std::ffi::c_void) };
                 return Err(err);
             }
             if (returned as usize) < 16 {
@@ -157,7 +157,7 @@ mod imp {
             start_vcn = prev_vcn;
         }
         // SAFETY: h is a valid handle owned by this function.
-        unsafe { CloseHandle(h) };
+        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
         Ok(extents)
     }
 
@@ -206,7 +206,7 @@ mod imp {
         };
         let err = io::Error::last_os_error();
         // SAFETY: h is a valid handle owned by this function.
-        unsafe { CloseHandle(h) };
+        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
         if ok == 0 {
             return Err(err);
         }
@@ -225,7 +225,7 @@ mod imp {
         fn drop(&mut self) {
             if self.handle != INVALID_HANDLE_VALUE {
                 // SAFETY: self.handle is a valid Win32 handle owned by self.
-                unsafe { CloseHandle(self.handle) };
+                unsafe { CloseHandle(self.handle as *mut std::ffi::c_void) };
             }
         }
     }
@@ -584,6 +584,71 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             Ok(out[0])
+        }
+
+        /// Queries the Blu-ray optical drive's 16-byte AACS Volume ID via Windows
+        /// `IOCTL_AACS_START_SESSION` / `IOCTL_AACS_READ_VOLUME_ID` / `IOCTL_AACS_END_SESSION`.
+        pub fn aacs_read_volume_id(&self) -> io::Result<[u8; 16]> {
+            const IOCTL_AACS_START_SESSION: u32 = 0x0033_5400;
+            const IOCTL_AACS_READ_VOLUME_ID: u32 = 0x0033_5404;
+            const IOCTL_AACS_END_SESSION: u32 = 0x0033_540C;
+            if self.image_file {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "AACS Volume ID requires a physical Blu-ray drive",
+                ));
+            }
+            let mut agid = 0u32;
+            let mut returned = 0u32;
+            // SAFETY: self.handle is valid; agid receives a 4-byte DVD_SESSION_ID.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_AACS_START_SESSION,
+                    std::ptr::null(),
+                    0,
+                    (&mut agid as *mut u32).cast::<u8>(),
+                    4,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut vid = [0u8; 16];
+            // SAFETY: self.handle is valid; agid is a live AACS session ID and vid is 16 bytes.
+            let read_ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_AACS_READ_VOLUME_ID,
+                    (&agid as *const u32).cast::<u8>(),
+                    4,
+                    vid.as_mut_ptr(),
+                    16,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            let err = io::Error::last_os_error();
+            // Always release the AACS AGID session slot on the drive.
+            // SAFETY: self.handle and agid are valid.
+            unsafe {
+                let _ = DeviceIoControl(
+                    self.handle,
+                    IOCTL_AACS_END_SESSION,
+                    (&agid as *const u32).cast::<u8>(),
+                    4,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+            }
+            if read_ok == 0 || returned < 16 {
+                return Err(err);
+            }
+            Ok(vid)
         }
     }
 }
@@ -1166,6 +1231,16 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             Ok(buf[2])
+        }
+
+        /// Queries the Blu-ray drive's 16-byte AACS Volume ID on Linux when supported
+        /// without requiring a licensed host certificate (e.g. LibreDrive); otherwise
+        /// returns `Unsupported` so the caller uses KEYDB.cfg `V`/`U`/`I` keys.
+        pub fn aacs_read_volume_id(&self) -> io::Result<[u8; 16]> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Provide Volume ID (I), VUK (V), or Unit Key (U) in KEYDB.cfg",
+            ))
         }
     }
 

@@ -581,16 +581,16 @@ fn drop_frame_index(reading: Timecode, nominal: u32) -> Result<i64, TimelineErro
 pub enum AudioChannel {
     /// One sound channel of a group.
     Mono {
-        /// The group the channel belongs to: one or two.
-        group: u8,
-        /// The place of the channel inside the group: one to four.
+        /// The 1-based channel group (groups 1 and 2 use traditional A/B; 3+ use G<n>).
+        group: u32,
+        /// The 1-based place of the channel inside the group (1..=4 per group).
         index: u8,
     },
     /// A pair of sound channels.
     Stereo {
-        /// The group the pair belongs to: one or two.
-        group: u8,
-        /// The place of the pair inside the group: one or four.
+        /// The 1-based channel group (groups 1 and 2 use traditional AA/BB; 3+ use G<n>).
+        group: u32,
+        /// The 1-based place of the pair inside the group (1..=4 per group).
         index: u8,
     },
 }
@@ -600,19 +600,31 @@ impl AudioChannel {
     pub fn designation(&self) -> String {
         match *self {
             AudioChannel::Mono { group, index } => {
-                let group = if group <= 1 { 'A' } else { 'B' };
-                if index <= 1 {
-                    group.to_string()
+                let g = group.max(1);
+                let idx = index.max(1);
+                if g <= 2 && idx <= 4 {
+                    let letter = if g == 1 { 'A' } else { 'B' };
+                    if idx == 1 {
+                        letter.to_string()
+                    } else {
+                        format!("{letter}{idx}")
+                    }
                 } else {
-                    format!("{group}{index}")
+                    format!("G{g}C{idx}")
                 }
             }
             AudioChannel::Stereo { group, index } => {
-                let group = if group <= 1 { 'A' } else { 'B' };
-                if index <= 1 {
-                    format!("{group}{group}")
+                let g = group.max(1);
+                let idx = index.max(1);
+                if g <= 2 && idx <= 4 {
+                    let letter = if g == 1 { 'A' } else { 'B' };
+                    if idx == 1 {
+                        format!("{letter}{letter}")
+                    } else {
+                        format!("{letter}{letter}{idx}")
+                    }
                 } else {
-                    format!("{group}{group}{index}")
+                    format!("G{g}S{idx}")
                 }
             }
         }
@@ -621,11 +633,30 @@ impl AudioChannel {
     /// The channel a name in an edit list stands for.
     pub fn from_designation(text: &str) -> Option<AudioChannel> {
         let text = text.to_ascii_uppercase();
+        if let Some(rest) = text.strip_prefix('G') {
+            if let Some((g_str, i_str)) = rest.split_once('C') {
+                let group: u32 = g_str.parse().ok()?;
+                let index: u8 = i_str.parse().ok()?;
+                if group == 0 || index == 0 {
+                    return None;
+                }
+                return Some(AudioChannel::Mono { group, index });
+            }
+            if let Some((g_str, i_str)) = rest.split_once('S') {
+                let group: u32 = g_str.parse().ok()?;
+                let index: u8 = i_str.parse().ok()?;
+                if group == 0 || index == 0 {
+                    return None;
+                }
+                return Some(AudioChannel::Stereo { group, index });
+            }
+            return None;
+        }
         let mut characters = text.chars();
         let group_char = characters.next()?;
         let group = match group_char {
-            'A' => 1u8,
-            'B' => 2u8,
+            'A' => 1u32,
+            'B' => 2u32,
             _ => return None,
         };
         let rest: String = characters.collect();
@@ -714,6 +745,11 @@ pub struct Clip {
     pub source_out: Rational,
     /// The time the clip starts at on the timeline.
     pub timeline_in: Rational,
+    /// The sequence the clip holds, when the clip stands for another
+    /// sequence rather than for a piece of a reel of media.
+    pub sequence: Option<String>,
+    /// The transition the clip opens with.
+    pub transition: String,
 }
 
 impl Clip {
@@ -731,7 +767,43 @@ impl Clip {
             source_in,
             source_out,
             timeline_in,
+            sequence: None,
+            transition: "C".to_owned(),
         }
+    }
+
+    /// A clip that holds another sequence rather than a piece of a reel.
+    ///
+    /// The window the clip carries is measured on the sequence it holds: the
+    /// part of that sequence the clip shows runs from `source_in` to
+    /// `source_out`, and the clip itself starts at `timeline_in`.
+    pub fn nested(
+        name: &str,
+        sequence: &str,
+        source_in: Rational,
+        source_out: Rational,
+        timeline_in: Rational,
+    ) -> Clip {
+        Clip {
+            name: plain_label(name),
+            reel: String::new(),
+            source_in,
+            source_out,
+            timeline_in,
+            sequence: Some(plain_label(sequence)),
+            transition: "C".to_owned(),
+        }
+    }
+
+    /// Whether the clip holds another sequence.
+    pub fn is_nested(&self) -> bool {
+        self.sequence.is_some()
+    }
+
+    /// The clip with the given transition.
+    pub fn with_transition(mut self, transition: &str) -> Clip {
+        self.transition = transition.to_owned();
+        self
     }
 
     /// The length of the clip.
@@ -985,6 +1057,213 @@ impl Curve {
         };
         Some(value)
     }
+
+    /// Returns the curve restricted to `[window_in, window_out]` and shifted by
+    /// `offset`, inserting interpolated boundary keys so any curve with a valid
+    /// value across the window is preserved with exact Linear and Bezier
+    /// segment fidelity.
+    pub fn slice_shifted(
+        &self,
+        window_in: Rational,
+        window_out: Rational,
+        offset: Rational,
+    ) -> Option<Curve> {
+        if self.keys.is_empty() || window_out <= window_in {
+            return None;
+        }
+        let mut mapped = Curve::new(&self.name);
+        let has_in = self.keys.iter().any(|key| key.time == window_in);
+        let has_out = self.keys.iter().any(|key| key.time == window_out);
+
+        if !has_in {
+            let value = self.value_at(window_in)?;
+            let interpolation = match segment_strictly_containing(&self.keys, window_in) {
+                Some((start, end)) => {
+                    let next_time = if end.time < window_out {
+                        end.time
+                    } else {
+                        window_out
+                    };
+                    sub_interpolation(start, end, window_in, next_time)
+                }
+                None => Interpolation::Linear,
+            };
+            mapped.add_key(Keyframe::new(
+                window_in.checked_add(&offset)?,
+                value,
+                interpolation,
+            ));
+        }
+
+        for (index, key) in self.keys.iter().enumerate() {
+            if key.time < window_in || key.time > window_out {
+                continue;
+            }
+            let interpolation = if key.time < window_out {
+                match self.keys.get(index + 1) {
+                    Some(next) if next.time > window_out => {
+                        sub_interpolation(*key, *next, key.time, window_out)
+                    }
+                    Some(_) => key.interpolation,
+                    None if !has_out => Interpolation::Linear,
+                    None => key.interpolation,
+                }
+            } else {
+                key.interpolation
+            };
+            mapped.add_key(Keyframe::new(
+                key.time.checked_add(&offset)?,
+                key.value,
+                interpolation,
+            ));
+        }
+
+        if !has_out {
+            let value = self.value_at(window_out)?;
+            mapped.add_key(Keyframe::new(
+                window_out.checked_add(&offset)?,
+                value,
+                Interpolation::Linear,
+            ));
+        }
+
+        if mapped.keys.is_empty() {
+            return None;
+        }
+        Some(mapped)
+    }
+}
+
+/// Returns the segment `(start, end)` strictly containing `time`
+/// (`start.time < time < end.time`), if one exists.
+fn segment_strictly_containing(keys: &[Keyframe], time: Rational) -> Option<(Keyframe, Keyframe)> {
+    let first = keys.first()?;
+    let last = keys.last()?;
+    if keys.len() < 2 || time <= first.time || time >= last.time {
+        return None;
+    }
+    let mut index = 0usize;
+    while index + 1 < keys.len() && keys[index + 1].time <= time {
+        index += 1;
+    }
+    let start = keys[index];
+    let end = keys[index + 1];
+    if start.time < time && time < end.time {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Computes the exact interpolation for the subsegment `[from_time, to_time]`
+/// inside `[start.time, end.time]`.
+fn sub_interpolation(
+    start: Keyframe,
+    end: Keyframe,
+    from_time: Rational,
+    to_time: Rational,
+) -> Interpolation {
+    let Interpolation::Bezier { from, to } = start.interpolation else {
+        return Interpolation::Linear;
+    };
+    if to_time <= from_time || end.time <= start.time {
+        return Interpolation::Linear;
+    }
+    let ratio = |time: Rational| -> f64 {
+        if time <= start.time {
+            return 0.0;
+        }
+        if time >= end.time {
+            return 1.0;
+        }
+        if let (Some(span), Some(delta)) = (
+            end.time.checked_sub(&start.time),
+            time.checked_sub(&start.time),
+        ) {
+            if let Some(pos) = delta.checked_div(&span) {
+                return pos.to_f64().clamp(0.0, 1.0);
+            }
+        }
+        let span_f = end.time.to_f64() - start.time.to_f64();
+        if span_f <= 0.0 {
+            0.0
+        } else {
+            ((time.to_f64() - start.time.to_f64()) / span_f).clamp(0.0, 1.0)
+        }
+    };
+    let u0 = if from_time <= start.time {
+        0.0
+    } else {
+        solve_curve_parameter(ratio(from_time), from.x, to.x)
+    };
+    let u1 = if to_time >= end.time {
+        1.0
+    } else {
+        solve_curve_parameter(ratio(to_time), from.x, to.x)
+    };
+    if u1 <= u0 {
+        return Interpolation::Linear;
+    }
+    let (rx0, rx1, rx2, rx3) = subdivide_cubic_1d(0.0, from.x, to.x, 1.0, u0, u1);
+    let (ry0, ry1, ry2, ry3) = subdivide_cubic_1d(0.0, from.y, to.y, 1.0, u0, u1);
+    let dx = rx3 - rx0;
+    let dy = ry3 - ry0;
+    if dx.abs() <= 1e-12 || dy.abs() <= 1e-12 {
+        return Interpolation::Linear;
+    }
+    let new_from = Handle::new(((rx1 - rx0) / dx).clamp(0.0, 1.0), (ry1 - ry0) / dy);
+    let new_to = Handle::new(((rx2 - rx0) / dx).clamp(0.0, 1.0), (ry2 - ry0) / dy);
+    if new_from.x.is_finite()
+        && new_from.y.is_finite()
+        && new_to.x.is_finite()
+        && new_to.y.is_finite()
+    {
+        Interpolation::Bezier {
+            from: new_from,
+            to: new_to,
+        }
+    } else {
+        Interpolation::Linear
+    }
+}
+
+/// De Casteljau subdivision of a 1D cubic Bezier `(p0, p1, p2, p3)` onto
+/// parameter interval `[u0, u1]`.
+fn subdivide_cubic_1d(
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+    u0: f64,
+    u1: f64,
+) -> (f64, f64, f64, f64) {
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    // First take left subsegment [0, u1].
+    let q0 = p0;
+    let m01 = lerp(p0, p1, u1);
+    let m12 = lerp(p1, p2, u1);
+    let m23 = lerp(p2, p3, u1);
+    let q1 = m01;
+    let m012 = lerp(m01, m12, u1);
+    let m123 = lerp(m12, m23, u1);
+    let q2 = m012;
+    let q3 = lerp(m012, m123, u1);
+    // Then take right subsegment [u0 / u1, 1] of [0, u1].
+    let s = if u1 > 0.0 {
+        (u0 / u1).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let n01 = lerp(q0, q1, s);
+    let n12 = lerp(q1, q2, s);
+    let n23 = lerp(q2, q3, s);
+    let n012 = lerp(n01, n12, s);
+    let n123 = lerp(n12, n23, s);
+    let r0 = lerp(n012, n123, s);
+    let r1 = n123;
+    let r2 = n23;
+    let r3 = q3;
+    (r0, r1, r2, r3)
 }
 
 /// The value of a curve at a place along its segment.
@@ -1073,6 +1352,34 @@ impl Timeline {
     /// The clock the timeline is measured on.
     pub fn timebase(&self) -> Timebase {
         Timebase::new(self.frame_rate)
+    }
+
+    /// The length of the cut: the time the picture ends at.
+    ///
+    /// The picture sets the length of a cut. A cut that carries no picture
+    /// ends where its last clip ends.
+    pub fn length(&self) -> Rational {
+        let mut end = Rational::from_int(0);
+        for track in self.tracks.iter().filter(|track| track.kind == TrackKind::Video) {
+            for clip in &track.clips {
+                let out = clip.timeline_out();
+                if out > end {
+                    end = out;
+                }
+            }
+        }
+        if end > Rational::from_int(0) {
+            return end;
+        }
+        for track in &self.tracks {
+            for clip in &track.clips {
+                let out = clip.timeline_out();
+                if out > end {
+                    end = out;
+                }
+            }
+        }
+        end
     }
 
     /// Adds a track and returns where it stands.
@@ -1452,6 +1759,7 @@ impl Timeline {
                         record_in: timebase.timecode(timebase.media_index(previous))?,
                         record_out: timebase.timecode(timebase.media_index(clip.timeline_in))?,
                         comment: None,
+                        sequence: None,
                     });
                 }
                 let source_in = timebase
@@ -1464,9 +1772,12 @@ impl Timeline {
                     .ok_or_else(|| invalid("the source time reaches past the end of the clock"))?;
                 events.push(EdlEvent {
                     number: 0,
-                    reel: clip.reel.clone(),
+                    reel: match &clip.sequence {
+                        Some(sequence) => reel_label(sequence),
+                        None => clip.reel.clone(),
+                    },
                     track: designation.clone(),
-                    transition: "C".to_owned(),
+                    transition: clip.transition.clone(),
                     filler: String::new(),
                     source_in: timebase.timecode(source_in)?,
                     source_out: timebase.timecode(source_out)?,
@@ -1477,6 +1788,7 @@ impl Timeline {
                     } else {
                         Some(format!("{CLIP_NAME_TAG} {}", clip.name))
                     },
+                    sequence: clip.sequence.clone(),
                 });
                 previous = clip.timeline_out();
             }
@@ -1541,13 +1853,20 @@ impl Timeline {
             out.push_str(">\n");
             for clip in &track.clips {
                 out.push_str(&format!(
-                    "    <clip name=\"{}\" reel=\"{}\" source-in=\"{}\" source-out=\"{}\" timeline-in=\"{}\"/>\n",
+                    "    <clip name=\"{}\" reel=\"{}\" source-in=\"{}\" source-out=\"{}\" timeline-in=\"{}\"",
                     escape_attribute(&clip.name),
                     escape_attribute(&clip.reel),
                     clip.source_in.fraction_text(),
                     clip.source_out.fraction_text(),
                     clip.timeline_in.fraction_text()
                 ));
+                if let Some(sequence) = &clip.sequence {
+                    out.push_str(&format!(" sequence=\"{}\"", escape_attribute(sequence)));
+                }
+                if clip.transition != "C" {
+                    out.push_str(&format!(" transition=\"{}\"", escape_attribute(&clip.transition)));
+                }
+                out.push_str("/>\n");
             }
             out.push_str("  </track>\n");
         }
@@ -1657,6 +1976,11 @@ impl Timeline {
                             source_in: parse_rational(entry.require("source-in")?)?,
                             source_out: parse_rational(entry.require("source-out")?)?,
                             timeline_in: parse_rational(entry.require("timeline-in")?)?,
+                            sequence: entry.attribute("sequence").map(plain_label),
+                            transition: entry
+                                .attribute("transition")
+                                .unwrap_or("C")
+                                .to_owned(),
                         };
                         timeline.add_clip(slot, clip)?;
                     }
@@ -1765,6 +2089,9 @@ const CLIP_NAME_TAG: &str = "FROM CLIP NAME:";
 /// The tag that names a marker in a comment.
 const MARKER_TAG: &str = "MARKER:";
 
+/// The tag that names the sequence a clip holds, in a comment.
+const SEQUENCE_TAG: &str = "SEQUENCE:";
+
 /// One line of an edit decision list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdlEvent {
@@ -1788,6 +2115,9 @@ pub struct EdlEvent {
     pub record_out: Timecode,
     /// The note that follows the event.
     pub comment: Option<String>,
+    /// The sequence the event holds, when it stands for another sequence
+    /// rather than for a piece of a reel of media.
+    pub sequence: Option<String>,
 }
 
 impl EdlEvent {
@@ -1875,6 +2205,9 @@ impl Edl {
             if let Some(comment) = &event.comment {
                 out.push_str(&format!("* {comment}\n"));
             }
+            if let Some(sequence) = &event.sequence {
+                out.push_str(&format!("* {SEQUENCE_TAG} {sequence}\n"));
+            }
         }
         for marker in &self.markers {
             let reading = self.marker_timecode(marker);
@@ -1945,6 +2278,11 @@ impl Edl {
                         .last_mut()
                         .ok_or_else(|| malformed("a comment names a source with no event to name it for"))?;
                     event.comment = Some(comment.to_owned());
+                } else if let Some(name) = comment.strip_prefix(SEQUENCE_TAG) {
+                    let event = events.last_mut().ok_or_else(|| {
+                        malformed("a comment names a sequence with no event to name it for")
+                    })?;
+                    event.sequence = Some(plain_label(name.trim()));
                 } else if let Some(marker) =
                     read_marker_comment(comment, timebase, drop_frame.unwrap_or(false))?
                 {
@@ -1977,7 +2315,7 @@ impl Edl {
         let mut order: Vec<String> = Vec::new();
         let mut groups: Vec<Vec<EdlEvent>> = Vec::new();
         for event in &self.events {
-            if event.transition != "C" {
+            if !matches!(event.transition.as_str(), "C" | "D") {
                 return Err(invalid(format!(
                     "the list opens an event with the transition {:?}, which the timeline does not hold",
                     event.transition
@@ -2041,6 +2379,8 @@ impl Edl {
                     source_in: source_start,
                     source_out: source_end,
                     timeline_in,
+                    sequence: event.sequence.clone(),
+                    transition: event.transition.clone(),
                 };
                 timeline.add_clip(slot, clip)?;
             }
@@ -2099,6 +2439,7 @@ fn read_event(line: &str, drop_frame: bool) -> Result<EdlEvent, TimelineError> {
         record_in,
         record_out,
         comment: None,
+        sequence: None,
     })
 }
 

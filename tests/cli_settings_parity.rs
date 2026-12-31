@@ -38,8 +38,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[path = "../src/net.rs"]
-mod net;
 use ai_providers::{Capability, Registry};
 use overrides::{ExtraSettings, OverrideSource};
 
@@ -55,6 +53,11 @@ mod overrides;
 mod disc {
     pub type R<T> = Result<T, String>;
 }
+// The provider registry's local-peer transport answers through the product's
+// in-process engine, so the real transport module is pulled in by path as
+// well; it carries no crate:: references of its own.
+#[path = "../src/net.rs"]
+mod net;
 #[path = "../src/ai_providers.rs"]
 mod ai_providers;
 
@@ -206,7 +209,7 @@ fn quoted_field(line: &str, key: &str) -> String {
 
 /// Parse the SETTINGS_INVENTORY table out of the catalog source.
 fn parse_inventory() -> Vec<ParsedRow> {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     let start = text
         .find("pub const SETTINGS_INVENTORY")
         .expect("the inventory const exists");
@@ -264,7 +267,7 @@ fn parse_inventory() -> Vec<ParsedRow> {
 /// carries the kind, field, group and source set the product documents.
 #[test]
 fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     assert!(
         text.contains("numbers rows 1 to 67"),
         "the inventory doc must state that it numbers rows 1 to 67"
@@ -734,7 +737,7 @@ fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
 
     // The capture rows added after the base inventory keep their defaults.
     let mode = overrides::resolve_capture_mode(&extra);
-    assert_eq!(mode.value, "basic", "row 71: the capture mode must default basic");
+    assert_eq!(mode.value, "standard", "row 71: the capture mode must default standard");
     assert_eq!(mode.source, OverrideSource::Default);
     assert!(
         !overrides::capture_mode_is_advanced(&extra),
@@ -1129,8 +1132,8 @@ fn live_config_sits_only_in_the_settings_tab() {
     assert!(
         page["description"]
             .as_str()
-            .is_some_and(|d| d.contains("Live Config")),
-        "the settings page description must name Live Config"
+            .is_some_and(|d| d.contains("Settings") && !d.to_ascii_lowercase().contains(concat!("live", " config"))),
+        "the settings page description must describe Settings neutrally"
     );
     assert_eq!(
         page["host_contract"]["surface_identity"],

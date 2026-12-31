@@ -453,6 +453,12 @@ fn clip_seconds(bdmv: &crate::bdmv_reader::BdmvRoot, clip: &Path) -> u64 {
         .map(|info| info.duration_seconds())
         .unwrap_or(0)
 }
+fn load_disc_registry() -> Option<disc_library::settings_registry::SettingsRegistry> {
+    let path = crate::overrides::default_data_dir().join("studio.json");
+    let raw = fs::read_to_string(path).ok()?;
+    disc_library::settings_registry::SettingsRegistry::from_json(&raw).ok()
+}
+
 pub fn scan(root: &Path) -> R<Vec<Title>> {
     if root.is_file() {
         let part = whole(root.into()).ok_or("No readable video")?;
@@ -469,10 +475,22 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             manual: false,
         }]);
     }
+    let reg = load_disc_registry();
+    let prefer_wide = reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.prefer_widescreen").ok())
+        .unwrap_or(true);
+    let dvd_nav_policy = reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.dvd_menu_navigation").ok())
+        .unwrap_or_else(|| "auto_play".into());
+    let bdmv_strategy = reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.bdmv_playlist_strategy").ok())
+        .unwrap_or_else(|| "longest_feature".into());
+
+    let is_bdmv = root.join("BDMV").is_dir();
     let mut list = Vec::<Title>::new();
-    if root.join("AACS").exists() || root.join("BDSVM").exists() {
-        return Err("Protected Blu-ray. Add a playable video file instead.".into());
-    }
     let dvd = root.join("VIDEO_TS");
     if dvd.is_dir() {
         let names = fs::read_dir(&dvd)
@@ -494,7 +512,10 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                 if table != 0 && crate::disc_optical::ifo::vts_pgc_count(&b).is_ok() {
                     let pgc_count = crate::disc_optical::ifo::vts_pgc_count(&b).unwrap_or(0);
                     for i in 0..pgc_count.min(512) {
-                        if let Some(t) = dvd_pgc(&b, table, i, &files, n) {
+                        if let Some(mut t) = dvd_pgc(&b, table, i, &files, n) {
+                            if dvd_nav_policy == "manual_menu" {
+                                t.manual = true;
+                            }
                             found = true;
                             if !list.iter().any(|x| x.parts == t.parts) {
                                 list.push(t)
@@ -514,18 +535,9 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                 })
             }
         }
-    } else if root.join("BDMV").is_dir() {
+    } else if is_bdmv {
         if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
-            // the titles the disc names, in the order the disc plays them
-            for p in named_playlists(&bdmv) {
-                if let Some(t) = blu_ray_title(&p, &bdmv) {
-                    if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
-                        list.push(t)
-                    }
-                }
-            }
-            if list.is_empty() {
-                // a disc without a title index still carries its playlists
+            if bdmv_strategy == "all_episodes" {
                 for p in bdmv.playlists().unwrap_or_default() {
                     if let Some(t) = blu_ray_title(&p, &bdmv) {
                         if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
@@ -533,11 +545,33 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                         }
                     }
                 }
+            } else {
+                for p in named_playlists(&bdmv) {
+                    if let Some(mut t) = blu_ray_title(&p, &bdmv) {
+                        if bdmv_strategy == "manual" {
+                            t.manual = true;
+                        }
+                        if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                            list.push(t)
+                        }
+                    }
+                }
+                if list.is_empty() {
+                    for p in bdmv.playlists().unwrap_or_default() {
+                        if let Some(mut t) = blu_ray_title(&p, &bdmv) {
+                            if bdmv_strategy == "manual" {
+                                t.manual = true;
+                            }
+                            if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                                list.push(t)
+                            }
+                        }
+                    }
+                }
             }
         }
         if list.is_empty() {
             if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
-                // the clips of the disc, with the length the clip information gives
                 for p in bdmv.streams().unwrap_or_default() {
                     if p.extension()
                         .is_some_and(|x| x.eq_ignore_ascii_case("m2ts"))
@@ -562,10 +596,14 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             }
         }
     }
-    list.sort_by_key(|t| std::cmp::Reverse((t.secs, t.len())));
+    let keep_natural_order = (is_bdmv && bdmv_strategy == "all_episodes")
+        || (!is_bdmv && dvd_nav_policy == "extract_all_titles");
+    if !keep_natural_order {
+        list.sort_by_key(|t| std::cmp::Reverse((t.secs, t.len())));
+    }
     if let Some(mate) = edition_pair(&list) {
         list.swap(1, mate);
-        if list[1].edition.as_ref().is_some_and(|e| e.wide) {
+        if list[1].edition.as_ref().is_some_and(|e| e.wide == prefer_wide) {
             list.swap(0, 1);
         }
     }
@@ -585,6 +623,12 @@ fn edition_pair(t: &[Title]) -> Option<usize> {
     matches.next().is_none().then_some(i)
 }
 pub fn review(t: &[Title]) -> bool {
+    if load_disc_registry()
+        .and_then(|r| r.get_text("disc.dvd_menu_navigation").ok())
+        .is_some_and(|p| p == "manual_menu")
+    {
+        return true;
+    }
     let f = &t[0];
     let mate = edition_pair(t);
     f.manual
@@ -598,27 +642,265 @@ pub fn scrambled(data:&[u8])->bool {
     data.chunks_exact(2048).any(|s|s.starts_with(&[0,0,1,186]) && s[20]&0x30!=0
         && s[14..17]==[0,0,1] && (s[17]==0xbd || s[17]&0xf0==0xe0))
 }
-pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) -> R<()> {
+pub fn stage(t: &Title, dst: &Path, tick: impl FnMut(f32, String) -> R<()>) -> R<()> {
+    let report = stage_checked(t, dst, tick)?;
+    if report.repaired > 0 || !report.damaged.is_empty() {
+        eprintln!(
+            "DVD sector check: {} damaged sector(s) re-read cleanly, {} unreadable",
+            report.repaired,
+            report.damaged.len()
+        );
+    }
+    Ok(())
+}
+
+/// What the sector check repaired while staging a DVD title.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SectorRepair {
+    /// Sectors that came back invalid and re-read cleanly.
+    pub repaired: u64,
+    /// Sector indexes (within the staged copy) that stayed unreadable after
+    /// every retry. They are replaced by an MPEG-2 padding pack so the program
+    /// stream stays structurally valid; decoding conceals the lost picture data.
+    pub damaged: Vec<u64>,
+}
+
+const DVD_SECTOR: usize = 2048;
+
+/// Every DVD-Video VOB sector is exactly one MPEG-2 program stream pack
+/// (ISO/IEC 13818-1 pack header, DVD-Video 2,048-byte logical block). A sector
+/// without a pack header was never authored that way: it is a bad read
+/// (drives can return zero-filled or garbage blocks without an error).
+pub(crate) fn dvd_pack_valid(sector: &[u8]) -> bool {
+    sector.len() == DVD_SECTOR && sector[..4] == [0, 0, 1, 0xba] && sector[4] >> 6 == 1
+}
+
+/// Read sectors straight from the drive, bypassing the operating system file
+/// cache, so a block that came back damaged once is genuinely read again
+/// instead of being served from the cached bad copy.
+pub(crate) fn reread_uncached(path: &Path, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x2000_0000); // FILE_FLAG_NO_BUFFERING
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o40000); // O_DIRECT
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o200000); // O_DIRECT
+    }
+    // Uncached transfers need a sector-aligned buffer, offset and length.
+    let mut aligned = vec![0u8; out.len() + 4096];
+    let shift = aligned.as_ptr().align_offset(4096).min(4096);
+    let buffer = &mut aligned[shift..shift + out.len()];
+    let direct = options.open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buffer)
+    });
+    match direct {
+        Ok(()) => {
+            out.copy_from_slice(buffer);
+            Ok(())
+        }
+        Err(_) => {
+            let mut f = File::open(path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(out)
+        }
+    }
+}
+
+/// Re-read one invalid DVD sector until it comes back as a valid pack.
+/// Attempts back off so a drive recovering from a marginal area can settle.
+pub(crate) fn reread_dvd_sector(path: &Path, offset: u64, out: &mut [u8], attempts: u32) -> bool {
+    const BACKOFF_MS: [u64; 8] = [0, 40, 120, 250, 500, 800, 1200, 1600];
+    let mut scratch = [0u8; DVD_SECTOR];
+    for attempt in 0..attempts.max(1) as usize {
+        let wait = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+        if wait > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
+        if reread_uncached(path, offset, &mut scratch).is_ok() && dvd_pack_valid(&scratch) {
+            out.copy_from_slice(&scratch);
+            return true;
+        }
+    }
+    false
+}
+
+/// An MPEG-2 padding pack standing in for a sector that stayed unreadable.
+/// The pack header copies the clock of the last valid pack so the program
+/// stream stays monotonic; the payload is a single padding packet.
+pub(crate) fn padding_pack(previous: Option<&[u8]>) -> [u8; DVD_SECTOR] {
+    let mut pack = [0xffu8; DVD_SECTOR];
+    pack[..4].copy_from_slice(&[0, 0, 1, 0xba]);
+    match previous.filter(|p| dvd_pack_valid(p)) {
+        Some(p) => pack[4..14].copy_from_slice(&p[4..14]),
+        None => pack[4..14].copy_from_slice(&[0x44, 0, 4, 0, 4, 1, 0x01, 0x89, 0xc3, 0xf8]),
+    }
+    pack[13] = 0xf8; // reserved bits, zero stuffing bytes
+    let body = (DVD_SECTOR - 14 - 6) as u16;
+    pack[14..18].copy_from_slice(&[0, 0, 1, 0xbe]);
+    pack[18..20].copy_from_slice(&body.to_be_bytes());
+    pack
+}
+
+/// Check every staged DVD sector and repair the invalid ones from the disc.
+/// `locate` maps a sector of `buf` to the file and byte offset it came from.
+fn repair_dvd_buffer(
+    buf: &mut [u8],
+    first_index: u64,
+    previous: &mut Option<[u8; DVD_SECTOR]>,
+    report: &mut SectorRepair,
+    deadline: Instant,
+    mut locate: impl FnMut(usize) -> Option<(PathBuf, u64)>,
+) {
+    for (i, sector) in buf.chunks_exact_mut(DVD_SECTOR).enumerate() {
+        if !dvd_pack_valid(sector) {
+            // A badly damaged disc must not stall for hours: after the time
+            // budget each sector gets a single uncached retry.
+            let attempts = if Instant::now() < deadline { 8 } else { 1 };
+            let fixed = locate(i).is_some_and(|(path, offset)| reread_dvd_sector(&path, offset, sector, attempts));
+            if fixed {
+                report.repaired += 1;
+            } else {
+                report.damaged.push(first_index + i as u64);
+                sector.copy_from_slice(&padding_pack(previous.as_ref().map(|p| &p[..])));
+                continue;
+            }
+        }
+        let mut copy = [0u8; DVD_SECTOR];
+        copy.copy_from_slice(sector);
+        *previous = Some(copy);
+    }
+}
+
+/// Stage a title and, for DVD-Video, verify every sector is an MPEG-2 pack.
+/// Invalid sectors are re-read uncached from the disc; any that stay
+/// unreadable are reported and replaced by padding packs.
+pub fn stage_checked(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) -> R<SectorRepair> {
+    let reg = load_disc_registry();
+    let max_retries = reg
+        .as_ref()
+        .and_then(|r| r.get_int("disc.optical_read_retries").ok())
+        .unwrap_or(4)
+        .max(0) as u32;
+    let speed_limit = reg
+        .as_ref()
+        .and_then(|r| r.get_int("disc.drive_speed_limit").ok())
+        .unwrap_or(0)
+        .max(0) as u64;
+    let dvd = t.ext.eq_ignore_ascii_case("vob");
+    let mut report = SectorRepair::default();
+    let mut previous_pack: Option<[u8; DVD_SECTOR]> = None;
+    let repair_deadline = Instant::now() + std::time::Duration::from_secs(600);
+
+    let mut aacs_decrypter = if t.ext.eq_ignore_ascii_case("m2ts") {
+        t.parts
+            .first()
+            .and_then(|p| crate::aacs::AacsDecrypter::find_bluray_root(&p.path))
+            .map(|bd_root| crate::aacs::AacsDecrypter::open(&bd_root))
+            .transpose()?
+    } else {
+        None
+    };
+
     let mut file = File::create_new(dst).msg()?;
     let start = Instant::now();
-    let mut b = vec![0; 2 * 1024 * 1024];
+    // Exact multiple of 6,144-byte Blu-ray BDAV aligned units (336 × 6,144 = 2,064,384 B)
+    // and 2,048-byte DVD sectors (1,008 × 2,048 = 2,064,384 B).
+    let mut b = vec![0; 336 * crate::aacs::ALIGNED_UNIT_SIZE];
     let mut done = 0u64;
     let total = t.len();
     for part in &t.parts {
         let mut f = File::open(&part.path).msg()?;
-        f.seek(SeekFrom::Start(part.start)).msg()?;
+        let mut cursor = part.start;
+        f.seek(SeekFrom::Start(cursor)).msg()?;
         let mut left = part.bytes;
+        let mut unit_index = part.start / crate::aacs::ALIGNED_UNIT_SIZE as u64;
         while left > 0 {
             let n = left.min(b.len() as u64) as usize;
-            f.read_exact(&mut b[..n])
-                .map_err(|e| format!("Read failed. The disc may be damaged or protected. {e}"))?;
-            if t.ext == "vob" && scrambled(&b[..n])
-            {
+            let mut attempt = 0u32;
+            loop {
+                match f.read_exact(&mut b[..n]) {
+                    Ok(()) => break,
+                    Err(_e) if attempt < max_retries => {
+                        attempt += 1;
+                        let _ = f.seek(SeekFrom::Start(cursor));
+                    }
+                    Err(e) if dvd && n % DVD_SECTOR == 0 && cursor % DVD_SECTOR as u64 == 0 => {
+                        // Rescue the block sector by sector rather than failing
+                        // the whole title for a few unreadable sectors.
+                        let mut unreadable = 0usize;
+                        for (i, sector) in b[..n].chunks_exact_mut(DVD_SECTOR).enumerate() {
+                            let offset = cursor + (i * DVD_SECTOR) as u64;
+                            let attempts = if Instant::now() < repair_deadline { 8 } else { 1 };
+                            if reread_dvd_sector(&part.path, offset, sector, attempts) {
+                                unreadable = 0;
+                            } else {
+                                unreadable += 1;
+                                // A long unreadable run means the drive or disc is
+                                // gone, not a scratch: stop and report the error.
+                                if unreadable >= 2048 {
+                                    return Err(format!(
+                                        "Read failed after {} attempt(s). The disc may be damaged or protected. {e}",
+                                        attempt + 1
+                                    ));
+                                }
+                                sector.fill(0);
+                            }
+                        }
+                        let _ = f.seek(SeekFrom::Start(cursor + n as u64));
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Read failed after {} attempt(s). The disc may be damaged or protected. {e}",
+                            attempt + 1
+                        ))
+                    }
+                }
+            }
+            if dvd && n % DVD_SECTOR == 0 && cursor % DVD_SECTOR as u64 == 0 {
+                let first_index = done / DVD_SECTOR as u64;
+                let path = part.path.clone();
+                let base = cursor;
+                repair_dvd_buffer(&mut b[..n], first_index, &mut previous_pack, &mut report, repair_deadline, |i| {
+                    Some((path.clone(), base + (i * DVD_SECTOR) as u64))
+                });
+            }
+            if t.ext == "vob" && scrambled(&b[..n]) {
                 return Err("Protected DVD. Add a playable video file instead.".into());
             }
+            if let Some(dec) = aacs_decrypter.as_mut() {
+                for unit_slice in b[..n].chunks_exact_mut(crate::aacs::ALIGNED_UNIT_SIZE) {
+                    let unit_arr: &mut [u8; crate::aacs::ALIGNED_UNIT_SIZE] =
+                        unit_slice.try_into().unwrap();
+                    dec.decrypt_aligned_unit(unit_index, unit_arr)?;
+                    unit_index += 1;
+                }
+            }
             file.write_all(&b[..n]).msg()?;
+            cursor += n as u64;
             left -= n as u64;
             done += n as u64;
+            if speed_limit > 0 {
+                let max_bps = speed_limit.saturating_mul(1_385_000).max(1);
+                let min_elapsed = done as f64 / max_bps as f64;
+                let actual = start.elapsed().as_secs_f64();
+                if min_elapsed > actual {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(
+                        (min_elapsed - actual).min(0.25),
+                    ));
+                }
+            }
             tick(
                 done as f32 / total as f32,
                 format!(
@@ -634,8 +916,80 @@ pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) 
     if file.metadata().msg()?.len() != total {
         return Err("Staged file incomplete".into());
     }
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(target_os="linux")]
 include!("linux_drives.rs");
+
+#[cfg(test)]
+mod sector_check_tests {
+    use super::*;
+
+    fn pack(seed: u8) -> Vec<u8> {
+        let mut p = padding_pack(None).to_vec();
+        p[30] = seed;
+        p
+    }
+
+    #[test]
+    fn dvd_pack_check_rejects_zero_filled_and_garbage_sectors() {
+        assert!(dvd_pack_valid(&pack(1)));
+        assert!(!dvd_pack_valid(&[0u8; 2048]));
+        let mut garbage = pack(1);
+        garbage[..4].copy_from_slice(&[0xfa, 0xff, 0x92, 0xb0]);
+        assert!(!dvd_pack_valid(&garbage));
+        let mut mpeg1 = pack(1);
+        mpeg1[4] = 0x21;
+        assert!(!dvd_pack_valid(&mpeg1));
+        assert!(!dvd_pack_valid(&pack(1)[..2047]));
+        // A padding pack keeps the last valid clock and stays a valid pack.
+        let mut clocked = pack(1);
+        clocked[4..14].copy_from_slice(&[0x45, 0x19, 0xd5, 0xef, 0x14, 0x75, 0x01, 0x89, 0xc3, 0xfa]);
+        let padding = padding_pack(Some(&clocked));
+        assert!(dvd_pack_valid(&padding));
+        assert_eq!(padding[4..13], clocked[4..13]);
+        assert_eq!(padding[13] & 7, 0);
+        assert_eq!(padding[14..18], [0, 0, 1, 0xbe]);
+        assert_eq!(u16::from_be_bytes([padding[18], padding[19]]) as usize, 2048 - 20);
+    }
+
+    #[test]
+    fn staging_repairs_or_reports_every_invalid_dvd_sector() {
+        let dir = std::env::temp_dir().join(format!("disc-sector-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vob = dir.join("VTS_01_1.VOB");
+        let mut data = Vec::new();
+        for i in 0..8u8 {
+            data.extend_from_slice(&pack(i));
+        }
+        data[3 * 2048..4 * 2048].fill(0); // zero-filled bad read
+        data[5 * 2048..5 * 2048 + 4].copy_from_slice(&[5, 0xff, 0xdd, 0xfb]); // garbage
+        fs::write(&vob, &data).unwrap();
+        let title = Title {
+            label: "TEST".into(),
+            secs: 1,
+            parts: vec![Span { path: vob.clone(), start: 0, bytes: data.len() as u64 }],
+            ext: "vob".into(),
+            manual: false,
+            edition: None,
+        };
+        let staged = dir.join("feature.mpg");
+        let report = stage_checked(&title, &staged, |_, _| Ok(())).unwrap();
+        // The source file itself is damaged, so a re-read cannot fix it: both
+        // sectors are reported and replaced with valid padding packs.
+        assert_eq!(report.repaired, 0);
+        assert_eq!(report.damaged, vec![3, 5]);
+        let out = fs::read(&staged).unwrap();
+        assert_eq!(out.len(), data.len());
+        assert!(out.chunks_exact(2048).all(dvd_pack_valid));
+        assert_eq!(out[..3 * 2048], data[..3 * 2048]);
+        // A sector that reads back clean on the uncached re-read is repaired.
+        let mut sector = [0u8; 2048];
+        assert!(reread_dvd_sector(&vob, 2 * 2048, &mut sector, 1));
+        assert_eq!(sector[..], data[2 * 2048..3 * 2048]);
+        assert!(!reread_dvd_sector(&vob, 3 * 2048, &mut sector, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

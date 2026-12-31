@@ -1,6 +1,6 @@
 //! Direct3D command submission and tensor transfers for one DirectML tile.
 
-use super::{adapters, graph, half, Device};
+use super::{adapters, graph, half, interpolation, Device, ResampleKernel};
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::{null, null_mut};
@@ -78,12 +78,12 @@ const BINDING_ID: Guid = Guid(
 unsafe extern "system" {
     fn CreateEventW(attributes: Raw, manual: i32, initial: i32, name: *const u16) -> Raw;
     fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;
-    fn CloseHandle(handle: isize) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetCurrentProcess() -> Raw;
     fn LoadLibraryExW(name: *const u16, file: Raw, flags: u32) -> Raw;
     fn FreeLibrary(module: Raw) -> i32;
 }
+use crate::win_kernel::CloseHandle;
 
 #[link(name = "psapi")]
 unsafe extern "system" {
@@ -141,11 +141,15 @@ fn resident_bytes() -> Option<u64> {
 
 static RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-struct Reservation(u64);
+struct Reservation {
+    bytes: u64,
+    projected: u64,
+    guards: Vec<super::GraphReservation>,
+}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        RESERVED_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+        RESERVED_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -164,6 +168,10 @@ impl Drop for Com {
 
 struct CachedGraph {
     npu: bool,
+    device_name: String,
+    device_id: String,
+    dedicated_bytes: Option<u64>,
+    unified: bool,
     d3d: Com,
     graph: graph::CompiledGraph,
     persistent: Option<Com>,
@@ -179,8 +187,20 @@ unsafe impl Sync for CachedGraph {}
 
 #[derive(Default)]
 struct GraphCache {
-    entries: HashMap<(bool, String, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
+    entries: HashMap<(bool, String, u32, u32, u32, u32, u32, u8), Arc<CachedGraph>>,
     clock: u64,
+    mode: Option<super::ComputeMemoryMode>,
+    policy_epoch: u64,
+}
+
+fn kernel_tag(kernel: Option<ResampleKernel>) -> u8 {
+    match kernel {
+        None => 0,
+        Some(ResampleKernel::Nearest) => 1,
+        Some(ResampleKernel::Bilinear) => 2,
+        Some(ResampleKernel::Bicubic) => 3,
+        Some(ResampleKernel::Lanczos3) => 4,
+    }
 }
 
 static GRAPHS: OnceLock<Mutex<GraphCache>> = OnceLock::new();
@@ -189,20 +209,162 @@ fn graphs() -> &'static Mutex<GraphCache> {
     GRAPHS.get_or_init(|| Mutex::new(GraphCache::default()))
 }
 
-fn reserve(cache: &mut GraphCache, bytes: u64) -> Result<Reservation, String> {
+fn mode_budget(total: u64, mode: super::ComputeMemoryMode) -> u64 {
+    match mode {
+        super::ComputeMemoryMode::Standard => total / 2,
+        super::ComputeMemoryMode::Performance | super::ComputeMemoryMode::Yolo => total,
+    }
+}
+
+fn ledger_device_id(id: &str) -> String {
+    format!("gpu:{id}")
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::{mode_budget, GraphCache};
+    use crate::compute::ComputeMemoryMode;
+
+    #[test]
+    fn staging_charges_follow_physical_backing() {
+        assert_eq!(super::physical_charges(40, 20, false).unwrap(), (40, 20));
+        assert_eq!(super::physical_charges(40, 20, true).unwrap(), (0, 60));
+        assert!(super::physical_charges(u64::MAX, 1, true).is_err());
+    }
+
+    #[test]
+    fn mode_transition_invalidates_compiled_graph_cache() {
+        let mut cache = GraphCache::default();
+        crate::compute::with_job_memory_mode(ComputeMemoryMode::Performance, || {
+            super::reconcile_mode(&mut cache);
+        });
+        assert_eq!(cache.mode, Some(ComputeMemoryMode::Performance));
+        crate::compute::with_job_memory_mode(ComputeMemoryMode::Standard, || {
+            super::reconcile_mode(&mut cache);
+        });
+        assert_eq!(cache.mode, Some(ComputeMemoryMode::Standard));
+    }
+
+    #[test]
+    fn three_modes_apply_distinct_policy_ceiling() {
+        assert_eq!(mode_budget(32, ComputeMemoryMode::Standard), 16);
+        assert_eq!(mode_budget(32, ComputeMemoryMode::Performance), 32);
+        assert_eq!(mode_budget(32, ComputeMemoryMode::Yolo), 32);
+    }
+
+    #[test]
+    fn exact_adapter_identity_has_ledger_prefix() {
+        assert_eq!(
+            super::ledger_device_id("0011223344556677"),
+            "gpu:0011223344556677"
+        );
+    }
+}
+
+fn reconcile_mode(cache: &mut GraphCache) {
+    let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+    let epoch = super::graph_policy_epoch();
+    if cache.mode != Some(mode) || cache.policy_epoch != epoch {
+        cache.entries.clear();
+        cache.mode = Some(mode);
+        cache.policy_epoch = epoch;
+    }
+}
+
+fn reserve(
+    cache: &mut GraphCache,
+    bytes: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
+) -> Result<Reservation, String> {
+    reserve_pools(cache, bytes, 0, id, dedicated, unified)
+}
+
+/// Upload and readback heaps draw on system RAM even on a discrete adapter.
+/// Only the default heap and operator scratch use device-local memory.
+fn physical_charges(device: u64, staging: u64, unified: bool) -> Result<(u64, u64), String> {
+    if unified {
+        Ok((
+            0,
+            device
+                .checked_add(staging)
+                .ok_or("shared graph storage overflow")?,
+        ))
+    } else {
+        Ok((device, staging))
+    }
+}
+
+fn reserve_pools(
+    cache: &mut GraphCache,
+    device: u64,
+    staging: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
+) -> Result<Reservation, String> {
+    if !unified && dedicated.unwrap_or_default() == 0 {
+        return Err("adapter memory backing or capacity is unknown".into());
+    }
+    let (local, host) = physical_charges(device, staging, unified)?;
+    let projected = local.checked_add(host).ok_or("graph storage overflow")?;
+    let ledger_id = ledger_device_id(id);
     loop {
-        let status =
-            memory_status().ok_or("system memory capacity unavailable; use CPU fallback")?;
-        let resident =
-            resident_bytes().ok_or("process memory usage unavailable; use CPU fallback")?;
-        let budget = status.total_physical / 2;
-        let reserved = RESERVED_BYTES.load(Ordering::Acquire);
-        let fits = resident.saturating_add(reserved).saturating_add(bytes) <= budget
-            && bytes <= status.available_physical;
-        if fits {
-            RESERVED_BYTES.fetch_add(bytes, Ordering::AcqRel);
-            return Ok(Reservation(bytes));
-        }
+        let reason = match super::reserve_graph_memory(
+            &ledger_id,
+            dedicated.unwrap_or(0),
+            local,
+            host,
+        ) {
+            Ok(Some(guard)) => {
+                return Ok(Reservation {
+                    bytes: 0,
+                    projected,
+                    guards: vec![guard],
+                });
+            }
+            Ok(None) => {
+                let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+                if !unified && local > mode_budget(dedicated.unwrap_or_default(), mode) {
+                    return Err("compute allocation exceeds local memory allowance".into());
+                }
+                if host == 0 {
+                    return Ok(Reservation {
+                        bytes: 0,
+                        projected,
+                        guards: Vec::new(),
+                    });
+                }
+                let status = memory_status()
+                    .ok_or("system memory capacity unavailable; use CPU fallback")?;
+                let resident =
+                    resident_bytes().ok_or("process memory usage unavailable; use CPU fallback")?;
+                let budget = mode_budget(status.total_physical, mode);
+                let reserved = RESERVED_BYTES.load(Ordering::Acquire);
+                let next = reserved
+                    .checked_add(host)
+                    .ok_or("host reservation overflow")?;
+                if (mode == super::ComputeMemoryMode::Yolo
+                    || resident.saturating_add(next) <= budget)
+                    && next <= status.available_physical
+                {
+                    if RESERVED_BYTES
+                        .compare_exchange(reserved, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return Ok(Reservation {
+                            bytes: host,
+                            projected,
+                            guards: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                format!("compute allocation exceeds measured {mode:?} memory headroom; use CPU fallback")
+            }
+            Err(error) => error,
+        };
         let oldest = cache
             .entries
             .iter()
@@ -213,10 +375,7 @@ fn reserve(cache: &mut GraphCache, bytes: u64) -> Result<Reservation, String> {
             Some(key) => {
                 cache.entries.remove(&key);
             }
-            None => return Err(
-                "compute allocation exceeds measured Standard memory headroom; use CPU fallback"
-                    .into(),
-            ),
+            None => return Err(reason),
         }
     }
 }
@@ -225,26 +384,42 @@ fn expand_reservation(
     cache: &mut GraphCache,
     reservation: &mut Reservation,
     desired: u64,
+    id: &str,
+    dedicated: Option<u64>,
+    unified: bool,
 ) -> Result<(), String> {
-    if desired <= reservation.0 {
+    if desired <= reservation.projected {
         return Ok(());
     }
-    let extra = reserve(cache, desired - reservation.0)?;
-    reservation.0 = desired;
-    core::mem::forget(extra);
+    let mut extra = reserve(
+        cache,
+        desired - reservation.projected,
+        id,
+        dedicated,
+        unified,
+    )?;
+    reservation.bytes = reservation.bytes.saturating_add(extra.bytes);
+    reservation.projected = desired;
+    reservation.guards.append(&mut extra.guards);
+    extra.bytes = 0;
     Ok(())
 }
 
-fn projected_graph_bytes(width: u32, height: u32, scale: u32) -> Result<u64, String> {
+fn projected_graph_bytes(width: u32, height: u32, scale: u32, kernel: ResampleKernel) -> Result<u64, String> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("tile dimensions overflow")?;
     let output = pixels
         .checked_mul(u64::from(scale).pow(2))
         .ok_or("output dimensions overflow")?;
+    let ksize = if scale == 2 {
+        (interpolation::kernel_radius(kernel) * 2 + 1) as u64
+    } else {
+        3
+    };
     pixels
         .checked_add(output)
-        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * if scale == 2 { 25 } else { 9 }))
+        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * ksize * ksize))
         .and_then(|sum| sum.checked_mul(2))
         .ok_or_else(|| "compute tensor projection overflow".into())
 }
@@ -376,12 +551,19 @@ struct BindingTableDesc {
     gpu_handle: u64,
     count: u32,
 }
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct BufferBinding {
     buffer: Raw,
     offset: u64,
     bytes: u64,
 }
+#[repr(C)]
+struct BufferArrayBinding {
+    binding_count: u32,
+    bindings: *const BufferBinding,
+}
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct BindingDesc {
     kind: u32,
@@ -842,10 +1024,10 @@ unsafe fn submit(
             let wait: unsafe extern "system" fn(Raw, u64, Raw) -> i32 = transmute(method(fence, 9));
             let result = status(wait(fence, value, event), "SetEventOnCompletion");
             if result.is_ok() && WaitForSingleObject(event, 30_000) != 0 {
-                CloseHandle(event as isize);
+                CloseHandle(event);
                 return Err("compute command fence timed out or failed".into());
             }
-            CloseHandle(event as isize);
+            CloseHandle(event);
             result?;
         }
         if completed(fence) == u64::MAX {
@@ -896,10 +1078,18 @@ unsafe fn readback(resource: Raw, count: usize) -> Result<Vec<f32>, String> {
     if mapped.is_null() {
         return Err("Map readback resource returned no data".into());
     }
-    let values = core::slice::from_raw_parts(mapped as *const u16, count)
-        .iter()
-        .map(|&value| half::from_f16(value))
-        .collect();
+    let lut = half::from_f16_lut();
+    let src = core::slice::from_raw_parts(mapped as *const u16, count);
+    let mut values = Vec::new();
+    if values.try_reserve_exact(count).is_err() {
+        let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) =
+            transmute(method(resource, 9));
+        unmap(resource, 0, null());
+        return Err("DirectML readback host allocation failed".into());
+    }
+    for &value in src {
+        values.push(lut[usize::from(value)]);
+    }
     let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) = transmute(method(resource, 9));
     unmap(resource, 0, null());
     Ok(values)
@@ -912,14 +1102,29 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    dispatch_kernel(npu, ResampleKernel::Bicubic, pixels, width, height, scale).map(|(v, _)| v)
+}
+
+pub(super) fn dispatch_kernel(
+    npu: bool,
+    kernel: ResampleKernel,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
     if scale == 1 {
-        return dispatch_inner(npu, pixels, width, height, 1, 1, 1, None);
+        let (values, dev_name) =
+            dispatch_inner(npu, pixels, width, height, 1, 1, 1, None, Some(kernel))?;
+        return Ok((values, format!("DirectML ({dev_name})")));
     }
     if scale != 2 {
-        return Err("device bicubic kernel supports scale two only".into());
+        return Err("device resampling kernel supports scale 1 or 2 only".into());
     }
-    let padded_width = width.checked_add(4).ok_or("padded width overflow")?;
-    let padded_height = height.checked_add(4).ok_or("padded height overflow")?;
+    let radius = interpolation::kernel_radius(kernel);
+    let pad = radius.checked_mul(2).ok_or("padded border overflow")?;
+    let padded_width = width.checked_add(pad).ok_or("padded width overflow")?;
+    let padded_height = height.checked_add(pad).ok_or("padded height overflow")?;
     let count = padded_width
         .checked_mul(padded_height)
         .ok_or("padded tile overflow")?;
@@ -928,13 +1133,23 @@ pub(super) fn dispatch(
         .try_reserve_exact(count)
         .map_err(|_| "padded tile allocation failed")?;
     for y in 0..padded_height {
-        let source_y = y.saturating_sub(2).min(height - 1);
+        let source_y = y.saturating_sub(radius).min(height - 1);
         for x in 0..padded_width {
-            let source_x = x.saturating_sub(2).min(width - 1);
+            let source_x = x.saturating_sub(radius).min(width - 1);
             padded.push(pixels[source_y * width + source_x]);
         }
     }
-    let output = dispatch_inner(npu, &padded, padded_width, padded_height, 1, 4, 2, None)?;
+    let (output, dev_name) = dispatch_inner(
+        npu,
+        &padded,
+        padded_width,
+        padded_height,
+        1,
+        4,
+        2,
+        None,
+        Some(kernel),
+    )?;
     let stride = padded_width
         .checked_mul(2)
         .ok_or("device output stride overflow")?;
@@ -942,6 +1157,7 @@ pub(super) fn dispatch(
     let out_height = height
         .checked_mul(2)
         .ok_or("device output height overflow")?;
+    let crop_off = radius.checked_mul(2).ok_or("device crop offset overflow")?;
     let mut cropped = Vec::new();
     cropped
         .try_reserve_exact(
@@ -951,9 +1167,9 @@ pub(super) fn dispatch(
         )
         .map_err(|_| "device output allocation failed")?;
     for y in 0..out_height {
-        let start = (y + 4)
+        let start = (y + crop_off)
             .checked_mul(stride)
-            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(crop_off))
             .ok_or("device crop overflow")?;
         cropped.extend_from_slice(
             output
@@ -961,7 +1177,7 @@ pub(super) fn dispatch(
                 .ok_or("device crop out of bounds")?,
         );
     }
-    Ok(cropped)
+    Ok((cropped, format!("DirectML ({dev_name})")))
 }
 
 pub(super) fn convolve(
@@ -990,7 +1206,9 @@ pub(super) fn convolve(
         output_channels,
         1,
         Some(weights),
+        None,
     )
+    .map(|(v, _)| v)
 }
 
 fn dispatch_inner(
@@ -1002,7 +1220,8 @@ fn dispatch_inner(
     output_channels: usize,
     scale: usize,
     weights: Option<&[f32]>,
-) -> Result<Vec<f32>, String> {
+    resample_kernel: Option<ResampleKernel>,
+) -> Result<(Vec<f32>, String), String> {
     let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
     let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
     let output_count = width
@@ -1019,7 +1238,9 @@ fn dispatch_inner(
         u32::try_from(input_channels).map_err(|_| "input channels exceed device limits")?;
     let out_u32 =
         u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
-    let device_key = super::JOB_DEVICE.with_borrow(|choice| choice.clone()).unwrap_or_default();
+    let selected = adapters::select(npu)?;
+    let device_key = format!("gpu:{}", selected.id);
+    let ktag = kernel_tag(if weights.is_some() { None } else { resample_kernel });
     let key = (
         npu,
         device_key,
@@ -1028,9 +1249,11 @@ fn dispatch_inner(
         in_u32,
         out_u32,
         if weights.is_some() { 0 } else { scale as u32 },
+        ktag,
     );
     let (cached, _operation_reservation) = {
         let mut cache = graphs().lock().map_err(|_| "compute cache state failed")?;
+        reconcile_mode(&mut cache);
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
         if !cache.entries.contains_key(&key) {
@@ -1045,21 +1268,32 @@ fn dispatch_inner(
                     .and_then(|v| v.checked_mul(2))
                     .ok_or("compute tensor projection overflow")?
             } else {
-                projected_graph_bytes(width_u32, height_u32, scale as u32)?
+                projected_graph_bytes(
+                    width_u32,
+                    height_u32,
+                    scale as u32,
+                    resample_kernel.unwrap_or(ResampleKernel::Bicubic),
+                )?
             };
-            let reservation = reserve(&mut cache, projected)?;
-            let device = adapters::select(npu)?;
-            if device.npu != npu {
+            let reservation = reserve(
+                &mut cache,
+                projected,
+                &selected.id,
+                selected.dedicated_bytes,
+                selected.unified,
+            )?;
+            if selected.npu != npu {
                 return Err("selected compute adapter does not match requested engine".into());
             }
             let graph = prepare(
-                &device,
+                &selected,
                 width_u32,
                 height_u32,
                 scale as u32,
                 in_u32,
                 out_u32,
                 weights.is_some(),
+                resample_kernel.unwrap_or(ResampleKernel::Bicubic),
                 reservation,
                 &mut cache,
             )?;
@@ -1080,9 +1314,20 @@ fn dispatch_inner(
             .saturating_add(cached.graph.filter_bytes)
             .saturating_add(cached.graph.output_bytes);
         let operation_bytes = tensor_bytes
-            .saturating_mul(2)
-            .saturating_add(properties.temporary_bytes);
-        let operation_reservation = Arc::new(reserve(&mut cache, operation_bytes)?);
+            .checked_add(properties.temporary_bytes)
+            .ok_or("graph scratch size overflow")?;
+        let staging = tensor_bytes
+            .checked_add(cached.graph.input_bytes)
+            .and_then(|n| n.checked_add(cached.graph.filter_bytes))
+            .ok_or("graph staging size overflow")?;
+        let operation_reservation = Arc::new(reserve_pools(
+            &mut cache,
+            operation_bytes,
+            staging,
+            &cached.device_id,
+            cached.dedicated_bytes,
+            cached.unified,
+        )?);
         (cached, operation_reservation)
     };
     let shared_allowed = unsafe { coherent_memory(cached.d3d.0) };
@@ -1105,6 +1350,7 @@ fn dispatch_inner(
         other => other,
     };
     if result.is_err() {
+        super::invalidate_probe();
         if let Ok(mut cache) = graphs().lock() {
             if cache
                 .entries
@@ -1115,7 +1361,7 @@ fn dispatch_inner(
             }
         }
     }
-    result
+    result.map(|values| (values, cached.device_name.clone()))
 }
 
 fn prepare(
@@ -1126,6 +1372,7 @@ fn prepare(
     input_channels: u32,
     output_channels: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
     mut reservation: Reservation,
     cache: &mut GraphCache,
 ) -> Result<CachedGraph, String> {
@@ -1133,7 +1380,7 @@ fn prepare(
     let graph = if learned {
         graph::compile_convolution(d3d.0, width, height, input_channels, output_channels)?
     } else {
-        graph::compile(d3d.0, width, height, scale)?
+        graph::compile_kernel(d3d.0, width, height, scale, resample_kernel)?
     };
     let exec_props = unsafe { binding_properties(graph.compiled) };
     let cache_bytes = graph
@@ -1142,7 +1389,14 @@ fn prepare(
         .saturating_add(graph.output_bytes)
         .saturating_add(exec_props.persistent_bytes)
         .saturating_add(exec_props.temporary_bytes);
-    expand_reservation(cache, &mut reservation, cache_bytes)?;
+    expand_reservation(
+        cache,
+        &mut reservation,
+        cache_bytes,
+        &device.id,
+        device.dedicated_bytes,
+        device.unified,
+    )?;
     // SAFETY: Every interface remains live until the initialization fence
     // completes. Persistent storage stays owned by the returned cache entry.
     let (persistent, reservation) = unsafe {
@@ -1153,6 +1407,9 @@ fn prepare(
             cache,
             &mut reservation,
             cache_bytes.saturating_add(init_props.temporary_bytes),
+            &device.id,
+            device.dedicated_bytes,
+            device.unified,
         )?;
         let reservation = Arc::new(reservation);
         let persistent = if exec_props.persistent_bytes > 0 {
@@ -1214,6 +1471,10 @@ fn prepare(
     };
     Ok(CachedGraph {
         npu: device.npu,
+        device_name: device.name.clone(),
+        device_id: device.id.clone(),
+        dedicated_bytes: device.dedicated_bytes,
+        unified: device.unified,
         d3d,
         graph,
         persistent,
@@ -1288,17 +1549,20 @@ fn execute(
         } else {
             Some(create_buffer(d3d.0, 3, graph.output_bytes, 0x400, 0)?)
         };
-        let input_values: Vec<u16> = pixels.iter().map(|&value| half::to_f16(value)).collect();
+        let pack = |values: &[f32]| -> Result<Vec<u16>, String> {
+            let mut packed = Vec::new();
+            packed
+                .try_reserve_exact(values.len())
+                .map_err(|_| "graph staging allocation failed")?;
+            packed.extend(values.iter().copied().map(half::to_f16));
+            Ok(packed)
+        };
+        let input_values = pack(pixels)?;
         upload(
             upload_pixels.as_ref().map_or(input.0, |item| item.0),
             &input_values,
         )?;
-        let filter_values = weights.map(|values| {
-            values
-                .iter()
-                .map(|&value| half::to_f16(value))
-                .collect::<Vec<_>>()
-        });
+        let filter_values = weights.map(pack).transpose()?;
         upload(
             upload_filters.as_ref().map_or(filters.0, |item| item.0),
             filter_values.as_deref().unwrap_or(&graph.filters),
@@ -1410,4 +1674,682 @@ fn execute(
         }
         Ok(result)
     }
+}
+
+struct ModelExecState {
+    shared: bool,
+    queue: Com,
+    allocator: Com,
+    list: Com,
+    fence: Com,
+    recorder: Com,
+    exec_heap: Com,
+    exec_table: Com,
+    input: Com,
+    output: Com,
+    upload_pixels: Option<Com>,
+    readback_buffer: Option<Com>,
+    exec_temp: Option<Com>,
+    fence_value: u64,
+    list_open: bool,
+    input_f16: Vec<u16>,
+    _op_reservation: Arc<Reservation>,
+}
+
+// SAFETY: Access to ModelExecState is serialized behind CachedModelGraph::exec_state Mutex.
+unsafe impl Send for ModelExecState {}
+
+struct CachedModelGraph {
+    device_id: String,
+    dedicated_bytes: Option<u64>,
+    unified: bool,
+    d3d: Com,
+    graph: graph::CompiledModelGraph,
+    persistent: Option<Com>,
+    _reservation: Arc<Reservation>,
+    exec_state: Mutex<Option<ModelExecState>>,
+    last_used: AtomicU64,
+}
+
+unsafe impl Send for CachedModelGraph {}
+unsafe impl Sync for CachedModelGraph {}
+
+#[derive(Default)]
+struct ModelGraphCache {
+    entries: HashMap<(String, u32, u32, [u64; 2]), Arc<CachedModelGraph>>,
+    clock: u64,
+    mode: Option<super::ComputeMemoryMode>,
+    policy_epoch: u64,
+}
+
+static MODEL_GRAPHS: OnceLock<Mutex<ModelGraphCache>> = OnceLock::new();
+
+fn model_graphs() -> &'static Mutex<ModelGraphCache> {
+    MODEL_GRAPHS.get_or_init(|| Mutex::new(ModelGraphCache::default()))
+}
+
+/// A tighter limit can prevent admission before the next graph lookup.
+/// Release idle entries even when the next job is CPU-only. Keep driver
+/// destruction off the Settings thread and outside both cache locks.
+pub(super) fn retire_stale_graphs() {
+    use std::sync::atomic::AtomicBool;
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if (GRAPHS.get().is_none() && MODEL_GRAPHS.get().is_none())
+        || ACTIVE.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let worker = std::thread::Builder::new().spawn(|| loop {
+        let epoch = super::graph_policy_epoch();
+        if let Some(lock) = MODEL_GRAPHS.get() {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = super::take_stale_cache(cache.policy_epoch, epoch, &mut cache.entries);
+            drop(cache);
+            drop(stale);
+        }
+        if let Some(lock) = GRAPHS.get() {
+            let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = super::take_stale_cache(cache.policy_epoch, epoch, &mut cache.entries);
+            drop(cache);
+            drop(stale);
+        }
+        ACTIVE.store(false, Ordering::Release);
+        if super::graph_policy_epoch() == epoch || ACTIVE.swap(true, Ordering::AcqRel) {
+            break;
+        }
+    });
+    if worker.is_err() {
+        // Every lookup still synchronously reconciles the cache generation.
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+unsafe fn bind_model_initializer(
+    table: Raw,
+    init_inputs: &[BufferBinding],
+    persistent: Option<&BufferBinding>,
+) {
+    let array_binding = BufferArrayBinding {
+        binding_count: init_inputs.len() as u32,
+        bindings: init_inputs.as_ptr(),
+    };
+    let input_desc = BindingDesc {
+        kind: 2, // DML_BINDING_TYPE_BUFFER_ARRAY
+        desc: &array_binding as *const _ as *const c_void,
+    };
+    let output_desc = persistent.map_or(
+        BindingDesc {
+            kind: 0,
+            desc: null(),
+        },
+        |item| BindingDesc {
+            kind: 1,
+            desc: item as *const _ as *const c_void,
+        },
+    );
+    let inputs: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+        transmute(method(table, 8));
+    let outputs: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+        transmute(method(table, 9));
+    inputs(table, 1, &input_desc);
+    outputs(table, 1, &output_desc);
+}
+
+fn prepare_model(
+    device: &Device,
+    width: u32,
+    height: u32,
+    layers: &[super::ModelLayer<'_>],
+    mut reservation: Reservation,
+    cache: &mut GraphCache,
+) -> Result<CachedModelGraph, String> {
+    let d3d = create_device(device)?;
+    let mut compiled_model = graph::compile_model(d3d.0, width, height, layers)?;
+    let exec_props = unsafe { binding_properties(compiled_model.compiled) };
+    let weights_bytes = ((compiled_model.weights_blob.len() * 2) as u64).max(4);
+    let cache_bytes = compiled_model
+        .input_bytes
+        .saturating_add(compiled_model.output_bytes)
+        .saturating_add(exec_props.persistent_bytes)
+        .saturating_add(exec_props.temporary_bytes)
+        .saturating_add(weights_bytes);
+    expand_reservation(
+        cache,
+        &mut reservation,
+        cache_bytes,
+        &device.id,
+        device.dedicated_bytes,
+        device.unified,
+    )?;
+
+    let (persistent, reservation) = unsafe {
+        let initializer = create_initializer(compiled_model.dml_device, compiled_model.compiled)?;
+        let init_props = binding_properties(initializer.0);
+        expand_reservation(
+            cache,
+            &mut reservation,
+            cache_bytes.saturating_add(init_props.temporary_bytes),
+            &device.id,
+            device.dedicated_bytes,
+            device.unified,
+        )?;
+        let reservation = Arc::new(reservation);
+
+        let persistent = if exec_props.persistent_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.persistent_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let init_temp = if init_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, init_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        // Upload the packed static weights blob once into a default GPU buffer
+        // so IDMLOperatorInitializer copies & transforms all 34 layers into `persistent`.
+        let weights_gpu = create_buffer(d3d.0, 1, weights_bytes, 0x400, 4)?;
+        let weights_upload = create_buffer(
+            d3d.0,
+            2,
+            weights_bytes,
+            0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200,
+            0,
+        )?;
+        upload(weights_upload.0, &compiled_model.weights_blob)?;
+
+        let mut init_inputs = vec![
+            BufferBinding {
+                buffer: null_mut(),
+                offset: 0,
+                bytes: 0,
+            };
+            compiled_model.total_graph_inputs
+        ];
+        for slice in &compiled_model.weight_slices {
+            init_inputs[slice.graph_input] = BufferBinding {
+                buffer: weights_gpu.0,
+                offset: slice.offset_bytes,
+                bytes: slice.size_bytes,
+            };
+        }
+
+        let heap = create_descriptor_heap(d3d.0, init_props.count)?;
+        let table = create_binding_table(
+            compiled_model.dml_device,
+            initializer.0,
+            heap.0,
+            init_props.count,
+        )?;
+        let temp_binding = init_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: init_props.temporary_bytes,
+        });
+        let persistent_binding = persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        bind_single(table.0, 10, temp_binding.as_ref());
+        bind_model_initializer(table.0, &init_inputs, persistent_binding.as_ref());
+
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let recorder = create_recorder(compiled_model.dml_device)?;
+
+        copy(list.0, weights_gpu.0, weights_upload.0, weights_bytes);
+        transition(list.0, weights_gpu.0, 0x400, 8);
+        set_heap(list.0, heap.0);
+        record_dispatch(recorder.0, list.0, initializer.0, table.0);
+        submit(
+            false,
+            queue.0,
+            list.0,
+            fence.0,
+            1,
+            &[
+                d3d.0,
+                compiled_model.dml_device,
+                compiled_model.compiled,
+                initializer.0,
+                queue.0,
+                allocator.0,
+                list.0,
+                fence.0,
+                recorder.0,
+                heap.0,
+                table.0,
+                weights_gpu.0,
+                weights_upload.0,
+                persistent.as_ref().map_or(null_mut(), |item| item.0),
+                init_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[Arc::clone(&reservation)],
+        )?;
+        // Static weights are now owned inside DirectML's persistent VRAM buffer.
+        compiled_model.weights_blob.clear();
+        compiled_model.weights_blob.shrink_to_fit();
+        (persistent, reservation)
+    };
+
+    Ok(CachedModelGraph {
+        device_id: device.id.clone(),
+        dedicated_bytes: device.dedicated_bytes,
+        unified: device.unified,
+        d3d,
+        graph: compiled_model,
+        persistent,
+        _reservation: reservation,
+        exec_state: Mutex::new(None),
+        last_used: AtomicU64::new(0),
+    })
+}
+
+fn create_model_exec_state(
+    cached: &CachedModelGraph,
+    shared_allowed: bool,
+    operation_reservation: &Arc<Reservation>,
+) -> Result<ModelExecState, String> {
+    let d3d = &cached.d3d;
+    let graph = &cached.graph;
+    unsafe {
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let recorder = create_recorder(graph.dml_device)?;
+        let exec_props = binding_properties(graph.compiled);
+
+        let shared = if shared_allowed {
+            (|| {
+                Some((
+                    create_shared_buffer(d3d.0, graph.input_bytes).ok()?,
+                    create_shared_buffer(d3d.0, graph.output_bytes).ok()?,
+                ))
+            })()
+        } else {
+            None
+        };
+        let use_shared = shared.is_some();
+        let (input, output) = match shared {
+            Some(pair) => pair,
+            None => (
+                create_buffer(d3d.0, 1, graph.input_bytes, 0x400, 4)?,
+                create_buffer(d3d.0, 1, graph.output_bytes, 8, 4)?,
+            ),
+        };
+        let upload_pixels = if use_shared {
+            None
+        } else {
+            Some(create_buffer(
+                d3d.0,
+                2,
+                graph.input_bytes,
+                0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200,
+                0,
+            )?)
+        };
+        let readback_buffer = if use_shared {
+            None
+        } else {
+            Some(create_buffer(d3d.0, 3, graph.output_bytes, 0x400, 0)?)
+        };
+        let exec_temp = if exec_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let exec_heap = create_descriptor_heap(d3d.0, exec_props.count)?;
+        let exec_table = create_binding_table(
+            graph.dml_device,
+            graph.compiled,
+            exec_heap.0,
+            exec_props.count,
+        )?;
+
+        let input_binding = BufferBinding {
+            buffer: input.0,
+            offset: 0,
+            bytes: graph.input_bytes,
+        };
+        let mut input_descs = vec![
+            BindingDesc {
+                kind: 0, // DML_BINDING_TYPE_NONE for OWNED_BY_DML static weight inputs
+                desc: null(),
+            };
+            graph.total_graph_inputs
+        ];
+        input_descs[0] = BindingDesc {
+            kind: 1, // DML_BINDING_TYPE_BUFFER for frame input
+            desc: &input_binding as *const _ as *const c_void,
+        };
+        let bind_inputs_fn: unsafe extern "system" fn(Raw, u32, *const BindingDesc) =
+            transmute(method(exec_table.0, 8));
+        bind_inputs_fn(exec_table.0, input_descs.len() as u32, input_descs.as_ptr());
+
+        bind_buffers(
+            exec_table.0,
+            9,
+            &[BufferBinding {
+                buffer: output.0,
+                offset: 0,
+                bytes: graph.output_bytes,
+            }],
+        );
+        let temp_binding = exec_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.temporary_bytes,
+        });
+        let persistent_binding = cached.persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        bind_single(exec_table.0, 10, temp_binding.as_ref());
+        bind_single(exec_table.0, 11, persistent_binding.as_ref());
+
+        Ok(ModelExecState {
+            shared: use_shared,
+            queue,
+            allocator,
+            list,
+            fence,
+            recorder,
+            exec_heap,
+            exec_table,
+            input,
+            output,
+            upload_pixels,
+            readback_buffer,
+            exec_temp,
+            fence_value: 0,
+            list_open: true,
+            input_f16: Vec::new(),
+            _op_reservation: Arc::clone(operation_reservation),
+        })
+    }
+}
+
+fn execute_model_cached(
+    cached: &CachedModelGraph,
+    pixels: &[f32],
+    output_count: usize,
+    shared_allowed: bool,
+    operation_reservation: &Arc<Reservation>,
+) -> Result<Vec<f32>, String> {
+    let d3d = &cached.d3d;
+    let graph = &cached.graph;
+    let mut guard = cached
+        .exec_state
+        .lock()
+        .map_err(|_| "DirectML execution state lock poisoned")?;
+    if guard.as_ref().is_some_and(|st| st.shared && !shared_allowed) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        *guard = Some(create_model_exec_state(
+            cached,
+            shared_allowed,
+            operation_reservation,
+        )?);
+    }
+    let state = guard.as_mut().expect("ModelExecState initialized");
+    let exec_result = unsafe {
+        if !state.list_open {
+            // ID3D12CommandAllocator::Reset (slot 8) + ID3D12GraphicsCommandList::Reset (slot 10).
+            let reset_alloc: unsafe extern "system" fn(Raw) -> i32 =
+                transmute(method(state.allocator.0, 8));
+            status(reset_alloc(state.allocator.0), "Reset command allocator")?;
+            let reset_list: unsafe extern "system" fn(Raw, Raw, Raw) -> i32 =
+                transmute(method(state.list.0, 10));
+            status(
+                reset_list(state.list.0, state.allocator.0, null_mut()),
+                "Reset command list",
+            )?;
+            state.list_open = true;
+        }
+        state.input_f16.clear();
+        if state.input_f16.capacity() < pixels.len() {
+            state.input_f16.reserve(pixels.len() - state.input_f16.len());
+        }
+        for &v in pixels {
+            state.input_f16.push(super::npu_tiles::half_finite(v)?);
+        }
+        upload(
+            state
+                .upload_pixels
+                .as_ref()
+                .map_or(state.input.0, |item| item.0),
+            &state.input_f16,
+        )?;
+        if let Some(upload_pixels) = &state.upload_pixels {
+            copy(state.list.0, state.input.0, upload_pixels.0, graph.input_bytes);
+            transition(state.list.0, state.input.0, 0x400, 8);
+        }
+        set_heap(state.list.0, state.exec_heap.0);
+        record_dispatch(
+            state.recorder.0,
+            state.list.0,
+            graph.compiled,
+            state.exec_table.0,
+        );
+        uav_barrier(state.list.0, state.output.0);
+        if let Some(readback_buffer) = &state.readback_buffer {
+            transition(state.list.0, state.output.0, 8, 0x800);
+            copy(
+                state.list.0,
+                readback_buffer.0,
+                state.output.0,
+                graph.output_bytes,
+            );
+            // Restore input to COPY_DEST (0x400) and output to UNORDERED_ACCESS (8)
+            // so the next frame starts in the exact initial resource states.
+            transition(state.list.0, state.output.0, 0x800, 8);
+            transition(state.list.0, state.input.0, 8, 0x400);
+        }
+        state.fence_value = state.fence_value.saturating_add(1);
+        state.list_open = false;
+        submit(
+            false,
+            state.queue.0,
+            state.list.0,
+            state.fence.0,
+            state.fence_value,
+            &[
+                d3d.0,
+                graph.dml_device,
+                graph.compiled,
+                state.queue.0,
+                state.allocator.0,
+                state.list.0,
+                state.fence.0,
+                state.recorder.0,
+                state.exec_heap.0,
+                state.exec_table.0,
+                state.input.0,
+                state.output.0,
+                state
+                    .upload_pixels
+                    .as_ref()
+                    .map_or(null_mut(), |item| item.0),
+                state
+                    .readback_buffer
+                    .as_ref()
+                    .map_or(null_mut(), |item| item.0),
+                cached.persistent.as_ref().map_or(null_mut(), |item| item.0),
+                state.exec_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[
+                Arc::clone(&cached._reservation),
+                Arc::clone(&state._op_reservation),
+            ],
+        )?;
+        let result = readback(
+            state
+                .readback_buffer
+                .as_ref()
+                .map_or(state.output.0, |item| item.0),
+            output_count,
+        )?;
+        let removed: unsafe extern "system" fn(Raw) -> i32 = transmute(method(d3d.0, 37));
+        status(removed(d3d.0), "compute device status")?;
+        if result.iter().any(|value| !value.is_finite()) {
+            return Err("DirectML model graph returned non-finite output".into());
+        }
+        Ok(result)
+    };
+    if exec_result.is_err() {
+        *guard = None;
+    }
+    exec_result
+}
+
+/// Execute an entire 3x3 Conv2d + Bias + PReLU neural SR model as one fused
+/// DirectML GPU graph on Windows (NVIDIA RTX 3090/4090/5090, AMD Radeon,
+/// Intel Arc/Iris/UHD, Qualcomm Adreno X1-85).
+pub(super) fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
+    let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
+    let output_count = width
+        .checked_mul(height)
+        .and_then(|c| c.checked_mul(output_channels))
+        .ok_or("DirectML model output overflow")?;
+    let selected = adapters::select(false)?;
+    let device_key = format!("gpu:{}", selected.id);
+    let key = (device_key, width_u32, height_u32, model_key);
+
+    let (cached, _operation_reservation) = {
+        let mut mcache = model_graphs()
+            .lock()
+            .map_err(|_| "DirectML model cache lock poisoned")?;
+        let mut gcache = graphs()
+            .lock()
+            .map_err(|_| "DirectML compute cache lock poisoned")?;
+        reconcile_mode(&mut gcache);
+        let mode = super::JOB_MEMORY_MODE.with(std::cell::Cell::get);
+        let epoch = super::graph_policy_epoch();
+        if mcache.mode != Some(mode) || mcache.policy_epoch != epoch {
+            mcache.entries.clear();
+            mcache.mode = Some(mode);
+            mcache.policy_epoch = epoch;
+        }
+        mcache.clock = mcache.clock.wrapping_add(1);
+        let now = mcache.clock;
+        if !mcache.entries.contains_key(&key) {
+            // Keep at most 4 fused model graphs cached so VRAM stays bounded.
+            while mcache.entries.len() >= 4 {
+                let oldest = mcache
+                    .entries
+                    .iter()
+                    .filter(|(_, item)| Arc::strong_count(item) == 1)
+                    .min_by_key(|(_, item)| item.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        mcache.entries.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            let projected = u64::try_from(pixels.len() + output_count)
+                .map_err(|_| "DirectML model projection overflow")?
+                .saturating_mul(2);
+            let reservation = reserve(
+                &mut gcache,
+                projected,
+                &selected.id,
+                selected.dedicated_bytes,
+                selected.unified,
+            )?;
+            let prepared = prepare_model(
+                &selected,
+                width_u32,
+                height_u32,
+                layers,
+                reservation,
+                &mut gcache,
+            )?;
+            prepared.last_used.store(now, Ordering::Relaxed);
+            mcache.entries.insert(key.clone(), Arc::new(prepared));
+        }
+        let cached = Arc::clone(
+            mcache
+                .entries
+                .get(&key)
+                .ok_or("DirectML cached model graph vanished")?,
+        );
+        cached.last_used.store(now, Ordering::Relaxed);
+        let has_exec = cached
+            .exec_state
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let op_res = if has_exec {
+            Arc::new(Reservation {
+                bytes: 0,
+                projected: 0,
+                guards: Vec::new(),
+            })
+        } else {
+            let properties = unsafe { binding_properties(cached.graph.compiled) };
+            let staging = cached
+                .graph
+                .input_bytes
+                .checked_add(cached.graph.output_bytes)
+                .ok_or("model staging size overflow")?;
+            let op_bytes = staging
+                .checked_add(properties.temporary_bytes)
+                .ok_or("model scratch size overflow")?;
+            Arc::new(reserve_pools(
+                &mut gcache,
+                op_bytes,
+                staging,
+                &cached.device_id,
+                cached.dedicated_bytes,
+                cached.unified,
+            )?)
+        };
+        (cached, op_res)
+    };
+
+    let shared_allowed = unsafe { coherent_memory(cached.d3d.0) };
+    let result = match execute_model_cached(
+        &cached,
+        pixels,
+        output_count,
+        shared_allowed,
+        &_operation_reservation,
+    ) {
+        Err(_) if shared_allowed && check_pending(false).is_ok() => execute_model_cached(
+            &cached,
+            pixels,
+            output_count,
+            false,
+            &_operation_reservation,
+        ),
+        other => other,
+    };
+    if result.is_err() {
+        super::invalidate_probe();
+        if let Ok(mut mcache) = model_graphs().lock() {
+            if mcache
+                .entries
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &cached))
+            {
+                mcache.entries.remove(&key);
+            }
+        }
+    }
+    result
 }

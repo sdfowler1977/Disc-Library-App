@@ -1,9 +1,30 @@
+/// Return the activated control, or move the focus ring without activating it.
+fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
+    match key {
+        9 => {
+            let len = app.hits.len().max(1);
+            app.focus = if shift {
+                app.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+            } else {
+                app.focus.wrapping_add(1) % len
+            };
+            None
+        }
+        13 | 32 if app.focus < app.hits.len() => Some(app.focus),
+        _ => None,
+    }
+}
+
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    let win = start(snapshot.is_some());
+    let startup_target = crate::engine_cli::gui_layout_target()?;
+    let win = start_scaled(
+        snapshot.is_some(),
+        startup_target.physical_width,
+        startup_target.physical_height,
+        startup_target.physical_margin,
+    );
     let mut a = App::try_new(win)?;
-    let mut c = Canvas::new(1200, 750);
+    let mut c = a.create_canvas();
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -30,14 +51,26 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
+        } else if screen == "radio" {
+            a.open_stream_capture();
+            a.radio_action("open")?;
+            while a.lib.radio.pending.is_some() {
+                a.poll_radio();
+                thread::sleep(Duration::from_millis(10));
+            }
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan = crate::library::scan(&settings, None, false).unwrap_or_default();
             a.lib.settings = Some(settings);
             a.page = Page::Library;
             a.adv_open = true;
+        } else if matches!(screen, "converter" | "converter-audio") {
+            a.open_converter_with(None);
+            if screen == "converter-audio" {
+                a.action("lib:convert-fmt:3")?;
+            }
         } else if screen=="library"{
             let settings=Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan=crate::library::scan(&settings,None,false).unwrap_or_default();
@@ -49,22 +82,54 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page=Page::Quality
         }else if screen == "connections" {
             a.page = Page::Connections
-        } else if screen == "settings" {
-            a.page = Page::Settings
+        } else if screen == "settings" || screen.starts_with("settings-") {
+            a.page = Page::Settings;
+            a.settings_tab = match screen {
+                "settings-broadcast" => 1,
+                "settings-audio" => 2,
+                "settings-nle" => 3,
+                "settings-disc" => 4,
+                "settings-json" => 5,
+                _ => 0,
+            };
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }
-        } else if screen == "capture" || matches!(screen, "capture-professional" | "capture-advanced") {
+        } else if screen == "capture"
+            || matches!(
+                screen,
+                "capture-professional" | "capture-advanced" | "studio" | "pro-studio" | "studio-edit" | "studio-macros"
+            )
+        {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
-            if matches!(screen, "capture-professional" | "capture-advanced") {
+            if screen != "capture" {
                 a.edit.extra.capture_mode = "professional".into();
+                a.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
+                if screen == "studio-edit" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("edit_color".into()),
+                    );
+                } else if screen == "studio-macros" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("macros".into()),
+                    );
+                }
             }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();
@@ -115,6 +180,38 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
+    }
+    disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
+    crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
+    if a.studio_settings
+        .get_bool("output.tray_replay_enabled")
+        .unwrap_or(true)
+    {
+        let _ = a
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_tray();
+    }
+    let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
+    let _radio_recorder_scheduler = crate::radio_recorder::attach_global_scheduler_default();
+    {
+        let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = crate::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -125,9 +222,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut initial_scan=true;
     let mut dirty = true;
     let mut down = None;
+    let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_preedit = String::new();
     loop {
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
         while peek_message(&mut msg) {
             let mut hit = None;
             let ctrl = get_key_state(17) < 0;
@@ -143,16 +247,113 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone())
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
+                            down = None;
+                            dirty = true;
+                        } else {
+                            down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                            down_pt = a.hover;
+                        }
+                    }
+                    if msg.id == 0x200 && down.as_deref() == Some("op:ab:split") {
+                        if let Some(view) = a.operation.ab_view.as_mut() {
+                            let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                            a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            dirty = true;
+                        }
                     }
                     if msg.id == 0x202 {
-                        if let Some(i) = ix {
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("op:ab:split") {
+                            if let Some(view) = a.operation.ab_view.as_mut() {
+                                let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                                a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            }
+                            dirty = true;
+                        } else if down.as_deref() == Some("cap_overlay_preview")
+                            && ((a.hover.0 - down_pt.0).abs() >= 4
+                                || (a.hover.1 - down_pt.1).abs() >= 4)
+                        {
+                            if a.drag_cap_overlay_preview(down_pt, a.hover) {
+                                dirty = true;
+                            }
+                        } else if let Some(i) = ix {
                             if down.as_ref() == Some(&a.hits[i].action) {
                                 hit = Some(i)
                             }
                         }
                         down = None
+                    }
+                }
+                0x020A => {
+                    // Mouse wheel scroll (Windows WM_MOUSEWHEEL & Linux X11 Button4/Button5).
+                    let delta = ((msg.wp >> 16) as u16) as i16;
+                    let scroll_down = delta < 0;
+                    if a.pb_open {
+                        if scroll_down {
+                            a.pb_scroll = a.pb_scroll.saturating_add(1);
+                        } else {
+                            a.pb_scroll = a.pb_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.hk_open {
+                        if scroll_down {
+                            a.hk_scroll = a.hk_scroll.saturating_add(1);
+                        } else {
+                            a.hk_scroll = a.hk_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.src_mgr_open {
+                        if scroll_down {
+                            a.src_mgr_scroll = a.src_mgr_scroll.saturating_add(1);
+                        } else {
+                            a.src_mgr_scroll = a.src_mgr_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.radio_open {
+                        if scroll_down {
+                            a.radio_scroll = a.radio_scroll.saturating_add(1);
+                        } else {
+                            a.radio_scroll = a.radio_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Settings && a.settings_tab > 0 {
+                        if scroll_down {
+                            a.settings_page = a.settings_page.saturating_add(1);
+                        } else {
+                            a.settings_page = a.settings_page.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Main {
+                        if scroll_down {
+                            a.offset = a.offset.saturating_add(1);
+                        } else {
+                            a.offset = a.offset.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Capture {
+                        if a.hover.0 < 380 {
+                            if scroll_down {
+                                a.pro_scene_page = a.pro_scene_page.saturating_add(1);
+                            } else {
+                                a.pro_scene_page = a.pro_scene_page.saturating_sub(1);
+                            }
+                        } else if scroll_down {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_add(1);
+                        } else {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_sub(1);
+                        }
+                        dirty = true;
                     }
                 }
                 0x0312 => {
@@ -179,36 +380,55 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true;
                     } else if msg.id == 0x100 {
                         dirty = true;
-                        match msg.wp {
-                            27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                a.accelerator_editing = None;
-                                a.all = false;
-                            }
-                            27 => a.close(),
-                            13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
-                            }
-                            9 => {
-                                let len = a.hits.len().max(1);
-                                a.focus = if get_key_state(16) < 0 {
-                                    a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                } else {
-                                    a.focus.wrapping_add(1) % len
+                        let shift = get_key_state(16) < 0;
+                        let remote = !ctrl && !shift && a.remote_key(msg.wp, msg.lp & (1 << 30) != 0);
+                        if !remote
+                            && !a.handle_capture_key(msg.wp, ctrl, shift)
+                            && !(!ctrl && a.handle_text_cursor_key(msg.wp))
+                        {
+                            match msg.wp {
+                                27 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    a.settings_editing = None;
+                                    a.all = false;
                                 }
-                            }
-                            13 | 32 if a.focus < a.hits.len() => {
-                                hit = Some(a.focus);
-                            }
-                            65 if ctrl => a.all = true,
-                            86 if ctrl => a.input(&clip(win, None)),
-                            13 if a.page == Page::Details => {
-                                if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
-                                    hit = Some(i)
+                                27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    a.accelerator_editing = None;
+                                    a.all = false;
                                 }
+                                27 => a.close(),
+                                13 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
+                                }
+                                13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
+                                }
+                                37 if a.preview_view_command("pv:step_back") => {}
+                                39 if a.preview_view_command("pv:step_forward") => {}
+                                83 if a.preview_view_command("pv:skip_intro") => {}
+                                9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
+                                    hit = keyboard_target(&mut a, msg.wp, shift);
+                                }
+                                65 if ctrl => a.all = true,
+                                86 if ctrl => a.input(&clip(win, None)),
+                                13 if a.page == Page::Details => {
+                                    if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
+                                        hit = Some(i)
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
+                }
+                #[cfg(target_os="linux")]
+                0x8001 => {
+                    a.handle_wayland_text_commit_msg(win, &msg);
+                    dirty = true;
+                }
+                #[cfg(target_os = "linux")]
+                0x8002 => {
+                    a.status = "The compositor revoked a background shortcut.".into();
+                    dirty = true;
                 }
                 0x102 if !ctrl => {
                     if let Some(ch) = char::from_u32(msg.wp as u32) {
@@ -229,13 +449,32 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if a.page == Page::Operations {
+                            a.operation.preview = None;
+                            a.operation.last_response = None;
+                            a.operation.picture_frame = None;
+                            a.operation.job_page = 0;
+                            a.operation.result = format!("Error: {}", a.status);
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }
                     dirty = true
                 }
             }
+            #[cfg(target_os = "linux")]
+            if sync_wayland_text_input(win, &a) {
+                dirty = true;
+            }
+        }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
         }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
@@ -295,14 +534,35 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             initial_scan=false;
         }
         dirty |= a.poll();
-        if a.page == Page::Operations && a.operation.running { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
+        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if wayland::preedit(win) != last_preedit {
+            dirty = true;
+        }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
-                if c.w != r.r || c.h != r.b {
-                    c = Canvas::new(r.r, r.b)
+                let target = a.layout_target();
+                let desired_scale = target.effective_scale_for_client(r.r as u32, r.b as u32);
+                if c.w != r.r || c.h != r.b || (c.scale - desired_scale).abs() > 1e-4 {
+                    c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
+                #[cfg(target_os = "linux")]
+                {
+                    let preview = wayland::preedit(win);
+                    let preedit_px = if !preview.is_empty() {
+                        a.draw_preedit(&mut c, &preview)
+                    } else {
+                        None
+                    };
+                    last_preedit = preview;
+                    wayland::set_cursor_rectangle(win, preedit_px.or_else(|| a.text_caret_px()));
+                }
                 c.show(win)
             }
             dirty = false;
@@ -314,5 +574,30 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
-    Ok(())
+    if a.has_active_capture() {
+        a.stop_real_capture();
+    }
+    a.tray_replay
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hide_tray();
+    a.flush_watch();
+    crate::broadcast_capture::stop_all_schedule_runners();
+    let studio_result = a.mcp.shutdown_studio();
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
+    }
+    crate::dvd_remote_window::close_active_window();
+    crate::desktop_audio_loopback::shutdown();
+    let audio_result = crate::per_app_audio::shutdown();
+    studio_result.and(audio_result)
 }
+#[cfg(target_os = "linux")]
+fn sync_wayland_text_input(win: H, app: &App) -> bool {
+    let focused_field = app.focused_text_field();
+    let surrounding = app.focused_surrounding_text();
+    wayland::editing(win, focused_field.as_deref(), surrounding)
+}
+
+include!("text_cursor.rs");

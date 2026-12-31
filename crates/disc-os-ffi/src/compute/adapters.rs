@@ -2,9 +2,11 @@
 //! successful device creation is required before an adapter is selectable.
 
 use super::{Device, DeviceInfo, Report};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -238,43 +240,202 @@ fn memory(adapter: &Com, kind: u32) -> Option<u64> {
     Some(u64::from_le_bytes(value))
 }
 
-fn viable(adapter: &Com, feature_level: u32) -> bool {
+fn hardware(adapter: &Com) -> bool {
     type Valid = unsafe extern "system" fn(*mut c_void) -> bool;
     // SAFETY: slot three is IsValid on a live adapter.
     let valid: Valid = unsafe { slot(adapter.0, 3) };
-    if !unsafe { valid(adapter.0) } || property(adapter, 11).as_deref() != Some(&[1][..]) {
-        return false;
+    (unsafe { valid(adapter.0) }) && property(adapter, 11).as_deref() == Some(&[1][..])
+}
+
+/// D3D12 compute shader thread-group limits guaranteed by Shader Model 5.1+
+/// and D3D12 Feature Level 11.0+ / 1.0 Core once verified via
+/// `ID3D12Device::CheckFeatureSupport`.
+const D3D12_CS_WORKGROUP_LIMITS: (u32, u32, u32) = (1024, 1024, 64);
+
+/// Query real D3D12 compute shader capability on a live `ID3D12Device` via
+/// `CheckFeatureSupport` (vtable slot 13), returning `(1024, 1024, 64)` when
+/// Shader Model 5.1+/6.x or D3D12 Feature Level >= 11.0 / 1.0 Core is
+/// verified, or `(0, 0, 0)` when unverified.
+unsafe fn query_d3d12_workgroup_on_device(device: *mut c_void) -> (u32, u32, u32) {
+    type CheckFeatureSupport =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+    // SAFETY: ID3D12Device::CheckFeatureSupport sits at vtable slot 13.
+    let check: CheckFeatureSupport = slot(device, 13);
+    // D3D12_FEATURE_SHADER_MODEL = 7; probe descending from SM 6.8 to SM 5.1.
+    for requested in [0x68u32, 0x67, 0x66, 0x65, 0x60, 0x51] {
+        let mut model: u32 = requested;
+        let hr = check(
+            device,
+            7,
+            (&mut model as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        if hr >= 0 && model >= 0x51 {
+            return D3D12_CS_WORKGROUP_LIMITS;
+        }
     }
+    // Fallback: D3D12_FEATURE_FEATURE_LEVELS = 3.
+    #[repr(C)]
+    struct FeatureLevels {
+        count: u32,
+        requested: *const u32,
+        max_supported: u32,
+    }
+    let levels: [u32; 6] = [0xc200, 0xc100, 0xc000, 0xb100, 0xb000, 0x1000];
+    let mut data = FeatureLevels {
+        count: levels.len() as u32,
+        requested: levels.as_ptr(),
+        max_supported: 0,
+    };
+    let hr = check(
+        device,
+        3,
+        (&mut data as *mut FeatureLevels).cast::<c_void>(),
+        size_of::<FeatureLevels>() as u32,
+    );
+    if hr >= 0 && (data.max_supported >= 0xb000 || data.max_supported == 0x1000) {
+        return D3D12_CS_WORKGROUP_LIMITS;
+    }
+    (0, 0, 0)
+}
+
+/// Create a D3D12 device on `adapter` at `feature_level` and verify real
+/// compute-shader workgroup limits via `CheckFeatureSupport`.
+fn probe_d3d12_limits(adapter: *mut c_void, feature_level: u32) -> Option<(u32, u32, u32)> {
     let Ok(dll) = d3d12() else {
-        return false;
+        return None;
     };
     // SAFETY: the system module remains loaded and the symbol is terminated.
     let symbol = unsafe { GetProcAddress(dll, b"D3D12CreateDevice\0".as_ptr()) };
     if symbol.is_null() {
-        return false;
+        return None;
     }
     // SAFETY: this named export has the documented D3D12CreateDevice ABI.
     let create: CreateDevice = unsafe { std::mem::transmute(symbol) };
     let mut device = ptr::null_mut();
     // SAFETY: DXCore adapters implement IUnknown and D3D12 accepts IUnknown;
     // the output pointer is writable and the selected feature level is valid.
-    let hr = unsafe { create(adapter.0, feature_level, &D3D_DEVICE, &mut device) };
-    // SAFETY: any returned interface is owned by this probe.
+    let hr = unsafe { create(adapter, feature_level, &D3D_DEVICE, &mut device) };
+    if hr < 0 || device.is_null() {
+        // SAFETY: release any partial interface returned on error.
+        unsafe { release(device) };
+        return None;
+    }
+    // SAFETY: `device` is a live ID3D12Device created above.
+    let workgroup = unsafe { query_d3d12_workgroup_on_device(device) };
+    // SAFETY: release our owned reference.
     unsafe { release(device) };
-    hr >= 0 && !device.is_null()
+    Some(workgroup)
+}
+
+fn viable_with_limits(adapter: &Com, feature_level: u32) -> Option<(u32, u32, u32)> {
+    if !hardware(adapter) {
+        return None;
+    }
+    probe_d3d12_limits(adapter.0, feature_level)
+}
+
+/// Measure (and cache by adapter LUID) real D3D12 compute-shader workgroup
+/// limits for a DXCore GPU adapter. Called by `accel::dxcore::accelerators`.
+pub(crate) fn cached_d3d12_workgroup(adapter: *mut c_void, luid_key: u64, compute: bool) -> (u32, u32, u32) {
+    if !compute || adapter.is_null() {
+        return (0, 0, 0);
+    }
+    static WG_CACHE: OnceLock<Mutex<HashMap<u64, (u32, u32, u32)>>> = OnceLock::new();
+    let cache = WG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&wg) = guard.get(&luid_key) {
+            return wg;
+        }
+    }
+    let measured = probe_d3d12_limits(adapter, 0xb000)
+        .or_else(|| probe_d3d12_limits(adapter, 0x1000))
+        .unwrap_or((0, 0, 0));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(luid_key, measured);
+    }
+    measured
+}
+
+/// Query free local memory from DXCore `DXCoreAdapterState::AdapterMemoryBudget`
+/// (`state = 1`, `DXCoreSegmentGroup::Local = 0`). Returns `None` when
+/// unsupported so callers never fabricate free memory.
+pub(crate) unsafe fn query_local_available_bytes(adapter: *mut c_void) -> Option<u64> {
+    if adapter.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct SegmentGroupInput {
+        node_index: u32,
+        segment_group: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryBudgetOutput {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+    type IsQueryStateSupported = unsafe extern "system" fn(*mut c_void, u32) -> bool;
+    type QueryState = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        usize,
+        *const c_void,
+        usize,
+        *mut c_void,
+    ) -> i32;
+    // SAFETY: IDXCoreAdapter::IsQueryStateSupported is slot 8, QueryState is slot 9.
+    let supported: IsQueryStateSupported = slot(adapter, 8);
+    if !supported(adapter, 1) {
+        return None;
+    }
+    let query: QueryState = slot(adapter, 9);
+    let input = SegmentGroupInput {
+        node_index: 0,
+        segment_group: 0, // Local
+    };
+    let mut output = MemoryBudgetOutput::default();
+    let hr = query(
+        adapter,
+        1,
+        size_of::<SegmentGroupInput>(),
+        (&input as *const SegmentGroupInput).cast::<c_void>(),
+        size_of::<MemoryBudgetOutput>(),
+        (&mut output as *mut MemoryBudgetOutput).cast::<c_void>(),
+    );
+    if hr >= 0 {
+        Some(output.budget.saturating_sub(output.current_usage))
+    } else {
+        None
+    }
+}
+
+fn named_htp(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("qcom0d0a")
+        || lower.contains("ven_qcom&dev_0d0a")
+        || lower.contains("hexagon")
 }
 
 fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Option<(String, String, Com, u32)>), String> {
     let factory = factory()?;
     let mut descriptions = Vec::new();
     let mut selected = None;
-    // The hardware-type lists include devices that have no Direct3D user-mode
-    // driver. They are reported as discovered, but only selected if D3D12
-    // device creation also succeeds.
+    let mut rejected = Vec::new();
+    // GPU entries require Direct3D device creation. NPU entries use the OS
+    // execution provider and must never be passed to Direct3D.
     const GENERIC: u32 = 0x100;
     const CORE_LEVEL: u32 = 0x1000;
     const GRAPHICS_LEVEL: u32 = 0xb000;
-    for (filter, level) in [
+    const NPU_FILTERS: [(&Guid, u32); 4] = [
+        (&ML, GENERIC),
+        (&CORE, CORE_LEVEL),
+        (&NPU, GENERIC),
+        (&NPU, CORE_LEVEL),
+    ];
+    const ALL_FILTERS: [(&Guid, u32); 7] = [
         (&GRAPHICS, GRAPHICS_LEVEL),
         (&ML, GENERIC),
         (&CORE, CORE_LEVEL),
@@ -282,7 +443,9 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
         (&NPU, GENERIC),
         (&NPU, CORE_LEVEL),
         (&GPU, CORE_LEVEL),
-    ] {
+    ];
+    let filters: &[(&Guid, u32)] = if npu { &NPU_FILTERS } else { &ALL_FILTERS };
+    for &(filter, level) in filters {
         let Ok(list) = list(&factory, filter) else {
             continue;
         };
@@ -306,45 +469,75 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             let Some(description) = name(&adapter) else {
                 continue;
             };
-            let lower = description.to_ascii_lowercase();
             let graphics = attribute(&adapter, &GRAPHICS);
             let gpu_type = attribute(&adapter, &GPU);
+            let named_htp = named_htp(&description);
+            let explicit_npu = attribute(&adapter, &NPU);
             let matches = if npu {
                 !graphics
                     && !gpu_type
-                    && (attribute(&adapter, &NPU)
+                    && (explicit_npu
                         || (attribute(&adapter, &CORE)
                             && attribute(&adapter, &ML)
                             && attribute(&adapter, &COMPUTE)
-                            && (lower.contains("hexagon") || lower.contains("qcom0d0a"))))
+                            && named_htp))
             } else {
-                !attribute(&adapter, &NPU) && (gpu_type || graphics)
+                !explicit_npu && !named_htp && (gpu_type || graphics)
             };
             let id = property(&adapter, 0)
                 .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
                 .map(|luid| format!("{luid:016x}"))
                 .unwrap_or_default();
-            let usable = matches && viable(&adapter, level);
+            let (usable, workgroup) = if matches && !id.is_empty() {
+                if npu {
+                    (hardware(&adapter), (0, 0, 0))
+                } else if let Some(wg) = viable_with_limits(&adapter, level) {
+                    (true, wg)
+                } else {
+                    (false, (0, 0, 0))
+                }
+            } else {
+                (false, (0, 0, 0))
+            };
+            if npu && matches && !usable {
+                rejected.push(format!("{description} ({id}): invalid, non-hardware, or missing adapter identity"));
+            }
             if usable
                 && !descriptions
                     .iter()
                     .any(|item: &DeviceInfo| item.id == id && item.name == description)
             {
                 let adapter_bytes = memory(&adapter, 7);
-                let system_bytes = memory(&adapter, 8);
-                let dedicated_bytes = if adapter_bytes.is_some() || system_bytes.is_some() {
+                let shared_bytes = memory(&adapter, 9);
+                let integrated = match property(&adapter, 12).as_deref() {
+                    Some([0]) => Some(false),
+                    Some([1]) => Some(true),
+                    _ => None,
+                };
+                let unified = integrated == Some(true) && shared_bytes.unwrap_or(0) > 0;
+                // Dedicated system memory is not a second device-local heap.
+                let dedicated_bytes = if integrated == Some(false) {
                     adapter_bytes
-                        .unwrap_or(0)
-                        .checked_add(system_bytes.unwrap_or(0))
                 } else {
                     None
+                };
+                // The process budget is exposed separately in the inventory.
+                let available_bytes = None;
+                let vector_bytes = if npu {
+                    super::npu_graph::probe_hvx_vector_bytes()
+                } else {
+                    0
                 };
                 descriptions.push(DeviceInfo {
                     id: id.clone(),
                     name: description.clone(),
                     backend: if npu { "npu" } else { "gpu" }.into(),
                     dedicated_bytes,
-                    shared_bytes: memory(&adapter, 9),
+                    shared_bytes,
+                    available_bytes,
+                    unified,
+                    vector_bytes,
+                    workgroup,
                 });
             }
             let id_matches = requested_id.is_none_or(|req| req == id);
@@ -353,10 +546,16 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             }
         }
     }
+    if npu && descriptions.is_empty() && !rejected.is_empty() {
+        return Err(rejected.join("; "));
+    }
     Ok((descriptions, selected))
 }
 
 pub(super) fn select(npu: bool) -> Result<Device, String> {
+    if npu {
+        return Err("NPU graph selection must use the OS HTP route".into());
+    }
     let job = super::JOB_DEVICE.with_borrow(|choice| choice.clone());
     let requested_id = match job.as_deref() {
         Some(choice) => {
@@ -368,8 +567,8 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         }
         None => None,
     };
-    let (_, chosen) = scan(npu, requested_id)?;
-    let (_, _, adapter, feature_level) = chosen.ok_or_else(|| {
+    let (devices, chosen) = scan(npu, requested_id)?;
+    let (id, description, adapter, feature_level) = chosen.ok_or_else(|| {
         if let Some(choice) = &job {
             format!("selected device {choice} unavailable")
         } else if npu {
@@ -378,13 +577,54 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
             "GPU unavailable".to_string()
         }
     })?;
+    let info = devices
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or("selected compute adapter identity disappeared")?;
+    let dedicated_bytes = info.dedicated_bytes;
+    let unified = info.unified;
     let pointer = adapter.0;
     std::mem::forget(adapter);
     Ok(Device {
         adapter: pointer,
         npu,
         feature_level,
+        name: description,
+        id,
+        dedicated_bytes,
+        unified,
     })
+}
+
+pub(super) fn select_npu() -> Result<DeviceInfo, String> {
+    let job = super::JOB_DEVICE.with_borrow(|choice| choice.clone());
+    let requested = match job.as_deref() {
+        Some(value) => Some(
+            value
+                .strip_prefix("npu:")
+                .ok_or_else(|| format!("job device {value} does not match requested NPU"))?,
+        ),
+        None => None,
+    };
+    let (devices, _) = scan(true, requested)?;
+    let device = match devices.len() {
+        0 => return Err("NPU unavailable".into()),
+        1 => devices.into_iter().next().unwrap(),
+        count => {
+            let mut named = devices.into_iter().filter(|device| named_htp(&device.name));
+            match (named.next(), named.next()) {
+                (Some(device), None) => device,
+                _ => return Err(format!("OS HTP identity is ambiguous across {count} hardware NPUs")),
+            }
+        }
+    };
+    if requested.is_some_and(|id| id != device.id) {
+        return Err(format!(
+            "selected device {} unavailable",
+            job.unwrap_or_default()
+        ));
+    }
+    Ok(device)
 }
 
 pub(super) fn probe() -> Report {
@@ -412,4 +652,105 @@ pub(super) fn probe() -> Report {
         gpu,
         direct_ml: directml().map(|()| "system library available; graph support unverified".into()),
     }
+}
+
+pub(super) fn probe_gpu() -> Report {
+    let gpu = scan(false, None);
+    let devices = gpu.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+    let adapters = devices.iter().map(|item| item.name.clone()).collect();
+    let gpu = gpu.and_then(|(_, device)| {
+        device
+            .map(|(_, name, _, _)| name)
+            .ok_or_else(|| "GPU unavailable".into())
+    });
+    Report {
+        adapters,
+        devices,
+        npu: Err("NPU probe skipped for GPU-scoped request".into()),
+        gpu,
+        direct_ml: directml().map(|()| "system library available; graph support unverified".into()),
+    }
+}
+
+pub(super) fn has_npu_id(target_id: &str) -> bool {
+    !target_id.is_empty()
+        && scan(true, Some(target_id)).is_ok_and(|(_, selected)| selected.is_some())
+}
+
+/// Fast non-D3D12, non-QNN DXCore hardware identity snapshot used to detect
+/// real compute adapter arrivals, removals, or resets before reusing an
+/// in-process verified probe report.
+pub(super) fn hardware_fingerprint() -> Vec<(String, String, String)> {
+    let Ok(factory) = factory() else {
+        return Vec::new();
+    };
+    const GENERIC: u32 = 0x100;
+    const CORE_LEVEL: u32 = 0x1000;
+    const GRAPHICS_LEVEL: u32 = 0xb000;
+    let mut entries = Vec::new();
+    for filter in [
+        (&GRAPHICS, GRAPHICS_LEVEL),
+        (&ML, GENERIC),
+        (&CORE, CORE_LEVEL),
+        (&NPU, GENERIC),
+        (&GPU, CORE_LEVEL),
+    ]
+    .map(|(g, _)| g)
+    {
+        let Ok(list) = list(&factory, filter) else {
+            continue;
+        };
+        type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+        type Get =
+            unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+        // SAFETY: slots four and three are GetAdapterCount and GetAdapter on
+        // the live IDXCoreAdapterList obtained above.
+        let count: Count = unsafe { slot(list.0, 4) };
+        let get: Get = unsafe { slot(list.0, 3) };
+        for index in 0..unsafe { count(list.0) } {
+            let mut pointer = ptr::null_mut();
+            if unsafe { get(list.0, index, &ADAPTER, &mut pointer) } < 0 || pointer.is_null() {
+                continue;
+            }
+            let adapter = Com(pointer);
+            if !hardware(&adapter) {
+                continue;
+            }
+            let Some(description) = name(&adapter) else {
+                continue;
+            };
+            let id = property(&adapter, 0)
+                .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
+                .map(|luid| format!("{luid:016x}"))
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let graphics = attribute(&adapter, &GRAPHICS);
+            let gpu_type = attribute(&adapter, &GPU);
+            let named_htp = named_htp(&description);
+            let explicit_npu = attribute(&adapter, &NPU);
+            let is_npu = !graphics
+                && !gpu_type
+                && (explicit_npu
+                    || (attribute(&adapter, &CORE)
+                        && attribute(&adapter, &ML)
+                        && attribute(&adapter, &COMPUTE)
+                        && named_htp));
+            let is_gpu = !explicit_npu && !named_htp && (gpu_type || graphics);
+            let backend = if is_npu {
+                "npu"
+            } else if is_gpu {
+                "gpu"
+            } else {
+                continue;
+            };
+            let tuple = (backend.to_owned(), id, description);
+            if !entries.contains(&tuple) {
+                entries.push(tuple);
+            }
+        }
+    }
+    entries.sort();
+    entries
 }

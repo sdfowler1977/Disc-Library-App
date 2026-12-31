@@ -1,10 +1,13 @@
 //! # Captions engine
 //!
-//! Pure-Rust subtitles and captions engine for the Premiere track workflow:
+//! Pure-Rust subtitles and captions engine for broadcast and sidecar caption workflows:
 //!
-//! * Bidirectional parsers and serializers for SRT, WebVTT and ASS/SSA
-//!   (SubStation Alpha and Advanced SubStation Alpha) over a shared cue model,
-//!   so any format converts to any other without loss of timing or text.
+//! * Bidirectional parsers and serializers for SRT, WebVTT, ASS/SSA
+//!   (SubStation Alpha and Advanced SubStation Alpha), TTML timed text and
+//!   the SCC and MCC broadcast caption interchange formats over a shared cue
+//!   model, so any format converts to any other without loss of timing or
+//!   text. Caption data lifted out of media embeds back into SCC and MCC, or
+//!   writes as any sidecar caption format.
 //! * A byte-pair decoder for CEA-608 analog closed captions covering pop-on,
 //!   paint-on, roll-up and text modes, preamble address codes, special
 //!   characters and channel multiplexing.
@@ -12,7 +15,8 @@
 //!   window definition, selection, visibility, pen placement and the C0, C1,
 //!   C2 and C3 control sets.
 //! * Timing operations: whole-track shift and frame-rate conform across the
-//!   23.976, 25 and 29.97 fps standards using exact rational arithmetic.
+//!   23.976, 25 and 29.97 fps standards using exact rational arithmetic, and
+//!   quantisation of a track onto a target frame grid.
 //! * An overlap resolver with trim, merge and drop policies.
 //! * A safe-area line-wrap layout calculator with configurable margins, font
 //!   metrics and characters-per-second budget.
@@ -30,6 +34,13 @@
 /// Result alias used across the module: `Err` carries a human-readable reason.
 pub type R<T> = Result<T, String>;
 
+#[path = "captions_engine/formats.rs"]
+mod formats;
+#[path = "captions_engine/timed_text.rs"]
+mod timed_text;
+pub use formats::{parse_mcc, parse_scc, try_write_mcc, try_write_scc, write_mcc, write_scc};
+pub use timed_text::{parse_ttml, write_ttml};
+
 /// Strip a byte-order mark and normalise every newline flavour to `\n`.
 fn normalize_newlines(input: &str) -> String {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -37,7 +48,7 @@ fn normalize_newlines(input: &str) -> String {
 }
 
 /// Greatest common divisor of two non-zero values.
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -140,12 +151,12 @@ impl FrameRate {
             if frac_digits == 0 || frac_digits > 18 {
                 return None;
             }
-            let scale = 10u64.checked_pow(frac_digits as u32)?;
-            let whole: u64 = label[..dot].parse().ok()?;
-            let frac: u64 = label[dot + 1..].parse().ok()?;
+            let scale = 10u128.checked_pow(frac_digits as u32)?;
+            let whole: u128 = label[..dot].parse().ok()?;
+            let frac: u128 = label[dot + 1..].parse().ok()?;
             let n = whole.checked_mul(scale)?.checked_add(frac)?;
             let g = gcd(n, scale);
-            return FrameRate::new((n / g) as u32, (scale / g) as u32).ok();
+            return FrameRate::new(u32::try_from(n / g).ok()?, u32::try_from(scale / g).ok()?).ok();
         }
         let whole: u32 = label.parse().ok()?;
         FrameRate::new(whole, 1).ok()
@@ -185,6 +196,45 @@ pub fn conform_track(cues: &[Cue], from: FrameRate, to: FrameRate) -> Vec<Cue> {
         .map(|cue| Cue {
             start_ms: conform_ms(cue.start_ms, from, to),
             end_ms: conform_ms(cue.end_ms, from, to),
+            ..cue.clone()
+        })
+        .collect()
+}
+
+/// Snap one millisecond timestamp to the frame of a rate it is nearest to.
+///
+/// The frames of a rate begin at regular intervals of
+/// `1000 * denominator / numerator` milliseconds. A timestamp that does not
+/// fall on one of them is moved to the frame nearest it, so a track that is
+/// conformed to a rate lands on that rate's frames. The frame that is
+/// nearest is the one whose distance to the timestamp is the smaller, and a
+/// timestamp exactly between two frames goes to the later of the two.
+pub fn snap_ms(ms: u64, rate: FrameRate) -> u64 {
+    let num = u128::from(rate.numerator);
+    let den_ms = u128::from(rate.denominator) * 1_000;
+    if num == 0 || den_ms == 0 {
+        return ms;
+    }
+    // Nearest frame index to ms * num / den_ms using exact rational arithmetic;
+    // den_ms is always even so den_ms / 2 breaks exact half-frame ties upward.
+    let frames = (u128::from(ms) * num + den_ms / 2) / den_ms;
+    let snapped = (frames * den_ms + num / 2) / num;
+    if snapped > u128::from(u64::MAX) {
+        u64::MAX
+    } else {
+        snapped as u64
+    }
+}
+
+/// Snap a whole track to the frame grid of a rate.
+///
+/// Both endpoints of every cue are snapped; cue order, text and every
+/// auxiliary field are preserved.
+pub fn snap_track(cues: &[Cue], rate: FrameRate) -> Vec<Cue> {
+    cues.iter()
+        .map(|cue| Cue {
+            start_ms: snap_ms(cue.start_ms, rate),
+            end_ms: snap_ms(cue.end_ms, rate),
             ..cue.clone()
         })
         .collect()
@@ -260,11 +310,14 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
     let mut parts = text.split(':');
     let first = parts.next()?;
     let second = parts.next()?;
-    let third = parts.next()?;
+    let third = parts.next();
     if parts.next().is_some() {
         return None;
     }
-    let seconds_part = third;
+    let (hours_str, mins_str, seconds_part) = match third {
+        Some(secs) => (Some(first), second, secs),
+        None => (None, first, second),
+    };
     let (seconds_part, milli) = match seconds_part.find([',', '.']) {
         Some(dot) => {
             let frac = &seconds_part[dot + 1..];
@@ -283,15 +336,24 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
         return None;
     }
     let secs: u64 = seconds_part.parse().ok()?;
-    if second.is_empty() || !second.bytes().all(|b| b.is_ascii_digit()) {
+    if mins_str.is_empty() || !mins_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mins: u64 = second.parse().ok()?;
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let hours: u64 = first.parse().ok()?;
-    Some(milli + (hours * 3600 + mins * 60 + secs) * 1000)
+    let mins: u64 = mins_str.parse().ok()?;
+    let hours: u64 = match hours_str {
+        Some(h) => {
+            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h.parse().ok()?
+        }
+        None => 0,
+    };
+    hours.checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(milli)
 }
 
 /// Parse an ASS/SSA timestamp (`H:MM:SS.cc` or `HH:MM:SS.cc`) into
@@ -319,13 +381,16 @@ pub fn parse_ass_time(text: &str) -> Option<u64> {
         return None;
     }
     let secs: u64 = seconds_part.parse().ok()?;
-    let mut ms = (hours * 3600 + mins * 60 + secs) * 1000;
+    let mut ms = hours.checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?;
     if !centis.is_empty() {
         let mut value: u64 = centis.parse().ok()?;
         for _ in centis.len()..2 {
             value *= 10;
         }
-        ms += value * 10;
+        ms = ms.checked_add(value.checked_mul(10)?)?;
     }
     Some(ms)
 }
@@ -380,6 +445,13 @@ impl Cue {
 /// Stable-sort cues by start time so later processing sees document order.
 pub fn sort_cues(cues: &mut [Cue]) {
     cues.sort_by(|a, b| a.start_ms.cmp(&b.start_ms));
+}
+
+/// Escape line breaks in cue text for single-line ASS/SSA `Dialogue:` records.
+pub fn escape_ass_text(text: &str) -> String {
+    text.replace("\r\n", "\\N")
+        .replace('\r', "\\N")
+        .replace('\n', "\\N")
 }
 
 /// Strip ASS/SSA markup from cue text.
@@ -488,6 +560,12 @@ pub fn parse_srt(input: &str) -> R<Vec<Cue>> {
                 end_field
             )
         })?;
+        if end_ms < start_ms {
+            return Err(format!(
+                "captions_engine: srt block {}: end timecode precedes start timecode",
+                block_no
+            ));
+        }
         let text = if ts_line_idx + 1 < block.len() {
             block[ts_line_idx + 1..].join("\n")
         } else {
@@ -529,11 +607,26 @@ pub fn write_srt(cues: &[Cue]) -> String {
 // WebVTT.
 // ---------------------------------------------------------------------------
 
+/// True when a WebVTT block opens with a `NOTE`, `STYLE` or `REGION` metadata header.
+fn is_vtt_metadata_block(first_line: &str) -> bool {
+    let trimmed = first_line.trim();
+    for keyword in ["NOTE", "STYLE", "REGION"] {
+        if trimmed == keyword
+            || trimmed
+                .strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a WebVTT document into cues.
 ///
 /// The document must open with a `WEBVTT` header line; header metadata and
-/// `NOTE` and `STYLE` blocks are skipped. Cue blocks carry an optional cue
-/// identifier (every line before the timing line), a timing line
+/// `NOTE`, `STYLE` and `REGION` blocks are skipped. Cue blocks carry an
+/// optional cue identifier (every line before the timing line), a timing line
 /// `start --> end` with optional cue settings after the end timestamp, and cue
 /// text. Identifiers and settings are preserved on [`Cue`] so the document
 /// survives a round trip; cue text is preserved verbatim including nested cue
@@ -566,8 +659,7 @@ pub fn parse_vtt(input: &str) -> R<Vec<Cue>> {
             block.push(lines[i]);
             i += 1;
         }
-        let first_trimmed = block[0].trim_start();
-        if first_trimmed.starts_with("NOTE") || first_trimmed.starts_with("STYLE") {
+        if is_vtt_metadata_block(block[0]) {
             continue;
         }
         let ts_idx = block
@@ -605,6 +697,12 @@ pub fn parse_vtt(input: &str) -> R<Vec<Cue>> {
                 end_field
             )
         })?;
+        if end_ms < start_ms {
+            return Err(format!(
+                "captions_engine: vtt block {}: end timecode precedes start timecode",
+                block_no
+            ));
+        }
         let settings: Vec<String> = rest_tokens.map(|token| token.to_string()).collect();
         let identifier = if ts_idx > 0 {
             Some(block[..ts_idx].join("\n"))
@@ -800,7 +898,8 @@ fn is_event_record_kind(key: &str) -> bool {
 /// a `Format` line sets the event field names and `Dialogue`, `Comment` and
 /// the other record kinds become event records. Every other key/value line is
 /// preserved verbatim as a header entry, so an unknown section survives a
-/// round trip. A record outside any section is an error.
+/// round trip. A record outside any section or a `Dialogue` with invalid
+/// start/end timing is an error; other event records remain untouched.
 pub fn parse_ass(input: &str) -> R<AssDocument> {
     let text = normalize_newlines(input);
     let mut doc = AssDocument::default();
@@ -834,11 +933,25 @@ pub fn parse_ass(input: &str) -> R<AssDocument> {
         } else if in_events && key.eq_ignore_ascii_case("Format") {
             doc.event_format = split_csv_fields(&value);
         } else if in_events && is_event_record_kind(&key) {
-            doc.events.push(AssEvent {
+            let event = AssEvent {
                 kind: key.clone(),
                 format: doc.event_format.clone(),
                 fields: split_record_fields(&value, doc.event_format.len()),
-            });
+            };
+            if event.is_dialogue() {
+                let start = event.start_ms().ok_or_else(|| format!(
+                    "captions_engine: ass line {}: invalid Dialogue Start timestamp",
+                    line_no + 1
+                ))?;
+                let end = event.end_ms().ok_or_else(|| format!(
+                    "captions_engine: ass line {}: invalid Dialogue End timestamp",
+                    line_no + 1
+                ))?;
+                if end < start {
+                    return Err(format!("captions_engine: ass line {}: Dialogue End precedes Start", line_no + 1));
+                }
+            }
+            doc.events.push(event);
         } else if let Some(idx) = current_section {
             doc.header_sections[idx].entries.push((key, value));
         } else {
@@ -971,7 +1084,7 @@ impl AssDocument {
                     "0".to_string(),
                     "0".to_string(),
                     String::new(),
-                    cue.text.clone(),
+                    escape_ass_text(&cue.text),
                 ],
             });
         }
@@ -993,7 +1106,13 @@ fn write_event_records(out: &mut String, format: &[String], events: &[AssEvent])
         out.push_str(&format!("Format: {}\n", format.join(", ")));
     }
     for event in events {
-        out.push_str(&format!("{}: {}\n", event.kind, event.fields.join(", ")));
+        let joined = event
+            .fields
+            .iter()
+            .map(|f| escape_ass_text(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("{}: {}\n", event.kind, joined));
     }
 }
 
@@ -1047,8 +1166,29 @@ const CEA608_PAC_ATTRIBUTES: [(u8, u8, u8); 32] = [
     (0, 2, 28),
 ];
 
+fn cea608_basic(byte: u8) -> char {
+    match byte {
+        0x2a => 'á', 0x5c => 'é', 0x5e => 'í', 0x5f => 'ó', 0x60 => 'ú',
+        0x7b => 'ç', 0x7c => '÷', 0x7d => 'Ñ', 0x7e => 'ñ', 0x7f => '█',
+        _ => byte as char,
+    }
+}
+
+fn cea608_special(byte: u8) -> char {
+    const CHARS: [char; 16] = ['®','°','½','¿','™','¢','£','♪','à',' ','è','â','ê','î','ô','û'];
+    CHARS[(byte - 0x30) as usize]
+}
+
+fn cea608_extended(family: u8, byte: u8) -> char {
+    const SPANISH: [char; 32] = ['Á','É','Ó','Ú','Ü','ü','‘','¡','*','\'','—','©','℠','•','“','”',
+        'À','Â','Ç','È','Ê','Ë','ë','Î','Ï','ï','Ô','Ù','ù','Û','«','»'];
+    const PORTUGUESE: [char; 32] = ['Ã','ã','Í','Ì','ì','Ò','ò','Õ','õ','{','}','\\','^','_','|','~',
+        'Ä','ä','Ö','ö','ß','¥','¤','│','Å','å','Ø','ø','┌','┐','└','┘'];
+    if family == 0x12 { SPANISH[(byte - 0x20) as usize] } else { PORTUGUESE[(byte - 0x20) as usize] }
+}
+
 /// The CEA-608 caption mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Cea608Mode {
     PopOn,
     PaintOn,
@@ -1056,6 +1196,44 @@ pub enum Cea608Mode {
     RollUp3,
     RollUp4,
     Text,
+}
+
+/// Lossless sparse snapshot of one non-empty CEA-608 screen row.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608RowSnapshot {
+    pub row: u8,
+    pub used: bool,
+    pub chars: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<u8>,
+}
+
+/// Lossless sparse snapshot of one CEA-608 screen buffer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608ScreenSnapshot {
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Cea608RowSnapshot>,
+}
+
+/// Lossless snapshot of a stateful [`Cea608`] decoder for incremental
+/// checkpoint persistence without replaying historical packet logs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608Snapshot {
+    pub mode: Cea608Mode,
+    pub my_channel: u8,
+    pub channel: u8,
+    pub new_channel: u8,
+    pub visible: usize,
+    pub screens: [Cea608ScreenSnapshot; 2],
+    pub cursor_row: i32,
+    pub cursor_column: i32,
+    pub have_position: bool,
+    pub last_c1: i32,
+    pub last_c2: i32,
+    pub color: u8,
+    pub rollup_origin: bool,
+    pub visible_start_ms: u64,
 }
 
 /// One CEA-608 caption screen released when the visible buffer changes.
@@ -1073,7 +1251,7 @@ pub struct Cea608Cue {
 
 #[derive(Clone)]
 struct Cea608Screen {
-    chars: Vec<u8>,
+    chars: Vec<char>,
     colors: Vec<u8>,
     row_used: Vec<bool>,
     empty: bool,
@@ -1082,7 +1260,7 @@ struct Cea608Screen {
 impl Cea608Screen {
     fn new() -> Self {
         Self {
-            chars: vec![b' '; CEA608_ROWS * CEA608_COLUMNS],
+            chars: vec![' '; CEA608_ROWS * CEA608_COLUMNS],
             colors: vec![0; CEA608_ROWS * CEA608_COLUMNS],
             row_used: vec![false; CEA608_ROWS],
             empty: true,
@@ -1090,7 +1268,7 @@ impl Cea608Screen {
     }
     fn clear(&mut self) {
         for i in self.chars.iter_mut() {
-            *i = b' ';
+            *i = ' ';
         }
         for i in self.colors.iter_mut() {
             *i = 0;
@@ -1099,6 +1277,53 @@ impl Cea608Screen {
             *r = false;
         }
         self.empty = true;
+    }
+    fn snapshot(&self) -> Cea608ScreenSnapshot {
+        let mut rows = Vec::new();
+        for row in 0..CEA608_ROWS {
+            let start = row * CEA608_COLUMNS;
+            let end = start + CEA608_COLUMNS;
+            let chars_slice = &self.chars[start..end];
+            let colors_slice = &self.colors[start..end];
+            let used = self.row_used[row];
+            let has_text = chars_slice.iter().any(|&c| c != ' ');
+            let has_color = colors_slice.iter().any(|&c| c != 0);
+            if used || has_text || has_color {
+                rows.push(Cea608RowSnapshot {
+                    row: row as u8,
+                    used,
+                    chars: chars_slice.iter().collect(),
+                    colors: if has_color {
+                        colors_slice.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+        Cea608ScreenSnapshot {
+            empty: self.empty,
+            rows,
+        }
+    }
+    fn from_snapshot(snap: &Cea608ScreenSnapshot) -> R<Self> {
+        let mut screen = Self::new();
+        screen.empty = snap.empty;
+        for row_snap in &snap.rows {
+            let row = usize::from(row_snap.row);
+            if row >= CEA608_ROWS {
+                return Err(format!("captions_engine: invalid CEA-608 row index {row}"));
+            }
+            screen.row_used[row] = row_snap.used;
+            let start = row * CEA608_COLUMNS;
+            for (col, ch) in row_snap.chars.chars().take(CEA608_COLUMNS).enumerate() {
+                screen.chars[start + col] = ch;
+            }
+            for (col, &color) in row_snap.colors.iter().take(CEA608_COLUMNS).enumerate() {
+                screen.colors[start + col] = color;
+            }
+        }
+        Ok(screen)
     }
 }
 
@@ -1152,6 +1377,55 @@ impl Cea608 {
         }
     }
 
+    /// Capture the exact decoder state as a compact, lossless snapshot.
+    pub fn snapshot(&self) -> Cea608Snapshot {
+        Cea608Snapshot {
+            mode: self.mode,
+            my_channel: self.my_channel,
+            channel: self.channel,
+            new_channel: self.new_channel,
+            visible: self.visible,
+            screens: [self.screens[0].snapshot(), self.screens[1].snapshot()],
+            cursor_row: self.cursor_row,
+            cursor_column: self.cursor_column,
+            have_position: self.have_position,
+            last_c1: self.last_c1,
+            last_c2: self.last_c2,
+            color: self.color,
+            rollup_origin: self.rollup_origin,
+            visible_start_ms: self.visible_start_ms,
+        }
+    }
+
+    /// Restore a stateful CEA-608 decoder from a snapshot captured by [`Cea608::snapshot`].
+    pub fn from_snapshot(snap: &Cea608Snapshot) -> R<Self> {
+        if snap.visible >= 2 {
+            return Err(format!(
+                "captions_engine: invalid CEA-608 visible screen index {}",
+                snap.visible
+            ));
+        }
+        Ok(Self {
+            mode: snap.mode,
+            my_channel: snap.my_channel,
+            channel: snap.channel,
+            new_channel: snap.new_channel,
+            visible: snap.visible,
+            screens: [
+                Cea608Screen::from_snapshot(&snap.screens[0])?,
+                Cea608Screen::from_snapshot(&snap.screens[1])?,
+            ],
+            cursor_row: snap.cursor_row,
+            cursor_column: snap.cursor_column,
+            have_position: snap.have_position,
+            last_c1: snap.last_c1,
+            last_c2: snap.last_c2,
+            color: snap.color,
+            rollup_origin: snap.rollup_origin,
+            visible_start_ms: snap.visible_start_ms,
+        })
+    }
+
     /// Pop-on writes the non-visible buffer; every other mode writes the
     /// visible one directly.
     fn writing_index(&self) -> usize {
@@ -1161,7 +1435,7 @@ impl Cea608 {
         }
     }
 
-    fn write_char(&mut self, c: u8, at_ms: u64) {
+    fn write_char(&mut self, c: char, at_ms: u64) {
         if self.mode == Cea608Mode::Text {
             return;
         }
@@ -1197,7 +1471,7 @@ impl Cea608 {
         }
         let screen = &mut self.screens[self.writing_index()];
         let at = row as usize * CEA608_COLUMNS + col as usize;
-        screen.chars[at] = b' ';
+        screen.chars[at] = ' ';
         screen.colors[at] = 0;
     }
 
@@ -1213,7 +1487,7 @@ impl Cea608 {
         let screen = &mut self.screens[self.writing_index()];
         for col in from..CEA608_COLUMNS {
             let at = row * CEA608_COLUMNS + col;
-            screen.chars[at] = b' ';
+            screen.chars[at] = ' ';
             screen.colors[at] = 0;
         }
     }
@@ -1230,8 +1504,8 @@ impl Cea608 {
             let mut row_color = 0u8;
             for col in 0..CEA608_COLUMNS {
                 let at = row * CEA608_COLUMNS + col;
-                text.push(screen.chars[at] as char);
-                if screen.chars[at] != b' ' {
+                text.push(screen.chars[at]);
+                if screen.chars[at] != ' ' {
                     row_color = screen.colors[at];
                 }
             }
@@ -1316,14 +1590,14 @@ impl Cea608 {
         for j in 0..clear_top.min(CEA608_ROWS) {
             for col in 0..CEA608_COLUMNS {
                 let at = j * CEA608_COLUMNS + col;
-                screen.chars[at] = b' ';
+                screen.chars[at] = ' ';
                 screen.colors[at] = 0;
             }
             screen.row_used[j] = false;
         }
         for col in 0..CEA608_COLUMNS {
             let at = lastrow * CEA608_COLUMNS + col;
-            screen.chars[at] = b' ';
+            screen.chars[at] = ' ';
             screen.colors[at] = 0;
         }
         screen.row_used[lastrow] = false;
@@ -1443,7 +1717,7 @@ impl Cea608 {
                 if screen.row_used[j] {
                     for col in 0..CEA608_COLUMNS {
                         let at = j * CEA608_COLUMNS + col;
-                        screen.chars[at] = b' ';
+                        screen.chars[at] = ' ';
                         screen.colors[at] = 0;
                     }
                     screen.row_used[j] = false;
@@ -1457,7 +1731,7 @@ impl Cea608 {
     /// family to `code + 0x90` (documented reconstruction of the standard's
     /// special-character tables).
     fn handle_extended(&mut self, c1: u8, c2: u8, at_ms: u64) {
-        let c = if c1 == 0x12 { c2 + 0x70 } else { c2 + 0x90 };
+        let c = cea608_extended(c1, c2);
         if self.cursor_column > 0 {
             self.cursor_column -= 1;
         }
@@ -1481,7 +1755,7 @@ impl Cea608 {
         self.last_c2 = c2 as i32;
         if (0x10..=0x17).contains(&c1) {
             self.new_channel = 1;
-        } else if (0x18..=0x1E).contains(&c1) {
+        } else if (0x18..=0x1F).contains(&c1) {
             self.new_channel = 2;
         }
         self.channel = self.new_channel;
@@ -1489,7 +1763,7 @@ impl Cea608 {
             return;
         }
         let mut base = if c1 >= 0x18 { c1 - 8 } else { c1 };
-        if base == 0x15 {
+        if base == 0x15 && (0x20..=0x2f).contains(&c2) {
             base = 0x14;
         }
         match base {
@@ -1503,7 +1777,7 @@ impl Cea608 {
                     self.handle_text_attribute(c2);
                 }
                 if (0x30..=0x3F).contains(&c2) {
-                    self.write_char(c2 + 0x50, at_ms);
+                    self.write_char(cea608_special(c2), at_ms);
                 }
                 if (0x40..=0x7F).contains(&c2) {
                     self.handle_pac(base, c2);
@@ -1517,7 +1791,7 @@ impl Cea608 {
                     self.handle_pac(base, c2);
                 }
             }
-            0x14 => {
+            0x14 | 0x15 => {
                 if (0x20..=0x2F).contains(&c2) {
                     self.handle_command(c2, at_ms, out);
                 }
@@ -1564,7 +1838,7 @@ impl Cea608 {
                 continue;
             }
             if (0x01..=0x0E).contains(&c1) {
-                self.channel = 3;
+                self.channel = 0;
                 self.last_c1 = -1;
                 self.last_c2 = -1;
                 continue;
@@ -1582,13 +1856,18 @@ impl Cea608 {
             self.last_c1 = -1;
             self.last_c2 = -1;
             if c1 >= 0x20 && self.channel == self.my_channel {
-                self.write_char(c1, at_ms);
+                self.write_char(cea608_basic(c1), at_ms);
                 if c2 >= 0x20 {
-                    self.write_char(c2, at_ms);
+                    self.write_char(cea608_basic(c2), at_ms);
                 }
             }
         }
         out
+    }
+
+    /// Inspect the caption currently visible on screen without mutating state.
+    pub fn current_visible(&self, at_ms: u64) -> Option<Cea608Cue> {
+        self.emit_visible(at_ms)
     }
 
     /// Release the caption still on screen (call once at end of stream).
@@ -1638,12 +1917,123 @@ const CEA708_WINDOW_COLUMNS: usize = 64;
 /// The musical-note symbol that replaces the ASCII delete code in the G0 set.
 const CEA708_MUSICAL_NOTE: u16 = 9836;
 
+/// Private-use single-cell marker for the ANSI/CTA-708-E G3 `[CC]` icon (`0xA0`).
+const CEA708_CC_ICON: u16 = 0xE000;
+
+/// Decode a CEA-708 2-bit-per-channel colour byte (`oo_rr_gg_bb`) into `0x00RRGGBB`.
+fn cea708_color_2bit_to_rgb(byte: u8) -> u32 {
+    let r = u32::from((byte >> 4) & 0x03) * 0x55;
+    let g = u32::from((byte >> 2) & 0x03) * 0x55;
+    let b = u32::from(byte & 0x03) * 0x55;
+    (r << 16) | (g << 8) | b
+}
+
+/// ANSI/CTA-708-E Table 11 (G2 Extended Control Code Set, `EXT1` + `0x20..=0x7F`).
+fn cea708_g2(code: u8) -> u16 {
+    match code {
+        0x20 => ' ' as u16,
+        0x21 => '\u{00A0}' as u16,
+        0x25 => '…' as u16,
+        0x2A => 'Š' as u16,
+        0x2C => 'Œ' as u16,
+        0x30 => '█' as u16,
+        0x31 => '‘' as u16,
+        0x32 => '’' as u16,
+        0x33 => '“' as u16,
+        0x34 => '”' as u16,
+        0x35 => '•' as u16,
+        0x39 => '™' as u16,
+        0x3A => 'š' as u16,
+        0x3C => 'œ' as u16,
+        0x3D => '℠' as u16,
+        0x3F => 'Ÿ' as u16,
+        0x76 => '⅛' as u16,
+        0x77 => '⅜' as u16,
+        0x78 => '⅝' as u16,
+        0x79 => '⅞' as u16,
+        0x7A => '│' as u16,
+        0x7B => '┐' as u16,
+        0x7C => '└' as u16,
+        0x7D => '─' as u16,
+        0x7E => '┘' as u16,
+        0x7F => '┌' as u16,
+        _ => ' ' as u16,
+    }
+}
+
+/// ANSI/CTA-708-E Table 12 (G3 Future Characters and Icons, `EXT1` + `0xA0..=0xFF`).
+fn cea708_g3(code: u8) -> u16 {
+    if code == 0xA0 {
+        CEA708_CC_ICON
+    } else {
+        ' ' as u16
+    }
+}
+
+/// Lossless sparse snapshot of one non-empty CEA-708 window cell.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708CellSnapshot {
+    pub index: u16,
+    pub sym: u16,
+    pub init: bool,
+}
+
+/// Lossless sparse snapshot of one defined CEA-708 window.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708WindowSnapshot {
+    pub id: u8,
+    pub visible: bool,
+    pub priority: u8,
+    pub row_count: usize,
+    pub col_count: usize,
+    pub pen_row: usize,
+    pub pen_column: usize,
+    pub print_dir: u8,
+    pub justify: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<Cea708CellSnapshot>,
+}
+
+/// Lossless snapshot of a stateful [`Cea708`] decoder for incremental
+/// checkpoint persistence without replaying historical packet logs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708Snapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Cea708WindowSnapshot>,
+    pub current_window: i32,
+    pub pen_color: u32,
+    pub prev_text: String,
+    pub prev_start_ms: u64,
+    pub started: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cea708PrintDir {
     LeftRight,
     RightLeft,
     TopBottom,
     BottomTop,
+}
+
+impl Cea708PrintDir {
+    fn to_code(self) -> u8 {
+        match self {
+            Self::LeftRight => 0,
+            Self::RightLeft => 1,
+            Self::TopBottom => 2,
+            Self::BottomTop => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> R<Self> {
+        match code {
+            0 => Ok(Self::LeftRight),
+            1 => Ok(Self::RightLeft),
+            2 => Ok(Self::TopBottom),
+            3 => Ok(Self::BottomTop),
+            other => Err(format!("captions_engine: invalid CEA-708 print direction {other}")),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1744,6 +2134,94 @@ impl Cea708 {
             prev_start_ms: 0,
             started: false,
         }
+    }
+
+    /// Capture the exact decoder state as a compact, lossless snapshot.
+    pub fn snapshot(&self) -> Cea708Snapshot {
+        let mut windows = Vec::new();
+        for (id, win) in self.windows.iter().enumerate() {
+            if !win.defined {
+                continue;
+            }
+            let mut cells = Vec::new();
+            for (idx, (&sym, &init)) in win.cells.iter().zip(win.init.iter()).enumerate() {
+                if init || sym != 0 {
+                    cells.push(Cea708CellSnapshot {
+                        index: idx as u16,
+                        sym,
+                        init,
+                    });
+                }
+            }
+            windows.push(Cea708WindowSnapshot {
+                id: id as u8,
+                visible: win.visible,
+                priority: win.priority,
+                row_count: win.row_count,
+                col_count: win.col_count,
+                pen_row: win.pen_row,
+                pen_column: win.pen_column,
+                print_dir: win.print_dir.to_code(),
+                justify: win.justify,
+                cells,
+            });
+        }
+        Cea708Snapshot {
+            windows,
+            current_window: self.current_window,
+            pen_color: self.pen_color,
+            prev_text: self.prev_text.clone(),
+            prev_start_ms: self.prev_start_ms,
+            started: self.started,
+        }
+    }
+
+    /// Restore a stateful CEA-708 decoder from a snapshot captured by [`Cea708::snapshot`].
+    pub fn from_snapshot(snap: &Cea708Snapshot) -> R<Self> {
+        if snap.current_window < -1 || snap.current_window >= CEA708_MAX_WINDOWS as i32 {
+            return Err(format!(
+                "captions_engine: invalid CEA-708 current window {}",
+                snap.current_window
+            ));
+        }
+        let mut decoder = Self::new();
+        decoder.current_window = snap.current_window;
+        decoder.pen_color = snap.pen_color;
+        decoder.prev_text = snap.prev_text.clone();
+        decoder.prev_start_ms = snap.prev_start_ms;
+        decoder.started = snap.started;
+        let max_cells = CEA708_WINDOW_ROWS * CEA708_WINDOW_COLUMNS;
+        for win_snap in &snap.windows {
+            let id = usize::from(win_snap.id);
+            if id >= CEA708_MAX_WINDOWS {
+                return Err(format!("captions_engine: invalid CEA-708 window id {id}"));
+            }
+            if win_snap.row_count > CEA708_WINDOW_ROWS || win_snap.col_count > CEA708_WINDOW_COLUMNS {
+                return Err(format!(
+                    "captions_engine: invalid CEA-708 window geometry {}x{}",
+                    win_snap.row_count, win_snap.col_count
+                ));
+            }
+            let win = &mut decoder.windows[id];
+            win.defined = true;
+            win.visible = win_snap.visible;
+            win.priority = win_snap.priority;
+            win.row_count = win_snap.row_count;
+            win.col_count = win_snap.col_count;
+            win.pen_row = win_snap.pen_row;
+            win.pen_column = win_snap.pen_column;
+            win.print_dir = Cea708PrintDir::from_code(win_snap.print_dir)?;
+            win.justify = win_snap.justify;
+            for cell in &win_snap.cells {
+                let idx = usize::from(cell.index);
+                if idx >= max_cells {
+                    return Err(format!("captions_engine: invalid CEA-708 cell index {idx}"));
+                }
+                win.cells[idx] = cell.sym;
+                win.init[idx] = cell.init;
+            }
+        }
+        Ok(decoder)
     }
 
     fn write_symbol(&mut self, sym: u16) {
@@ -1994,8 +2472,7 @@ impl Cea708 {
             }
             0x91 => {
                 if data.len() >= 4 {
-                    self.pen_color =
-                        ((data[1] as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32;
+                    self.pen_color = cea708_color_2bit_to_rgb(data[1]);
                 }
             }
             0x92 => {
@@ -2075,14 +2552,7 @@ impl Cea708 {
                 4
             }
         } else if code <= 0x7F {
-            let sym = if (0x20..=0x3F).contains(&code) {
-                (code - 0x20) as u16
-            } else if (0x60..=0x7F).contains(&code) {
-                (code + 0x20) as u16
-            } else {
-                0x20
-            };
-            self.write_symbol(sym);
+            self.write_symbol(cea708_g2(code));
             1
         } else if code <= 0x9F {
             if code <= 0x87 {
@@ -2090,11 +2560,11 @@ impl Cea708 {
             } else if code <= 0x8F {
                 6
             } else {
-                1
+                let extra = usize::from(data.get(1).copied().unwrap_or(0) & 0x3F);
+                (2 + extra).min(data.len())
             }
         } else {
-            let sym = if code == 0xA0 { 0x06 } else { 0x20 };
-            self.write_symbol(sym);
+            self.write_symbol(cea708_g3(code));
             1
         }
     }
@@ -2146,6 +2616,10 @@ impl Cea708 {
                     }
                     let sym = win.cells[at];
                     if sym == 0 {
+                        continue;
+                    }
+                    if sym == CEA708_CC_ICON {
+                        text.push_str("[CC]");
                         continue;
                     }
                     if let Some(c) = char::from_u32(sym as u32) {
@@ -2204,14 +2678,31 @@ impl Cea708 {
             if svc == 0 && len != 0 {
                 break;
             }
-            let end = (pos + len).min(data.len());
-            if len != 0 && svc > 0 {
+            let Some(end) = pos.checked_add(len).filter(|end| *end <= data.len()) else {
+                break;
+            };
+            if len != 0 && svc == service {
                 self.process_service_block(&data[pos..end]);
             }
             pos = end;
         }
         self.commit(at_ms, service, &mut out);
         out
+    }
+
+    /// Inspect the caption composition currently visible on screen without mutating state.
+    pub fn current_visible(&self, at_ms: u64, service: u8) -> Option<Cea708Cue> {
+        if self.started && !self.prev_text.is_empty() {
+            Some(Cea708Cue {
+                start_ms: self.prev_start_ms,
+                end_ms: at_ms.max(self.prev_start_ms.saturating_add(1)),
+                service,
+                text: self.prev_text.clone(),
+                color: self.pen_color,
+            })
+        } else {
+            None
+        }
     }
 
     /// Release the composition still on screen (call once at end of stream).
@@ -2237,17 +2728,20 @@ impl Cea708 {
 /// decoder is stateful across packets and releases the final composition at
 /// the last timestamp.
 pub fn decode_cea708(packets: &[(Vec<u8>, u64, u8)]) -> Vec<Cea708Cue> {
-    let mut decoder = Cea708::new();
+    let mut decoders: std::collections::BTreeMap<u8, (Cea708, u64)> =
+        std::collections::BTreeMap::new();
     let mut out = Vec::new();
-    let mut last = 0u64;
     for (data, at_ms, service) in packets {
-        last = *at_ms;
-        out.extend(decoder.feed(data, *at_ms, *service));
+        let entry = decoders
+            .entry(*service)
+            .or_insert_with(|| (Cea708::new(), *at_ms));
+        entry.1 = entry.1.max(*at_ms);
+        out.extend(entry.0.feed(data, *at_ms, *service));
     }
-    out.extend(decoder.flush(
-        last.saturating_add(1),
-        packets.last().map(|p| p.2).unwrap_or(1),
-    ));
+    for (service, (mut decoder, last)) in decoders {
+        out.extend(decoder.flush(last.saturating_add(1), service));
+    }
+    out.sort_by_key(|cue| cue.start_ms);
     out
 }
 
@@ -2589,4 +3083,88 @@ pub fn layout_cues(cues: &[Cue], settings: &LayoutSettings) -> Vec<CueLayout> {
             }
         })
         .collect()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frame_rate_snap_moves_a_timing_onto_the_frame_grid() {
+        // The frames of 25 fps begin every 40 ms.
+        assert_eq!(snap_ms(0, FrameRate::RATE_25), 0);
+        assert_eq!(snap_ms(1_000, FrameRate::RATE_25), 1_000);
+        assert_eq!(snap_ms(1_017, FrameRate::RATE_25), 1_000);
+        assert_eq!(snap_ms(1_021, FrameRate::RATE_25), 1_040);
+        // A timestamp exactly between two frames goes to the later of them.
+        assert_eq!(snap_ms(1_020, FrameRate::RATE_25), 1_040);
+        // The frames of 29.97 fps begin every 1001/30 ms.
+        let snapped = snap_ms(1_000, FrameRate::RATE_2997);
+        assert_eq!(snapped, 1_001);
+        assert_eq!(snap_ms(snapped, FrameRate::RATE_2997), snapped);
+        // A whole track snaps endpoint-wise and keeps its text and order.
+        let cues = vec![Cue::new(1_017, 2_021, "a"), Cue::new(3_000, 4_000, "b")];
+        let snapped = snap_track(&cues, FrameRate::RATE_25);
+        assert_eq!(snapped[0].start_ms, 1_000);
+        assert_eq!(snapped[0].end_ms, 2_040);
+        assert_eq!(snapped[1].start_ms, 3_000);
+        assert_eq!(snapped[1].end_ms, 4_000);
+        assert_eq!(snapped[0].text, "a");
+        assert_eq!(snapped[1].text, "b");
+    }
+
+    #[test]
+    fn cea608_and_cea708_snapshots_preserve_mid_cue_state_losslessly() {
+        // 1. CEA-608 pop-on cue split across a snapshot/restore boundary.
+        let mut orig608 = Cea608::new(1);
+        assert!(orig608.feed(&[(0x14, 0x20), (0x4C, 0x49)], 1_000).is_empty());
+        let snap608 = orig608.snapshot();
+        let json608 = serde_json::to_vec(&snap608).expect("serialize Cea608Snapshot");
+        let parsed608: Cea608Snapshot =
+            serde_json::from_slice(&json608).expect("deserialize Cea608Snapshot");
+        let mut restored608 =
+            Cea608::from_snapshot(&parsed608).expect("restore Cea608 from snapshot");
+
+        let tail608 = [(0x56, 0x45), (0x14, 0x2F)];
+        let _ = orig608.feed(&tail608, 1_030);
+        let _ = restored608.feed(&tail608, 1_030);
+        assert_eq!(orig608.current_visible(1_100), restored608.current_visible(1_100));
+        let orig_flushed = orig608.flush(1_500);
+        let restored_flushed = restored608.flush(1_500);
+        assert_eq!(orig_flushed, restored_flushed);
+        assert_eq!(restored_flushed.len(), 1);
+        assert_eq!(restored_flushed[0].rows, vec!["LIVE".to_string()]);
+
+        // 2. CEA-708 service-block cue split across a snapshot/restore boundary.
+        // First packet defines window 0 (hidden) and writes "O".
+        let part1_body = [0x98u8, 0x00, 0x00, 0x00, 0x01, 0x13, 0x00, 0x80, 0x4F];
+        let mut part1 = vec![(1u8 << 5) | part1_body.len() as u8];
+        part1.extend_from_slice(&part1_body);
+        // Second packet writes "K" and displays window 0 (DSW 0x89 0x01).
+        let part2_body = [0x4Bu8, 0x89, 0x01];
+        let mut part2 = vec![(1u8 << 5) | part2_body.len() as u8];
+        part2.extend_from_slice(&part2_body);
+
+        let mut orig708 = Cea708::new();
+        let _ = orig708.feed(&part1, 2_000, 1);
+        let snap708 = orig708.snapshot();
+        let json708 = serde_json::to_vec(&snap708).expect("serialize Cea708Snapshot");
+        let parsed708: Cea708Snapshot =
+            serde_json::from_slice(&json708).expect("deserialize Cea708Snapshot");
+        let mut restored708 =
+            Cea708::from_snapshot(&parsed708).expect("restore Cea708 from snapshot");
+
+        let _ = orig708.feed(&part2, 2_050, 1);
+        let _ = restored708.feed(&part2, 2_050, 1);
+        assert_eq!(
+            orig708.current_visible(2_100, 1),
+            restored708.current_visible(2_100, 1)
+        );
+        let orig708_flushed = orig708.flush(2_500, 1);
+        let restored708_flushed = restored708.flush(2_500, 1);
+        assert_eq!(orig708_flushed, restored708_flushed);
+        assert_eq!(restored708_flushed.len(), 1);
+        assert_eq!(restored708_flushed[0].text, "OK");
+    }
+
 }

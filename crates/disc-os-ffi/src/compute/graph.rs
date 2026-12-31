@@ -1,7 +1,8 @@
 //! DirectML graph construction for the tile convolution and spatial shuffle.
 //! The caller owns command recording, resource binding, and readback.
 
-use super::interpolation::phase_weights;
+use super::interpolation::{kernel_phase_weights, kernel_radius};
+use super::ResampleKernel;
 use core::ffi::{c_char, c_void};
 use core::ptr::{null, null_mut};
 
@@ -95,6 +96,12 @@ struct Convolution {
     activation: *const Operator,
 }
 #[repr(C)]
+struct ParameterizedRelu {
+    input: *const Tensor,
+    slope: *const Tensor,
+    output: *const Tensor,
+}
+#[repr(C)]
 struct DepthToSpace {
     input: *const Tensor,
     output: *const Tensor,
@@ -161,6 +168,33 @@ pub(super) struct CompiledGraph {
     library: Raw,
 }
 
+pub(super) struct ModelWeightSlice {
+    pub(super) graph_input: usize,
+    pub(super) offset_bytes: u64,
+    pub(super) size_bytes: u64,
+}
+
+pub(super) struct CompiledModelGraph {
+    pub(super) dml_device: Raw,
+    pub(super) compiled: Raw,
+    pub(super) input_bytes: u64,
+    pub(super) output_bytes: u64,
+    pub(super) total_graph_inputs: usize,
+    pub(super) weights_blob: Vec<u16>,
+    pub(super) weight_slices: Vec<ModelWeightSlice>,
+    library: Raw,
+}
+
+impl Drop for CompiledModelGraph {
+    fn drop(&mut self) {
+        unsafe {
+            release(self.compiled);
+            release(self.dml_device);
+            FreeLibrary(self.library);
+        }
+    }
+}
+
 impl Drop for CompiledGraph {
     fn drop(&mut self) {
         // SAFETY: These are owned handles acquired by this module and dropped
@@ -190,15 +224,25 @@ fn tensor(sizes: &[u32; 4]) -> Result<BufferTensor, String> {
     })
 }
 
-/// Compiles denoise with a fused ReLU or signed bicubic phases followed by spatial shuffle.
-/// `d3d_device` must be a live ID3D12Device on the selected adapter.
-pub(super) fn compile(
+/// Compiles a 2× spatial resampling graph for the requested filter kernel
+/// (Nearest, Bilinear, Bicubic, or Lanczos3) followed by DepthToSpace(2).
+pub(super) fn compile_kernel(
     d3d_device: Raw,
     width: u32,
     height: u32,
     scale: u32,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
-    compile_inner(d3d_device, width, height, 1, scale * scale, scale, false)
+    compile_inner(
+        d3d_device,
+        width,
+        height,
+        1,
+        scale * scale,
+        scale,
+        false,
+        resample_kernel,
+    )
 }
 
 pub(super) fn compile_convolution(
@@ -216,6 +260,7 @@ pub(super) fn compile_convolution(
         output_channels,
         1,
         true,
+        ResampleKernel::Bicubic,
     )
 }
 
@@ -227,6 +272,7 @@ fn compile_inner(
     output_channels: u32,
     scale: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
     if d3d_device.is_null()
         || width == 0
@@ -235,13 +281,17 @@ fn compile_inner(
         || output_channels == 0
         || !matches!(scale, 1 | 2)
     {
-        return Err("invalid DirectML graph inputs".into());
+        return Err("invalid GPU graph inputs".into());
     }
     let out_width = width.checked_mul(scale).ok_or("output width overflow")?;
     let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
     let channels = output_channels;
     let input_shape = [1, input_channels, height, width];
-    let kernel = if !learned && scale == 2 { 5 } else { 3 };
+    let kernel = if !learned && scale == 2 {
+        (kernel_radius(resample_kernel) * 2 + 1) as u32
+    } else {
+        3
+    };
     let filter_shape = [channels, input_channels, kernel, kernel];
     let conv_shape = [1, channels, height, width];
     let output_shape = [1, if learned { channels } else { 1 }, out_height, out_width];
@@ -308,7 +358,7 @@ fn compile_inner(
     // resolution to the operating-system directory.
     let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
     if library.is_null() {
-        return Err("DirectML system library unavailable".into());
+        return Err("GPU system library unavailable".into());
     }
     // SAFETY: `library` is a live module handle, and the symbol is NUL terminated.
     let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
@@ -317,7 +367,7 @@ fn compile_inner(
         unsafe {
             FreeLibrary(library);
         }
-        return Err("DirectML device entry unavailable".into());
+        return Err("GPU device entry unavailable".into());
     }
     // SAFETY: DirectML.h declares this exact DMLCreateDevice1 ABI.
     let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
@@ -339,7 +389,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML device creation failed: {hr:#x}"));
+        return Err(format!("GPU device creation failed: {hr:#x}"));
     }
     // SAFETY: The base device owns a live IUnknown interface. QueryInterface
     // supplies an independent reference only if graph compilation is supported.
@@ -355,7 +405,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+        return Err(format!("GPU graph interface unavailable: {hr:#x}"));
     }
     // SAFETY: IDMLDevice1 inherits IDMLDevice; CreateOperator is vtable slot 8.
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
@@ -371,7 +421,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML convolution creation failed: {hr:#x}"));
+        return Err(format!("GPU convolution creation failed: {hr:#x}"));
     }
     let mut shuffle_op = null_mut();
     if scale == 2 {
@@ -385,7 +435,7 @@ fn compile_inner(
                 release(dml_device);
                 FreeLibrary(library);
             }
-            return Err(format!("DirectML spatial shuffle creation failed: {hr:#x}"));
+            return Err(format!("GPU spatial shuffle creation failed: {hr:#x}"));
         }
     }
     let node_desc = [
@@ -488,15 +538,15 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph compilation failed: {hr:#x}"));
+        return Err(format!("GPU graph compilation failed: {hr:#x}"));
     }
     let mut filters = Vec::new();
     if !learned {
         for phase in 0..channels {
             let x = phase % scale;
             let y = phase / scale;
-            let horizontal = phase_weights(x, scale);
-            let vertical = phase_weights(y, scale);
+            let horizontal = kernel_phase_weights(resample_kernel, x, scale);
+            let vertical = kernel_phase_weights(resample_kernel, y, scale);
             for row in vertical {
                 for &col in &horizontal {
                     filters.push(super::half::to_f16(row * col));
@@ -511,6 +561,348 @@ fn compile_inner(
         filter_bytes: filter_buf.bytes,
         output_bytes: output_buf.bytes,
         filters,
+        library,
+    })
+}
+
+fn tensor_flagged(sizes: &[u32; 4], strides: Option<&[u32; 4]>, flags: u32) -> Result<BufferTensor, String> {
+    let elements = match strides {
+        Some([0, 1, 0, 0]) => u64::from(sizes[1]),
+        Some([0, 0, 0, 0]) => 1u64,
+        _ => sizes
+            .iter()
+            .try_fold(1_u64, |n, &s| n.checked_mul(u64::from(s)))
+            .ok_or("tensor size overflow")?,
+    };
+    let bytes = elements
+        .checked_mul(2)
+        .ok_or("tensor byte overflow")?;
+    Ok(BufferTensor {
+        data_type: 2, // DML_TENSOR_DATA_TYPE_FLOAT16
+        flags,
+        dimension_count: 4,
+        sizes: sizes.as_ptr(),
+        strides: strides.map_or(null(), |s| s.as_ptr()),
+        bytes: (bytes + 3) & !3,
+        alignment: 0,
+    })
+}
+
+/// Compiles an entire multi-layer 3x3 Conv2d + Bias + PReLU neural SR model
+/// into one fused DirectML graph (`IDMLCompiledOperator`). All static weights,
+/// biases, and PReLU slopes are flagged `DML_TENSOR_FLAG_OWNED_BY_DML` so
+/// DirectML packs them into its persistent GPU buffer once during init.
+pub(super) fn compile_model(
+    d3d_device: Raw,
+    width: u32,
+    height: u32,
+    layers: &[super::ModelLayer<'_>],
+) -> Result<CompiledModelGraph, String> {
+    if d3d_device.is_null() || width == 0 || height == 0 || layers.is_empty() {
+        return Err("invalid GPU model graph inputs".into());
+    }
+    let name: Vec<u16> = "DirectML.dll\0".encode_utf16().collect();
+    let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
+    if library.is_null() {
+        return Err("GPU system library unavailable".into());
+    }
+    let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
+    if create.is_null() {
+        unsafe { FreeLibrary(library) };
+        return Err("GPU device entry unavailable".into());
+    }
+    let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
+        unsafe { core::mem::transmute(create) };
+    let mut dml_device = null_mut();
+    let mut hr = unsafe { create(d3d_device, 0, 0x6200, &IID_DEVICE, &mut dml_device) };
+    if hr < 0 || dml_device.is_null() {
+        unsafe { release(dml_device) };
+        dml_device = null_mut();
+        hr = unsafe { create(d3d_device, 0, 0x2100, &IID_DEVICE, &mut dml_device) };
+    }
+    if hr < 0 || dml_device.is_null() {
+        unsafe {
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("GPU device creation failed: {hr:#x}"));
+    }
+    let base = dml_device;
+    let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(base, 0) };
+    dml_device = null_mut();
+    let hr = unsafe { query(base, &IID_GRAPH_DEVICE, &mut dml_device) };
+    unsafe { release(base) };
+    if hr < 0 || dml_device.is_null() {
+        unsafe {
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("GPU graph interface unavailable: {hr:#x}"));
+    }
+
+    let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(dml_device, 8) };
+
+    let mut ops: Vec<Raw> = Vec::new();
+    let mut input_edges: Vec<InputEdge> = Vec::new();
+    let mut inter_edges: Vec<IntermediateEdge> = Vec::new();
+    let mut weights_blob: Vec<u16> = Vec::new();
+    let mut weight_slices: Vec<ModelWeightSlice> = Vec::new();
+
+    let push_weight_f16 = |blob: &mut Vec<u16>,
+                           slices: &mut Vec<ModelWeightSlice>,
+                           graph_input: usize,
+                           values: &[f32],
+                           expected_bytes: u64|
+     -> Result<(), String> {
+        // Align each static tensor slice to 256 bytes (128 u16s) for D3D12 offsets.
+        while (blob.len() * 2) % 256 != 0 {
+            blob.push(0);
+        }
+        let offset_bytes = (blob.len() * 2) as u64;
+        for &v in values {
+            blob.push(super::npu_tiles::half_finite(v)?);
+        }
+        while ((blob.len() * 2) as u64 - offset_bytes) < expected_bytes {
+            blob.push(0);
+        }
+        slices.push(ModelWeightSlice {
+            graph_input,
+            offset_bytes,
+            size_bytes: expected_bytes,
+        });
+        Ok(())
+    };
+
+    let mut next_graph_input = 1usize; // 0 = frame input
+    let mut prev_node: Option<u32> = None;
+    let in_c0 = u32::try_from(layers[0].in_channels).map_err(|_| "channels overflow")?;
+    let input_bytes = tensor_flagged(&[1, in_c0, height, width], None, 0)?.bytes;
+    let mut output_bytes = 0u64;
+
+    let build_res = (|| -> Result<(), String> {
+        let strides = [1u32, 1];
+        let padding = [1u32, 1];
+        let zero = [0u32, 0];
+        let slope_strides = [0u32, 1, 0, 0];
+
+        for layer in layers {
+            let in_c = u32::try_from(layer.in_channels).map_err(|_| "channels overflow")?;
+            let out_c = u32::try_from(layer.out_channels).map_err(|_| "channels overflow")?;
+
+            let in_shape = [1, in_c, height, width];
+            let filt_shape = [out_c, in_c, 3, 3];
+            let bias_shape = [1, out_c, 1, 1];
+            let out_shape = [1, out_c, height, width];
+
+            let in_buf = tensor_flagged(&in_shape, None, 0)?;
+            let filt_buf = tensor_flagged(&filt_shape, None, 1)?; // OWNED_BY_DML
+            let bias_buf = tensor_flagged(&bias_shape, None, 1)?; // OWNED_BY_DML
+            let out_buf = tensor_flagged(&out_shape, None, 0)?;
+            output_bytes = out_buf.bytes;
+
+            let in_t = Tensor { kind: 1, desc: &in_buf as *const _ as _ };
+            let filt_t = Tensor { kind: 1, desc: &filt_buf as *const _ as _ };
+            let bias_t = Tensor { kind: 1, desc: &bias_buf as *const _ as _ };
+            let out_t = Tensor { kind: 1, desc: &out_buf as *const _ as _ };
+
+            let conv = Convolution {
+                input: &in_t,
+                filter: &filt_t,
+                bias: &bias_t,
+                output: &out_t,
+                mode: 1,
+                direction: 0,
+                dimension_count: 2,
+                strides: strides.as_ptr(),
+                dilations: strides.as_ptr(),
+                start_padding: padding.as_ptr(),
+                end_padding: padding.as_ptr(),
+                output_padding: zero.as_ptr(),
+                group_count: 1,
+                activation: null(),
+            };
+            let conv_desc = Operator { kind: 53, desc: &conv as *const _ as _ };
+            let mut conv_op = null_mut();
+            let hr = unsafe { create_op(dml_device, &conv_desc, &IID_OPERATOR, &mut conv_op) };
+            if hr < 0 || conv_op.is_null() {
+                unsafe { release(conv_op) };
+                return Err(format!("GPU model Conv2d creation failed: {hr:#x}"));
+            }
+            let conv_node = ops.len() as u32;
+            ops.push(conv_op);
+
+            if let Some(prev) = prev_node {
+                inter_edges.push(IntermediateEdge {
+                    from_node: prev,
+                    from_output: 0,
+                    to_node: conv_node,
+                    to_input: 0,
+                    name: null(),
+                });
+            } else {
+                input_edges.push(InputEdge {
+                    graph_input: 0,
+                    to_node: conv_node,
+                    to_input: 0,
+                    name: null(),
+                });
+            }
+
+            let w_input = next_graph_input;
+            next_graph_input += 1;
+            push_weight_f16(&mut weights_blob, &mut weight_slices, w_input, layer.weights, filt_buf.bytes)?;
+            input_edges.push(InputEdge {
+                graph_input: w_input as u32,
+                to_node: conv_node,
+                to_input: 1,
+                name: null(),
+            });
+
+            let b_input = next_graph_input;
+            next_graph_input += 1;
+            push_weight_f16(&mut weights_blob, &mut weight_slices, b_input, layer.bias, bias_buf.bytes)?;
+            input_edges.push(InputEdge {
+                graph_input: b_input as u32,
+                to_node: conv_node,
+                to_input: 2,
+                name: null(),
+            });
+
+            prev_node = Some(conv_node);
+
+            if let Some(alpha) = layer.prelu {
+                let slope_vals: Vec<f32> = if alpha.len() == 1 {
+                    vec![alpha[0]; layer.out_channels]
+                } else {
+                    alpha.to_vec()
+                };
+                let prelu_in_buf = tensor_flagged(&out_shape, None, 0)?;
+                let slope_buf = tensor_flagged(&out_shape, Some(&slope_strides), 1)?; // OWNED_BY_DML
+                let prelu_out_buf = tensor_flagged(&out_shape, None, 0)?;
+
+                let prelu_in_t = Tensor { kind: 1, desc: &prelu_in_buf as *const _ as _ };
+                let slope_t = Tensor { kind: 1, desc: &slope_buf as *const _ as _ };
+                let prelu_out_t = Tensor { kind: 1, desc: &prelu_out_buf as *const _ as _ };
+
+                let prelu = ParameterizedRelu {
+                    input: &prelu_in_t,
+                    slope: &slope_t,
+                    output: &prelu_out_t,
+                };
+                let prelu_desc = Operator { kind: 42, desc: &prelu as *const _ as _ };
+                let mut prelu_op = null_mut();
+                let hr = unsafe { create_op(dml_device, &prelu_desc, &IID_OPERATOR, &mut prelu_op) };
+                if hr < 0 || prelu_op.is_null() {
+                    unsafe { release(prelu_op) };
+                    return Err(format!("GPU model PReLU creation failed: {hr:#x}"));
+                }
+                let prelu_node = ops.len() as u32;
+                ops.push(prelu_op);
+
+                inter_edges.push(IntermediateEdge {
+                    from_node: conv_node,
+                    from_output: 0,
+                    to_node: prelu_node,
+                    to_input: 0,
+                    name: null(),
+                });
+                let a_input = next_graph_input;
+                next_graph_input += 1;
+                push_weight_f16(&mut weights_blob, &mut weight_slices, a_input, &slope_vals, slope_buf.bytes)?;
+                input_edges.push(InputEdge {
+                    graph_input: a_input as u32,
+                    to_node: prelu_node,
+                    to_input: 1,
+                    name: null(),
+                });
+                prev_node = Some(prelu_node);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = build_res {
+        unsafe {
+            for op in ops {
+                release(op);
+            }
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(err);
+    }
+
+    let node_descs: Vec<OperatorNode> = ops
+        .iter()
+        .map(|&operator| OperatorNode { operator, name: null() })
+        .collect();
+    let nodes: Vec<Node> = node_descs
+        .iter()
+        .map(|desc| Node { kind: 1, desc: desc as *const _ as _ })
+        .collect();
+    let inputs: Vec<Edge> = input_edges
+        .iter()
+        .map(|desc| Edge { kind: 1, desc: desc as *const _ as _ })
+        .collect();
+    let intermediates: Vec<Edge> = inter_edges
+        .iter()
+        .map(|desc| Edge { kind: 3, desc: desc as *const _ as _ })
+        .collect();
+    let output_desc = OutputEdge {
+        from_node: prev_node.unwrap_or(0),
+        from_output: 0,
+        graph_output: 0,
+        name: null(),
+    };
+    let outputs = [Edge { kind: 2, desc: &output_desc as *const _ as _ }];
+
+    let graph = Graph {
+        input_count: next_graph_input as u32,
+        output_count: 1,
+        node_count: nodes.len() as u32,
+        nodes: nodes.as_ptr(),
+        input_edge_count: inputs.len() as u32,
+        inputs: inputs.as_ptr(),
+        output_edge_count: 1,
+        outputs: outputs.as_ptr(),
+        intermediate_edge_count: intermediates.len() as u32,
+        intermediates: if intermediates.is_empty() { null() } else { intermediates.as_ptr() },
+    };
+
+    let compile_graph: unsafe extern "system" fn(Raw, *const Graph, u32, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(dml_device, 17) };
+    let mut compiled = null_mut();
+    // DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION (0x4) | NONE (0x0) -> 0x4, fallback 0x1.
+    let mut hr = unsafe { compile_graph(dml_device, &graph, 0x4, &IID_COMPILED, &mut compiled) };
+    if hr < 0 || compiled.is_null() {
+        unsafe { release(compiled) };
+        compiled = null_mut();
+        hr = unsafe { compile_graph(dml_device, &graph, 1, &IID_COMPILED, &mut compiled) };
+    }
+    unsafe {
+        for op in ops {
+            release(op);
+        }
+    }
+    if hr < 0 || compiled.is_null() {
+        unsafe {
+            release(compiled);
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("GPU fused model compilation failed: {hr:#x}"));
+    }
+
+    Ok(CompiledModelGraph {
+        dml_device,
+        compiled,
+        input_bytes,
+        output_bytes,
+        total_graph_inputs: next_graph_input,
+        weights_blob,
+        weight_slices,
         library,
     })
 }

@@ -1,0 +1,1428 @@
+//! A single direct request shape for the editor, command line and served
+//! operations. Only the protocol envelope differs between these surfaces.
+mod capture;
+mod picture;
+mod shortcuts;
+mod sound;
+
+use crate::net::validation::validate;
+use serde_json::{json, Value};
+
+fn record(properties: Value) -> Value {
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
+#[inline(never)]
+fn properties_library_playlists(_name: &str, props: &mut Value) {
+    props["items"] = json!({"type":"array","items":{"oneOf":[
+        {"type":"string","minLength":1},
+        {"type":"object","required":["path"],"additionalProperties":false,
+         "properties":{"path":{"type":"string","minLength":1}}}
+    ]}});
+}
+
+#[inline(never)]
+fn properties_silence_splitting(_name: &str, props: &mut Value) {
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+    props["threshold_db"]["maximum"] = json!(0);
+    props["min_silence_ms"]["minimum"] = json!(1);
+    props["audio_track"]["minimum"] = json!(1);
+}
+
+#[inline(never)]
+fn properties_combing_detection(_name: &str, props: &mut Value) {
+            for key in ["source", "report", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["sensitivity", "motion_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["min_pixels", "outline_width"] {
+                props[key] = json!({"type":"integer","minimum":1});
+            }
+}
+
+#[inline(never)]
+fn properties_watch_state(_name: &str, props: &mut Value) {
+
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+
+}
+
+#[inline(never)]
+fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
+
+
+            props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
+            for (key, min, max) in [
+                ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
+                ("keyframe_interval", 1, u32::MAX), ("audio_kbps", 1, u32::MAX),
+                ("histogram_bins", 4, 256), ("block_delta", 0, 255),
+                ("block_change_percent", 0, 100), ("hard_cut_percent", 0, 100),
+            ] {
+                props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
+            }
+            props["block_size"]["minimum"] = json!(2);
+            props["adaptive_window"]["minimum"] = json!(4);
+
+}
+
+#[inline(never)]
+fn properties_generation_loss_detection(_name: &str, props: &mut Value) {
+            for key in ["sensitivity", "cut_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["output"]["description"] = json!("Optional JSON report path");
+            props["min_repetitions"]["minimum"] = json!(3);
+}
+
+#[inline(never)]
+fn properties_webp_sequence(_name: &str, props: &mut Value) {
+
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+
+}
+
+#[inline(never)]
+fn properties_pcx_sequence(_name: &str, props: &mut Value) {
+
+            props["action"]["enum"] = json!(["export", "import"]);
+            props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
+            props["compression"]["enum"] = json!(["rle", "none"]);
+            props["alpha"]["enum"] = json!(["keep", "discard"]);
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                let max = if key == "digits" { 250u32 } else { u32::MAX };
+                props[key] = json!({"type":"integer","minimum":min,"maximum":max});
+            }
+            props["overwrite"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn properties_jpeg_sequence(_name: &str, props: &mut Value) {
+
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
+            props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+
+}
+
+#[inline(never)]
+fn properties_vhs_restore(_name: &str, props: &mut Value) {
+
+            props["field_order"]["enum"] = json!([
+                "auto",
+                "frames",
+                "top_field_first",
+                "bottom_field_first",
+                "unknown",
+                "progressive",
+                "psf",
+                "top",
+                "tff",
+                "top-first",
+                "top field first",
+                "bottom",
+                "bff",
+                "bottom-first",
+                "bottom field first"
+            ]);
+            props["deinterlace"]["enum"] = json!([
+                "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
+            ]);
+
+}
+
+#[inline(never)]
+fn properties_audio_track_splitter(_name: &str, props: &mut Value) {
+
+            props["input"] = json!({"type":"string","minLength":1});
+
+}
+
+#[inline(never)]
+fn properties_web_page(_name: &str, props: &mut Value) {
+
+            props["schema"] = json!({"type":"string","minLength":1});
+            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
+
+}
+
+#[inline(never)]
+fn properties_capture_studio_widgets(_name: &str, props: &mut Value) {
+capture::properties(props);
+}
+
+#[inline(never)]
+fn properties_hotkey_macros(_name: &str, props: &mut Value) {
+shortcuts::properties(props);
+}
+
+#[inline(never)]
+fn properties_video_filters(name: &str, props: &mut Value) {
+
+            picture::properties(name, props);
+            if name == "interchange_atoms" {
+                for key in ["crop_x", "crop_y", "crop_width", "crop_height"] {
+                    props[key] = json!({"type":"integer"});
+                }
+            }
+
+}
+
+#[inline(never)]
+fn properties_capture_playbooks(_name: &str, props: &mut Value) {
+
+            let mut limits = record(json!({}));
+            for key in [
+                "playbook_bytes",
+                "playbook_lines",
+                "line_len",
+                "variables",
+                "name_len",
+                "value_len",
+                "triggers",
+                "actions",
+                "expression_len",
+                "ast_depth",
+                "eval_steps",
+                "string_len",
+            ] {
+                limits["properties"][key] = json!({"type":["integer","null"],"minimum":0});
+            }
+            props["limits"] = limits;
+
+}
+
+#[inline(never)]
+fn properties_timeline_edl(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+
+}
+
+#[inline(never)]
+fn properties_nested_sequences(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    let text = json!({"type":"string"});
+
+            let cut = json!({"type":"string","format":"multiline"});
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text.clone(),
+                "items":record(json!({"reel":text.clone(),"path":text.clone()}))});
+            props["sequences"] = json!({"type":"object","additionalProperties":cut.clone()});
+            props["changes"] = json!({"type":"object","additionalProperties":cut});
+            props["placements"]["items"] = record(json!({
+                "parent":text.clone(),"sequence":text.clone(),"track":uint,
+                "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
+                "transition":{"type":"string","enum":["C","D"]}}));
+
+}
+
+#[inline(never)]
+fn properties_qoi_sequence(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+
+}
+
+#[inline(never)]
+fn properties_bmp_sequence(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn properties_jpeg_xl_sequence_export(_name: &str, props: &mut Value) {
+
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            // Zero follows the source depth.
+            props["name"]["description"] =
+                json!("Filename pattern inside the output directory without path separators or traversal");
+            props["bit_depth"] = json!({
+                "type": ["integer", "string"],
+                "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
+            });
+            props["color_profile"] = json!({
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "srgb",
+                    "bt709",
+                    "display_p3",
+                    "p3_pq",
+                    "bt2020_sdr",
+                    "bt2020_pq",
+                    "bt2020_hlg",
+                    "linear_srgb",
+                    "linear_bt2020"
+                ]
+            });
+            props["icc_profile"] = json!({
+                "type": "string",
+                "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
+            });
+            props["intensity_target"] = json!({
+                "type": "number",
+                "minimum": 0,
+                "maximum": 65504,
+                "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
+            });
+            props["encoding_mode"] = json!({
+                "type": "string",
+                "enum": ["auto", "modular", "vardct"],
+                "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
+            });
+            props["progressive"] = json!({
+                "type": "boolean",
+                "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
+            });
+            props["passes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 11,
+                "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
+            });
+            props["max_icc_profile_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
+            });
+            props["memory_budget_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
+            });
+            props["accelerator"] = json!({
+                "type": "string",
+                "enum": ["auto", "gpu", "simd", "cpu"],
+                "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["read_cache_frames"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
+            });
+            props["overwrite"] = json!({
+                "type": "boolean",
+                "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
+            });
+            props["yolo"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn properties_halftone_print(_name: &str, props: &mut Value) {
+
+            props["cell_size"] = json!({"type":"integer","minimum":1});
+            props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
+            props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
+            props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            for key in ["ink", "paper"] {
+                props[key] = json!({"type":"string","minLength":0,"maxLength":7});
+            }
+
+}
+
+#[inline(never)]
+fn properties_kaleidoscope(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    props["segments"] = json!({"type":"integer","minimum":1});
+    props["center_x"] = json!({"type":"number"});
+    props["center_y"] = json!({"type":"number"});
+    props["rotation"] = json!({"type":"number"});
+    props["source_rotation"] = json!({"type":"number"});
+    props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+    props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["edge_mode"] = json!({"type":"string","enum":["mirror","clamp","wrap","transparent","color"]});
+    props["edge_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+    props["sampling"] = json!({"type":"string","enum":["bicubic","bilinear","lanczos"]});
+    props["keyframes"] = json!({
+        "type": "array",
+        "items": record(json!({
+            "time_ms": uint,
+            "frame": uint,
+            "center_x": {"type":"number"},
+            "center_y": {"type":"number"},
+            "rotation": {"type":"number"},
+            "zoom": {"type":"number","exclusiveMinimum":0},
+            "easing": {"type":"string","enum":["linear","hold","ease_in","ease_out","ease_in_out"]}
+        }))
+    });
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+}
+
+#[inline(never)]
+fn properties_tilt_shift(_name: &str, props: &mut Value) {
+            props["position"] = json!({"type":"number"});
+            props["angle"] = json!({"type":"number"});
+            props["focus_width"] = json!({"type":"number","minimum":0});
+            props["transition_width"] = json!({"type":"number","minimum":0});
+            props["max_blur"] = json!({"type":"number","minimum":0});
+            props["saturation"] = json!({"type":"number","minimum":0});
+            props["contrast"] = json!({"type":"number","minimum":0});
+            props["preview_focus"] = json!({"type":"boolean"});
+            props["preview_frame"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["keyframes"] = json!({
+                "type": "array",
+                "items": record(json!({
+                    "time_seconds": {"type": "number", "minimum": 0},
+                    "frame": {"type": "integer", "minimum": 0},
+                    "position": {"type": "number"},
+                    "angle": {"type": "number"},
+                    "focus_width": {"type": "number", "minimum": 0},
+                    "transition_width": {"type": "number", "minimum": 0},
+                    "max_blur": {"type": "number", "minimum": 0},
+                    "saturation": {"type": "number", "minimum": 0},
+                    "contrast": {"type": "number", "minimum": 0},
+                    "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
+                }))
+            });
+
+}
+
+#[inline(never)]
+fn properties_motion_blur(_name: &str, props: &mut Value) {
+            props["strength"] = json!({"type":"number","minimum":0});
+            props["angle"] = json!({"type":"number"});
+            props["center_x"] = json!({"type":"number"});
+            props["center_y"] = json!({"type":"number"});
+            props["samples"] = json!({"type":"integer","minimum":0});
+            props["shutter_angle"] = json!({"type":"number","minimum":0});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_frames"] = json!({"type":"integer","minimum":1});
+            props["temporal_decay"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["max_cached_frames"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["keyframes"]["items"] = json!({
+                "type": "object",
+                "required": ["frame"],
+                "additionalProperties": false,
+                "properties": {
+                    "frame": {"type": "integer", "minimum": 0},
+                    "strength": {"type": "number", "minimum": 0},
+                    "angle": {"type": "number"},
+                    "center_x": {"type": "number"},
+                    "center_y": {"type": "number"}
+                }
+            });
+}
+
+#[inline(never)]
+fn properties_bloom_effect(_name: &str, props: &mut Value) {
+            for key in ["source", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for (key, description) in [
+                ("threshold", "Linear highlight level relative to diffuse white"),
+                ("softness", "Half-width of the threshold knee in linear light"),
+                ("radius", "Width of the broadest halo in pixels"),
+                ("intensity", "Gain applied to the scattered light"),
+            ] {
+                props[key] = json!({"type":"number","minimum":0,"description":description});
+            }
+            props["tint"] = json!({"type":"string","description":"RGB multipliers in #RRGGBB notation"});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
+}
+
+fn properties_watercolor_effect(_name: &str, props: &mut Value) {
+
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+
+}
+
+#[inline(never)]
+fn properties_psd_sequence(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
+            props["color_mode"] = json!({
+                "type": "string",
+                "enum": [
+                    "bitmap",
+                    "grayscale",
+                    "indexed",
+                    "rgb",
+                    "cmyk",
+                    "multichannel",
+                    "duotone",
+                    "lab"
+                ]
+            });
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+            props["queue_depth"] = json!({"type":"integer","minimum":0});
+
+}
+
+#[inline(never)]
+fn properties_dds_sequence(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    let text = json!({"type":"string"});
+
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
+            props["folder"] = text.clone();
+
+}
+
+#[inline(never)]
+fn properties_sgi_rgb_sequence(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+            props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+            props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+            props["resource_mode"] =
+                json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+            props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+            props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["frame_step"] = json!({"type":"integer","minimum":1});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+
+}
+
+#[inline(never)]
+fn properties_proxy_smartrender(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+
+            props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
+            props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
+
+}
+
+#[inline(never)]
+fn properties_media_organizer(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["tag_source"] = text.clone();
+            props["extensions"]["items"] = text;
+
+}
+
+#[inline(never)]
+fn properties_transport_srt(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+    let text = json!({"type":"string"});
+
+            props["packets"]["items"] =
+                record(json!({"kind":uint,"pts_ms":uint,"payload_base64":text}));
+
+}
+
+#[inline(never)]
+fn properties_codec_widgets(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["commands"]["items"] = record(json!({"widget":text,"command":text}));
+
+}
+
+#[inline(never)]
+fn properties_live_chapter_markers(_name: &str, props: &mut Value) {
+    let uint = json!({"type":"integer","minimum":0});
+
+            let metadata = json!({"type":"object","additionalProperties":{"type":["string","boolean","number"],"minLength":0}});
+            props["metadata"] = metadata.clone();
+            props["markers"]["items"] = record(
+                json!({"id":uint,"at_ms":uint,"label":{"type":"string","minLength":0},
+                "source":{"type":["string","null"]},"metadata":{"anyOf":[metadata,{"type":"null"}]}}),
+            );
+
+}
+
+#[inline(never)]
+fn properties_scene_collections(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+props["replacements"]["additionalProperties"] = text;
+}
+
+#[inline(never)]
+fn properties_subtitle_image_recognition(_name: &str, props: &mut Value) {
+
+            // The confidence of a reading is a fraction of one, and the time a
+            // cue moves by may be a negative number of milliseconds.
+            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["offset_ms"] = json!({"type":"integer"});
+            props["space_gap"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn properties_watch_folder_auto_convert(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
+            props["queue"] = text.clone();
+            props["stream"] = json!({"type":"boolean"});
+
+}
+
+#[inline(never)]
+fn properties_midi_control(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
+            let action = json!({"type":"object","properties":{
+                "kind":{"type":"string","minLength":1},
+                "scene":text,
+                "label":{"type":"string","minLength":0},
+                "name":text,
+                "root":{"type":"string","minLength":0},
+                "source":{"type":"string","minLength":0},
+                "destination":{"type":"string","minLength":0}
+            },"required":["kind"],"additionalProperties":false});
+            let binding = record(json!({"trigger":text,"action":action}));
+            let profile_doc =
+                record(json!({"name":text,"bindings":{"type":"array","items":binding}}));
+            props["profile"] = json!({"anyOf":[text, profile_doc]});
+            props["bindings"] = json!({"type":"array","items":binding});
+            props["target"] = json!({"anyOf":[text, action]});
+            props["bytes"] = json!({"anyOf":[text, {"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}]});
+            props["colors"] = record(json!({"idle":color,"fired":color,"learning":color}));
+            props["learn_timeout_ms"] = json!({"type":"integer","minimum":1});
+            props["message"] = record(json!({
+                "kind":{"type":"string","enum":["note_on","note_off","control_change","program_change","channel_pressure","pitch_bend","system"]},
+                "channel":{"type":"integer","minimum":1,"maximum":16},
+                "note":{"type":"integer","minimum":0,"maximum":127},
+                "velocity":{"type":"integer","minimum":0,"maximum":127},
+                "controller":{"type":"integer","minimum":0,"maximum":127},
+                "program":{"type":"integer","minimum":0,"maximum":127},
+                "value":{"type":"integer","minimum":0,"maximum":16383},
+                "event":text
+            }));
+
+}
+
+#[inline(never)]
+fn properties_render_queue(_name: &str, props: &mut Value) {
+    let text = json!({"type":"string"});
+
+            // The queue supplies the paths, action and worker count itself.
+            let mut grade = direct("color_scopes", "", "")["inputSchema"].take();
+            let allowed = crate::color_scopes::allowed_fields_for_action("grade")
+                .expect("grade is a colour scopes action");
+            grade["properties"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| {
+                    allowed.contains(&key.as_str())
+                        && !matches!(key.as_str(), "action" | "source" | "output" | "workers")
+                });
+            props["color_scopes"] = grade;
+            props["action"]["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("watch"));
+            props["steps"]["items"] = json!({"$ref":"#/$defs/media_step"});
+            let settings = record(json!({"bitrate_kbps":text, "height":text}));
+            props["settings"] = settings.clone();
+            props["ignore_suffixes"]["items"] = text.clone();
+            let profile = record(
+                json!({"name":text,"output_suffix":text,"settings":settings,"steps":props["steps"]}),
+            );
+            props["presets"]["items"] = profile.clone();
+            props["preset"] = json!({"anyOf":[text,profile]});
+}
+
+#[inline(never)]
+fn properties_teletext_subtitles(_name: &str, props: &mut Value) {
+    props["page"] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":100,"maximum":899}]});
+    for key in ["pid","output_pid"] {
+        props[key] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":32,"maximum":8190}]});
+    }
+    props["final_hold_ms"] = json!({"type":"integer","minimum":1});
+}
+
+#[inline(never)]
+fn properties_rolling_shutter(_name: &str, props: &mut Value) {
+
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
+
+}
+
+#[inline(never)]
+fn properties_tiff_sequence_export(_name: &str, props: &mut Value) {
+
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            props["bits_per_sample"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
+            });
+            props["resolution_unit"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 2, 3, "1", "2", "3"]
+            });
+            props["step"] = json!({
+                "type": ["integer", "string"],
+                "minimum": 1
+            });
+            props["channel_bits"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "integer", "minimum": 1, "maximum": 64}
+            });
+            props["channel_sample_formats"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
+            });
+
+}
+
+#[inline(never)]
+fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
+
+            props["formats"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["renditions"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "integer", "minimum": 16},
+                        {"type": "object"}
+                    ]}}
+                ]
+            });
+            props["audio_tracks"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 0},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "minimum": 0}
+                    ]}}
+                ]
+            });
+            props["subtitles"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["subtitle_languages"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["fps"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]
+            });
+            props["naming"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]
+            });
+
+}
+
+static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("teletext_subtitles", properties_teletext_subtitles),
+    ("library_playlists", properties_library_playlists),
+    ("silence_splitting", properties_silence_splitting),
+    ("generation_loss_detection", properties_generation_loss_detection),
+    ("combing_detection", properties_combing_detection),
+    ("watch_state", properties_watch_state),
+    ("target_quality_encoding", properties_target_quality_encoding),
+    ("webp_sequence", properties_webp_sequence),
+    ("pcx_sequence", properties_pcx_sequence),
+    ("jpeg_sequence", properties_jpeg_sequence),
+    ("vhs_restore", properties_vhs_restore),
+    ("audio_track_splitter", properties_audio_track_splitter),
+    ("audiobook_hub", properties_audio_track_splitter),
+    ("beat_analysis", properties_audio_track_splitter),
+    ("music_video_rip", properties_audio_track_splitter),
+    ("premiere_ingest", properties_audio_track_splitter),
+    ("web_page", properties_web_page),
+    ("capture_studio_widgets", properties_capture_studio_widgets),
+    ("hotkey_macros", properties_hotkey_macros),
+    ("video_filters", properties_video_filters),
+    ("keyframe_motion", properties_video_filters),
+    ("motion_graphics", properties_video_filters),
+    ("interchange_atoms", properties_video_filters),
+    ("capture_playbooks", properties_capture_playbooks),
+    ("timeline_edl", properties_timeline_edl),
+    ("nested_sequences", properties_nested_sequences),
+    ("qoi_sequence", properties_qoi_sequence),
+    ("bmp_sequence", properties_bmp_sequence),
+    ("jpeg_xl_sequence_export", properties_jpeg_xl_sequence_export),
+    ("halftone_print", properties_halftone_print),
+    ("kaleidoscope", properties_kaleidoscope),
+    ("tilt_shift", properties_tilt_shift),
+    ("motion_blur", properties_motion_blur),
+    ("bloom_effect", properties_bloom_effect),
+    ("watercolor_effect", properties_watercolor_effect),
+    ("psd_sequence", properties_psd_sequence),
+    ("dds_sequence", properties_dds_sequence),
+    ("sgi_rgb_sequence", properties_sgi_rgb_sequence),
+    ("proxy_smartrender", properties_proxy_smartrender),
+    ("media_organizer", properties_media_organizer),
+    ("transport_srt", properties_transport_srt),
+    ("codec_widgets", properties_codec_widgets),
+    ("live_chapter_markers", properties_live_chapter_markers),
+    ("scene_collections", properties_scene_collections),
+    ("subtitle_image_recognition", properties_subtitle_image_recognition),
+    ("watch_folder_auto_convert", properties_watch_folder_auto_convert),
+    ("midi_control", properties_midi_control),
+    ("render_queue", properties_render_queue),
+    ("rolling_shutter", properties_rolling_shutter),
+    ("tiff_sequence_export", properties_tiff_sequence_export),
+    ("adaptive_stream_export", properties_adaptive_stream_export),
+];
+
+fn properties(name: &str, props: &mut Value) {
+    if let Some(&(_, patch)) = OPERATION_PROPERTY_PATCHERS.iter().find(|&&(k, _)| k == name) {
+        patch(name, props);
+    } else {
+        sound::properties(name, props);
+    }
+}
+
+fn direct(name: &str, description: &str, defaults: &str) -> Value {
+    let mut entry = crate::bridge::operation_tool(name, description, defaults);
+    crate::net::enrich_tool(&mut entry);
+    let schema = &mut entry["inputSchema"];
+    if name == "audio_tremolo" {
+        schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
+        let props = &mut schema["properties"];
+        for key in ["source", "output"] {
+            props[key]["minLength"] = json!(1);
+        }
+        for key in ["depth", "mix"] {
+            props[key] = json!({"type":"number","minimum":0,"maximum":1});
+        }
+        props["rate_hz"] = json!({"type":"number","exclusiveMinimum":0});
+        props["square_smoothing"] = json!({"type":"number","exclusiveMinimum":0,"maximum":0.5,
+            "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
+        props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+    }
+    if matches!(name, "target_quality_encoding" | "bloom_effect") {
+        schema["required"] = json!(["source", "output"]);
+    }
+    if matches!(name, "generation_loss_detection" | "combing_detection") {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
+    if name == "silence_splitting" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
+    let props = &mut schema["properties"];
+    props.as_object_mut().unwrap().remove("input");
+    properties(name, props);
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
+        let defs = props["template"]
+            .as_object_mut()
+            .unwrap()
+            .remove("$defs")
+            .unwrap();
+        props["layers"]["items"]["properties"]["template"]
+            .as_object_mut()
+            .unwrap()
+            .remove("$defs");
+        schema["$defs"] = defs;
+    }
+    picture::schema_constraints(name, schema);
+    if name == "render_queue" {
+        let mut definitions = json!({});
+        let mut choices = Vec::new();
+        for &operation in crate::planner::MEDIA_OPERATIONS {
+            let mut step = direct(operation, "", "")["inputSchema"].take();
+            if let Some(defs) = step.as_object_mut().unwrap().remove("$defs") {
+                definitions = defs;
+            }
+            for key in ["source", "source_path", "output"] {
+                step["properties"].as_object_mut().unwrap().remove(key);
+            }
+            step["properties"]["operation"] = json!({"const":operation});
+            step["required"] = json!(["operation"]);
+            choices.push(step);
+        }
+        definitions["media_step"] = json!({"oneOf":choices});
+        schema["$defs"] = definitions;
+    }
+    entry
+}
+
+/// The direct and wrapped alternatives are disjoint, including for a
+/// path-valued input. Required media paths belong inside a wrapped object.
+pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
+    let mut entry = direct(name, description, defaults);
+    let schema = &mut entry["inputSchema"];
+    let mut plain = json!({"required":schema["required"],"not":{"required":["input"]}});
+    let encoded =
+        json!({"type":"string","contentMediaType":"application/json","pattern":r"^\s*\{"});
+    let wrapped = json!({"required":["input"],"maxProperties":1,
+        "properties":{"input":{"anyOf":[schema,encoded]}}});
+    schema["properties"]["input"] = if matches!(
+        name,
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+            | "premiere_ingest"
+    ) {
+        plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
+        json!({"type":["string","object"],"minLength":1})
+    } else {
+        json!({"type":["object","string"]})
+    };
+    schema["required"] = json!([]);
+    schema["oneOf"] = json!([plain, wrapped]);
+    entry
+}
+
+pub(crate) fn check(name: &str, request: &Value, defaults: bool) -> Result<(), String> {
+    let mut entry = direct(name, "", "");
+    let schema = &mut entry["inputSchema"];
+    if defaults {
+        schema["required"] = json!([]);
+        if name == "dvd_remote" {
+            // Stored selections may be unset. The public jump fields are integers.
+            for key in ["title", "chapter", "angle", "audio", "subtitle"] {
+                schema["properties"][key]["type"] = json!(["integer", "null"]);
+            }
+        }
+    }
+    validate(schema, request, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::normalize_operation;
+
+    // Exercise the structural contract separately from engine-specific
+    // fixtures. Required siblings remain present when just one key changes.
+    fn example(schema: &Value, root: &Value) -> Value {
+        if let Some(reference) = schema["$ref"].as_str() {
+            return example(root.pointer(&reference[1..]).unwrap(), root);
+        }
+        if let Some(value) = schema.get("const").or_else(|| schema["enum"].get(0)) {
+            return value.clone();
+        }
+        for kind in ["oneOf", "anyOf"] {
+            if let Some(first) = schema[kind].get(0) {
+                return example(first, root);
+            }
+        }
+        let ty = schema["type"]
+            .as_str()
+            .or_else(|| schema["type"][0].as_str());
+        match ty {
+            Some("object") => {
+                let mut value = json!({});
+                for key in schema["required"].as_array().into_iter().flatten() {
+                    let key = key.as_str().unwrap();
+                    value[key] = example(&schema["properties"][key], root);
+                }
+                value
+            }
+            Some("array") => {
+                let len = schema["minItems"].as_u64().unwrap_or(0) as usize;
+                Value::Array((0..len).map(|_| example(&schema["items"], root)).collect())
+            }
+            Some("boolean") => json!(true),
+            Some("number")
+                if schema["exclusiveMinimum"].is_number()
+                    && (schema["exclusiveMaximum"].is_number() || schema["maximum"].is_number()) =>
+            {
+                let low = schema["exclusiveMinimum"].as_f64().unwrap();
+                let high = schema["exclusiveMaximum"].as_f64().or_else(|| schema["maximum"].as_f64()).unwrap();
+                json!((low + high) / 2.0)
+            }
+            Some("integer") | Some("number") => schema.get("minimum")
+                .or_else(|| schema.get("maximum").filter(|v| v.as_f64().is_some_and(|n| n < 1.0)))
+                .cloned().unwrap_or(json!(1)),
+            Some("string") => json!("test"),
+            Some("null") => Value::Null,
+            _ => panic!("Missing example for {schema}"),
+        }
+    }
+
+    #[test]
+    fn every_published_field_round_trips_and_refuses_a_one_key_mutation() {
+        for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
+            let entry = tool(name, description, defaults);
+            let direct = &entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0];
+            let base = example(direct, direct);
+            for (key, prop) in direct["properties"].as_object().unwrap() {
+                let mut request = base.clone();
+                let value = example(prop, direct);
+                request[key] = value.clone();
+                let mut typo = base.clone();
+                typo.as_object_mut().unwrap().remove(key);
+                let bad = format!("{key}_typo");
+                typo[&bad] = value;
+                let forms = |fields: &Value| {
+                    [
+                        fields.clone(),
+                        json!({"input":fields}),
+                        json!({"input":fields.to_string()}),
+                    ]
+                };
+                for payload in forms(&request) {
+                    let normalized = normalize_operation(name, &payload).unwrap();
+                    assert_eq!(request, normalized, "{name}.{key}");
+                    validate(direct, &normalized, name)
+                        .unwrap_or_else(|e| panic!("{name}.{key}: {e}"));
+                }
+                for payload in forms(&typo) {
+                    let normalized = normalize_operation(name, &payload).unwrap();
+                    let error = validate(direct, &normalized, name).unwrap_err();
+                    assert!(error.contains(&bad), "{name}.{key}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tape_aliases_are_published_and_accepted_by_the_engine() {
+        let entry = direct("vhs_restore", "", "");
+        let schema = &entry["inputSchema"];
+        for key in ["field_order", "deinterlace"] {
+            for value in schema["properties"][key]["enum"].as_array().unwrap() {
+                let request = json!({key:value});
+                validate(schema, &request, "vhs_restore").unwrap();
+                crate::vhs_restore::validate_defaults(&request).unwrap();
+            }
+        }
+        let normalized = normalize_operation(
+            "vhs_restore",
+            &json!({"input":{"field_order":" TFF ", "deinterlace":"Weave"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized,
+            json!({"field_order":"tff", "deinterlace":"weave"})
+        );
+    }
+
+    #[test]
+    fn splitter_paths_do_not_open_mixed_or_recursive_envelopes() {
+        let name = "audio_track_splitter";
+        let input = json!({"input":"voice.wav","action":"analyze"});
+        for value in [
+            input.clone(),
+            json!({"input":input}),
+            json!({"input":input.to_string()}),
+        ] {
+            let fields = normalize_operation(name, &value).unwrap();
+            assert_eq!(fields, input);
+            check(name, &fields, false).unwrap();
+        }
+        for envelope in [input.clone(), json!(input.to_string())] {
+            assert!(
+                normalize_operation(name, &json!({"input":envelope,"action":"split"})).is_err()
+            );
+        }
+        assert!(
+            normalize_operation("dvd_nav", &json!({"input":r#"{"title":1,"title":2}"#})).is_err()
+        );
+        let nested =
+            normalize_operation("dvd_nav", &json!({"input":{"input":{"title":1}}})).unwrap();
+        assert!(check("dvd_nav", &nested, false).is_err());
+    }
+
+    #[test]
+    fn interchange_atoms_rejects_mixed_nested_and_flat_forms_while_keeping_single_forms() {
+        let entry = tool("interchange_atoms", "", "{}");
+        let direct_schema = &entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        assert!(entry["inputSchema"]["allOf"].is_array());
+        assert_eq!(entry["inputSchema"]["allOf"], direct_schema["allOf"]);
+
+        for (flat_key, flat_value) in [
+            ("timecode_rate", json!("29.97")),
+            ("timecode_hours", json!(2)),
+            ("timecode_minutes", json!(3)),
+            ("timecode_seconds", json!(4)),
+            ("timecode_frames", json!(5)),
+            ("timecode_drop_frame", json!(true)),
+            ("rate", json!("29.97")),
+            ("drop_frame", json!(true)),
+        ] {
+            let mixed = json!({
+                "source": "clip.mp4",
+                "output": "out.mp4",
+                "timecode": {"rate": "24", "hours": 1},
+                flat_key: flat_value
+            });
+            for defaults in [false, true] {
+                let err = check("interchange_atoms", &mixed, defaults).unwrap_err();
+                assert!(
+                    err.contains("Use either timecode or flat timecode fields"),
+                    "{flat_key} defaults={defaults}: {err}"
+                );
+            }
+            let err = validate(direct_schema, &mixed, "interchange_atoms").unwrap_err();
+            assert!(
+                err.contains("Use either timecode or flat timecode fields"),
+                "direct {flat_key}: {err}"
+            );
+            let step_err = check(
+                "render_queue",
+                &json!({"action":"submit","steps":[{"operation":"interchange_atoms","timecode":{"rate":"24"},flat_key:flat_value}]}),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                step_err.contains("Use either timecode or flat timecode fields"),
+                "render_queue {flat_key}: {step_err}"
+            );
+        }
+
+        for (flat_key, flat_value) in [("horizontal", json!(4)), ("vertical", json!(3))] {
+            let mixed = json!({
+                "source": "clip.mp4",
+                "output": "out.mp4",
+                "pixel_aspect_ratio": {"horizontal": 16, "vertical": 9},
+                flat_key: flat_value
+            });
+            for defaults in [false, true] {
+                let err = check("interchange_atoms", &mixed, defaults).unwrap_err();
+                assert!(
+                    err.contains("Use either pixel_aspect_ratio or flat spacing fields"),
+                    "{flat_key} defaults={defaults}: {err}"
+                );
+            }
+        }
+
+        for valid in [
+            json!({"timecode": {"rate": "24", "hours": 1, "drop_frame": false}}),
+            json!({"timecode_rate": "24", "timecode_hours": 1, "timecode_drop_frame": false}),
+            json!({"rate": 29.97, "drop_frame": true}),
+            json!({"pixel_aspect_ratio": {"horizontal": 4, "vertical": 3}}),
+            json!({"horizontal": 4, "vertical": 3}),
+            json!({"pixel_aspect_ratio": {"horizontal": 4, "vertical": 3}, "timecode_rate": "24", "timecode_hours": 1}),
+            json!({"horizontal": 4, "vertical": 3, "timecode": {"rate": "24", "hours": 1}}),
+        ] {
+            for defaults in [false, true] {
+                check("interchange_atoms", &valid, defaults)
+                    .unwrap_or_else(|e| panic!("valid={valid} defaults={defaults}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn halftone_print_contract_has_no_artificial_64_cap_on_workers_or_cell_size() {
+        let entry = direct("halftone_print", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "halftone_print.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        assert!(
+            props["cell_size"].get("maximum").is_none(),
+            "halftone_print.cell_size must not carry an artificial maximum: {}",
+            props["cell_size"]
+        );
+        check(
+            "halftone_print",
+            &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 128, "workers": 96}),
+            false,
+        )
+        .expect("contract accepts cell_size > 64 and workers > 64");
+        assert!(
+            check(
+                "halftone_print",
+                &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn kaleidoscope_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("kaleidoscope", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(props["segments"].get("maximum").is_none(), "{}", props["segments"]);
+        assert!(props["zoom"].get("maximum").is_none(), "{}", props["zoom"]);
+        assert!(props["workers"].get("maximum").is_none(), "{}", props["workers"]);
+        check(
+            "kaleidoscope",
+            &json!({
+                "source": "in.mp4",
+                "output": "out.mov",
+                "segments": 128,
+                "zoom": 12.5,
+                "workers": 96,
+                "keyframes": [
+                    {"time_ms": 0, "center_x": 0.25, "center_y": 0.25, "rotation": 0.0, "zoom": 1.0, "easing": "ease_in_out"},
+                    {"time_ms": 1000, "center_x": 0.75, "center_y": 0.75, "rotation": 360.0, "zoom": 2.5}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts uncapped segments, zoom, workers and valid keyframes");
+        let wide = "340282366920938463463374607431768211457";
+        let request = json!({
+            "source": "in.ppm", "output": "out.ppm",
+            "segments": wide.parse::<serde_json::Number>().unwrap(),
+        });
+        for args in [
+            request.clone(),
+            json!({"input": request}),
+            json!({"input": request.to_string()}),
+        ] {
+            let normalized = normalize_operation("kaleidoscope", &args).unwrap();
+            assert_eq!(normalized["segments"].to_string(), wide);
+            check("kaleidoscope", &normalized, false).unwrap();
+        }
+        for bad in [json!(0), json!(-1), json!(1.5), json!(wide)] {
+            let mut invalid = request.clone();
+            invalid["segments"] = bad;
+            let error = check("kaleidoscope", &invalid, false).unwrap_err();
+            assert!(error.contains("segments"), "{error}");
+        }
+        assert!(check("kaleidoscope", &json!({"segments": 0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"zoom": 0.0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"blend": 1.5}), false).is_err());
+    }
+
+    #[test]
+    fn intro_credits_markers_contract_has_no_artificial_256_cap_on_workers() {
+        let entry = direct("intro_credits_markers", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "intro_credits_markers.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "intro_credits_markers",
+            &json!({"action": "analyze", "source": "ep01.mp4", "workers": 512}),
+            false,
+        )
+        .expect("contract accepts workers > 256");
+        assert!(
+            check(
+                "intro_credits_markers",
+                &json!({"action": "analyze", "source": "ep01.mp4", "workers": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse negative workers"
+        );
+    }
+
+    #[test]
+    fn tilt_shift_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("tilt_shift", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in ["workers", "max_blur", "saturation", "contrast", "focus_width", "transition_width"] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "tilt_shift.{key} must not carry an artificial maximum: {}",
+                props[key]
+            );
+        }
+        check(
+            "tilt_shift",
+            &json!({
+                "source": "in.png",
+                "output": "out.png",
+                "position": 0.45,
+                "angle": -15.0,
+                "focus_width": 0.25,
+                "transition_width": 0.2,
+                "max_blur": 120.0,
+                "saturation": 2.5,
+                "contrast": 2.0,
+                "preview_focus": true,
+                "preview_frame": 2,
+                "workers": 96,
+                "keyframes": [
+                    {"time_seconds": 0.0, "position": 0.2, "easing": "linear"},
+                    {"time_seconds": 1.5, "position": 0.8, "max_blur": 24.0, "easing": "ease_in_out"}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts full tilt_shift request with keyframes and high values");
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "max_blur": -1.0}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_blur"
+        );
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "unknown_knob": 1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse unknown fields"
+        );
+    }
+
+    #[test]
+    fn motion_blur_contract_exposes_all_controls_without_artificial_caps() {
+        let entry = direct("motion_blur", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in [
+            "workers",
+            "max_cached_frames",
+            "samples",
+            "strength",
+            "shutter_angle",
+            "temporal_frames",
+        ] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "motion_blur.{key} must not carry an artificial maximum: {}",
+                props[key]
+            );
+        }
+        check(
+            "motion_blur",
+            &json!({
+                "source": "in.png",
+                "output": "out.png",
+                "mode": "zoom",
+                "strength": 150.0,
+                "angle": 45.0,
+                "center_x": 0.25,
+                "center_y": 0.75,
+                "sample_quality": "custom",
+                "samples": 129,
+                "shutter_angle": 720.0,
+                "blend": 0.85,
+                "temporal": true,
+                "temporal_frames": 9,
+                "temporal_decay": 0.6,
+                "keyframes": [
+                    {"frame": 0, "strength": 0.0, "angle": 0.0, "center_x": 0.2, "center_y": 0.5},
+                    {"frame": 12, "strength": 48.0, "angle": 90.0, "center_x": 0.8, "center_y": 0.5}
+                ],
+                "workers": 128,
+                "max_cached_frames": 256,
+                "bitrate_kbps": 12000
+            }),
+            false,
+        )
+        .expect("contract accepts high custom values, keyframes, and unclamped workers");
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "blend": 1.5}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse blend > 1"
+        );
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "temporal_frames": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse temporal_frames == 0"
+        );
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "max_cached_frames": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_cached_frames"
+        );
+    }
+}
