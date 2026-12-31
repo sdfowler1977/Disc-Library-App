@@ -159,6 +159,7 @@ mod hw_matrix;
 mod media;
 #[cfg(target_os = "linux")]
 #[path = "linux_media.rs"]
+mod media;
 mod reliability;
 use disc_library::{native, paint, snapshot_png};
 #[allow(dead_code)]
