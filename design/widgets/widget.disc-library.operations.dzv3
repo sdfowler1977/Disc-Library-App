@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6a8fe7c5ed1071017f977c8d7276dbe38719a5adf6f78568bcd8fcd7fe7d2c26",
+  "content_digest": "sha256:0aa7544132cece0a3603f7ca75c87b703cf1846af24d715b50a000de2c1c301f",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4040,6 +4040,26 @@
         "yolo:bool"
       ]
     },
+    "playback_loops": {
+      "label": "Playback loops",
+      "actions": [
+        "set",
+        "list",
+        "delete",
+        "clear",
+        "activate",
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "repeats:uint",
+        "output:path",
+        "overwrite:bool"
+      ]
+    },
     "spherical_video": {
       "label": "Spherical video",
       "actions": [
@@ -4351,6 +4371,46 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "post_save_verification": {
+      "label": "Post-save verification",
+      "actions": [
+        "verify",
+        "list",
+        "review",
+        "reverify"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "id:text",
+        "job:text",
+        "expected_chapters:uint",
+        "expected_runtime_ms:uint",
+        "audio_languages:text",
+        "subtitle_languages:text",
+        "expected_audio_tracks:uint",
+        "expected_subtitle_tracks:uint",
+        "status:choice:reviewed|open",
+        "note:text",
+        "check_chapters:bool",
+        "check_runtime:bool",
+        "check_tracks:bool",
+        "check_timing:bool",
+        "check_languages:bool",
+        "check_quality:bool",
+        "runtime_tolerance_ms:uint",
+        "chapter_tolerance:uint",
+        "timing_tolerance_ms:uint",
+        "quality_samples:uint",
+        "psnr_floor_db:float",
+        "ssim_floor:float",
+        "identify_languages:bool",
+        "measure_quality:bool",
+        "auto_verify:bool",
+        "workers:uint",
+        "queue_dir:path"
       ]
     }
   }

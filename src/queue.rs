@@ -1397,6 +1397,19 @@ impl Job {
                 note.push_str(" · Saved. Please check the drive tray.");
             }
         }
+        // Post-save verification measures the published file against the
+        // working rip; it is read-only, best-effort, and never rewrites the
+        // saved media. Findings land in the verification review queue.
+        if let Some(report) = crate::post_save_verification::verify_after_save(
+            &self.saved,
+            crate::post_save_verification::Reference::Media(src),
+            &self.name,
+        ) {
+            let open = crate::post_save_verification::findings(&report).count();
+            if open > 0 {
+                note.push_str(&format!(" · Verification found {open} issue(s)"));
+            }
+        }
         self.event(tx, "Saved", 1.0, &note);
         self.persist()?;
         Ok(())
@@ -1907,6 +1920,37 @@ fn reserve(path: &Path, n: u64) -> R<()> {
 #[cfg(test)]
 mod movie_delivery_tests {
     use super::*;
+
+    #[test]
+    fn post_save_verification_reports_unmeasured_checks_without_reverting_publication() {
+        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+        use serde_json::json;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("verification-publication");
+        let root = data.path.join("Movies");
+        fs::create_dir_all(&root).unwrap();
+        let cfg = Config { dest: root.display().to_string(), ..Config::load() };
+        let source = data.path.join("working.mp4");
+        let options = ContainerEncodeOptions::basic_default(RecordingContainer::Mp4, 64, 48, (10, 1), 256, None);
+        let mut sink = ContainerMediaSink::create(&source, options).unwrap();
+        sink.push_bgra(&vec![128; 64 * 48 * 4]).unwrap();
+        sink.finish().unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut job = Job::new(source.clone(), None);
+        job.name = "Recording".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        job.deliver(&tx, &cfg, &source, "Published").unwrap();
+        assert_eq!(job.phase, "Saved");
+        assert_eq!(fs::read(&job.saved).unwrap(), original);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let listing = crate::post_save_verification::operation(&json!({"action": "list"})).unwrap();
+        assert_eq!(listing["open"], 1, "{listing}");
+        let row = &listing["records"][0];
+        assert_eq!(row["status"], "issues");
+        assert_eq!(row["open_issues"], 3, "{listing}");
+        assert!(job.note.contains("Verification found 3 issue(s)"), "{}", job.note);
+    }
 
     #[test]
     #[ignore = "Needs a dedicated temporary DISC_LIBRARY_DATA"]

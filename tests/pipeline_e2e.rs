@@ -107,6 +107,8 @@ mod media_pipeline {
     #[allow(dead_code)]
     #[path = "../../src/media_pipeline/av1.rs"]
     pub mod av1;
+    #[path = "../../src/media_pipeline/av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
     #[path = "../../src/media_pipeline/hardware_decode.rs"]
     pub mod hardware_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
@@ -164,7 +166,7 @@ mod media_pipeline {
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 // The legacy footage shim decodes AAC through the pipeline-level name.
-#[cfg(windows)]
+#[allow(unused_imports)]
 pub use aac_lc::decode_audio;
 
 use types::MemoryPolicy;
@@ -3614,6 +3616,12 @@ mod native;
 #[cfg(windows)]
 #[path = "../src/capture.rs"]
 mod capture;
+#[allow(dead_code)]
+#[path = "../src/comparison.rs"]
+mod comparison;
+#[allow(dead_code)]
+#[path = "../src/post_save_verification.rs"]
+mod post_save_verification;
 #[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
@@ -3782,32 +3790,34 @@ mod container_recording;
 mod recording_recovery_prompt;
 use disc_library::recording_pause;
 
-#[cfg(windows)]
+#[allow(dead_code)]
 mod playback {
     use crate::disc::R;
     use serde_json::json;
     use std::{fs, path::Path};
     include!("../src/audio_route.rs");
 }
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/dvd_reader.rs"]
 mod dvd_reader;
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/css.rs"]
 mod css;
 // The legacy footage decoder uses explicit paths for its path-loaded children.
-#[cfg(windows)]
 #[path = "../src"]
 mod readers {
+    #[cfg(windows)]
     pub mod ad_breaks;
+    #[allow(dead_code)]
     pub mod legacy_footage;
 }
 #[cfg(windows)]
-use readers::{ad_breaks, legacy_footage};
-#[cfg(windows)]
+use readers::ad_breaks;
+use readers::legacy_footage;
+#[allow(dead_code)]
 #[path = "../src/color_scopes.rs"]
 mod color_scopes;
-#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../src/footage.rs"]
 mod footage;
 #[cfg(windows)]
@@ -4071,6 +4081,34 @@ mod engine_cli {
     pub(crate) fn load_streaming_outputs_secrets_snapshot(
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(std::collections::BTreeMap::new())
+    }
+
+    pub(crate) fn operation_input(
+        name: &str,
+        input: &str,
+        _gui: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(input).map_err(|e| e.to_string())?;
+        let prefix = match name {
+            crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
+            "ad_breaks" => Some("ad_breaks."),
+            _ => None,
+        };
+        if let (Some(prefix), Some(fields)) = (prefix, parsed.as_object_mut()) {
+            if let Ok(settings) = runtime_settings() {
+                for descriptor in settings.descriptors() {
+                    if let Some(field) = descriptor.key.strip_prefix(prefix) {
+                        if !fields.contains_key(field) {
+                            if let Ok(value) = settings.get(descriptor.key) {
+                                fields.insert(field.to_owned(), value.to_json());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     #[cfg(windows)]

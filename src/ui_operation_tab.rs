@@ -7410,6 +7410,84 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_playback_loops_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let span = |a: u64, b: u64| {
+        format!(
+            "{:.1}s to {:.1}s",
+            a as f64 / 1000.0,
+            b as f64 / 1000.0
+        )
+    };
+    let budget = |repeats: u64| match repeats {
+        0 => "without end".to_string(),
+        1 => "once".to_string(),
+        count => format!("{count} times"),
+    };
+    let name = response["name"].as_str().unwrap_or("");
+    match response["action"].as_str().unwrap_or("") {
+        "set" => lines.push(format!(
+            "Loop {name:?} saved: {} · repeating {}",
+            span(
+                response["start_ms"].as_u64().unwrap_or(0),
+                response["end_ms"].as_u64().unwrap_or(0),
+            ),
+            budget(response["repeats"].as_u64().unwrap_or(0)),
+        )),
+        "list" => {
+            lines.push(format!(
+                "{} saved loop(s)",
+                response["count"].as_u64().unwrap_or(0)
+            ));
+            if let Some(loops) = response["loops"].as_array() {
+                for entry in loops {
+                    let active = if entry["active"].as_bool().unwrap_or(false) {
+                        " · active"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "  {} · {} · repeating {}{active}",
+                        entry["name"].as_str().unwrap_or(""),
+                        span(
+                            entry["start_ms"].as_u64().unwrap_or(0),
+                            entry["end_ms"].as_u64().unwrap_or(0),
+                        ),
+                        budget(entry["repeats"].as_u64().unwrap_or(0)),
+                    ));
+                }
+            }
+        }
+        "delete" => lines.push(format!("Loop {name:?} deleted.")),
+        "clear" => lines.push(format!(
+            "{} loop(s) cleared for the source.",
+            response["cleared"].as_u64().unwrap_or(0)
+        )),
+        "activate" => lines.push(format!(
+            "Loop {name:?} is the one the item plays."
+        )),
+        "export" => {
+            lines.push(format!(
+                "Loop {name:?} exported: {} · {} track(s)",
+                span(
+                    response["start_ms"].as_u64().unwrap_or(0),
+                    response["end_ms"].as_u64().unwrap_or(0),
+                ),
+                response["tracks"].as_u64().unwrap_or(0),
+            ));
+            lines.push(format!(
+                "Clip length: {:.1}s",
+                response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+            ));
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => lines.push(format!("Loop action {other:?} completed.")),
+    }
+    lines
+}
+
 fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -11401,6 +11479,100 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// Render the native review queue of saved-media verifications: the record
+/// list for `list`, and the per-check results with issues and suggested fixes
+/// for `verify`, `reverify` and `review`. Verification only reads the media;
+/// these lines describe measurements, they never rewrite the saved file.
+fn format_post_save_verification_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(records) = resp["records"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(records.len() as u64);
+        let open = resp["open"].as_u64().unwrap_or_default();
+        if let Some(queue) = resp["queue"].as_str() {
+            push_wrapped(&mut lines, format!("Queue {queue}"));
+        }
+        push_wrapped(&mut lines, format!("Records {count}  ·  open {open}"));
+        for record in records {
+            let reviewed = if record["reviewed"].as_bool() == Some(true) {
+                "  ·  reviewed"
+            } else {
+                ""
+            };
+            let issues = record["open_issues"].as_u64().unwrap_or_default();
+            push_wrapped(&mut lines, format!(
+                "[{}] {}{}  ·  {issues} issue(s)  ·  {}",
+                record["id"].as_str().unwrap_or(""),
+                record["status"].as_str().unwrap_or(""),
+                reviewed,
+                record["job"].as_str().unwrap_or("")
+            ));
+            if let Some(output) = record["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved {output}"));
+            }
+            if let Some(issue) = record["first_issue"].as_str() {
+                push_wrapped(&mut lines, format!("Issue: {issue}"));
+            }
+            if let Some(fix) = record["first_fix"].as_str() {
+                push_wrapped(&mut lines, format!("Fix: {fix}"));
+            }
+        }
+        return lines;
+    }
+    let status = resp["status"].as_str().unwrap_or("");
+    if !status.is_empty() {
+        let reviewed = if resp["reviewed"].as_bool() == Some(true) {
+            "  ·  reviewed"
+        } else {
+            ""
+        };
+        push_wrapped(&mut lines, format!(
+            "Verification {status}{reviewed}  ·  {}  ·  {}",
+            resp["id"].as_str().unwrap_or(""),
+            resp["job"].as_str().unwrap_or("")
+        ));
+        if let Some(output) = resp["output"].as_str() {
+            push_wrapped(&mut lines, format!("Saved {output}"));
+        }
+    }
+    for check in resp["checks"].as_array().into_iter().flatten() {
+        let name = check["name"].as_str().unwrap_or("");
+        match check["status"].as_str().unwrap_or("") {
+            "failed" => {
+                if let Some(issue) = check["issue"].as_str() {
+                    push_wrapped(&mut lines, format!("Issue: {name}  ·  {issue}"));
+                }
+                if let Some(fix) = check["fix"].as_str() {
+                    push_wrapped(&mut lines, format!("Fix: {fix}"));
+                }
+            }
+            "unmeasured" => {
+                if let Some(reason) = check["detail"]["reason"].as_str() {
+                    push_wrapped(&mut lines, format!("Unmeasured: {name}  ·  {reason}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(quality) = resp["quality"].as_object() {
+        let psnr = quality["mean_psnr_db"].as_f64();
+        let ssim = quality["mean_ssim"].as_f64();
+        let compared = quality["frames_compared"].as_u64().unwrap_or_default();
+        if compared > 0 {
+            let psnr_text = match psnr {
+                Some(value) if value.is_finite() => format!("{value:.2} dB"),
+                _ => "identical frames".to_owned(),
+            };
+            let ssim_text = match ssim {
+                Some(value) if value.is_finite() => format!("{value:.3}"),
+                _ => "—".to_owned(),
+            };
+            push_wrapped(&mut lines, format!(
+                "Quality  ·  PSNR {psnr_text}  ·  SSIM {ssim_text}  ·  {compared} frame(s)"
+            ));
+        }
+    }
+    lines
+}
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -11682,6 +11854,12 @@ fn operation_result_lines(
         }
         if kind == "tga_sequence_export" {
             let lines = format_tga_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "post_save_verification" {
+            let lines = format_post_save_verification_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -12101,6 +12279,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "playback_loops" {
+            let lines = format_playback_loops_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "legacy_intake" {
             let lines = format_legacy_intake_lines(resp);
             if !lines.is_empty() {
@@ -12511,6 +12695,7 @@ fn operation_result_lines(
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
+                | "playback_loops"
                 | "halftone_print"
                 | "kaleidoscope"
                 | "tilt_shift"
@@ -13309,6 +13494,15 @@ impl OperationPanel {
                 "scan" => *spec != "members:array",
                 "list" => *spec == "root:path",
                 _ => matches!(*spec, "root:path" | "members:array"),
+            });
+            return fields;
+        }
+        if self.kind == "playback_loops" {
+            fields.retain(|field| match *field {
+                "source:path" => true,
+                "name:text" => !matches!(self.action, "list" | "clear"),
+                "output:path" | "overwrite:bool" => self.action == "export",
+                _ => self.action == "set",
             });
             return fields;
         }
@@ -14627,6 +14821,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "playback_loops"
                 | "library_playlists"
                 | "network_delivery"
                 | "dlna"
@@ -14704,6 +14899,7 @@ impl OperationPanel {
                 | "generation_loss_detection"
                 | "job_notifications"
                 | "target_quality_encoding"
+                | "post_save_verification"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -15926,13 +16122,20 @@ impl App {
         match crate::comparison::preview(&input, index) {
             Ok(pair) => {
                 let view = self.operation.ab_view.as_mut().expect("open inspection view");
-                view.set_picture(crate::preview_viewport::Picture {
+                let picture = crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
                     pixel_aspect: (1, 1),
                     duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
                         .time_at(pair.frames as u64),
                     cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
-                });
+                };
+                // Moving within this pair must preserve its validated loop marks.
+                if view.viewport.size != picture.size
+                    || view.transport.duration_ms != picture.duration_ms
+                    || view.transport.cadence != picture.cadence
+                {
+                    view.set_picture(picture);
+                }
                 view.transport.seek_frame(pair.index as u64);
                 self.operation.ab_pair = Some(pair);
                 self.operation.result.clear();
@@ -16008,6 +16211,8 @@ impl App {
                     crate::preview_viewport::Control::Scrub => "op:ab:scrub",
                     crate::preview_viewport::Control::Split => "op:ab:split",
                     crate::preview_viewport::Control::Compare => "op:ab:compare",
+                    crate::preview_viewport::Control::MarkA => "op:ab:mark_a",
+                    crate::preview_viewport::Control::MarkB => "op:ab:mark_b",
                 };
                 self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
             }
@@ -16111,6 +16316,7 @@ impl App {
                     self.operation.fields.insert("split_ratio".into(), ratio.to_string());
                 }
                 "op:ab:compare" => { view.comparison.toggle(); }
+                "op:ab:mark_a" | "op:ab:mark_b" => self.run_loop_mark(true, key == "op:ab:mark_a"),
                 _ => return Ok(()),
             }
             if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
@@ -16788,7 +16994,7 @@ impl App {
                 "export"
             } else if value == "captions" {
                 "report"
-            } else if value == "render_delay" {
+            } else if matches!(value, "render_delay" | "playback_loops") {
                 "set"
             } else if value == "source_scroll" {
                 "set"
@@ -16840,6 +17046,9 @@ impl App {
                 "preserve"
             } else if value == "midi_control" {
                 "devices"
+            } else if value == "post_save_verification" {
+                // The primary action verifies the file that was just saved.
+                "verify"
             } else {
                 "render"
             };
@@ -19780,6 +19989,13 @@ impl App {
                                 .or_else(|| job["output"].as_str())
                                 .or_else(|| job["saved"].as_str())
                                 .or_else(|| {
+                                    if self.operation.kind == "playback_loops" && v["action"] == "activate" {
+                                        v["source"].as_str()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
                                     v["files"].as_array().and_then(|files| {
                                         files
                                             .iter()
@@ -20261,6 +20477,8 @@ impl App {
                         crate::preview_viewport::Control::Compare => "pv:compare",
                         crate::preview_viewport::Control::Scrub => "pv:scrub",
                         crate::preview_viewport::Control::Split => "pv:split",
+                        crate::preview_viewport::Control::MarkA => "pv:mark_a",
+                        crate::preview_viewport::Control::MarkB => "pv:mark_b",
                     };
                     self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
                 }
@@ -22312,7 +22530,11 @@ impl App {
                 160,
                 40,
                 "op:preview",
-                "Preview output",
+                if self.operation.kind == "playback_loops" && self.operation.action == "activate" {
+                    "Preview loop"
+                } else {
+                    "Preview output"
+                },
                 0,
             );
         }
@@ -22874,6 +23096,8 @@ impl App {
                             || line.starts_with("Warning:")
                             || line.starts_with("Missing:")
                             || line.starts_with("Missing title:")
+                            || line.starts_with("Issue:")
+                            || line.starts_with("Unmeasured:")
                         {
                             AMBER
                         } else if row == 0
@@ -22922,6 +23146,7 @@ impl App {
                                     | "audio_route"
                                     | "speech_boost"
                                     | "live_voice_chain"
+                                    | "playback_loops"
                             )
                         {
                             CYAN
@@ -24541,6 +24766,209 @@ mod operation_tests {
             validate_lines.iter().any(|line| line.contains("Package valid")),
             "{validate_lines:?}"
         );
+    }
+
+    /// A flat-luma movie for the post-save verification panel. Two sinks with
+    /// different luma levels give the quality check a real measured difference.
+    fn write_panel_movie(path: &std::path::Path, frames: usize, level: u8) {
+        use crate::media_pipeline::types::{MarkerKind, MarkerSpan};
+        let mut options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            48,
+            (10, 1),
+            256,
+            Some((48_000, 2)),
+        );
+        options.chapters.push(MarkerSpan {
+            start_ms: 0,
+            end_ms: frames as u64 * 100,
+            kind: MarkerKind::Chapter,
+            label: "Opening".into(),
+        });
+        let mut sink =
+            crate::container_recording::ContainerMediaSink::create(path, options).unwrap();
+        let pixel = [level, level, level, 255u8];
+        let frame: Vec<u8> = pixel.iter().copied().cycle().take(64 * 48 * 4).collect();
+        let audio = vec![0.0; 4_800 * 2];
+        for _ in 0..frames {
+            sink.push_bgra(&frame).unwrap();
+            sink.push_audio(&audio).unwrap();
+        }
+        sink.finish().unwrap();
+    }
+
+    #[test]
+    fn post_save_verification_panel_verifies_lists_and_reviews() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("post-save-panel");
+        let source = data.path.join("source.mp4");
+        write_panel_movie(&source, 5, 40);
+        let clean = data.path.join("clean.mp4");
+        std::fs::copy(&source, &clean).unwrap();
+        let lossy = data.path.join("lossy.mp4");
+        write_panel_movie(&lossy, 5, 220);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:post_save_verification").unwrap();
+        app.draw(&mut canvas);
+        // Every declared action and the first field page are reachable.
+        for action in [
+            "op:action:verify",
+            "op:action:list",
+            "op:action:review",
+            "op:action:reverify",
+            "op:field:source",
+            "op:field:output",
+            "op:field:id",
+            "op:fields:1",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The middle page carries the per-check toggles; the knobs page
+        // carries the tolerances and the auto-verify switch.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:toggle:check_quality", "op:toggle:check_chapters"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:runtime_tolerance_ms",
+            "op:field:psnr_floor_db",
+            "op:toggle:auto_verify",
+            "op:toggle:measure_quality",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // A byte-identical copy verifies as passed and persists a record.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(clean.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
+            .unwrap_or_else(|error| {
+                panic!("the verification receipt is JSON: {error}\n{}", app.operation.result)
+            });
+        assert_eq!(receipt["status"], "passed", "{receipt}");
+        let (lines, label) =
+            operation_result_lines("post_save_verification", Some(&receipt), "")
+                .expect("the verification renders");
+        assert_eq!(label, "Details");
+        assert!(
+            lines.iter().any(|line| line.contains("Verification passed")),
+            "{lines:?}"
+        );
+
+        // A visibly different picture fails the quality floor with a fix.
+        *app.operation.field_mut("output").expect("the output field") =
+            lossy.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
+            .expect("the failure receipt is JSON");
+        assert_eq!(receipt["status"], "issues", "{receipt}");
+        let quality = receipt["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "quality")
+            .expect("the quality check runs");
+        assert_eq!(quality["status"], "failed", "{quality}");
+        let (lines, _) =
+            operation_result_lines("post_save_verification", Some(&receipt), "")
+                .expect("the failure renders");
+        assert!(
+            lines.iter().any(|line| line.starts_with("Issue:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Fix:")),
+            "{lines:?}"
+        );
+        let failed_id = receipt["id"].as_str().unwrap().to_owned();
+
+        // The review queue lists both records with their open findings.
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let listing: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the listing is JSON");
+        assert_eq!(listing["count"], 2);
+        let (lines, _) =
+            operation_result_lines("post_save_verification", Some(&listing), "")
+                .expect("the listing renders");
+        assert!(
+            lines.iter().any(|line| line.contains("Records 2")),
+            "{lines:?}"
+        );
+
+        // Reviewing the failed record closes the finding without re-measuring.
+        app.action("op:action:review").unwrap();
+        *app.operation.field_mut("id").expect("the id field") = failed_id.clone();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:choice:status:reviewed").unwrap();
+        execute(&mut app, &mut canvas);
+        let reviewed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the review is JSON");
+        assert_eq!(reviewed["reviewed"], true);
+        assert_eq!(reviewed["status"], "issues", "the review never rewrites the measurement");
+
+        // Re-verification re-runs the measurement and reopens the finding.
+        app.action("op:action:reverify").unwrap();
+        execute(&mut app, &mut canvas);
+        let reverified: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the reverify is JSON");
+        assert_eq!(reverified["reviewed"], false);
+        assert_eq!(reverified["status"], "issues");
+
+        // A saved knob turns the quality check off at runtime: the same lossy
+        // pair then verifies as passed with the check disabled.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"post_save_verification.check_quality":false}}"#,
+        )
+        .unwrap();
+        app.action("op:action:verify").unwrap();
+        execute(&mut app, &mut canvas);
+        let relaxed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the relaxed receipt is JSON");
+        assert_eq!(relaxed["status"], "passed", "{relaxed}");
+        let quality = relaxed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "quality")
+            .expect("the quality check is reported");
+        assert_eq!(quality["status"], "disabled", "{quality}");
+
+        // Even with picture comparison disabled a missing reference must be
+        // visible in the panel, and must leave the review queue accessible.
+        *app.operation.field_mut("source").unwrap() =
+            data.path.join("missing.mp4").to_string_lossy().into_owned();
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let missing: OperationValue = serde_json::from_str(&app.operation.result).unwrap();
+        assert_eq!(missing["status"], "error", "{missing}");
+        let lines = format_post_save_verification_lines(&missing);
+        assert!(lines.iter().any(|line| line.contains("Verification error")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("source cannot be read")), "{lines:?}");
+        if let Some(path) = std::env::var_os("DISC_VERIFICATION_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let listing: OperationValue = serde_json::from_str(&app.operation.result).unwrap();
+        assert!(listing["records"].as_array().unwrap().iter().any(|row|
+            row["id"] == missing["id"] && row["status"] == "error" && row["open_issues"] == 1
+        ));
     }
 
     #[test]
@@ -26303,6 +26731,293 @@ mod operation_tests {
         assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
         assert!(app.preview_pointer_release());
         assert!(app.operation.preview_view.comparison.enabled);
+    }
+
+    #[test]
+    fn playback_loop_keeps_explicit_marks_inside_an_automatic_intro_skip() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        use crate::intro_credits_markers::store::{sidecar_path_for, Marker, MarkerStore};
+        use crate::settings_registry::SettingValue;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-intro");
+        let path = data.path.join("recording.wav");
+        let mut samples = vec![-0.5; 48_000];
+        samples[36_000..].fill(0.25);
+        write_wave(&path, &Soundtrack::new(48_000, 1, samples), WaveFormat::Float32).unwrap();
+        let mut store = MarkerStore::new(&path);
+        store.markers.push(Marker::from_value(&json!({
+            "kind":"intro", "start_ms":0, "end_ms":750
+        })).unwrap());
+        store.save(&sidecar_path_for(&path), false).unwrap();
+
+        let mut app = App::new(start(true));
+        app.studio_settings.set_user("audio.monitoring_device", SettingValue::Text("Disabled".into())).unwrap();
+        app.studio_settings.set_user("intro_credits_markers.auto_skip", SettingValue::Bool(true)).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        app.operation.preview = Some(path.clone());
+        let play = |app: &mut App| {
+            app.action("op:preview").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                app.poll();
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(app.preview_audio.error, None);
+            app.preview_audio.sink.as_ref().unwrap().recent_pcm_i16()
+        };
+
+        // Ordinary playback skips the intro's sound along with its pictures.
+        let tail = play(&mut app);
+        assert_eq!(app.preview_audio.samples, 12_000);
+        assert!(tail.iter().all(|&s| s == 8192));
+        crate::playback_loops::operation(&json!({"action":"set","source":path,
+            "name":"theme","start_ms":100,"end_ms":200,"repeats":1})).unwrap();
+        crate::playback_loops::operation(&json!({"action":"activate","source":path,"name":"theme"})).unwrap();
+        let repeated = play(&mut app);
+        assert_eq!(app.preview_view.transport.loop_completed(), 2);
+        assert_eq!(repeated.len(), 200 * 48 * 2);
+        assert!(repeated.iter().all(|&s| s == -16384));
+        assert!(app.preview_view_command("pv:skip_intro"));
+        assert!(app.paused && app.ms >= 700);
+        app.action("close").unwrap();
+    }
+
+    #[test]
+    fn playback_loop_repeats_decoded_sound_at_both_marks_with_the_picture() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        use serde_json::json;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-sound");
+        let mut clip = crate::footage::read(&crate::guided::tests::playback(&data.path, true)).unwrap();
+        let samples = (0..48_000)
+            .flat_map(|frame| {
+                let v = ((frame % 283) as f32 - 141.0) / 256.0;
+                [v, -v]
+            })
+            .collect();
+        let sound = Soundtrack::new(48_000, 2, samples);
+        let wave = data.path.join("audio.wav");
+        write_wave(&wave, &sound, WaveFormat::Float32).unwrap();
+        clip.audio.push(sound);
+        let movie = data.path.join("movie.mp4");
+        crate::footage::write(&movie, &clip, 1600).unwrap();
+
+        for path in [&movie, &wave] {
+            // Both marks fall within audio packets and between picture times.
+            crate::playback_loops::operation(&json!({"action":"set","source":path,"name":"sample",
+                "start_ms":251,"end_ms":342,"repeats":1}))
+            .unwrap();
+            crate::playback_loops::operation(&json!({"action":"activate","source":path,"name":"sample"}))
+                .unwrap();
+            let mut app = App::new(start(true));
+            app.studio_settings
+                .set_user(
+                    "audio.monitoring_device",
+                    crate::settings_registry::SettingValue::Text("Disabled".into()),
+                )
+                .unwrap();
+            app.action("operations_page").unwrap();
+            app.action("op:kind:playback_loops").unwrap();
+            app.operation.preview = Some(path.clone());
+            app.action("op:preview").unwrap();
+            assert_eq!(app.preview_view.transport.loop_spec(), Some((251, 342, 1)));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                app.poll();
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(app.preview_audio.error, None);
+            assert!(app.paused && app.ms == 342);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.viewport.stats().published >= 2);
+            let sink = app.preview_audio.sink.as_ref().unwrap();
+            assert_eq!(sink.stats().samples_written, 2 * 91 * 48);
+            let pcm = sink.recent_pcm_i16();
+            let (first, second) = pcm.split_at(91 * 48 * 2);
+            assert!(first.iter().any(|x| x.unsigned_abs() > 1000));
+            assert!(first == second, "the repeat must emit the same PCM span");
+            if path == &wave {
+                let expected = clip.audio[0].samples[251 * 96..342 * 96]
+                    .iter()
+                    .map(|v| (v * 32768.0) as i16);
+                assert!(first.iter().copied().eq(expected));
+                let mut canvas = Canvas::new(1200, 750);
+                app.draw(&mut canvas);
+                if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                    let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+                    fs::write(PathBuf::from(dir).join("loop-sound.png"), image).unwrap();
+                }
+                assert!(app.hits.iter().any(|hit| hit.action == "pause"));
+                app.action("pause").unwrap();
+                while app.preview_audio.samples == pcm.len() as u64 {
+                    assert!(Instant::now() < deadline && app.stream.is_some());
+                    app.poll();
+                    thread::sleep(Duration::from_millis(3));
+                }
+                app.action("pause").unwrap();
+                let paused_at = app.preview_audio.samples;
+                assert!(app.preview_audio.sink.as_ref().unwrap().stats().paused);
+                app.action("pv:step_forward").unwrap();
+                assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+                app.poll();
+                assert_eq!(app.preview_audio.samples, paused_at);
+            }
+            app.action("close").unwrap();
+            assert!(app.preview_audio.sink.is_none());
+        }
+    }
+
+    #[test]
+    fn playback_loop_export_only_replaces_a_clip_after_the_toggle_is_selected() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-export");
+        let source = data.path.join("recording.wav");
+        let output = data.path.join("excerpt.flac");
+        write_wave(
+            &source,
+            &Soundtrack::new(48_000, 1, vec![0.25; 48_000]),
+            WaveFormat::Pcm16,
+        )
+        .unwrap();
+        crate::playback_loops::operation(&serde_json::json!({"action":"set","source":source,
+            "name":"part","start_ms":100,"end_ms":500}))
+        .unwrap();
+        fs::write(&output, b"earlier clip").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert!(!app.operation.visible_fields().contains(&"overwrite:bool"));
+        app.action("op:action:export").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("name", "part"),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
+        assert!(!app.operation.effective_bool("overwrite"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("loop-export.png"), image).unwrap();
+        }
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("already exists"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"earlier clip");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect(&app.operation.result)["duration_ms"],
+            400
+        );
+        let audio = disc_library::audio_codecs::flac::decode_flac(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(audio.frames(), 19_200);
+    }
+
+    #[test]
+    fn playback_loop_at_media_end_replays_once_and_rejects_marks_beyond_it() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-loop");
+        let path = crate::guided::tests::playback(&data.path, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert_eq!(app.operation.action, "set");
+        let name = "Chorus ".repeat(24);
+        for (field, value) in [
+            ("source", path.to_str().unwrap()),
+            ("name", name.trim()),
+            ("start_ms", "500"),
+            ("end_ms", "1000"),
+            ("repeats", "1"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(saved["name"], name.trim());
+        assert!(format_playback_loops_lines(saved)[0].contains("repeating once"));
+        app.action("op:action:activate").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["active"], true);
+
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        app.action("op:preview").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        let play_twice = |app: &mut App, end_ms| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut starts = 0;
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                let published = app.viewport.stats().published;
+                let completed = app.preview_view.transport.loop_completed();
+                app.poll();
+                // Count decoded pictures at A, excluding a clock wrap on B.
+                if app.viewport.stats().published > published
+                    && app.preview_view.transport.loop_completed() == completed
+                    && app.ms == 500
+                {
+                    starts += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(starts, 2);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.paused);
+            assert_eq!(app.ms, end_ms);
+        };
+        play_twice(&mut app, 1_000);
+
+        app.studio_settings.set_user(
+            crate::playback_loops::SNAP_SETTING,
+            crate::settings_registry::SettingValue::Int(600),
+        ).unwrap();
+        app.draw(&mut canvas);
+        let row = app.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, row.mark_b.x + 4, row.mark_b.y + 4));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        app.draw(&mut canvas);
+        assert!(app.preview_view.loop_message.contains("past the end"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("playback-loop.png"), image).unwrap();
+        }
+
+        // A new B marked while paused must resume the decoder at A. Starting
+        // at B would spend one pass before displaying any of the span.
+        for (key, value) in [
+            (crate::playback_loops::SNAP_SETTING, 0),
+            (crate::playback_loops::REPEATS_SETTING, 1),
+        ] {
+            app.studio_settings
+                .set_user(key, crate::settings_registry::SettingValue::Int(value))
+                .unwrap();
+        }
+        app.action("pv:step_back").unwrap();
+        app.action("pv:step_back").unwrap();
+        app.action("pv:mark_b").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 750, 1)));
+        app.action("pause").unwrap();
+        play_twice(&mut app, 750);
+        app.action("close").unwrap();
     }
 
     fn write_solid_prores_quicktime_mkv(

@@ -103,6 +103,7 @@ pub mod source_scroll_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;
+pub mod playback_loops;
 pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {

@@ -3690,6 +3690,38 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
 }
 
 #[test]
+fn post_save_verification_tolerances_samples_and_workers_are_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    for (key, rule, large_value, rejected) in [
+        ("post_save_verification.runtime_tolerance_ms", Rule::NonNegative, 10_000_000i64, -1i64),
+        ("post_save_verification.chapter_tolerance", Rule::NonNegative, 5_000i64, -1i64),
+        ("post_save_verification.timing_tolerance_ms", Rule::NonNegative, 300_000i64, -1i64),
+        ("post_save_verification.quality_samples", Rule::MinInt { min: 1 }, 1_000i64, 0i64),
+        ("post_save_verification.workers", Rule::NonNegative, 4_096i64, -1i64),
+    ] {
+        let desc = registry
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor must exist"));
+        assert_eq!(desc.rule, rule, "{key} must not carry a fixed upper ceiling");
+
+        registry
+            .set_user(key, SettingValue::Int(i128::from(large_value)))
+            .unwrap_or_else(|e| panic!("{key} must accept {large_value}: {e}"));
+        assert_eq!(registry.get_int(key).unwrap(), large_value);
+
+        assert!(
+            registry
+                .set_user(key, SettingValue::Int(i128::from(rejected)))
+                .is_err(),
+            "{key} must still reject {rejected}"
+        );
+    }
+}
+
+#[test]
 fn audio_tremolo_preferences_survive_reload_without_request_fields() {
     let mut registry = SettingsRegistry::new();
     let key = "audio_tremolo";

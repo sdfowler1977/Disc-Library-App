@@ -11744,6 +11744,14 @@ fn operation_tool_ad_breaks(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_crate_post_save_verification_operation(entry: &mut V) {
+
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::post_save_verification::properties();
+
+}
+
+#[inline(never)]
 fn operation_tool_crate_iso_archive_operation(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -12561,6 +12569,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),
     ("ad_breaks", operation_tool_ad_breaks),
+    (crate::post_save_verification::OPERATION, operation_tool_crate_post_save_verification_operation),
     (crate::iso_archive::OPERATION, operation_tool_crate_iso_archive_operation),
     ("conversion_profiles", operation_tool_conversion_profiles),
     (crate::live_chapter_markers::OPERATION, operation_tool_crate_live_chapter_markers_operation),
