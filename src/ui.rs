@@ -5033,6 +5033,10 @@ mod ui_tests {
                 "series_load",
                 "series_plan",
                 "series_volume",
+                "series:cmd:build_plan",
+                "series:cmd:suggest_names",
+                "series:cmd:set_identity",
+                "series:cmd:report",
             ] {
                 assert!(keys.contains(&k), "the Series page is missing control {k}");
             }
@@ -5084,6 +5088,73 @@ mod ui_tests {
         assert_eq!(plan.episodes[0].file, "Example Show - S01E01.mp4");
         assert_eq!(plan.episodes[1].file, "Example Show - S01E02.mp4");
         assert!(plan.validation.ok, "{:?}", plan.validation.notes);
+
+        // Planning must synchronize the widget surface so the status readout
+        // reflects the live plan instead of a stale "No plan built" state.
+        let status = a.series.planner.status_lines();
+        assert_eq!(
+            status[0],
+            ("State".to_owned(), "Planned".to_owned()),
+            "Series page status must reflect the live plan: {status:?}"
+        );
+        assert!(
+            status[1].1.contains("2 programs"),
+            "Series page status detail must carry the planned program count: {status:?}"
+        );
+
+        // Every declared widget action must be interactive and wired.
+        a.action("series:cmd:report").unwrap();
+        let report = a
+            .series
+            .planner
+            .report()
+            .expect("report command must render and store the plan report");
+        assert!(report.contains("Series: Example Show"), "{report}");
+        assert!(a.series.note.contains("report"), "{}", a.series.note);
+
+        // Set Identity updates both the widget surface and the planned library.
+        a.series.season = "2".to_owned();
+        a.action("series:cmd:set_identity").unwrap();
+        assert_eq!(a.series.planner.plan_view().unwrap().season, "2");
+        assert_eq!(
+            a.series.plan.as_ref().unwrap().episodes[0].file,
+            "Example Show - S02E01.mp4"
+        );
+        assert!(
+            a.series.planner.report().is_none(),
+            "changing identity must clear any stale report"
+        );
+
+        // Invalid identity input must be refused without wiping the live plan.
+        a.series.season = "bad".to_owned();
+        a.action("series:cmd:set_identity").unwrap();
+        assert!(
+            a.series.note.to_lowercase().contains("season"),
+            "invalid season refusal must name season: {}",
+            a.series.note
+        );
+        assert_eq!(a.series.planner.plan_view().unwrap().season, "2");
+
+        // Suggest Names routes to the engine and produces a scoped refusal when
+        // no AI provider is configured, leaving the deterministic plan intact.
+        a.action("series:cmd:suggest_names").unwrap();
+        assert!(
+            !a.series.note.is_empty(),
+            "suggest_names must report its outcome or refusal"
+        );
+        assert!(a.series.plan.is_some());
+
+        // Build Plan rebuilds the plan from the form and request file.
+        a.series.season.clear();
+        a.action("series:cmd:build_plan").unwrap();
+        assert_eq!(
+            a.series.planner.status_lines()[0],
+            ("State".to_owned(), "Planned".to_owned())
+        );
+        assert_eq!(
+            a.series.plan.as_ref().unwrap().episodes[0].file,
+            "Example Show - S01E01.mp4"
+        );
 
         // The volume check reads the free space of the named library root.
         a.action("series_volume").unwrap();

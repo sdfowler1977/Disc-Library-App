@@ -20,33 +20,84 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use crate::disc::{clean, R};
 use crate::library::episode_name;
 use crate::series::label_info;
 use serde_json::{json, Value as V};
 
-/// The byte cap one path component may reach. A file system component holds
-/// 255 bytes; a component that reaches further is truncated.
+/// The byte cap one path component may reach.
+/// Reference: IEEE Std 1003.1 (POSIX `NAME_MAX = 255` bytes) and Win32/NTFS
+/// `MAX_COMPONENT_LENGTH = 255` (documented in `docs/series-planner.md`).
 const COMPONENT_CAP: usize = 255;
 
-/// The longest opening segment a boundary hint may describe. An opening runs
-/// a few minutes at most; a longer constant first segment is the first act,
-/// not the opening.
+/// The highest season number accepted (`Season 00` for specials through
+/// `Season 999`).
+/// Reference: 3-digit numeric cap matching `src/series.rs` (`series::parse`,
+/// `999`) and documented in `docs/series-planner.md`.
+const SEASON_MAX: i32 = 999;
+
+/// Two-part episode expansion thresholds applied when at least two regular
+/// episodes establish a disc's median runtime.
+/// Reference: `src/series.rs` (`expand_tv_episodes`: median >= 18 min =
+/// 1,080,000 ms; candidate <= 110 min = 6,600,000 ms; ratio 1.7x to 2.35x) and
+/// `BUILD_PLAN.md` (two-part episode support), documented in
+/// `docs/series-planner.md`.
+const TWO_PART_MIN_MEDIAN_MS: u64 = 1_080_000;
+const TWO_PART_MAX_MS: u64 = 6_600_000;
+const TWO_PART_MIN_NUM: u128 = 17;
+const TWO_PART_MIN_DEN: u128 = 10;
+const TWO_PART_MAX_NUM: u128 = 235;
+const TWO_PART_MAX_DEN: u128 = 100;
+
+/// Extended drama episode expansion thresholds applied when at least two
+/// regular episodes establish a disc's median runtime.
+/// Reference: `src/series.rs` (`expand_tv_episodes`: median >= 30 min =
+/// 1,800,000 ms; candidate <= 90 min = 5,400,000 ms; ratio > 7/6x to <= 1.5x)
+/// and `BUILD_PLAN.md` (extended episode support), documented in
+/// `docs/series-planner.md`.
+const EXTENDED_MIN_MEDIAN_MS: u64 = 1_800_000;
+const EXTENDED_MAX_MS: u64 = 5_400_000;
+const EXTENDED_MIN_NUM: u128 = 7;
+const EXTENDED_MIN_DEN: u128 = 6;
+const EXTENDED_MAX_NUM: u128 = 15;
+const EXTENDED_MAX_DEN: u128 = 10;
+
+/// Excluded-title role classification ratios relative to the selected regular
+/// episode anchor (`< 1/4` promo, `< 2/3` featurette, `> 3/2` extended).
+/// Reference: `docs/series-planner.md` (Excluded title roles).
+const PROMO_MAX_NUM: u128 = 1;
+const PROMO_MAX_DEN: u128 = 4;
+const FEATURETTE_MAX_NUM: u128 = 2;
+const FEATURETTE_MAX_DEN: u128 = 3;
+const EXTENDED_ROLE_NUM: u128 = 3;
+const EXTENDED_ROLE_DEN: u128 = 2;
+
+/// The longest opening segment a boundary hint may describe (5 minutes). An
+/// opening runs a few minutes at most; a longer constant first segment is the
+/// first act, not the opening.
+/// Reference: `docs/series-planner.md` (Boundary-hint duration bounds).
 const OPENING_MAX_MS: u64 = 300_000;
 
-/// The longest recap segment a boundary hint may describe. A recap is short;
-/// a longer varying segment is content, not a recap.
+/// The longest recap segment a boundary hint may describe (3 minutes). A recap
+/// is short; a longer varying segment is content, not a recap.
+/// Reference: `docs/series-planner.md` (Boundary-hint duration bounds).
 const RECAP_MAX_MS: u64 = 180_000;
 
-/// The shortest credits segment a boundary hint may describe.
+/// The shortest credits segment a boundary hint may describe (30 seconds).
+/// Reference: `docs/series-planner.md` (Boundary-hint duration bounds).
 const CREDITS_MIN_MS: u64 = 30_000;
 
-/// The longest credits segment a boundary hint may describe.
+/// The longest credits segment a boundary hint may describe (10 minutes).
+/// Reference: `docs/series-planner.md` (Boundary-hint duration bounds).
 const CREDITS_MAX_MS: u64 = 600_000;
 
-/// The tolerance a compilation match allows, in percent of the summed
-/// runtime, with a floor below which a short sum is still matched.
+/// The tolerance a compilation match allows, in percent of the summed runtime,
+/// with an absolute floor below which a short sum is still matched.
+/// Reference: `BUILD_PLAN.md` (2% timing tolerance budget), `src/series.rs`
+/// (`episode_partition`: 2,000 ms exit-cell boundary tolerance), and
+/// `docs/series-planner.md`.
 const COMPILATION_TOLERANCE_PCT: u64 = 2;
 const COMPILATION_TOLERANCE_FLOOR_MS: u64 = 2_000;
 
@@ -84,6 +135,12 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        // Default values cite the built-in series detector and docs/series-planner.md:
+        // - min_title_ms: 60_000 ms (1 min) — src/series.rs forced/short title floor.
+        // - band_low / band_high: 5 / 6 — src/series.rs `cluster_in_band` 1/6 runtime band.
+        // - tolerance_ms: 1_500 ms — src/series.rs DVD edition/chapter match tolerance.
+        // - tolerance_pct: 2% — BUILD_PLAN.md 2% timing tolerance budget.
+        // - segment_min_ms: 5_000 ms (5 s) — docs/series-planner.md chapter marker floor.
         Settings {
             min_title_ms: 60_000,
             band_low: 5,
@@ -461,6 +518,91 @@ fn disc_name(label: &str, index: usize) -> String {
     }
 }
 
+/// Parse and validate one JSON title entry without silently coercing invalid
+/// fields into placeholder values.
+fn parse_title_entry(
+    v: &V,
+    label: &str,
+    disc_index: usize,
+    position: usize,
+) -> R<(i32, u64, Vec<u64>)> {
+    if !v.is_object() {
+        return Err(format!(
+            "{} title entry {} must be a JSON object",
+            disc_name(label, disc_index),
+            position + 1
+        ));
+    }
+    let title = match v.get("title") {
+        None | Some(V::Null) => i32::try_from(position + 1).map_err(|_| {
+            format!(
+                "{} carries too many titles",
+                disc_name(label, disc_index)
+            )
+        })?,
+        Some(raw) => raw
+            .as_i64()
+            .and_then(|x| i32::try_from(x).ok())
+            .filter(|&x| x >= 0)
+            .ok_or_else(|| {
+                format!(
+                    "{} title entry {} carries an invalid title number",
+                    disc_name(label, disc_index),
+                    position + 1
+                )
+            })?,
+    };
+    let duration = v
+        .get("expected_ms")
+        .and_then(V::as_u64)
+        .ok_or_else(|| {
+            format!(
+                "{} title {title} carries an invalid expected_ms duration",
+                disc_name(label, disc_index)
+            )
+        })?;
+    let starts_ms = match v.get("start_ms") {
+        None | Some(V::Null) => Vec::new(),
+        Some(V::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (clock_index, item) in items.iter().enumerate() {
+                let clock = item.as_u64().ok_or_else(|| {
+                    format!(
+                        "{} title {title} carries an invalid start_ms entry at index {clock_index}",
+                        disc_name(label, disc_index)
+                    )
+                })?;
+                out.push(clock);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "{} title {title} must carry start_ms as a list of millisecond timestamps",
+                disc_name(label, disc_index)
+            ));
+        }
+    };
+    Ok((title, duration, starts_ms))
+}
+
+/// True when a title above the core regular-episode band qualifies as a
+/// two-part or extended episode alongside at least two regular episodes.
+/// Matches `src/series.rs::expand_tv_episodes` and `BUILD_PLAN.md`.
+fn is_long_episode(duration_ms: u64, median_ms: u64) -> bool {
+    let len = u128::from(duration_ms);
+    let med = u128::from(median_ms);
+    let is_two_part = median_ms >= TWO_PART_MIN_MEDIAN_MS
+        && duration_ms <= TWO_PART_MAX_MS
+        && len * TWO_PART_MIN_DEN >= med * TWO_PART_MIN_NUM
+        && len * TWO_PART_MAX_DEN <= med * TWO_PART_MAX_NUM;
+    let is_extended = median_ms >= EXTENDED_MIN_MEDIAN_MS
+        && duration_ms <= EXTENDED_MAX_MS
+        && len * EXTENDED_MIN_DEN > med * EXTENDED_MIN_NUM
+        && len * EXTENDED_MAX_DEN <= med * EXTENDED_MAX_NUM;
+    is_two_part || is_extended
+}
+
 /// Cluster the titles of one disc into episode candidates and set-aside
 /// titles.
 ///
@@ -469,7 +611,10 @@ fn disc_name(label: &str, index: usize) -> String {
 /// the band that holds the most titles wins; a band that holds a single title
 /// yields to a band that holds several when one exists. A title that sums the
 /// shorter titles on the disc is read as the disc's compilation and is set
-/// aside before the band is chosen. Every title left outside the band is set
+/// aside before the band is chosen. When at least two regular episodes
+/// establish a median runtime, supported two-part (1.7x-2.35x, up to 110 min)
+/// and extended drama (up to 1.5x, up to 90 min) episodes are retained
+/// alongside the regular band. Every remaining title outside the band is set
 /// aside with its measured ratio: far below for a promo, below for a
 /// featurette, far above for an extended title.
 pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> {
@@ -480,11 +625,7 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
     let mut candidates: Vec<EpisodeSource> = Vec::new();
     let mut excluded: Vec<ExcludedTitle> = Vec::new();
     for (index, v) in source.titles.iter().enumerate() {
-        let title = v["title"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok())
-            .unwrap_or(index as i32 + 1);
-        let duration = v["expected_ms"].as_u64().unwrap_or(0);
+        let (title, duration, starts_ms) = parse_title_entry(v, &source.label, 0, index)?;
         if duration < settings.min_title_ms {
             excluded.push(ExcludedTitle {
                 title,
@@ -494,10 +635,6 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
             });
             continue;
         }
-        let starts_ms: Vec<u64> = v["start_ms"]
-            .as_array()
-            .map(|a| a.iter().filter_map(V::as_u64).collect())
-            .unwrap_or_default();
         candidates.push(EpisodeSource {
             title,
             duration_ms: duration,
@@ -523,9 +660,10 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
         if shorter.len() < 2 {
             continue;
         }
-        let sum: u64 = shorter.iter().sum();
-        let tolerance = (sum * COMPILATION_TOLERANCE_PCT / 100).max(COMPILATION_TOLERANCE_FLOOR_MS);
-        if candidate.duration_ms.abs_diff(sum) <= tolerance {
+        let sum: u128 = shorter.iter().map(|&d| u128::from(d)).sum();
+        let tolerance: u128 = (sum * u128::from(COMPILATION_TOLERANCE_PCT) / 100)
+            .max(u128::from(COMPILATION_TOLERANCE_FLOOR_MS));
+        if u128::from(candidate.duration_ms).abs_diff(sum) <= tolerance {
             excluded.push(ExcludedTitle {
                 title: candidate.title,
                 duration_ms: candidate.duration_ms,
@@ -551,20 +689,25 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
     // Choose the band: the anchor whose window holds the most titles wins,
     // broken by total runtime, then by the earliest clock, then by the
     // smallest title number. A single-title band yields to a multi-title
-    // band when one exists.
-    let band_of = |anchor: &EpisodeSource| -> (u64, u64) {
+    // band when one exists. All arithmetic runs in u128 so any u64 runtime
+    // stays free of multiplication or summation overflow.
+    let band_of = |anchor: &EpisodeSource| -> (u128, u128) {
+        let anchor_ms = u128::from(anchor.duration_ms);
         (
-            anchor.duration_ms * settings.band_low / settings.band_high,
-            anchor.duration_ms * settings.band_high / settings.band_low,
+            anchor_ms * u128::from(settings.band_low) / u128::from(settings.band_high),
+            anchor_ms * u128::from(settings.band_high) / u128::from(settings.band_low),
         )
     };
-    let key_of = |index: usize| -> (usize, u64, std::cmp::Reverse<u64>, std::cmp::Reverse<i32>) {
+    let key_of = |index: usize| -> (usize, u128, std::cmp::Reverse<u64>, std::cmp::Reverse<i32>) {
         let (low, high) = band_of(pool[index]);
         let members: Vec<&&EpisodeSource> = pool
             .iter()
-            .filter(|c| c.duration_ms >= low && c.duration_ms <= high)
+            .filter(|c| {
+                let d = u128::from(c.duration_ms);
+                d >= low && d <= high
+            })
             .collect();
-        let total: u64 = members.iter().map(|c| c.duration_ms).sum();
+        let total: u128 = members.iter().map(|c| u128::from(c.duration_ms)).sum();
         let first_clock = members
             .iter()
             .filter_map(|c| c.starts_ms.first().copied())
@@ -603,12 +746,34 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
     let center = pool[best].duration_ms;
 
     let mut episodes: Vec<EpisodeSource> = Vec::new();
+    let mut outside: Vec<&EpisodeSource> = Vec::new();
     for candidate in pool {
-        if candidate.duration_ms >= low && candidate.duration_ms <= high {
+        let d = u128::from(candidate.duration_ms);
+        if d >= low && d <= high {
+            episodes.push(candidate.clone());
+        } else {
+            outside.push(candidate);
+        }
+    }
+
+    // Retain supported two-part and extended drama episodes when at least two
+    // regular episodes establish the disc's median episode runtime.
+    let core_median = if episodes.len() >= 2 {
+        let mut sorted_ms: Vec<u64> = episodes.iter().map(|e| e.duration_ms).collect();
+        sorted_ms.sort_unstable();
+        Some(sorted_ms[sorted_ms.len() / 2])
+    } else {
+        None
+    };
+
+    let center_u128 = u128::from(center);
+    for candidate in outside {
+        if core_median.is_some_and(|median_ms| is_long_episode(candidate.duration_ms, median_ms)) {
             episodes.push(candidate.clone());
             continue;
         }
-        let (role, reason) = if candidate.duration_ms * 4 < center {
+        let d = u128::from(candidate.duration_ms);
+        let (role, reason) = if d * PROMO_MAX_DEN < center_u128 * PROMO_MAX_NUM {
             (
                 TitleRole::Promo,
                 format!(
@@ -616,7 +781,7 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
                     candidate.duration_ms
                 ),
             )
-        } else if candidate.duration_ms * 3 < center * 2 {
+        } else if d * FEATURETTE_MAX_DEN < center_u128 * FEATURETTE_MAX_NUM {
             (
                 TitleRole::Featurette,
                 format!(
@@ -624,7 +789,7 @@ pub fn cluster_disc(source: &DiscSource, settings: &Settings) -> R<DiscCluster> 
                     candidate.duration_ms
                 ),
             )
-        } else if candidate.duration_ms * 2 > center * 3 {
+        } else if d * EXTENDED_ROLE_DEN > center_u128 * EXTENDED_ROLE_NUM {
             (
                 TitleRole::Extended,
                 format!(
@@ -695,7 +860,7 @@ fn season_of(cluster: &DiscCluster, request: &PlannerRequest) -> i32 {
 fn order_discs(
     clusters: &[DiscCluster],
     request: &PlannerRequest,
-) -> (OrderingEvidence, Vec<DiscPlan>, Vec<String>) {
+) -> R<(OrderingEvidence, Vec<DiscPlan>, Vec<String>)> {
     let numbered = clusters.iter().filter(|c| c.disc.is_some()).count();
     let evidence = if numbered == clusters.len() {
         OrderingEvidence::DiscNumbers
@@ -770,14 +935,22 @@ fn order_discs(
         let mut duplicates: Vec<ExcludedTitle> = Vec::new();
         if !cluster.episodes.is_empty() {
             let last = counters.get(&season).copied();
-            let base = cluster.first.unwrap_or_else(|| last.map(|x| x + 1).unwrap_or(1));
+            let base = match cluster.first {
+                Some(first) => first,
+                None => match last {
+                    Some(x) => x
+                        .checked_add(1)
+                        .ok_or_else(|| "Check the first episode number".to_owned())?,
+                    None => 1,
+                },
+            };
             if let Some(prev) = last {
                 if base <= prev {
                     notes.push(format!(
                         "{} repeats episodes already planned",
                         disc_name(&cluster.label, index)
                     ));
-                } else if base > prev + 1 {
+                } else if prev.checked_add(1).is_some_and(|next| base > next) {
                     notes.push(format!(
                         "Episodes {}..{} are missing between discs",
                         prev + 1,
@@ -792,7 +965,11 @@ fn order_discs(
             }
             let prev = last.unwrap_or(0);
             for (offset, candidate) in cluster.episodes.iter().enumerate() {
-                let number = base + offset as i32;
+                let offset_i32 = i32::try_from(offset)
+                    .map_err(|_| "Check the first episode number".to_owned())?;
+                let number = base
+                    .checked_add(offset_i32)
+                    .ok_or_else(|| "Check the first episode number".to_owned())?;
                 let planned = PlannedEpisode {
                     season,
                     episode: number,
@@ -816,7 +993,11 @@ fn order_discs(
                     episodes.push(planned);
                 }
             }
-            let last_number = base + cluster.episodes.len() as i32 - 1;
+            let span = i32::try_from(cluster.episodes.len() - 1)
+                .map_err(|_| "Check the first episode number".to_owned())?;
+            let last_number = base
+                .checked_add(span)
+                .ok_or_else(|| "Check the first episode number".to_owned())?;
             counters.insert(season, prev.max(last_number));
         }
         discs.push(DiscPlan {
@@ -828,7 +1009,7 @@ fn order_discs(
             duplicates,
         });
     }
-    (evidence, discs, notes)
+    Ok((evidence, discs, notes))
 }
 
 /// The segments one episode's chapter clocks leave: the runs between the
@@ -859,8 +1040,9 @@ fn segments_of(episode: &PlannedEpisode, settings: &Settings) -> Vec<u64> {
 /// which is the configured milliseconds or the configured percent of the
 /// larger of the two, whichever is greater.
 fn agrees(a: u64, b: u64, settings: &Settings) -> bool {
-    let tolerance = settings.tolerance_ms.max(a.max(b) * settings.tolerance_pct / 100);
-    a.abs_diff(b) <= tolerance
+    let tolerance = u128::from(settings.tolerance_ms)
+        .max(u128::from(a.max(b)) * u128::from(settings.tolerance_pct) / 100);
+    u128::from(a.abs_diff(b)) <= tolerance
 }
 
 /// The largest agreement class among the lengths: the value that the most
@@ -910,8 +1092,9 @@ fn short_varying(values: &[(i32, u64)], settings: &Settings) -> bool {
     }
     let max = values.iter().map(|(_, value)| *value).max().unwrap_or(0);
     let min = values.iter().map(|(_, value)| *value).min().unwrap_or(0);
-    let tolerance = settings.tolerance_ms.max(max * settings.tolerance_pct / 100);
-    max - min > tolerance
+    let tolerance = u128::from(settings.tolerance_ms)
+        .max(u128::from(max) * u128::from(settings.tolerance_pct) / 100);
+    u128::from(max - min) > tolerance
 }
 
 /// Build one hint from an agreement class.
@@ -1059,12 +1242,13 @@ fn is_reserved(name: &str) -> bool {
         || ((upper.starts_with("COM") || upper.starts_with("LPT")) && upper.len() == 4)
 }
 
-/// Truncate a component to the file system cap on a character boundary.
+/// Truncate a component to the file system cap on a character boundary without
+/// exceeding `COMPONENT_CAP`.
 fn cap_component(s: &str) -> String {
     if s.len() <= COMPONENT_CAP {
         return s.to_owned();
     }
-    s[..s.ceil_char_boundary(COMPONENT_CAP)].to_owned()
+    s[..s.floor_char_boundary(COMPONENT_CAP)].to_owned()
 }
 
 /// Clean one path component for the planned library: the illegal characters
@@ -1128,7 +1312,7 @@ fn episode_stem(show: &str, season: i32, episode: i32, title: Option<&str>, exte
     let budget = cap.saturating_sub(fixed).min(show.len());
     format!(
         "{}{}",
-        &show[..show.ceil_char_boundary(budget)],
+        &show[..show.floor_char_boundary(budget)],
         &suffix[show.len()..]
     )
 }
@@ -1144,13 +1328,14 @@ fn join_path(destination: &str, show_folder: &str, folder: &str, file: &str) -> 
 
 /// Clean a planned file extension: the dots and the surrounding space give
 /// way, an empty extension falls back to the product's delivery container,
-/// and anything else must be short and plain.
+/// and anything else must be plain ASCII alphanumeric and fit inside the
+/// filesystem component cap alongside its leading dot.
 fn clean_extension(raw: &str) -> R<String> {
     let trimmed = raw.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
         return Ok("mp4".into());
     }
-    if trimmed.len() > 8 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if 1 + trimmed.len() >= COMPONENT_CAP || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(format!("Check the file extension {raw:?}"));
     }
     Ok(trimmed.to_ascii_lowercase())
@@ -1234,6 +1419,77 @@ fn episodes_path_unique<'a>(paths: &mut Vec<&'a str>, path: &'a str) -> bool {
     }
 }
 
+/// Cluster independent input discs across the available CPU cores with bounded
+/// scheduling, deterministic input-order result assembly, and cooperative
+/// cancellation. Single-disc inputs or single-core hosts execute inline.
+fn cluster_discs_with<F>(discs: &[DiscSource], work: F) -> R<Vec<DiscCluster>>
+where
+    F: Fn(&DiscSource) -> R<DiscCluster> + Sync,
+{
+    if crate::net::operation_cancelled() {
+        return Err("Series planning cancelled".into());
+    }
+    if discs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = cores.min(discs.len()).max(1);
+    let token = crate::net::operation_token();
+    if workers == 1 {
+        let mut out = Vec::with_capacity(discs.len());
+        for source in discs {
+            if token
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+            {
+                return Err("Series planning cancelled".into());
+            }
+            out.push(work(source)?);
+        }
+        return Ok(out);
+    }
+
+    let chunk_size = discs.len().div_ceil(workers);
+    let mut slots: Vec<Option<R<DiscCluster>>> = (0..discs.len()).map(|_| None).collect();
+    let run_chunk = |sources: &[DiscSource], out: &mut [Option<R<DiscCluster>>]| {
+        for (source, slot) in sources.iter().zip(out.iter_mut()) {
+            if token
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+            {
+                *slot = Some(Err("Series planning cancelled".into()));
+                break;
+            }
+            *slot = Some(work(source));
+        }
+    };
+
+    std::thread::scope(|scope| -> R<()> {
+        let mut pairs = discs
+            .chunks(chunk_size)
+            .zip(slots.chunks_mut(chunk_size));
+        let caller = pairs.next().expect("non-empty disc list has first chunk");
+        for (src_chunk, out_chunk) in pairs {
+            let job = &run_chunk;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || job(src_chunk, out_chunk))
+                .map_err(|e| format!("Cannot start series planner worker: {e}"))?;
+        }
+        run_chunk(caller.0, caller.1);
+        Ok(())
+    })?;
+
+    if crate::net::operation_cancelled() {
+        return Err("Series planning cancelled".into());
+    }
+    let mut clusters = Vec::with_capacity(discs.len());
+    for slot in slots {
+        let cluster = slot.unwrap_or_else(|| Err("Series planning cancelled".into()))?;
+        clusters.push(cluster);
+    }
+    Ok(clusters)
+}
+
 /// Plan one series library: cluster every disc, order the discs, number the
 /// episodes, read the boundary hints, name every episode and validate the
 /// result.
@@ -1247,7 +1503,7 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
         return Err("Name the discs of the series".into());
     }
     if let Some(season) = request.season {
-        if !(0..=999).contains(&season) {
+        if !(0..=SEASON_MAX).contains(&season) {
             return Err("Check the season number".into());
         }
     }
@@ -1261,18 +1517,22 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
         if source.disc.is_some_and(|disc| disc < 0) {
             return Err("Check the disc number".into());
         }
-        if source.first.is_some_and(|first| first < 0) {
-            return Err("Check the first episode number".into());
+        if let Some(first) = source.first {
+            if first < 0
+                || i32::try_from(source.titles.len())
+                    .ok()
+                    .and_then(|count| first.checked_add(count))
+                    .is_none()
+            {
+                return Err("Check the first episode number".into());
+            }
         }
     }
     let extension = clean_extension(&request.extension)?;
     let destination = request.destination.trim().trim_end_matches('/').to_owned();
 
-    let mut clusters = Vec::new();
-    for source in &request.discs {
-        clusters.push(cluster_disc(source, &settings)?);
-    }
-    let (ordering, mut discs, mut notes) = order_discs(&clusters, request);
+    let clusters = cluster_discs_with(&request.discs, |source| cluster_disc(source, &settings))?;
+    let (ordering, mut discs, mut notes) = order_discs(&clusters, request)?;
 
     // Name every planned episode for the library.
     let show_folder = match request.year {
@@ -1334,6 +1594,59 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
     Ok(plan)
 }
 
+/// Update the planned library's season, folders, file names, and paths after
+/// an explicit identity update on the Series Planner surface, preserving any
+/// episode title suffixes and re-running path validation.
+pub(crate) fn reapply_season(plan: &mut Plan, season: i32) -> R<()> {
+    if !(0..=SEASON_MAX).contains(&season) {
+        return Err("Check the season number".into());
+    }
+    let folder = season_folder(season);
+    let ext_suffix = format!(".{}", plan.extension);
+    for disc in &mut plan.discs {
+        for episode in &mut disc.episodes {
+            let old_base = episode_name(
+                &plan.show,
+                episode.season.max(0) as u64,
+                episode.episode.max(0) as u64,
+            );
+            let old_stem = episode
+                .file
+                .strip_suffix(&ext_suffix)
+                .unwrap_or(&episode.file);
+            let title = old_stem
+                .strip_prefix(&old_base)
+                .and_then(|rest| rest.strip_prefix(" - "))
+                .map(str::to_owned);
+            episode.season = season;
+            episode.folder = folder.clone();
+            let stem = episode_stem(
+                &plan.show,
+                episode.season,
+                episode.episode,
+                title.as_deref(),
+                &plan.extension,
+            );
+            episode.file = format!("{stem}.{}", plan.extension);
+            episode.path = join_path(
+                &plan.destination,
+                &plan.show_folder,
+                &episode.folder,
+                &episode.file,
+            );
+        }
+    }
+    plan.episodes = plan
+        .discs
+        .iter()
+        .flat_map(|disc| disc.episodes.iter().cloned())
+        .collect();
+    plan.episodes
+        .sort_by_key(|episode| (episode.season, episode.episode));
+    plan.validation = validate(plan);
+    Ok(())
+}
+
 /// Resolve an optional `request_file` path on a JSON request object.
 ///
 /// When `request_file` names a JSON file on disk, its object provides the base
@@ -1391,54 +1704,119 @@ fn resolve_request_value(value: &V) -> R<V> {
 pub(crate) fn request_of(value: &V) -> R<PlannerRequest> {
     let resolved = resolve_request_value(value)?;
     let value = &resolved;
-    let show = value["show"].as_str().unwrap_or("").trim().to_owned();
+    if !value.is_object() {
+        return Err("The series request must be a JSON object".into());
+    }
+    let show = match value.get("show") {
+        None | Some(V::Null) => String::new(),
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| "Check the series name".to_owned())?
+            .trim()
+            .to_owned(),
+    };
     if show.is_empty() {
         return Err("Name the series".into());
     }
-    let year = value["year"]
-        .as_u64()
-        .and_then(|year| u16::try_from(year).ok());
-    let season = value["season"]
-        .as_i64()
-        .and_then(|season| i32::try_from(season).ok());
-    let destination = value["destination"].as_str().unwrap_or("").trim().to_owned();
-    let extension = value["extension"].as_str().unwrap_or("").to_owned();
+    let year = match value.get("year") {
+        None | Some(V::Null) => None,
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|y| u16::try_from(y).ok())
+                .filter(|&y| y > 0)
+                .ok_or_else(|| {
+                    "Check the series year: expected a whole number between 1 and 65535".to_owned()
+                })?;
+            Some(parsed)
+        }
+    };
+    let season = match value.get("season") {
+        None | Some(V::Null) => None,
+        Some(raw) => {
+            let parsed = raw
+                .as_i64()
+                .and_then(|s| i32::try_from(s).ok())
+                .ok_or_else(|| "Check the season number".to_owned())?;
+            Some(parsed)
+        }
+    };
+    let destination = match value.get("destination") {
+        None | Some(V::Null) => String::new(),
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| "Check the destination path".to_owned())?
+            .trim()
+            .to_owned(),
+    };
+    let extension = match value.get("extension") {
+        None | Some(V::Null) => String::new(),
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| "Check the file extension".to_owned())?
+            .to_owned(),
+    };
     let mut episode_titles = BTreeMap::new();
-    if let Some(map) = value["episode_titles"].as_object() {
-        for (key, title) in map {
-            if let (Ok(number), Some(title)) = (key.parse::<i32>(), title.as_str()) {
-                episode_titles.insert(number, title.to_owned());
+    match value.get("episode_titles") {
+        None | Some(V::Null) => {}
+        Some(V::Object(map)) => {
+            for (key, title) in map {
+                let number = key
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| format!("Check the episode title key {key:?}"))?;
+                let text = title
+                    .as_str()
+                    .ok_or_else(|| format!("Check the episode title for episode {number}"))?;
+                episode_titles.insert(number, text.to_owned());
             }
         }
+        Some(_) => return Err("Check the episode titles".into()),
     }
-    let discs_value = value["discs"]
-        .as_array()
+    let discs_value = value
+        .get("discs")
+        .and_then(V::as_array)
         .ok_or("Name the discs of the series")?;
-    let mut discs = Vec::new();
+    let mut discs = Vec::with_capacity(discs_value.len());
     for (index, disc) in discs_value.iter().enumerate() {
-        let label = disc["label"].as_str().unwrap_or("").trim().to_owned();
-        let number = disc["disc"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok());
-        let first = disc["first"]
-            .as_i64()
-            .and_then(|x| i32::try_from(x).ok());
-        let titles_value = disc["titles"]
-            .as_array()
+        if !disc.is_object() {
+            return Err(format!("input disc {} must be a JSON object", index + 1));
+        }
+        let label = match disc.get("label") {
+            None | Some(V::Null) => String::new(),
+            Some(raw) => raw
+                .as_str()
+                .ok_or_else(|| format!("input disc {} carries an invalid label", index + 1))?
+                .trim()
+                .to_owned(),
+        };
+        let number = match disc.get("disc") {
+            None | Some(V::Null) => None,
+            Some(raw) => Some(
+                raw.as_i64()
+                    .and_then(|x| i32::try_from(x).ok())
+                    .ok_or_else(|| "Check the disc number".to_owned())?,
+            ),
+        };
+        let first = match disc.get("first") {
+            None | Some(V::Null) => None,
+            Some(raw) => Some(
+                raw.as_i64()
+                    .and_then(|x| i32::try_from(x).ok())
+                    .ok_or_else(|| "Check the first episode number".to_owned())?,
+            ),
+        };
+        let titles_value = disc
+            .get("titles")
+            .and_then(V::as_array)
             .ok_or_else(|| format!("{} carries no titles", disc_name(&label, index)))?;
-        let mut titles = Vec::new();
+        let mut titles = Vec::with_capacity(titles_value.len());
         for (position, title) in titles_value.iter().enumerate() {
-            let number = title["title"]
-                .as_i64()
-                .and_then(|x| i32::try_from(x).ok())
-                .unwrap_or(position as i32 + 1);
-            let duration = title["expected_ms"].as_u64().unwrap_or(0);
-            let starts: Vec<u64> = title["start_ms"]
-                .as_array()
-                .map(|a| a.iter().filter_map(V::as_u64).collect())
-                .unwrap_or_default();
+            let (title_number, duration, starts) =
+                parse_title_entry(title, &label, index, position)?;
             titles.push(json!({
-                "title": number,
+                "title": title_number,
                 "expected_ms": duration,
                 "start_ms": starts,
             }));
@@ -1665,6 +2043,8 @@ mod tests {
 
     #[test]
     fn an_extended_title_is_set_aside_above_the_band() {
+        // 120 min (7_200_000 ms) exceeds both the 110-min two-part cap and the
+        // 2.35x ratio ceiling for a 44-min series, so it is excluded as Extended.
         let source = disc(
             "EXAMPLE SHOW S01 D1",
             Some(1),
@@ -1672,7 +2052,7 @@ mod tests {
             vec![
                 title(1, EPISODE_MS, &[]),
                 title(2, EPISODE_MS, &[]),
-                title(3, 6_000_000, &[]),
+                title(3, 7_200_000, &[]),
             ],
         );
         let cluster = cluster_disc(&source, &Settings::default()).unwrap();
@@ -1687,6 +2067,220 @@ mod tests {
             .collect();
         assert_eq!(extended.len(), 1);
         assert_eq!(extended[0].title, 3);
+    }
+
+    #[test]
+    fn two_part_and_extended_episodes_are_retained_alongside_regular_episodes() {
+        // Two 40-min episodes and a 75-min two-part finale (1.875x, <= 110 min).
+        let two_part = disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(1),
+            vec![
+                title(1, 2_400_000, &[]),
+                title(2, 2_400_000, &[]),
+                title(3, 4_500_000, &[]),
+            ],
+        );
+        let cluster = cluster_disc(&two_part, &Settings::default()).unwrap();
+        assert_eq!(
+            cluster.episodes.iter().map(|e| e.title).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "75-min two-part episode must be retained alongside 40-min episodes"
+        );
+        assert!(cluster.excluded.is_empty(), "{:?}", cluster.excluded);
+
+        // Two 40-min episodes and a 56-min extended drama episode (1.4x, <= 90 min).
+        let extended_drama = disc(
+            "EXAMPLE SHOW S01 D2",
+            Some(2),
+            Some(4),
+            vec![
+                title(1, 2_400_000, &[]),
+                title(2, 2_400_000, &[]),
+                title(3, 3_360_000, &[]),
+            ],
+        );
+        let cluster = cluster_disc(&extended_drama, &Settings::default()).unwrap();
+        assert_eq!(
+            cluster.episodes.iter().map(|e| e.title).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "56-min extended drama episode must be retained alongside 40-min episodes"
+        );
+
+        // Three 22-min sitcom episodes and a 44-min two-part episode (2.0x, <= 110 min).
+        let sitcom = disc(
+            "EXAMPLE SHOW S01 D3",
+            Some(3),
+            Some(7),
+            vec![
+                title(1, 1_320_000, &[]),
+                title(2, 1_320_000, &[]),
+                title(3, 1_320_000, &[]),
+                title(4, 2_640_000, &[]),
+            ],
+        );
+        let cluster = cluster_disc(&sitcom, &Settings::default()).unwrap();
+        assert_eq!(
+            cluster.episodes.iter().map(|e| e.title).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "44-min two-part sitcom episode must be retained alongside 22-min episodes"
+        );
+    }
+
+    #[test]
+    fn invalid_request_fields_are_refused_without_silent_coercion() {
+        let base_disc = json!({
+            "label": "EXAMPLE SHOW S01 D1",
+            "disc": 1,
+            "titles": [
+                {"title": 1, "expected_ms": EPISODE_MS}
+            ]
+        });
+
+        // Out-of-range year (70000) and zero year must fail rather than becoming None.
+        let err = request_of(&json!({"show": "Example", "year": 70000, "discs": [base_disc]}))
+            .expect_err("year 70000 must be refused");
+        assert!(err.to_lowercase().contains("year"), "{err}");
+
+        let err = request_of(&json!({"show": "Example", "year": 0, "discs": [base_disc]}))
+            .expect_err("year 0 must be refused");
+        assert!(err.to_lowercase().contains("year"), "{err}");
+
+        let err = request_of(&json!({"show": "Example", "year": "2020", "discs": [base_disc]}))
+            .expect_err("string year must be refused");
+        assert!(err.to_lowercase().contains("year"), "{err}");
+
+        // Invalid season string must fail rather than becoming None.
+        let err = request_of(&json!({"show": "Example", "season": "one", "discs": [base_disc]}))
+            .expect_err("string season must be refused");
+        assert!(err.to_lowercase().contains("season"), "{err}");
+
+        // Malformed expected_ms must fail rather than becoming 0 ms.
+        let err = request_of(&json!({
+            "show": "Example",
+            "discs": [{
+                "label": "EXAMPLE SHOW S01 D1",
+                "disc": 1,
+                "titles": [
+                    {"title": 1, "expected_ms": EPISODE_MS},
+                    {"title": 2, "expected_ms": "not-a-duration"}
+                ]
+            }]
+        }))
+        .expect_err("string expected_ms must be refused");
+        assert!(err.contains("expected_ms"), "{err}");
+
+        // Missing expected_ms must fail rather than becoming 0 ms.
+        let err = request_of(&json!({
+            "show": "Example",
+            "discs": [{
+                "label": "EXAMPLE SHOW S01 D1",
+                "disc": 1,
+                "titles": [{"title": 1}]
+            }]
+        }))
+        .expect_err("missing expected_ms must be refused");
+        assert!(err.contains("expected_ms"), "{err}");
+
+        // Invalid start_ms entry must fail rather than being silently filtered out.
+        let err = request_of(&json!({
+            "show": "Example",
+            "discs": [{
+                "label": "EXAMPLE SHOW S01 D1",
+                "disc": 1,
+                "titles": [{"title": 1, "expected_ms": EPISODE_MS, "start_ms": [0, "bad"]}]
+            }]
+        }))
+        .expect_err("malformed start_ms must be refused");
+        assert!(err.contains("start_ms"), "{err}");
+    }
+
+    #[test]
+    fn huge_u64_duration_does_not_overflow_or_panic() {
+        let single = request(vec![disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(1),
+            vec![title(1, u64::MAX, &[])],
+        )]);
+        let planned = plan(&single).expect("u64::MAX runtime must not panic");
+        assert_eq!(planned.episodes.len(), 1);
+        assert_eq!(planned.episodes[0].duration_ms, u64::MAX);
+
+        let mixed = request(vec![disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(1),
+            vec![
+                title(1, EPISODE_MS, &[0, 45_000, 2_500_000]),
+                title(2, EPISODE_MS, &[0, 45_000, 2_500_000]),
+                title(3, u64::MAX, &[]),
+            ],
+        )]);
+        let planned = plan(&mixed).expect("mixed u64::MAX runtime must not panic");
+        assert_eq!(planned.episodes.len(), 2);
+        assert_eq!(planned.discs[0].excluded.len(), 1);
+        assert_eq!(planned.discs[0].excluded[0].role, TitleRole::Extended);
+    }
+
+    #[test]
+    fn multi_disc_clustering_uses_multiple_cores_and_is_deterministic() {
+        let discs: Vec<DiscSource> = (1..=8)
+            .map(|d| {
+                disc(
+                    &format!("EXAMPLE SHOW S01 D{d}"),
+                    Some(d),
+                    Some((d - 1) * 2 + 1),
+                    vec![
+                        title(1, EPISODE_MS, &[0, 45_000]),
+                        title(2, EPISODE_MS, &[0, 45_000]),
+                    ],
+                )
+            })
+            .collect();
+        let settings = Settings::default();
+        let caller = std::thread::current().id();
+        let threads = std::sync::Mutex::new(Vec::new());
+        let parallel = cluster_discs_with(&discs, |source| {
+            threads.lock().unwrap().push(std::thread::current().id());
+            cluster_disc(source, &settings)
+        })
+        .expect("parallel clustering succeeds");
+        let sequential: Vec<DiscCluster> = discs
+            .iter()
+            .map(|source| cluster_disc(source, &settings).unwrap())
+            .collect();
+        assert_eq!(parallel.len(), sequential.len());
+        for (a, b) in parallel.iter().zip(sequential.iter()) {
+            assert_eq!(a.label, b.label);
+            assert_eq!(a.disc, b.disc);
+            assert_eq!(a.episodes.len(), b.episodes.len());
+        }
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            let seen = threads.into_inner().unwrap();
+            assert!(
+                seen.iter().any(|id| *id != caller),
+                "multi-disc clustering must dispatch work onto worker threads when multiple cores exist"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_component_truncation_never_exceeds_component_cap() {
+        let multibyte = "é".repeat(200);
+        let capped = clean_component(&multibyte);
+        assert!(capped.len() <= COMPONENT_CAP, "len={}", capped.len());
+        let mut req = request(vec![disc(
+            "EXAMPLE SHOW S01 D1",
+            Some(1),
+            Some(1),
+            vec![title(1, EPISODE_MS, &[])],
+        )]);
+        req.show = multibyte;
+        let planned = plan(&req).expect("multibyte show name plans cleanly");
+        assert!(planned.validation.ok, "{:?}", planned.validation.notes);
+        assert!(planned.episodes[0].file.len() <= COMPONENT_CAP);
     }
 
     #[test]

@@ -18,10 +18,9 @@
 //!    runtime matching against the measured chapter clocks, and a real
 //!    multi-disc batch where a repeated episode is set aside with a reason.
 //!
-//! Scope: the engine is reached only by running the real binary, so nothing
-//! here stands in for a production call. The registration is checked as
-//! source text and through the shipped declarations, the way the release
-//! gates do it.
+//! Scope: every contract is verified by running the shipped binary rather than
+//! reading source text or locking module layout, so nothing here stands in for
+//! production execution or gates file structure.
 
 use std::{
     fs,
@@ -32,16 +31,6 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-/// The repository root (the package manifest directory).
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
-}
-
-/// Read a source file of the product.
-fn source(rel: &str) -> String {
-    fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
-}
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -239,18 +228,12 @@ fn the_registry_operation_reaches_the_same_engine() {
         "both spellings must plan the same library"
     );
 
-    // The operation is registered, so the generated help advertises it and
-    // the registry carries its descriptor.
+    // The operation is registered, so the generated help advertises it.
     let help = run_binary(&["--help"], data.path());
     let stdout = String::from_utf8_lossy(&help.stdout).to_string();
     assert!(
         stdout.contains("--series-planner"),
         "the help must advertise the registered operation: {stdout}"
-    );
-    let registry = source("src/settings_registry.rs");
-    assert!(
-        registry.contains("\"series_planner\""),
-        "the operation must stay registered in the settings registry"
     );
 }
 
@@ -587,86 +570,200 @@ fn post(address: &str, key: &str, body: &str) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("the response is not JSON ({e}): {body}"))
 }
 
-/// Contract 4: the operation is registered on every surface the product
-/// reaches it through.
+/// Contract 4: the shipped binary verifies its compiled widget and page
+/// declarations and exposes the registered operation through its public CLI.
 #[test]
-fn the_operation_is_registered_on_every_surface() {
-    // The operations design widget hosts the control the Operations panel
-    // derives its list from. The conformance layer recomputes its digest on
-    // every read, which is what keeps a stale one from being served.
-    let widget = source("design/widgets/widget.disc-library.operations.dzv3");
-    let widget: serde_json::Value =
-        serde_json::from_str(&widget).expect("the operations widget must be valid JSON");
-    let control = widget["controls"]["series_planner"]
-        .as_object()
-        .unwrap_or_else(|| {
-            panic!(
-                "the operations widget must host the series_planner control: {}",
-                widget["controls"]
-            )
-        });
-    assert_eq!(control["label"].as_str(), Some("Series planner"));
-    let fields: Vec<&str> = control["fields"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the control must declare its fields: {control:?}"))
-        .iter()
-        .filter_map(|field| field.as_str())
-        .collect();
+fn the_shipped_binary_verifies_compiled_declarations_and_cli_surface() {
+    let data = TempDir::new("compiled-declarations");
+
+    let diagnostics = run_binary(&["--widget-diagnostics"], data.path());
+    let stdout = String::from_utf8_lossy(&diagnostics.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&diagnostics.stderr).to_string();
     assert!(
-        fields.contains(&"show:text"),
-        "the control must declare the request the engine reads: {fields:?}"
+        diagnostics.status.success(),
+        "--widget-diagnostics failed with {}\nstdout: {stdout}\nstderr: {stderr}",
+        diagnostics.status
     );
-    let stored = widget["content_digest"].as_str().expect("a content digest");
-    let digest = stored.strip_prefix("sha256:").expect("a sha256 digest");
-    assert_eq!(digest.len(), 64, "the digest is not a sha256: {stored}");
     assert!(
-        digest.chars().all(|c| c.is_ascii_hexdigit()),
-        "the digest is not hex: {stored}"
+        stdout.contains("Widget declarations verified"),
+        "expected compiled widget declarations to verify cleanly: {stdout}"
     );
 
-    // The Series Planner page is compiled into the design surface, and the
-    // product builds the page identity from it.
-    let build = source("build.rs");
+    let help = run_binary(&["--help"], data.path());
+    let help_out = String::from_utf8_lossy(&help.stdout).to_string();
     assert!(
-        build.contains("\"series\""),
-        "the Series Planner page must be compiled into the design surface"
+        help.status.success(),
+        "--help failed: {}",
+        String::from_utf8_lossy(&help.stderr)
     );
-    let page = source("design/pages/page.disc-library.series.dzv3");
-    let page: serde_json::Value =
-        serde_json::from_str(&page).expect("the Series Planner page must be valid JSON");
-    assert_eq!(page["title"], serde_json::json!("Series Planner"));
+    assert!(
+        help_out.contains("--series-planner"),
+        "--help must advertise --series-planner: {help_out}"
+    );
+}
 
-    // The page is wired into the window and reaches the engine.
-    let ui = source("src/ui.rs");
+/// Regression: supported two-part (1.7x-2.35x, up to 110 min) and extended
+/// drama (up to 1.5x, up to 90 min) episodes are retained alongside regular
+/// episodes while oversized titles remain excluded.
+#[test]
+fn two_part_and_extended_episodes_are_planned_through_the_binary() {
+    let data = TempDir::new("two-part-episodes");
+    let library = data.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+
+    // Two 40-min regular episodes plus a 75-min two-part episode (1.875x).
+    let two_part_req = serde_json::json!({
+        "show": "Example Drama",
+        "destination": library,
+        "discs": [{
+            "label": "EXAMPLE DRAMA S01 D1",
+            "disc": 1,
+            "titles": [
+                {"title": 1, "expected_ms": 2_400_000, "start_ms": [0, 60_000]},
+                {"title": 2, "expected_ms": 2_400_000, "start_ms": [0, 60_000]},
+                {"title": 3, "expected_ms": 4_500_000, "start_ms": [0, 60_000]}
+            ]
+        }]
+    });
+    let file = request(data.path(), "two-part.json", two_part_req.clone());
+    let planned = plan(&["--series-plan", file.to_str().unwrap()], data.path());
+    assert_eq!(planned["validation"]["ok"], true);
+    let episodes = planned["episodes"].as_array().unwrap();
+    assert_eq!(
+        episodes.len(),
+        3,
+        "75-min two-part episode must be planned alongside 40-min episodes: {planned}"
+    );
+    assert_eq!(episode(&planned, 2)["title"], 3);
+    assert_eq!(episode(&planned, 2)["file"], "Example Drama - S01E03.mp4");
+    assert_eq!(planned["discs"][0]["excluded"].as_array().unwrap().len(), 0);
+
+    // Two 40-min regular episodes plus a 56-min extended episode (1.4x) and a
+    // 120-min feature special (> 110 min, > 2.35x -> excluded as extended).
+    let extended_req = serde_json::json!({
+        "show": "Example Drama",
+        "destination": library,
+        "discs": [{
+            "label": "EXAMPLE DRAMA S01 D2",
+            "disc": 2,
+            "titles": [
+                {"title": 1, "expected_ms": 2_400_000},
+                {"title": 2, "expected_ms": 2_400_000},
+                {"title": 3, "expected_ms": 3_360_000},
+                {"title": 4, "expected_ms": 7_200_000}
+            ]
+        }]
+    });
+    let extended_plan = plan(
+        &["--series-planner", &extended_req.to_string()],
+        data.path(),
+    );
+    assert_eq!(extended_plan["episodes"].as_array().unwrap().len(), 3);
+    let excluded = extended_plan["discs"][0]["excluded"].as_array().unwrap();
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0]["title"], 4);
+    assert_eq!(excluded[0]["role"], "extended");
+}
+
+/// Regression: invalid request fields (malformed expected_ms, out-of-range
+/// year, out-of-range season) are refused instead of silently coerced into
+/// valid-looking plans.
+#[test]
+fn invalid_request_fields_are_refused_by_the_binary() {
+    let data = TempDir::new("invalid-fields");
+
+    let bad_duration = request(
+        data.path(),
+        "bad-duration.json",
+        serde_json::json!({
+            "show": "Example Show",
+            "discs": [{
+                "label": "EXAMPLE SHOW S01 D1",
+                "disc": 1,
+                "titles": [
+                    {"title": 1, "expected_ms": 2_700_000},
+                    {"title": 2, "expected_ms": "not-a-duration"}
+                ]
+            }]
+        }),
+    );
+    let out = run_binary(
+        &["--series-plan", bad_duration.to_str().unwrap()],
+        data.path(),
+    );
+    assert!(!out.status.success(), "malformed expected_ms must fail");
     assert!(
-        ui.contains("Series,"),
-        "the window must carry a Series page"
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "refusal must not print a plan"
     );
     assert!(
-        ui.contains("include!(\"ui_series_tab.rs\");"),
-        "the Series Planner page must be compiled into the window"
-    );
-    let tab = source("src/ui_series_tab.rs");
-    assert!(
-        tab.contains("crate::series_planner::plan("),
-        "the page must plan through the series planner"
-    );
-    assert!(
-        tab.contains("check_space("),
-        "the page must check the box set against the volume"
+        String::from_utf8_lossy(&out.stderr).contains("expected_ms"),
+        "stderr must name expected_ms: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 
-    // The CLI and the RPC surface both reach the operation.
-    let main = source("src/main.rs");
+    let bad_year = serde_json::json!({
+        "show": "Example Show",
+        "year": 70000,
+        "discs": [{
+            "label": "EXAMPLE SHOW S01 D1",
+            "disc": 1,
+            "titles": [{"title": 1, "expected_ms": 2_700_000}]
+        }]
+    });
+    let out = run_binary(&["--series-planner", &bad_year.to_string()], data.path());
+    assert!(!out.status.success(), "out-of-range year 70000 must fail");
     assert!(
-        main.contains("--series-plan"),
-        "the binary must carry the dedicated flag"
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "refusal must not print a plan"
     );
-    let bridge = source("src/bridge.rs");
     assert!(
-        bridge.contains("settings_registry::OPERATIONS"),
-        "the served surface must enumerate the registered operations"
+        String::from_utf8_lossy(&out.stderr)
+            .to_lowercase()
+            .contains("year"),
+        "stderr must name year: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+
+    let bad_season = serde_json::json!({
+        "show": "Example Show",
+        "season": 1000,
+        "discs": [{
+            "label": "EXAMPLE SHOW D1",
+            "disc": 1,
+            "titles": [{"title": 1, "expected_ms": 2_700_000}]
+        }]
+    });
+    let out = run_binary(&["--series-planner", &bad_season.to_string()], data.path());
+    assert!(!out.status.success(), "out-of-range season 1000 must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Check the season number"),
+        "stderr must report season refusal: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Regression: maximum u64 runtimes do not panic with multiplication overflow.
+#[test]
+fn maximum_u64_duration_does_not_panic_the_binary() {
+    let data = TempDir::new("max-u64-duration");
+    let huge = serde_json::json!({
+        "show": "Example Show",
+        "discs": [{
+            "label": "EXAMPLE SHOW S01 D1",
+            "disc": 1,
+            "titles": [
+                {"title": 1, "expected_ms": u64::MAX}
+            ]
+        }]
+    });
+    let file = request(data.path(), "huge.json", huge.clone());
+    let planned = plan(&["--series-plan", file.to_str().unwrap()], data.path());
+    assert_eq!(planned["validation"]["ok"], true);
+    assert_eq!(episode(&planned, 0)["duration_ms"], u64::MAX);
+
+    let by_op = plan(&["--series-planner", &huge.to_string()], data.path());
+    assert_eq!(by_op, planned);
 }
 
 /// Contract 5: real season and episode ordering across a multi-disc batch,

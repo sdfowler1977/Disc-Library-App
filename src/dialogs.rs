@@ -2693,6 +2693,9 @@ impl App {
             "series_volume" => self.run_series_volume(),
             "series_dest_browse" => self.run_series_browse_dest(),
             "series_request_browse" => self.run_series_browse_request(),
+            k if k.starts_with("series:cmd:") => {
+                self.run_series_command(&k["series:cmd:".len()..]);
+            }
             k if k.starts_with("series:edit:") => {
                 self.series.editing = k["series:edit:".len()..].to_owned();
             }

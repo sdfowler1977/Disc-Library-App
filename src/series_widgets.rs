@@ -516,6 +516,60 @@ impl SeriesPlannerSurface {
         capture_series_plan(self.plan.as_ref().expect("the plan was just built"))
     }
 
+    /// Populate this widget surface from a multi-disc library plan produced by
+    /// `series_planner::plan`, so the status readout and all declared widget
+    /// actions (`set_identity`, `suggest_names`, `report`) operate on the live
+    /// plan instead of remaining in the empty state.
+    pub fn load_library_plan(
+        &mut self,
+        plan: &crate::series_planner::Plan,
+    ) -> R<SeriesPlanView> {
+        let first_episode = plan.episodes.first();
+        let season = first_episode.map_or(1, |ep| ep.season.max(0)).to_string();
+        let first = first_episode.map_or(1, |ep| ep.episode.max(0)).to_string();
+        let disc = plan
+            .discs
+            .first()
+            .and_then(|d| d.disc)
+            .and_then(|d| u64::try_from(d).ok());
+        let label = plan
+            .discs
+            .first()
+            .map(|d| d.label.as_str())
+            .unwrap_or("");
+        // Match `src/series.rs` (`entry`: `(ms + 30000) / 60000`) using u128 so
+        // any u64 runtime rounds cleanly without overflow.
+        let items: Vec<Value> = plan
+            .episodes
+            .iter()
+            .map(|ep| {
+                let minutes = ((u128::from(ep.duration_ms) + 30_000) / 60_000) as u64;
+                let chapters = ep.start_ms.len() as u64;
+                json!({
+                    "title": u64::try_from(ep.title).unwrap_or(0),
+                    "name": ep.file,
+                    "minutes": minutes,
+                    "chapters": chapters,
+                    "enabled": true,
+                    "ranges": "",
+                })
+            })
+            .collect();
+        self.plan = Some(json!({
+            "tv": true,
+            "show": plan.show,
+            "label": label,
+            "season": season,
+            "first": first,
+            "disc": disc,
+            "approved": false,
+            "confident": plan.validation.ok,
+            "items": items,
+        }));
+        self.report = None;
+        capture_series_plan(self.plan.as_ref().expect("the library plan was just loaded"))
+    }
+
     /// Suggest names for the planned programs through the engine and keep
     /// the plan.
     pub fn suggest_names(&mut self) -> R<SeriesPlanView> {
@@ -1771,5 +1825,47 @@ mod tests {
         assert_eq!(error, "No free-space check is recorded.");
         let lines = surface.status_lines();
         assert_eq!(lines[0], ("State".to_owned(), "No estimate".to_owned()));
+    }
+
+    #[test]
+    fn loading_a_library_plan_populates_status_identity_and_report() {
+        let request = crate::series_planner::PlannerRequest {
+            show: "Library Show".to_owned(),
+            year: Some(2023),
+            season: Some(1),
+            destination: "/media/tv".to_owned(),
+            extension: "mp4".to_owned(),
+            episode_titles: std::collections::BTreeMap::new(),
+            discs: vec![crate::series_planner::DiscSource {
+                label: "LIBRARY SHOW S01 D1".to_owned(),
+                disc: Some(1),
+                first: Some(1),
+                titles: vec![
+                    json!({"title": 1, "expected_ms": 2_700_000, "start_ms": [0, 60_000]}),
+                    json!({"title": 2, "expected_ms": 2_640_000, "start_ms": [0, 55_000]}),
+                ],
+            }],
+        };
+        let planned = crate::series_planner::plan(&request).expect("library plan builds");
+        let mut surface = SeriesPlannerSurface::new();
+        let view = surface
+            .load_library_plan(&planned)
+            .expect("library plan populates widget surface");
+        assert_eq!(view.show, "Library Show");
+        assert_eq!(view.season, "1");
+        assert_eq!(view.items.len(), 2);
+        let status = surface.status_lines();
+        assert_eq!(status[0], ("State".to_owned(), "Planned".to_owned()));
+        assert!(status[1].1.contains("2 programs"), "{}", status[1].1);
+
+        let report = surface.run("report", None).expect("report renders");
+        assert!(report.contains("Series: Library Show"), "{report}");
+        assert!(surface.report().is_some());
+
+        surface
+            .run("set_identity", Some(r#"{"season":"2","first":"1","disc":1}"#))
+            .expect("set_identity updates loaded plan");
+        assert_eq!(surface.plan_view().unwrap().season, "2");
+        assert!(surface.report().is_none(), "updating identity clears stale report");
     }
 }

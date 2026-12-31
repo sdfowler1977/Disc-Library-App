@@ -154,53 +154,107 @@ impl App {
         self.btn(c, w - 164, top - 44, 140, 28, "close", "Back", 0);
 
         // Left column: the request the plan is built from. The row height is
-        // fixed so the whole request and its commands fit the smallest window
-        // the product supports; nothing on this column is ever shrunk.
+        // fixed so the whole request, primary buttons, and declared planner
+        // actions fit the smallest window the product supports without overlap.
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
         let x = 48;
         let sw = lw - 48;
-        c.txt(x, top + 14, sw, "Series request", 15, true, WHITE);
-        let mut y = top + 44;
+        c.txt(x, top + 12, sw, "Series request", 15, true, WHITE);
+        let mut y = top + 34;
         self.series_field(c, x, sw, &mut y, "series_show", "Series name", false);
-        self.series_field(c, x, sw, &mut y, "series_year", "Year", false);
-        self.series_field(c, x, sw, &mut y, "series_season", "Season", false);
+        // Place the short numeric Year and Season inputs side-by-side on one
+        // row so all declared planner action buttons stay visible at 920x610.
+        let half_gap = 12;
+        let half_w = (sw - half_gap) / 2;
+        let mut year_y = y;
+        self.series_field(c, x, half_w, &mut year_y, "series_year", "Year", false);
+        self.series_field(
+            c,
+            x + half_w + half_gap,
+            sw - half_w - half_gap,
+            &mut y,
+            "series_season",
+            "Season",
+            false,
+        );
         self.series_field(c, x, sw, &mut y, "series_dest", "Library root", true);
         self.series_field(c, x, sw, &mut y, "series_ext", "Container", false);
         self.series_field(c, x, sw, &mut y, "series_request", "Request file", true);
-        self.btn(c, x, y + 8, 156, 40, "series_load", "Load request", 0);
-        self.btn(c, x + 168, y + 8, 156, 40, "series_plan", "Plan library", 1);
+        let primary_gap = 12;
+        let primary_w = (sw - primary_gap * 2) / 3;
+        self.btn(c, x, y + 6, primary_w, 34, "series_load", "Load request", 0);
         self.btn(
             c,
-            x + 336,
-            y + 8,
-            156,
-            40,
+            x + primary_w + primary_gap,
+            y + 6,
+            primary_w,
+            34,
+            "series_plan",
+            "Plan library",
+            1,
+        );
+        self.btn(
+            c,
+            x + (primary_w + primary_gap) * 2,
+            y + 6,
+            sw - (primary_w + primary_gap) * 2,
+            34,
             "series_volume",
             "Check volume",
             0,
         );
-        if !self.series.note.is_empty() {
-            c.text(x, y + 56, sw, 24, &self.series.note, 13, false, AMBER, 1);
-        }
 
-        // The commands the shipped widget declares, read from the declaration
-        // itself so the page cannot drift from the shipped document. The list
-        // is drawn only where the panel carries all of it.
-        let commands = crate::series_widgets::declared_commands(self.series.planner.declaration());
-        let listed = y + 88;
-        if listed + 28 + 22 * commands.len() as i32 <= bottom - 8 {
-            c.txt(x, listed, sw, "Widget commands", 15, true, WHITE);
-            for (index, (command, summary)) in commands.iter().enumerate() {
-                c.txt(
-                    x,
-                    listed + 28 + index as i32 * 22,
-                    sw,
-                    &format!("{command} — {summary}"),
-                    13,
-                    false,
-                    SOFT,
+        // Render every declared action of the shipped series planner widget as
+        // an interactive button bound to its command identifier, so no declared
+        // action is left unwired or shown as passive text.
+        let action_nodes = self.series.planner.declaration().slot_children("actions");
+        let actions: Vec<(&str, &str)> = action_nodes
+            .iter()
+            .filter_map(|node| {
+                let command = node.text("command")?;
+                let label = node.text("label").unwrap_or(command);
+                Some((command, label))
+            })
+            .collect();
+        let actions_top = y + 48;
+        if !actions.is_empty() {
+            c.txt(x, actions_top, sw, "Planner actions", 13, false, MUTED);
+            let gap = 8;
+            let count = actions.len() as i32;
+            let btn_w = (sw - gap * (count - 1)) / count;
+            for (index, (command, label)) in actions.iter().enumerate() {
+                let bx = x + index as i32 * (btn_w + gap);
+                let bw = if index + 1 == actions.len() {
+                    sw - index as i32 * (btn_w + gap)
+                } else {
+                    btn_w
+                };
+                self.btn(
+                    c,
+                    bx,
+                    actions_top + 18,
+                    bw,
+                    32,
+                    &format!("series:cmd:{command}"),
+                    label,
+                    0,
                 );
             }
+        }
+        let note_y = actions_top + 58;
+        if !self.series.note.is_empty() && note_y + 20 <= bottom - 4 {
+            let note_h = (bottom - 8 - note_y).max(20);
+            c.text(
+                x,
+                note_y,
+                sw,
+                note_h,
+                &self.series.note,
+                13,
+                false,
+                AMBER,
+                1,
+            );
         }
 
         // Right column: what the engine planned, as many lines as the panel
@@ -273,10 +327,10 @@ impl App {
                 }
                 lines.push(("Discs".to_owned(), true, WHITE));
                 for disc in &plan.discs {
-                    let runtime: u64 = disc
+                    let runtime: u128 = disc
                         .episodes
                         .iter()
-                        .map(|episode| episode.duration_ms)
+                        .map(|episode| u128::from(episode.duration_ms))
                         .sum();
                     lines.push((
                         format!(
@@ -306,6 +360,12 @@ impl App {
                             false,
                             SOFT,
                         ));
+                    }
+                }
+                if let Some(report) = self.series.planner.report() {
+                    lines.push(("Plan report".to_owned(), true, WHITE));
+                    for report_line in report.lines() {
+                        lines.push((report_line.to_owned(), false, SOFT));
                     }
                 }
             }
@@ -375,13 +435,13 @@ impl App {
     ) {
         c.txt(x, *y, w, label, 13, false, MUTED);
         let field_w = if browsable { w - 46 } else { w };
-        let hot = self.hit(c, x, *y + 16, field_w, 30, &format!("series:edit:{key}"));
+        let hot = self.hit(c, x, *y + 16, field_w, 28, &format!("series:edit:{key}"));
         let focused = self.series.editing == key;
         c.panel(
             x,
             *y + 16,
             field_w,
-            30,
+            28,
             8,
             FIELD,
             if hot || focused { CYAN } else { LINE },
@@ -394,7 +454,7 @@ impl App {
             .unwrap_or_else(|| label.to_owned());
         c.txt(
             x + 10,
-            *y + 24,
+            *y + 23,
             field_w - 20,
             &shown,
             14,
@@ -407,13 +467,13 @@ impl App {
                 x + w - 42,
                 *y + 16,
                 42,
-                30,
+                28,
                 &format!("{key}_browse"),
                 "@folder",
                 0,
             );
         }
-        *y += 52;
+        *y += 50;
     }
 
     /// Open a native file or folder picker for the Series Planner page.
@@ -444,23 +504,110 @@ impl App {
         }
     }
 
-    /// Plan the library the series request describes.
+    /// Plan the library the series request describes and synchronize the
+    /// shipped `SeriesPlannerSurface` so the page's status readout and
+    /// declared planner actions operate on the live plan.
     fn run_series_plan(&mut self) {
         match self.series.request() {
             Err(error) => self.series.note = error,
             Ok(request) => match crate::series_planner::plan(&request) {
                 Ok(plan) => {
-                    // A new library plan makes the program plan and the
-                    // capacity verdict of the old one stale.
-                    self.series.planner = crate::series_widgets::SeriesPlannerSurface::new();
+                    // Populate the widget surface from the authoritative plan
+                    // and clear any stale delivery capacity check.
+                    let mut surface = crate::series_widgets::SeriesPlannerSurface::new();
+                    if let Err(error) = surface.load_library_plan(&plan) {
+                        self.series.note = error;
+                    } else {
+                        self.series.note = String::new();
+                    }
+                    self.series.planner = surface;
                     self.series.profiles = crate::series_widgets::DeliveryProfilesSurface::new();
                     self.series.plan = Some(plan);
-                    self.series.note = String::new();
                 }
                 Err(error) => {
+                    self.series.planner = crate::series_widgets::SeriesPlannerSurface::new();
+                    self.series.profiles = crate::series_widgets::DeliveryProfilesSurface::new();
                     self.series.plan = None;
                     self.series.note = error;
                 }
+            },
+        }
+    }
+
+    /// Execute one declared action of the shipped `SeriesPlannerSurface` widget
+    /// (`build_plan`, `suggest_names`, `set_identity`, `report`).
+    fn run_series_command(&mut self, command: &str) {
+        match command {
+            "build_plan" => {
+                self.run_series_plan();
+                if let Some(plan) = self.series.plan.as_ref() {
+                    self.series.note = format!(
+                        "Planned {} episode(s) for {}.",
+                        plan.episodes.len(),
+                        plan.show_folder
+                    );
+                }
+            }
+            "set_identity" => {
+                let current = self.series.planner.plan_view().ok();
+                let season = if !self.series.season.trim().is_empty() {
+                    self.series.season.trim().to_owned()
+                } else {
+                    current
+                        .as_ref()
+                        .map(|view| view.season.clone())
+                        .unwrap_or_else(|| "1".to_owned())
+                };
+                let first = current
+                    .as_ref()
+                    .map(|view| view.first.clone())
+                    .unwrap_or_else(|| "1".to_owned());
+                let disc = current.as_ref().and_then(|view| view.disc);
+                let args = serde_json::json!({
+                    "season": season,
+                    "first": first,
+                    "disc": disc,
+                })
+                .to_string();
+                match self.series.planner.run("set_identity", Some(&args)) {
+                    Ok(message) => {
+                        if let Ok(parsed_season) = season.parse::<i32>() {
+                            if let Some(plan) = self.series.plan.as_mut() {
+                                if let Err(error) =
+                                    crate::series_planner::reapply_season(plan, parsed_season)
+                                {
+                                    self.series.note = error;
+                                    return;
+                                }
+                                let _ = self.series.planner.load_library_plan(plan);
+                                self.series.profiles =
+                                    crate::series_widgets::DeliveryProfilesSurface::new();
+                            }
+                        }
+                        self.series.season = season;
+                        self.series.note = message;
+                    }
+                    Err(error) => self.series.note = error,
+                }
+            }
+            "suggest_names" => match self.series.planner.run("suggest_names", None) {
+                Ok(message) => {
+                    if let Ok(view) = self.series.planner.plan_view() {
+                        if !view.show.trim().is_empty() {
+                            self.series.show = view.show;
+                        }
+                    }
+                    self.series.note = message;
+                }
+                Err(error) => self.series.note = error,
+            },
+            "report" => match self.series.planner.run("report", None) {
+                Ok(_) => self.series.note = "Plan report rendered.".to_owned(),
+                Err(error) => self.series.note = error,
+            },
+            other => match self.series.planner.run(other, None) {
+                Ok(message) => self.series.note = message,
+                Err(error) => self.series.note = error,
             },
         }
     }
@@ -573,7 +720,7 @@ impl App {
                     format!(
                         "The {} box set fits the volume with {} bytes to spare.",
                         estimate.profile,
-                        free - view.required_bytes
+                        free.saturating_sub(view.required_bytes)
                     )
                 } else {
                     format!(
