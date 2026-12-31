@@ -3960,3 +3960,153 @@ fn yolo_mode_scales_default_slice_bands_and_honors_explicit_workers() {
     assert_eq!(explicit_dec["workers"], json!(explicit_workers), "{explicit_dec}");
     assert!(explicit_dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
 }
+
+/// Full ST 2019-1:2026 (Avid DNx FAQ) raster range (2x2 through 16384x16384):
+/// narrow even widths 2 through 14 must validate, encode, probe, and decode
+/// cleanly across CLI, raw VC-3 streams, containers, and independent parsing.
+#[test]
+fn narrow_even_widths_2_through_14_encode_probe_and_decode_cli_and_containers() {
+    let scratch = ScratchDir::new("narrow_widths");
+    for width in [2usize, 4, 6, 8, 10, 12, 14] {
+        let height = 2usize;
+        let settings_resp = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "settings",
+                "family": "vc3_hr",
+                "width": width,
+                "height": height,
+                "bit_depth": 8,
+                "chroma": "422",
+            }),
+        );
+        assert_eq!(settings_resp["settings"]["width"], json!(width));
+        assert_eq!(settings_resp["settings"]["height"], json!(height));
+
+        let src_422 = scratch.path().join(format!("narrow_{width}x{height}.yuv"));
+        let raw_in = write_planar_422_picture(&src_422, width, height, 2);
+        let stream = scratch.path().join(format!("narrow_{width}x{height}.vc3"));
+        let decoded = scratch.path().join(format!("narrow_{width}x{height}_dec.raw"));
+
+        let enc = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "encode",
+                "source": src_422.to_string_lossy(),
+                "output": stream.to_string_lossy(),
+                "frames": 2,
+                "family": "vc3_hr",
+                "width": width,
+                "height": height,
+                "bit_depth": 8,
+                "chroma": "422",
+                "bitrate_mbps": 145,
+            }),
+        );
+        assert_eq!(enc["report"]["frames"], json!(2), "width={width}");
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": stream.to_string_lossy()}),
+        );
+        assert_eq!(probe["frames"], json!(2), "width={width}");
+        let detail = &probe["report"]["frames_detail"][0];
+        assert_eq!(detail["width"], json!(width), "width={width}");
+        assert_eq!(detail["height"], json!(height), "width={width}");
+
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": stream.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": src_422.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["frames"], json!(2), "width={width}");
+        assert_eq!(dec["width"], json!(width), "width={width}");
+        assert_eq!(dec["height"], json!(height), "width={width}");
+        assert_eq!(
+            fs::metadata(&decoded).unwrap().len() as usize,
+            raw_in.len(),
+            "width={width} decoded byte length"
+        );
+        assert!(
+            dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0,
+            "width={width} decode PSNR: {dec}"
+        );
+
+        let stream_bytes = fs::read(&stream).unwrap();
+        let ref_frames = smpte_vc3_ref::decode_vc3_stream(&stream_bytes)
+            .unwrap_or_else(|e| panic!("independent parser failed for width={width}: {e}"));
+        assert_eq!(ref_frames.len(), 2, "width={width}");
+        assert_eq!((ref_frames[0].width, ref_frames[0].height), (width, height));
+    }
+
+    // Verify container mux/probe/decode also accept narrow rasters (2x2 and 8x2).
+    for (width, ext) in [(2usize, "mov"), (8usize, "mkv")] {
+        let height = 2usize;
+        let src = scratch.path().join(format!("narrow_{width}x{height}_{ext}.yuv"));
+        write_planar_422_picture(&src, width, height, 2);
+        let container = scratch.path().join(format!("narrow_{width}x{height}.{ext}"));
+        let decoded = scratch.path().join(format!("narrow_{width}x{height}_{ext}.raw"));
+
+        let enc = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "encode",
+                "source": src.to_string_lossy(),
+                "output": container.to_string_lossy(),
+                "frames": 2,
+                "family": "vc3_hr",
+                "width": width,
+                "height": height,
+                "bit_depth": 8,
+                "chroma": "422",
+                "bitrate_mbps": 145,
+            }),
+        );
+        assert_eq!(enc["report"]["frames"], json!(2));
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": container.to_string_lossy()}),
+        );
+        assert_eq!(probe["report"]["frames_detail"][0]["width"], json!(width));
+        assert_eq!(probe["report"]["frames_detail"][0]["height"], json!(height));
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": container.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": src.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["width"], json!(width));
+        assert_eq!(dec["height"], json!(height));
+        assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+    }
+
+    // Verify 16384 upper bound acceptance and out-of-range refusal via CLI.
+    let max_ok = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "settings",
+            "family": "vc3_hr",
+            "width": 16384,
+            "height": 16384,
+            "bit_depth": 8,
+            "chroma": "422",
+        }),
+    );
+    assert_eq!(max_ok["settings"]["width"], json!(16384));
+    assert_eq!(max_ok["settings"]["height"], json!(16384));
+
+    for bad in [
+        json!({"action": "settings", "family": "vc3_hr", "width": 1, "height": 2}),
+        json!({"action": "settings", "family": "vc3_hr", "width": 16386, "height": 2}),
+        json!({"action": "settings", "family": "vc3_hr", "width": 2, "height": 16386}),
+    ] {
+        assert!(!cli_err(scratch.path(), &bad).is_empty(), "must reject {bad}");
+    }
+}

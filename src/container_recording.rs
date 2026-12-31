@@ -5810,8 +5810,7 @@ impl ContainerMediaSink {
                 {
                     return Err("VC-3 picture geometry or timebase differs from the recording track".into());
                 }
-            }
-            if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
+            } else if options.width < 16 || options.height < 16 || options.width % 2 != 0 || options.height % 2 != 0 {
                 return Err("Video capture requires even dimensions of at least 16x16".into());
             }
             if options.fps.0 == 0 || options.fps.1 == 0 || options.video_bitrate_kbps == 0 {

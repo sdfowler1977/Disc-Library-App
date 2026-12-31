@@ -3,8 +3,9 @@
 //! Implements interoperable SMPTE VC-3 bitstreams covering variable-raster
 //! profiles (LB, SQ, HQ, HQX, 444 YCbCr/RGB) and fixed broadcast rasters
 //! (1080p, 1080i field-coded, 720p) across 8, 10, 12 and 16-bit I/O, 4:2:0,
-//! 4:2:2, 4:4:4 and RGB sampling, rasters up to 16384x16384, and normative
-//! SMPTE ST 2019-1 DCT-coded alpha channels.
+//! 4:2:2, 4:4:4 and RGB sampling, rasters from 2x2 through 16384x16384 per
+//! ST 2019-1:2026 (Avid DNx FAQ), and normative SMPTE ST 2019-1 DCT-coded
+//! alpha channels.
 //!
 //! Every macroblock row (16 lines) is an independent VC-3 slice whose DC
 //! predictor resets at the start of the row, enabling deterministic multicore
@@ -41,7 +42,9 @@ const ROW_TABLE_OFFSET: usize = 0x170;
 pub const VC3_EOF_MARKER: [u8; 4] = [0x60, 0x0D, 0xC0, 0xDE];
 /// Maximum 11-bit macroblock quantiser scale.
 const MAX_QUANTISER: i32 = 2047;
-/// Maximum supported raster dimension (16k x 16k per ST 2019-1:2026).
+/// Minimum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ)).
+pub const MIN_VC3_DIMENSION: u32 = 2;
+/// Maximum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ)).
 pub const MAX_VC3_DIMENSION: u32 = 16_384;
 
 /// Normative SMPTE ST 2019-1 Coding Control A (byte `0x07`) alpha presence bit (`ALP`).
@@ -690,16 +693,18 @@ impl Vc3Settings {
     }
 
     /// Validate all operational bounds.
+    ///
+    /// Full raster range is 2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ).
     pub fn validate(&self) -> R<()> {
-        if self.width < 16 || self.height < 2 {
+        if self.width < MIN_VC3_DIMENSION || self.height < MIN_VC3_DIMENSION {
             return Err(format!(
-                "VC-3 needs at least 16x2 samples, got {}x{}",
+                "VC-3 needs at least {MIN_VC3_DIMENSION}x{MIN_VC3_DIMENSION} samples, got {}x{}",
                 self.width, self.height
             ));
         }
         if self.width > MAX_VC3_DIMENSION || self.height > MAX_VC3_DIMENSION {
             return Err(format!(
-                "VC-3 raster {}x{} exceeds the {}x{} maximum",
+                "VC-3 raster {}x{} exceeds the {}x{} maximum (ST 2019-1:2026 (Avid DNx FAQ))",
                 self.width, self.height, MAX_VC3_DIMENSION, MAX_VC3_DIMENSION
             ));
         }
@@ -2650,7 +2655,12 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
 
     let alpf = u16::from_be_bytes([bytes[0x18], bytes[0x19]]) as u32;
     let width = u16::from_be_bytes([bytes[0x1A], bytes[0x1B]]) as u32;
-    if width < 16 || alpf < 2 || width > MAX_VC3_DIMENSION || alpf > MAX_VC3_DIMENSION {
+    // Full supported raster range: 2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ).
+    if width < MIN_VC3_DIMENSION
+        || alpf < MIN_VC3_DIMENSION
+        || width > MAX_VC3_DIMENSION
+        || alpf > MAX_VC3_DIMENSION
+    {
         return Err(format!(
             "SMPTE VC-3 frame declares an unsupported raster {width}x{alpf}"
         ));
@@ -4474,6 +4484,168 @@ mod tests {
                     "8-bit {chroma:?} alpha PSNR too low"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn narrow_even_widths_2_through_14_encode_probe_and_decode() {
+        let narrow_widths = [2u32, 4, 6, 8, 10, 12, 14];
+        let configs: [(u32, u8, Vc3Chroma, bool, bool); 5] = [
+            (2, 8, Vc3Chroma::Yuv422, false, false),
+            (2, 10, Vc3Chroma::Yuv444, true, false),
+            (2, 12, Vc3Chroma::Rgb, false, false),
+            (4, 8, Vc3Chroma::Yuv420, false, false),
+            (4, 8, Vc3Chroma::Yuv422, false, true),
+        ];
+        for width in narrow_widths {
+            for (height, depth, chroma, alpha, interlaced) in configs {
+                let settings = Vc3Settings {
+                    family: Vc3Family::Hr,
+                    width,
+                    height,
+                    bit_depth: depth,
+                    chroma,
+                    alpha,
+                    interlaced,
+                    bitrate_mbps: 220,
+                    ..Vc3Settings::default()
+                };
+                settings
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{width}x{height} {depth}-bit {chroma:?} failed validate: {e}"));
+
+                let src = test_picture(width, height, depth, chroma, alpha);
+                let mut enc = Vc3Encoder::new(&settings).expect("narrow encoder");
+                let frame = enc
+                    .encode_frame(&src)
+                    .unwrap_or_else(|e| panic!("{width}x{height} {depth}-bit {chroma:?} failed encode: {e}"));
+                assert_eq!(frame.info.width, width);
+                assert_eq!(frame.info.height, height);
+                assert_eq!(
+                    vc3_access_unit_length(&frame.bytes).expect("narrow access unit len"),
+                    frame.bytes.len()
+                );
+
+                let probed = probe_vc3_frame(&frame.bytes)
+                    .unwrap_or_else(|e| panic!("{width}x{height} {depth}-bit {chroma:?} failed probe: {e}"));
+                assert_eq!(probed.width, width);
+                assert_eq!(probed.height, height);
+                assert_eq!(probed.bit_depth, depth);
+                assert_eq!(probed.chroma, chroma);
+                assert_eq!(probed.alpha, alpha);
+                assert_eq!(probed.interlaced, interlaced);
+
+                let dec = decode_vc3_frame(&frame.bytes)
+                    .unwrap_or_else(|e| panic!("{width}x{height} {depth}-bit {chroma:?} failed decode: {e}"));
+                assert_eq!(dec.width, width);
+                assert_eq!(dec.height, height);
+                assert_eq!(dec.bit_depth, depth);
+                assert_eq!(dec.chroma, chroma);
+                assert_eq!(dec.alpha, alpha);
+                assert_eq!(dec.interlaced, interlaced);
+                assert_eq!(dec.luma.len(), (width * height) as usize);
+                let cw = (width as usize) / chroma.horizontal_divisor();
+                let ch = (height as usize) / chroma.vertical_divisor();
+                assert_eq!(dec.cb.len(), cw * ch);
+                assert_eq!(dec.cr.len(), cw * ch);
+                let luma_psnr = dec.psnr(&src.luma, Vc3PlaneComponent::Luma);
+                assert!(
+                    luma_psnr > 32.0,
+                    "{width}x{height} {depth}-bit {chroma:?} interlaced={interlaced} luma PSNR was {luma_psnr:.2} dB"
+                );
+                if alpha {
+                    let dec_a = dec.alpha_plane.as_ref().expect("narrow alpha plane");
+                    assert_eq!(dec_a.len(), (width * height) as usize);
+                    let alpha_psnr = dec.psnr(src.alpha.as_ref().unwrap(), Vc3PlaneComponent::Alpha);
+                    assert!(
+                        alpha_psnr > 32.0,
+                        "{width}x{height} {depth}-bit {chroma:?} alpha PSNR was {alpha_psnr:.2} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_range_bounds_2x2_through_16384x16384_validate_and_probe() {
+        assert_eq!(MIN_VC3_DIMENSION, 2);
+        assert_eq!(MAX_VC3_DIMENSION, 16_384);
+
+        for (w, h) in [(2, 2), (16_384, 2), (2, 16_384), (16_384, 16_384)] {
+            let s = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv422,
+                ..Vc3Settings::default()
+            };
+            s.validate()
+                .unwrap_or_else(|e| panic!("legal ST 2019-1:2026 raster {w}x{h} must validate: {e}"));
+        }
+
+        // Round-trip both 16384 edge extremes at minimal opposite dimension.
+        for (w, h) in [(16_384u32, 2u32), (2u32, 16_384u32)] {
+            let s = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv422,
+                bitrate_mbps: 145,
+                ..Vc3Settings::default()
+            };
+            let src = test_picture(w, h, 8, Vc3Chroma::Yuv422, false);
+            let mut enc = Vc3Encoder::new(&s).expect("extreme edge encoder");
+            let frame = enc.encode_frame(&src).expect("extreme edge encode");
+            let probed = probe_vc3_frame(&frame.bytes).expect("extreme edge probe");
+            assert_eq!((probed.width, probed.height), (w, h));
+            let dec = decode_vc3_frame(&frame.bytes).expect("extreme edge decode");
+            assert_eq!((dec.width, dec.height), (w, h));
+            assert!(
+                dec.psnr(&src.luma, Vc3PlaneComponent::Luma) > 32.0,
+                "{w}x{h} luma PSNR too low"
+            );
+        }
+
+        // Out-of-range or odd dimensions must be rejected.
+        for (w, h) in [(0, 2), (2, 0), (1, 2), (2, 1), (3, 2), (2, 3), (16_386, 2), (2, 16_386)] {
+            let s = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv422,
+                ..Vc3Settings::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "out-of-range or odd raster {w}x{h} must fail validate"
+            );
+        }
+
+        // Header probe must also reject dimensions below 2 or above 16384.
+        let valid_cfg = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: 2,
+            height: 2,
+            bit_depth: 8,
+            chroma: Vc3Chroma::Yuv422,
+            ..Vc3Settings::default()
+        };
+        let mut enc = Vc3Encoder::new(&valid_cfg).unwrap();
+        let template = enc
+            .encode_frame(&Vc3Picture::uniform(2, 2, 8, Vc3Chroma::Yuv422, false))
+            .unwrap()
+            .bytes;
+        for (bad_w, bad_h) in [(0u16, 2u16), (1, 2), (2, 1), (16_386, 2), (2, 16_386)] {
+            let mut mutated = template.clone();
+            mutated[0x18..0x1A].copy_from_slice(&bad_h.to_be_bytes());
+            mutated[0x1A..0x1C].copy_from_slice(&bad_w.to_be_bytes());
+            assert!(
+                probe_vc3_frame(&mutated).is_err(),
+                "probe must reject header raster {bad_w}x{bad_h}"
+            );
         }
     }
 }
