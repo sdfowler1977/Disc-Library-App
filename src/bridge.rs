@@ -10990,6 +10990,91 @@ fn operation_tool_surround_upmix(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_flanger_effect(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    props.insert("input".into(), json!({"type": ["object", "string"]}));
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": ["render", "monitor"]}),
+    );
+    for path_key in ["source", "output", "output_directory", "report"] {
+        props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+    }
+    props.insert(
+        "sources".into(),
+        json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+    );
+    props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+    props.insert(
+        "rate_hz".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep rate in hertz, zero is the floor and every nonnegative rate is read"}),
+    );
+    props.insert(
+        "depth_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep depth in milliseconds, zero is no depth"}),
+    );
+    props.insert(
+        "base_delay_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Base delay in milliseconds, zero is no base delay"}),
+    );
+    props.insert(
+        "feedback".into(),
+        json!({"type": "number", "minimum": 0, "description": "Comb feedback, zero is no feedback and no value is capped"}),
+    );
+    props.insert(
+        "mix".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is dry, 1 is wet"}),
+    );
+    props.insert(
+        "waveform".into(),
+        json!({"type": "string", "enum": ["sine", "triangle"]}),
+    );
+    props.insert(
+        "phase".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Starting position in the oscillator's one turn"}),
+    );
+    props.insert("link_channels".into(), json!({"type": "boolean"}));
+    props.insert(
+        "stereo_spread".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is one oscillator, 1 is half a turn (180 degrees) apart"}),
+    );
+    props.insert(
+        "output_gain_db".into(),
+        json!({"type": "number", "description": "Output trim in decibels, the whole finite range is read"}),
+    );
+    props.insert(
+        "peak_ceiling_db".into(),
+        json!({"type": "number", "maximum": 0, "description": "Peak ceiling in dBFS, 0 dBFS is full scale"}),
+    );
+    props.insert(
+        "smoothing_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Smoothing time in milliseconds, zero moves the figures at once"}),
+    );
+    props.insert(
+        "track".into(),
+        json!({"type": "integer", "minimum": 0, "description": "Zero-based physical audio track, omitted for all"}),
+    );
+    for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+        props.insert(flag_key.into(), json!({"type": "boolean"}));
+    }
+    props.insert(
+        "format".into(),
+        json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+    );
+    props.insert(
+        "bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+    );
+    props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert(
+        "resource_mode".into(),
+        json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+    );
+    entry["inputSchema"]["properties"] = V::Object(props);
+}
+
+#[inline(never)]
 fn operation_tool_clip_color_match(entry: &mut V) {
 
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -12624,6 +12709,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("surround_upmix", operation_tool_surround_upmix),
+    ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
     ("radio_hub", operation_tool_radio_hub),
     ("podcast_hub", operation_tool_podcast_hub),

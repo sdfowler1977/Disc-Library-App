@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7f2af2ec9a26efb2cea2a0215ee7a541a6a78211689268775c7bd6d4517f0b85",
+  "content_digest": "sha256:cc4057fe23f72fc9a72b20ba7a63e8675542cb56eb707ff307f4fc3a0e94a91e",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -31,7 +31,10 @@
     },
     "combing_detection": {
       "label": "Combing detection",
-      "actions": ["analyze", "preview"],
+      "actions": [
+        "analyze",
+        "preview"
+      ],
       "fields": [
         "source:path",
         "output:path",
@@ -78,7 +81,6 @@
         "audio_bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
-
       ]
     },
     "watch_state": {
@@ -1143,7 +1145,6 @@
         "sample_limit:uint"
       ]
     },
-
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
@@ -2828,8 +2829,46 @@
     },
     "intro_credits_markers": {
       "label": "Intro/credits markers",
-      "actions": ["analyze", "markers", "export"],
-      "fields": ["action_value:choice:list|add|edit|remove", "source:path", "sources:text", "sidecar:path", "output:path", "overwrite:bool", "save:bool", "index:uint", "kind:choice:intro|recap|preview|end_credits", "start_ms:uint", "end_ms:uint", "note:text", "formats:text", "duration_ms:uint", "sample_fps:float", "black_threshold:uint", "black_spread:uint", "black_min_ms:uint", "silence_threshold_db:float", "silence_min_ms:uint", "audio_block_ms:uint", "match_threshold:float", "match_min_ms:uint", "match_step_ms:uint", "repeat_search_seconds:uint", "intro_min_ms:uint", "credits_edge_density:float", "credits_min_ms:uint", "credits_tail_share:float", "min_confidence:float", "max_frames:uint", "workers:uint", "auto_skip:bool"]
+      "actions": [
+        "analyze",
+        "markers",
+        "export"
+      ],
+      "fields": [
+        "action_value:choice:list|add|edit|remove",
+        "source:path",
+        "sources:text",
+        "sidecar:path",
+        "output:path",
+        "overwrite:bool",
+        "save:bool",
+        "index:uint",
+        "kind:choice:intro|recap|preview|end_credits",
+        "start_ms:uint",
+        "end_ms:uint",
+        "note:text",
+        "formats:text",
+        "duration_ms:uint",
+        "sample_fps:float",
+        "black_threshold:uint",
+        "black_spread:uint",
+        "black_min_ms:uint",
+        "silence_threshold_db:float",
+        "silence_min_ms:uint",
+        "audio_block_ms:uint",
+        "match_threshold:float",
+        "match_min_ms:uint",
+        "match_step_ms:uint",
+        "repeat_search_seconds:uint",
+        "intro_min_ms:uint",
+        "credits_edge_density:float",
+        "credits_min_ms:uint",
+        "credits_tail_share:float",
+        "min_confidence:float",
+        "max_frames:uint",
+        "workers:uint",
+        "auto_skip:bool"
+      ]
     },
     "audio_ducking": {
       "label": "Audio ducking",
@@ -4257,8 +4296,41 @@
     "audio_fingerprint": {
       "label": "Acoustic fingerprint",
       "description": "Fingerprint the primary track, a numbered track or all tracks. Match against every reference track.",
-      "actions": ["status", "fingerprint", "scan", "match", "index"],
-      "fields": ["source:path", "sources:text", "audio_track:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
+      "actions": [
+        "status",
+        "fingerprint",
+        "scan",
+        "match",
+        "index"
+      ],
+      "fields": [
+        "source:path",
+        "sources:text",
+        "audio_track:text",
+        "index_path:path",
+        "threshold_percent:float",
+        "min_match_seconds:float",
+        "analysis_sample_rate:uint",
+        "fft_size:uint",
+        "hop_samples:uint",
+        "max_peaks_per_frame:uint",
+        "max_times_per_hash:uint",
+        "min_freq_hz:float",
+        "max_freq_fraction:float",
+        "relative_floor:float",
+        "frame_dynamic_floor:float",
+        "peak_neighbours:uint",
+        "floor_window_bins:uint",
+        "pair_frame_distances:text",
+        "max_pair_frame_distance:uint",
+        "frequency_bins_per_bucket:uint",
+        "hash_dt_hz:float",
+        "offset_hz:float",
+        "workers:uint",
+        "recursive:bool",
+        "prune:bool",
+        "reindex:bool"
+      ]
     },
     "autopilot": {
       "label": "Autopilot",
@@ -4540,6 +4612,43 @@
         "audio_tracks:text",
         "audio_bitrate_kbps:uint",
         "audio_resync:text"
+      ]
+    },
+    "flanger_effect": {
+      "label": "Flanger effect",
+      "actions": [
+        "render",
+        "monitor"
+      ],
+      "fields": [
+        "action:choice:render|monitor",
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "rate_hz:float",
+        "depth_ms:float",
+        "base_delay_ms:float",
+        "feedback:float",
+        "mix:float",
+        "waveform:choice:sine|triangle",
+        "phase:float",
+        "link_channels:bool",
+        "stereo_spread:float",
+        "output_gain_db:float",
+        "peak_ceiling_db:float",
+        "smoothing_ms:float",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     }
   }

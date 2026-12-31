@@ -6325,6 +6325,59 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the flanger panel shows after a run.
+fn format_flanger_effect_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("render");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Flanger: {processed} file(s)  ·  {action}  ·  mode {mode}"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  {backend}  ·  {}  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let shortest = report["min_delay_ms"].as_f64().unwrap_or(0.0);
+            let longest = report["max_delay_ms"].as_f64().unwrap_or(0.0);
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let video = report["video_preserved"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  delay {shortest:.1}–{longest:.1} ms  ·  output {output_peak:.1} dBFS  ·  trim {trim:.2} dB"
+                ),
+            );
+            if video {
+                push_wrapped(
+                    &mut lines,
+                    "Video carried through with its timing".to_owned(),
+                );
+            }
+        }
+    }
+    lines
+}
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -13396,6 +13449,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "flanger_effect" {
+            let lines = format_flanger_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -13935,6 +13994,7 @@ fn operation_result_lines(
                 | "audio_tremolo"
                 | "audio_vibrato"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -16228,6 +16288,7 @@ impl OperationPanel {
     }
     fn field(&self, key: &str) -> &str {
         match key {
+            "action" if self.kind == "flanger_effect" => self.action,
             "source" => &self.source,
             "output" => &self.output,
             "bind" => &self.bind,
@@ -17312,6 +17373,12 @@ impl OperationPanel {
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "surround_upmix" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "flanger_effect" && key == "sources" {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -19684,6 +19751,29 @@ impl App {
                         .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
+            if value == "flanger_effect" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", false),
+                    ("link_channels", false),
+                    ("hardware", true),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
             if value == "chroma_key" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -20468,6 +20558,10 @@ impl App {
                 .any(|v| v == choice)
             {
                 return Err("Unknown choice".into());
+            }
+            if self.operation.kind == "flanger_effect" && field == "action" {
+                // Both sets of render/monitor buttons must send the same action.
+                return self.operation_action_inner(&format!("op:action:{choice}"));
             }
             self.operation
                 .fields
@@ -24647,6 +24741,19 @@ impl App {
                         }
                         ("surround_upmix", "limiter_release_ms") => "Limiter release (ms)".into(),
                         ("surround_upmix", "resource_mode") => "Resource mode".into(),
+                        ("flanger_effect", "rate_hz") => "Modulation rate (Hz)".into(),
+                        ("flanger_effect", "depth_ms") => "Modulation depth (ms)".into(),
+                        ("flanger_effect", "base_delay_ms") => "Base delay (ms)".into(),
+                        ("flanger_effect", "feedback") => "Comb feedback".into(),
+                        ("flanger_effect", "mix") => "Dry / wet balance".into(),
+                        ("flanger_effect", "waveform") => "Sweep waveform".into(),
+                        ("flanger_effect", "phase") => "Starting phase".into(),
+                        ("flanger_effect", "link_channels") => "Link channels".into(),
+                        ("flanger_effect", "stereo_spread") => "Stereo spread".into(),
+                        ("flanger_effect", "output_gain_db") => "Output level (dB)".into(),
+                        ("flanger_effect", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
+                        ("flanger_effect", "smoothing_ms") => "Figure smoothing (ms)".into(),
+                        ("flanger_effect", "resource_mode") => "Resource mode".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -40542,6 +40649,144 @@ mod operation_tests {
                 .any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn flanger_panel_shows_the_delivered_peak_and_runs_headless_monitoring() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel");
+        let source = data.path.join("input.wav");
+        let output = data.path.join("delivery.wav");
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 2, vec![0.5; 9_600]);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        ).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        assert!(
+            !app.operation.effective_bool("strip_metadata"),
+            "strip_metadata toggle must default to false to match backend default"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(
+            app.operation.effective_bool("strip_metadata"),
+            "a single toggle click must enable strip_metadata"
+        );
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
+        app.draw(&mut canvas);
+        for action in ["op:choice:action:monitor", "op:action:monitor"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:choice:action:monitor").unwrap();
+        assert_eq!(app.operation.action, "monitor");
+        app.action("op:choice:action:render").unwrap();
+        assert_eq!(app.operation.action, "render");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:peak_ceiling_db").unwrap();
+        app.input("-12");
+        let visible_fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("rate_hz", "24"),
+            ("feedback", "4"),
+            ("smoothing_ms", "1500"),
+        ] {
+            let page = visible_fields
+                .iter()
+                .position(|spec| spec.split(':').next() == Some(field))
+                .expect("the flanger control is declared")
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| hit.action == format!("op:field:{field}")),
+                "{field} is visible on its operation page"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+            assert_eq!(app.operation.field(field), value);
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, &format!("flanger-{field}-control"));
+        }
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-high-parameters");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert!(output.is_file());
+        assert!(response["files"][0]["report"]["ceiling_trim_db"].as_f64().unwrap() < 0.0);
+        let (lines, _) = operation_result_lines(
+            "flanger_effect",
+            Some(response),
+            &app.operation.result,
+        ).unwrap();
+        assert!(lines.join(" ").contains("output -12.0 dBFS"), "{lines:?}");
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-delivery");
+
+        app.action("op:action:monitor").unwrap();
+        assert_eq!(app.operation.display_choice("action"), "monitor");
+        app.action("op:toggle:hardware").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = &response["files"][0]["report"];
+        assert_eq!(report["hardware_active"], false);
+        assert_eq!(report["frames_in"], 4_800);
+        assert_eq!(report["workers"], 2);
+        assert_eq!(response["workers"], report["workers"]);
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-monitor");
+    }
+
+    #[test]
+    fn flanger_panel_strip_metadata_toggle_matches_backend_delivery() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel-meta");
+        let source = data.path.join("input.mkv");
+        let kept_output = data.path.join("kept.mkv");
+        let stripped_output = data.path.join("stripped.mkv");
+        let mut track = crate::audio_mastering::Soundtrack::new(48_000, 1, vec![0.25; 4_800]);
+        track.name = "Dialogue".into();
+        track.language = *b"eng";
+        let media = crate::audio_io::MediaProgram::audio_only(vec![track]);
+        crate::audio_io::write_media(&source, &media, Some("mkv"), 192).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        assert!(!app.operation.effective_bool("strip_metadata"));
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(kept_output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let kept = crate::audio_io::read_media(&kept_output).unwrap();
+        assert_eq!(kept.audio[0].name, "Dialogue");
+        assert_eq!(kept.audio[0].language, *b"eng");
+
+        // A single click on strip_metadata enables stripping in the backend delivery.
+        app.action("op:toggle:strip_metadata").unwrap();
+        assert!(app.operation.effective_bool("strip_metadata"));
+        app.operation.output = stripped_output.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        let stripped = crate::audio_io::read_media(&stripped_output).unwrap();
+        assert!(stripped.audio[0].name.is_empty(), "got {:?}", stripped.audio[0].name);
+        assert_eq!(stripped.audio[0].language, *b"und");
     }
 
     #[test]

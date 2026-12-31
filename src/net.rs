@@ -1043,6 +1043,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_vibrato"
                 | "audio_stereo_widening"
                 | "surround_upmix"
+                | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
                 | "library_search"
