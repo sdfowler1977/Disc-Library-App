@@ -462,6 +462,10 @@ fn write_rgba8_png(path: &Path, width: usize, height: usize, pixels: &[[u8; 4]])
 /// the product's own encoder writes.
 fn read_rgba8_png(path: &Path) -> (usize, usize, Vec<[u8; 4]>) {
     let bytes = fs::read(path).unwrap();
+    parse_rgba8_png_bytes(&bytes)
+}
+
+fn parse_rgba8_png_bytes(bytes: &[u8]) -> (usize, usize, Vec<[u8; 4]>) {
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the file is a PNG");
     let mut at = 8usize;
     let mut width = 0usize;
@@ -806,10 +810,22 @@ fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A real H.264 Baseline clip in an MP4, built bit-exactly here with lossless
-/// I_PCM macroblocks so the decoded picture is the authored one. Every frame
-/// is its own IDR, so the clip plays from any frame onwards.
+/// A real H.264 Baseline clip in an MP4 at 25 fps, built bit-exactly here with
+/// lossless I_PCM macroblocks so the decoded picture is the authored one. Every
+/// frame is its own IDR, so the clip plays from any frame onwards.
 fn build_encoded_clip(width: usize, height: usize, colours: &[[u8; 3]]) -> Vec<u8> {
+    build_encoded_clip_with_timing(width, height, colours, 1000, 40)
+}
+
+/// Build a real H.264 Baseline clip in an MP4 with explicit `mdhd` timescale
+/// and per-frame duration (`fps = timescale / frame_dur`).
+fn build_encoded_clip_with_timing(
+    width: usize,
+    height: usize,
+    colours: &[[u8; 3]],
+    timescale: u32,
+    frame_dur: u32,
+) -> Vec<u8> {
     assert!(!colours.is_empty());
     assert_eq!(width % 16, 0);
     assert_eq!(height % 16, 0);
@@ -889,7 +905,6 @@ fn build_encoded_clip(width: usize, height: usize, colours: &[[u8; 3]]) -> Vec<u
         samples.push(sample);
     }
 
-    let frame_dur = 40u32;
     let duration = frame_dur * count;
     let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
     let mdat_offset = (ftyp.len() + 8) as u32;
@@ -900,7 +915,7 @@ fn build_encoded_clip(width: usize, height: usize, colours: &[[u8; 3]]) -> Vec<u
     let mdat = mp4_box(b"mdat", &mdat_body);
 
     let mut mvhd = vec![0u8; 100];
-    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[12..16].copy_from_slice(&timescale.to_be_bytes());
     mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
     mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
@@ -920,7 +935,7 @@ fn build_encoded_clip(width: usize, height: usize, colours: &[[u8; 3]]) -> Vec<u
     tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
 
     let mut mdhd = vec![0u8; 24];
-    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
     mdhd[16..20].copy_from_slice(&duration.to_be_bytes());
 
     let mut hdlr = vec![0u8; 25];
@@ -2250,4 +2265,528 @@ fn the_merged_surface_keeps_both_sides_wired() {
             "--settings-describe lost the {key} row"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 16-bit PPM and 8-bit/high-depth timeline boundary regression coverage
+// ---------------------------------------------------------------------------
+
+fn write_ppm16_rows(path: &Path, rows: &[Vec<[u16; 3]>]) -> (u32, u32) {
+    let width = rows.first().map(Vec::len).unwrap_or(0) as u32;
+    let height = rows.len() as u32;
+    let mut bytes = format!("P6\n{width} {height}\n65535\n").into_bytes();
+    for row in rows {
+        for pixel in row {
+            for channel in pixel {
+                bytes.extend_from_slice(&channel.to_be_bytes());
+            }
+        }
+    }
+    fs::write(path, bytes).unwrap();
+    (width, height)
+}
+
+fn read_ppm16(path: &Path) -> (u32, u32, Vec<[u16; 3]>) {
+    let bytes = fs::read(path).unwrap();
+    let mut at = 0usize;
+    let token = |bytes: &[u8], at: &mut usize| -> String {
+        while *at < bytes.len() && bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        let start = *at;
+        while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        String::from_utf8(bytes[start..*at].to_vec()).unwrap()
+    };
+    let magic = token(&bytes, &mut at);
+    assert_eq!(magic, "P6", "the file is a binary PPM");
+    let width: u32 = token(&bytes, &mut at).parse().unwrap();
+    let height: u32 = token(&bytes, &mut at).parse().unwrap();
+    let peak: u32 = token(&bytes, &mut at).parse().unwrap();
+    assert_eq!(peak, 65535, "the PPM carries 16-bit samples");
+    at += 1;
+    let payload = &bytes[at..];
+    assert_eq!(payload.len(), (width as usize) * (height as usize) * 6);
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for chunk in payload.chunks_exact(6) {
+        pixels.push([
+            u16::from_be_bytes([chunk[0], chunk[1]]),
+            u16::from_be_bytes([chunk[2], chunk[3]]),
+            u16::from_be_bytes([chunk[4], chunk[5]]),
+        ]);
+    }
+    (width, height, pixels)
+}
+
+fn read_rgb16_png(path: &Path) -> (usize, usize, Vec<[u16; 3]>) {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the file is a PNG");
+    let mut at = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut depth = 0u8;
+    let mut colour = 0u8;
+    let mut stream = Vec::new();
+    while at + 12 <= bytes.len() {
+        let len =
+            u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let kind = [bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]];
+        let payload = &bytes[at + 8..at + 8 + len];
+        match &kind {
+            b"IHDR" => {
+                width =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                height =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                depth = payload[8];
+                colour = payload[9];
+            }
+            b"IDAT" => stream.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    assert_eq!(depth, 16, "the PNG carries 16-bit samples");
+    assert_eq!(colour, 2, "the PNG carries 16-bit RGB without alpha");
+    let raw = inflate_fixed(&stream[2..]);
+    let bpp = 6usize;
+    let stride = 1 + width * bpp;
+    assert_eq!(raw.len(), height * stride);
+    let mut pixels = Vec::with_capacity(width * height);
+    let mut previous = vec![0u8; width * bpp];
+    for row in 0..height {
+        let line = &raw[row * stride..(row + 1) * stride];
+        let filter = line[0];
+        let mut current = vec![0u8; width * bpp];
+        for index in 0..width * bpp {
+            let raw_byte = line[1 + index];
+            let left = if index >= bpp {
+                current[index - bpp]
+            } else {
+                0
+            };
+            let above = previous[index];
+            let corner = if index >= bpp {
+                previous[index - bpp]
+            } else {
+                0
+            };
+            current[index] = match filter {
+                0 => raw_byte,
+                1 => raw_byte.wrapping_add(left),
+                2 => raw_byte.wrapping_add(above),
+                3 => raw_byte.wrapping_add(((u16::from(left) + u16::from(above)) / 2) as u8),
+                4 => raw_byte.wrapping_add(paeth(left, above, corner)),
+                other => panic!("unexpected PNG filter {other}"),
+            };
+        }
+        for col in 0..width {
+            let off = col * 6;
+            pixels.push([
+                u16::from_be_bytes([current[off], current[off + 1]]),
+                u16::from_be_bytes([current[off + 2], current[off + 3]]),
+                u16::from_be_bytes([current[off + 4], current[off + 5]]),
+            ]);
+        }
+        previous = current;
+    }
+    (width, height, pixels)
+}
+
+fn reference_picture16(
+    pixels: &[[u16; 3]],
+    width: usize,
+    levels: u32,
+    dither: &str,
+    strength: f64,
+) -> Vec<[u16; 3]> {
+    if levels == 1 {
+        let target = (65535.0_f64 * 0.5).round();
+        return pixels
+            .iter()
+            .map(|pixel| {
+                let mut rgb = [0u16; 3];
+                for channel in 0..3 {
+                    let value = f64::from(pixel[channel]);
+                    rgb[channel] = (value + strength * (target - value))
+                        .round()
+                        .clamp(0.0, 65535.0) as u16;
+                }
+                rgb
+            })
+            .collect();
+    }
+    let step = 65535.0 / f64::from(levels - 1);
+    let mut out = Vec::with_capacity(pixels.len());
+    for (index, pixel) in pixels.iter().enumerate() {
+        let row = index / width;
+        let column = index % width;
+        let mut rgb = [0u16; 3];
+        for channel in 0..3 {
+            let value = f64::from(pixel[channel]);
+            let offset = match dither {
+                "ordered" => ordered_offset(row, column, step),
+                _ => 0.0,
+            };
+            let biased = (value + offset).clamp(0.0, 65535.0);
+            let rung = ((biased / step).round() * step).clamp(0.0, 65535.0);
+            rgb[channel] = (value + strength * (rung - value))
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+        }
+        out.push(rgb);
+    }
+    out
+}
+
+/// Regression: 16-bit P6 PPM stills (`maxval = 65535`) must render at full
+/// 16-bit depth to both 16-bit P6 PPM and 16-bit PNG over CLI and served RPC.
+#[test]
+fn a_sixteen_bit_ppm_still_renders_at_full_depth_to_ppm_and_png() {
+    let home = ScratchDir::new("ppm16");
+    let source = home.join("picture16.ppm");
+    let rows = vec![
+        vec![
+            [0u16, 123, 1000],
+            [16384, 21845, 32768],
+            [45000, 54321, 65535],
+        ],
+        vec![
+            [777u16, 8888, 19999],
+            [30001, 40002, 50003],
+            [60004, 62500, 65400],
+        ],
+    ];
+    let (width, height) = write_ppm16_rows(&source, &rows);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+
+    let server = ServeHarness::start(&home.join("data"));
+
+    // 16-bit PPM -> 16-bit PPM at 4 levels, 512 levels (above 8-bit), and 1 level.
+    for (levels, dither, strength) in [
+        (4u32, "none", 1.0),
+        (512, "none", 1.0),
+        (1, "none", 1.0),
+        (4, "ordered", 0.75),
+    ] {
+        let cli_out = home.join(format!("cli-{levels}-{dither}.ppm"));
+        let cli_res = cli_ok(
+            &home,
+            &json!({
+                "source": source,
+                "output": cli_out,
+                "levels": levels,
+                "dither": dither,
+                "strength": strength,
+            }),
+        );
+        assert_eq!(cli_res["bit_depth"], json!(16));
+        assert_eq!(cli_res["format"], json!("ppm"));
+        assert_eq!(cli_res["alpha"], json!(false));
+        assert_eq!(cli_res["width"], json!(width));
+        assert_eq!(cli_res["height"], json!(height));
+
+        let (out_w, out_h, written) = read_ppm16(&cli_out);
+        assert_eq!((out_w, out_h), (width, height));
+        let expected = reference_picture16(&flat, width as usize, levels, dither, strength);
+        assert_eq!(
+            written, expected,
+            "16-bit PPM output diverged for levels={levels} dither={dither}"
+        );
+
+        let rpc_out = home.join(format!("rpc-{levels}-{dither}.ppm"));
+        let rpc_res = server.call_ok(json!({
+            "source": source,
+            "output": rpc_out,
+            "levels": levels,
+            "dither": dither,
+            "strength": strength,
+        }));
+        assert_eq!(rpc_res["bit_depth"], json!(16));
+        assert_eq!(
+            fs::read(&cli_out).unwrap(),
+            fs::read(&rpc_out).unwrap(),
+            "CLI and served RPC disagreed for 16-bit PPM levels={levels}"
+        );
+    }
+
+    // 16-bit PPM -> 16-bit PNG preserves full 16-bit precision without alpha.
+    let png_out = home.join("out16.png");
+    let png_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": png_out,
+            "levels": 512,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(png_res["bit_depth"], json!(16));
+    assert_eq!(png_res["format"], json!("png"));
+    assert_eq!(png_res["alpha"], json!(false));
+    let (pw, ph, png_pixels) = read_rgb16_png(&png_out);
+    assert_eq!((pw, ph), (width as usize, height as usize));
+    assert_eq!(
+        png_pixels,
+        reference_picture16(&flat, width as usize, 512, "none", 1.0)
+    );
+}
+
+/// Build a real QuickTime MOV carrying uncompressed 16-bit ARGB (`b64a`)
+/// frames at exact rational frame rate `timescale / frame_dur`.
+fn build_b64a_mov(
+    width: usize,
+    height: usize,
+    colours: &[[u8; 3]],
+    timescale: u32,
+    frame_dur: u32,
+) -> Vec<u8> {
+    let count = colours.len() as u32;
+    let mut samples = Vec::with_capacity(colours.len());
+    for colour in colours {
+        let mut frame = Vec::with_capacity(width * height * 8);
+        let r = u16::from(colour[0]) * 257;
+        let g = u16::from(colour[1]) * 257;
+        let b = u16::from(colour[2]) * 257;
+        for _ in 0..(width * height) {
+            for ch in [65535u16, r, g, b] {
+                frame.extend_from_slice(&ch.to_be_bytes());
+            }
+        }
+        samples.push(frame);
+    }
+
+    let duration = frame_dur * count;
+    let ftyp = mp4_box(b"ftyp", b"qt  \x00\x00\x00\x00qt  ");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::new();
+    for sample in &samples {
+        mdat_body.extend_from_slice(sample);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&duration.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&duration.to_be_bytes());
+
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut b64a = vec![0u8; 78];
+    b64a[6..8].copy_from_slice(&1u16.to_be_bytes());
+    b64a[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    b64a[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    b64a[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    b64a[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    b64a[40..42].copy_from_slice(&1u16.to_be_bytes());
+    b64a[74..76].copy_from_slice(&64u16.to_be_bytes());
+    b64a[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_box(b"b64a", &b64a));
+
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&frame_dur.to_be_bytes());
+
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&count.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz = vec![0u8; 12];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for sample in &samples {
+        stsz.extend_from_slice(&(sample.len() as u32).to_be_bytes());
+    }
+
+    let mut stco = vec![0u8; 12];
+    stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_box(b"stsd", &stsd));
+    stbl.extend(mp4_box(b"stts", &stts));
+    stbl.extend(mp4_box(b"stsc", &stsc));
+    stbl.extend(mp4_box(b"stsz", &stsz));
+    stbl.extend(mp4_box(b"stco", &stco));
+
+    let mut minf = Vec::new();
+    minf.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_box(b"stbl", &stbl));
+
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_box(b"mdhd", &mdhd));
+    mdia.extend(mp4_box(b"hdlr", &hdlr));
+    mdia.extend(mp4_box(b"minf", &minf));
+
+    let mut trak = Vec::new();
+    trak.extend(mp4_box(b"tkhd", &tkhd));
+    trak.extend(mp4_box(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend(mp4_box(b"mvhd", &mvhd));
+    moov.extend(mp4_box(b"trak", &trak));
+
+    let mut out = Vec::new();
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_box(b"moov", &moov));
+    out
+}
+
+/// Regression: 8-bit and high-depth clip renderers must use the exact same
+/// millisecond frame timestamps at 24 fps (frame 1 = 42 ms, not 41 ms vs 42 ms)
+/// so `start_seconds`, `end_seconds`, and keyframes apply identically.
+#[test]
+fn eight_bit_and_high_depth_clips_agree_on_twenty_four_fps_boundaries() {
+    let home = ScratchDir::new("fps24-boundary");
+    // 3 frames at 24 fps: frame 0 = 0 ms, frame 1 = 42 ms, frame 2 = 83 ms.
+    let colours = [[100u8, 100, 100], [100u8, 100, 100], [100u8, 100, 100]];
+    let clip8 = home.join("clip8_24fps.mp4");
+    fs::write(
+        &clip8,
+        build_encoded_clip_with_timing(32, 16, &colours, 24000, 1000),
+    )
+    .unwrap();
+
+    let clip16 = home.join("clip16_24fps.mov");
+    fs::write(&clip16, build_b64a_mov(32, 16, &colours, 24000, 1000)).unwrap();
+
+    // Boundary 1: start_seconds = 0.042 includes frame 1 (42 ms) and frame 2 (83 ms).
+    let out8_start = home.join("out8_start.mov");
+    let out16_start = home.join("out16_start.mov");
+    let res8_start = cli_ok(
+        &home,
+        &json!({
+            "source": clip8,
+            "output": out8_start,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 0.042,
+        }),
+    );
+    let res16_start = cli_ok(
+        &home,
+        &json!({
+            "source": clip16,
+            "output": out16_start,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 0.042,
+        }),
+    );
+    assert_eq!(res8_start["bit_depth"], json!(8));
+    assert_eq!(res16_start["bit_depth"], json!(16));
+    assert_eq!(
+        res8_start["posterize"]["active_frames"],
+        json!(2),
+        "8-bit path treats frame 1 at 24 fps as 42 ms"
+    );
+    assert_eq!(
+        res16_start["posterize"]["active_frames"],
+        json!(2),
+        "high-depth path must also treat frame 1 at 24 fps as 42 ms"
+    );
+
+    // Boundary 2: end_seconds = 0.041 excludes frame 1 (42 ms), leaving only frame 0.
+    let out8_end = home.join("out8_end.mov");
+    let out16_end = home.join("out16_end.mov");
+    let res8_end = cli_ok(
+        &home,
+        &json!({
+            "source": clip8,
+            "output": out8_end,
+            "levels": 2,
+            "dither": "none",
+            "end_seconds": 0.041,
+        }),
+    );
+    let res16_end = cli_ok(
+        &home,
+        &json!({
+            "source": clip16,
+            "output": out16_end,
+            "levels": 2,
+            "dither": "none",
+            "end_seconds": 0.041,
+        }),
+    );
+    assert_eq!(res8_end["posterize"]["active_frames"], json!(1));
+    assert_eq!(res16_end["posterize"]["active_frames"], json!(1));
+
+    // Boundary 3: keyframe at time_ms = 42 switches levels from 2 (100 -> 0)
+    // to 8 (100 -> 109) on frame 1 in both paths.
+    let out8_kf = home.join("out8_kf.mov");
+    let out16_kf = home.join("out16_kf.mov");
+    let kf_req = |src: &Path, dst: &Path| {
+        json!({
+            "source": src,
+            "output": dst,
+            "levels": 2,
+            "dither": "none",
+            "keyframes": [
+                {"time_ms": 0, "levels": 2, "easing": "hold"},
+                {"time_ms": 42, "levels": 8, "easing": "hold"}
+            ],
+        })
+    };
+    let res8_kf = cli_ok(&home, &kf_req(&clip8, &out8_kf));
+    let res16_kf = cli_ok(&home, &kf_req(&clip16, &out16_kf));
+    assert_eq!(res8_kf["posterize"]["active_frames"], json!(3));
+    assert_eq!(res16_kf["posterize"]["active_frames"], json!(3));
+
+    // Verify frame 0 landed on levels=2 (0) and frame 1 landed on levels=8 (~109 / ~28086)
+    // in both the 8-bit PNG-in-MOV and the 16-bit b64a-in-MOV outputs.
+    let (fourcc16, samples16) = inspect_isobmff_video_samples(&fs::read(&out16_kf).unwrap());
+    assert_eq!(&fourcc16, b"b64a");
+    assert_eq!(samples16.len(), 3);
+    let f0_r16 = u16::from_be_bytes([samples16[0][2], samples16[0][3]]);
+    let f1_r16 = u16::from_be_bytes([samples16[1][2], samples16[1][3]]);
+    assert_eq!(f0_r16, 0, "high-depth frame 0 uses levels=2");
+    let step16 = 65535.0_f64 / 7.0;
+    let expected_f1_r16 = ((25700.0_f64 / step16).round() * step16).round() as u16;
+    assert_eq!(
+        f1_r16, expected_f1_r16,
+        "high-depth frame 1 hits the time_ms=42 keyframe (levels=8)"
+    );
+
+    let (fourcc8, samples8) = inspect_isobmff_video_samples(&fs::read(&out8_kf).unwrap());
+    assert_eq!(&fourcc8, b"png ");
+    assert_eq!(samples8.len(), 3);
+    let (_, _, f0_px) = parse_rgba8_png_bytes(&samples8[0]);
+    let (_, _, f1_px) = parse_rgba8_png_bytes(&samples8[1]);
+    assert_eq!(f0_px[0][0], 0, "8-bit frame 0 uses levels=2");
+    assert_eq!(
+        f1_px[0][0], 109,
+        "8-bit frame 1 hits the time_ms=42 keyframe (levels=8)"
+    );
 }

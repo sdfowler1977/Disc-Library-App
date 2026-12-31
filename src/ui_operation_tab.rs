@@ -44269,4 +44269,66 @@ mod operation_tests {
             assert_eq!(pixel[3], 255, "alpha is preserved");
         }
     }
+
+    /// Regression: a 16-bit P6 PPM (`maxval = 65535`) previews cleanly in the
+    /// operations panel and renders cleanly through the operation backend.
+    #[test]
+    fn the_posterize_panel_previews_and_renders_sixteen_bit_ppm() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-ppm16");
+        let still = data.path.join("still16.ppm");
+        let out = data.path.join("out16.ppm");
+        let mut ppm = b"P6\n8 4\n65535\n".to_vec();
+        for y in 0..4u16 {
+            for x in 0..8u16 {
+                let r = x * 8191 + 77;
+                let g = y * 16383 + 511;
+                let b = 32768u16;
+                ppm.extend_from_slice(&r.to_be_bytes());
+                ppm.extend_from_slice(&g.to_be_bytes());
+                ppm.extend_from_slice(&b.to_be_bytes());
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:field:levels").unwrap();
+        app.input("4");
+        app.draw(&mut canvas);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.posterize_frames.is_none()
+            && app.operation.posterize_preview_error.is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the 16-bit PPM posterize preview never completed"
+            );
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            app.operation.posterize_preview_error.is_empty(),
+            "16-bit PPM must preview without error: {}",
+            app.operation.posterize_preview_error
+        );
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(frames.before.rgba, frames.after.rgba);
+
+        let payload = app.operation.payload().unwrap();
+        let req: OperationValue = serde_json::from_str(&payload).unwrap();
+        let resp = crate::picture::operation("posterize_effect", &req)
+            .expect("16-bit PPM render must succeed after previewing");
+        assert_eq!(resp["bit_depth"], json!(16));
+        assert!(out.is_file(), "16-bit PPM output was not written");
+    }
 }

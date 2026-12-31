@@ -1660,57 +1660,88 @@ fn posterize_still(
         .extension()
         .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
     if is_ppm_source {
-        let (w, h, rgb) = read_ppm(source)?;
-        let width = w as usize;
-        let height = h as usize;
-        let count = width
-            .checked_mul(height)
-            .ok_or("Picture dimensions overflow")?;
-        let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
-        let total_bytes =
-            u64::try_from(rgba_bytes).map_err(|_| "Picture buffer byte count overflows")?;
-        let _frame_lease = reserve_picture_memory(
-            "Posterize",
-            policy,
-            total_bytes,
-            "decoded RGBA picture buffer",
-        )?;
-        let mut rgba = rgb_to_rgba(&rgb);
-        drop(rgb);
-        let report = crate::posterize_effect::posterize_bytes(
-            &mut rgba,
-            width,
-            height,
-            frame_settings,
-            workers,
-            policy,
-        )?;
-        if format == "png" {
-            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
-            write_new(output, &png_bytes)?;
-            return Ok(json!({
-                "output": output,
-                "width": w,
-                "height": h,
-                "format": "png",
-                "bit_depth": 8,
-                "frames": 1,
-                "alpha": true,
-                "posterize": report.to_json(settings),
-            }));
+        // Fast 8-bit streaming path for 8-bit binary P6 PPMs (`maxval = 255`).
+        // 16-bit P6 PPMs (`maxval = 65535`) and extensionless non-PPM stills
+        // fall through to `decode_still_picture`, which preserves full 16-bit
+        // precision.
+        if let Ok((w, h, mut reader)) = open_ppm_stream(source) {
+            use std::io::Read;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_add(row_bytes)
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease = reserve_picture_memory(
+                "Posterize",
+                policy,
+                total_bytes,
+                "decoded RGBA picture buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Posterize could not allocate RGBA picture: {e}"))?;
+            rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Posterize could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    // Opaque 8-bit alpha ceiling (`u8::MAX = 255`; ISO/IEC 15948 PNG).
+                    dst[3] = 255;
+                }
+            }
+            let report = crate::posterize_effect::posterize_bytes(
+                &mut rgba,
+                width,
+                height,
+                frame_settings,
+                workers,
+                policy,
+            )?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 8,
+                    "frames": 1,
+                    "alpha": true,
+                    "posterize": report.to_json(settings),
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(8);
+            result["alpha"] = json!(false);
+            result["posterize"] = report.to_json(settings);
+            return Ok(result);
         }
-        let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
-        let mut row_rgb = vec![0u8; row_bytes];
-        write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
-        let mut result = ppm_result(output, w, h);
-        result["alpha"] = json!(false);
-        result["posterize"] = report.to_json(settings);
-        return Ok(result);
     }
 
-    // A still picture that is not a PPM is read under a reserved lease, and
-    // the source bytes and the decoded planes are dropped as soon as they
-    // have been read.
+    // Any still that did not take the 8-bit PPM fast path (including 16-bit
+    // P6 PPMs with `maxval = 65535`, PNG, BMP, and JPEG) is decoded through
+    // `decode_still_picture` under a reserved lease, and the source bytes and
+    // decoded planes are dropped as soon as they have been read.
     let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
     let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
         let _file_lease =
@@ -1719,6 +1750,7 @@ fn posterize_still(
         let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
         drop(bytes);
         drop(_file_lease);
+        // PNG/PPM 32-bit unsigned image dimension limit (`u32::MAX = 4_294_967_295`).
         let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
         let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
         let source_depth = frame.depth;
@@ -1750,6 +1782,7 @@ fn posterize_still(
                 r: frame.red[i],
                 g: frame.green[i],
                 b: frame.blue[i],
+                // Opaque 16-bit alpha ceiling (`u16::MAX = 65535`; ISO/IEC 15948 PNG).
                 a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
             });
         }
@@ -1905,16 +1938,11 @@ fn posterize_clip(
     .map_err(|_| "Video RGBA clip size overflows")?;
     let _clip_lease =
         reserve_picture_memory("Posterize", policy, clip_bytes, "decoded RGBA video clip")?;
-    let fps = if rgba_clip.fps.1 == 0 {
-        0.0
-    } else {
-        f64::from(rgba_clip.fps.0) / f64::from(rgba_clip.fps.1)
-    };
     let report = crate::posterize_effect::posterize_clip(
         &mut rgba_clip.frames,
         rgba_clip.width,
         rgba_clip.height,
-        fps,
+        rgba_clip.fps,
         settings,
         workers,
         policy,
@@ -1944,18 +1972,6 @@ fn posterize_clip(
         "bitrate_kbps": bitrate_kbps,
         "posterize": report.to_json(settings),
     }))
-}
-
-/// The moment of the source timeline a frame sits at, in milliseconds.
-///
-/// Saturates at `u64::MAX` when narrowing from `u128` so extreme frame counts
-/// cannot silently wrap around.
-fn frame_time_ms(frame: u64, fps_numerator: u32, fps_denominator: u32) -> u64 {
-    if fps_numerator == 0 {
-        return 0;
-    }
-    let millis = frame as u128 * 1000 * u128::from(fps_denominator) / u128::from(fps_numerator);
-    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// Paint a picture through a watercolour wash and write the result.
@@ -2959,7 +2975,7 @@ impl ClipPainter for PosterizePainter<'_> {
         height: usize,
         index: usize,
     ) -> R<()> {
-        let time_ms = frame_time_ms(index as u64, self.fps.0, self.fps.1);
+        let time_ms = crate::posterize_effect::frame_time_ms(index as u64, self.fps);
         if !self.settings.active_at(time_ms) {
             self.report.frames += 1;
             return Ok(());

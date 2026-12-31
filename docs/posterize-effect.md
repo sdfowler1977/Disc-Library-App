@@ -57,15 +57,26 @@ value:
   - 8-bit unsigned samples: `[0, 255]` (`u8::MIN..=u8::MAX`, ISO/IEC 15948
     PNG 8-bit and Netpbm P6 maxval `255`).
   - 16-bit unsigned samples: `[0, 65535]` (`u16::MIN..=u16::MAX`, ISO/IEC
-    15948 PNG 16-bit and Netpbm P6 maxval `65535`).
-- **Alpha preservation and preview scaling:** Alpha is never quantized. When
+    15948 PNG 16-bit and Netpbm P6 maxval `65535`). Both 16-bit PNG and
+    16-bit P6 PPM stills render in full 16-bit precision and write 16-bit PNG
+    or 16-bit P6 PPM (`maxval = 65535`) output.
+- **Alpha preservation and preview scaling:** Alpha is never quantized (opaque
+  defaults are `u8::MAX = 255` in 8-bit and `u16::MAX = 65535` in 16-bit). When
   building the 8-bit live preview from a 16-bit decoded frame, alpha converts
   using the exact rounding ratio `((sample + 128) / 257)` (`65535 / 255 = 257`,
   half-up bias `128 = 257 / 2`).
-- **Timestamp and duration narrowing:** Frame timestamps (`frame_time_ms`)
-  and measured elapsed durations (`elapsed_ms`) narrow from `u128` to `u64`
-  by saturating at `u64::MAX` (`18_446_744_073_709_551_615`) so extreme
-  values cannot silently wrap around.
+- **Frame timestamps and duration narrowing:** Both the 8-bit and high-depth
+  clip paths compute each frame's timeline position using the shared rational
+  nearest-millisecond formula `frame_time_ms(frame, (fps_num, fps_den)) =
+  floor((frame * 1000 * fps_den + fps_num / 2) / fps_num)` (half-up rounding,
+  e.g. frame 1 at `24/1` fps = `42 ms`), so `start_seconds`, `end_seconds`,
+  and keyframe boundaries match identically across bit depths. Frame
+  timestamps (`frame_time_ms`) and measured elapsed durations (`elapsed_ms`)
+  narrow from `u128` to `u64` by saturating at `u64::MAX`
+  (`18_446_744_073_709_551_615`) so extreme values cannot silently wrap around.
+- **Image geometry bounds:** Still and clip dimensions narrow to `u32`
+  (`u32::MAX = 4_294_967_295`, ISO/IEC 15948 PNG IHDR 32-bit unsigned width
+  and height).
 - **High-depth clip streaming:** High-depth clips stream sequentially with a
   2-frame reader cache (current + lookahead slot for zero-radius per-frame
   quantization).

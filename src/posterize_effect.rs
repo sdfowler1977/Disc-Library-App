@@ -425,11 +425,11 @@ impl Settings {
                 }
             }
         }
-        if self.start_seconds < 0.0 {
+        if !self.start_seconds.is_finite() || self.start_seconds < 0.0 {
             return Err("start_seconds stays at or after zero".into());
         }
         if let Some(end) = self.end_seconds {
-            if end < self.start_seconds {
+            if !end.is_finite() || end < self.start_seconds {
                 return Err(format!(
                     "end_seconds ({end}) stays at or after start_seconds ({})",
                     self.start_seconds
@@ -1121,6 +1121,26 @@ pub fn posterize_samples(
     Ok(report)
 }
 
+/// Convert a zero-based frame index and rational frame rate
+/// `(numerator, denominator)` to the nearest whole millisecond (half-up
+/// rounding), saturating at `u64::MAX` (`18_446_744_073_709_551_615`) when
+/// narrowing from `u128` so extreme frame counts cannot silently wrap around.
+///
+/// Both the 8-bit clip path and the high-depth clip path call this function so
+/// keyframe timestamps and `start_seconds`/`end_seconds` boundaries agree
+/// identically across bit depths.
+pub fn frame_time_ms(frame: u64, fps: (u32, u32)) -> u64 {
+    let (numerator, denominator) = fps;
+    if numerator == 0 || denominator == 0 {
+        return 0;
+    }
+    let num = u128::from(frame) * 1000 * u128::from(denominator);
+    let den = u128::from(numerator);
+    // Exact rational half-up rounding: floor((num + den / 2) / den).
+    let millis = num.saturating_add(den / 2) / den;
+    u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
 /// Reduce a clip of eight bit frames in place.
 ///
 /// The frames of a clip stand on their own, so they are reduced on several
@@ -1129,7 +1149,7 @@ pub fn posterize_clip(
     frames: &mut [Vec<u8>],
     width: usize,
     height: usize,
-    fps: f64,
+    fps: (u32, u32),
     settings: &Settings,
     workers: usize,
     policy: &BudgetPolicy,
@@ -1154,11 +1174,7 @@ pub fn posterize_clip(
                 let mut batch_report = Report::default();
                 for (offset, frame) in batch.iter_mut().enumerate() {
                     let number = (start + offset) as u64;
-                    let time_ms = if fps > 0.0 {
-                        (number as f64 * 1000.0 / fps).round() as u64
-                    } else {
-                        0
-                    };
+                    let time_ms = frame_time_ms(number, fps);
                     let frame_settings = settings.at(time_ms);
                     if !settings.active_at(time_ms) {
                         batch_report.frames += 1;
@@ -1855,5 +1871,92 @@ mod tests {
             preview.before, preview.after,
             "a still is reduced in full regardless of any range"
         );
+    }
+
+    #[test]
+    fn frame_time_ms_uses_rational_half_up_rounding_and_saturates() {
+        // 24 fps: frame 0 = 0 ms, frame 1 = 41.666... -> 42 ms, frame 2 = 83.333... -> 83 ms, frame 3 = 125 ms.
+        assert_eq!(frame_time_ms(0, (24, 1)), 0);
+        assert_eq!(frame_time_ms(1, (24, 1)), 42);
+        assert_eq!(frame_time_ms(2, (24, 1)), 83);
+        assert_eq!(frame_time_ms(3, (24, 1)), 125);
+        // 23.976 fps (24000/1001): frame 1 = 41.708... -> 42 ms.
+        assert_eq!(frame_time_ms(1, (24000, 1001)), 42);
+        // 30 fps: frame 1 = 33.333... -> 33 ms, frame 2 = 66.666... -> 67 ms.
+        assert_eq!(frame_time_ms(1, (30, 1)), 33);
+        assert_eq!(frame_time_ms(2, (30, 1)), 67);
+        // 25 fps: exact 40 ms steps.
+        assert_eq!(frame_time_ms(1, (25, 1)), 40);
+        assert_eq!(frame_time_ms(2, (25, 1)), 80);
+        // Zero numerator or denominator stays safe at 0.
+        assert_eq!(frame_time_ms(5, (0, 1)), 0);
+        assert_eq!(frame_time_ms(5, (24, 0)), 0);
+        // Extreme frame count saturates cleanly at u64::MAX.
+        assert_eq!(frame_time_ms(u64::MAX, (1, 1)), u64::MAX);
+    }
+
+    #[test]
+    fn posterize_clip_matches_frame_time_ms_at_twenty_four_fps_boundary() {
+        let policy = crate::memory_budget::shared_system_policy();
+        let make_frames = || {
+            vec![
+                flat(2, 2, [100, 140, 200, 255]),
+                flat(2, 2, [100, 140, 200, 255]),
+                flat(2, 2, [100, 140, 200, 255]),
+            ]
+        };
+
+        // At 24 fps, frame 1 is at 42 ms: start_seconds=0.042 includes frame 1 and frame 2.
+        let mut frames = make_frames();
+        let settings = Settings {
+            levels: 2,
+            start_seconds: 0.042,
+            ..Settings::default()
+        };
+        let report = posterize_clip(&mut frames, 2, 2, (24, 1), &settings, 2, &policy).unwrap();
+        assert_eq!(report.frames, 3);
+        assert_eq!(report.active_frames, 2);
+        assert_eq!(frames[0], flat(2, 2, [100, 140, 200, 255]));
+        assert_ne!(frames[1], flat(2, 2, [100, 140, 200, 255]));
+        assert_ne!(frames[2], flat(2, 2, [100, 140, 200, 255]));
+
+        // end_seconds=0.041 excludes frame 1 (42 ms), leaving only frame 0 active.
+        let mut frames = make_frames();
+        let settings = Settings {
+            levels: 2,
+            end_seconds: Some(0.041),
+            ..Settings::default()
+        };
+        let report = posterize_clip(&mut frames, 2, 2, (24, 1), &settings, 2, &policy).unwrap();
+        assert_eq!(report.frames, 3);
+        assert_eq!(report.active_frames, 1);
+        assert_ne!(frames[0], flat(2, 2, [100, 140, 200, 255]));
+        assert_eq!(frames[1], flat(2, 2, [100, 140, 200, 255]));
+        assert_eq!(frames[2], flat(2, 2, [100, 140, 200, 255]));
+    }
+
+    #[test]
+    fn the_preview_reads_a_sixteen_bit_ppm_still() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-preview-ppm16");
+        let still = data.path.join("still16.ppm");
+        let mut bytes = b"P6\n4 2\n65535\n".to_vec();
+        for idx in 0..8u16 {
+            let r = idx * 8000 + 123;
+            let g = 65535 - idx * 7000;
+            let b: u16 = 32768;
+            bytes.extend_from_slice(&r.to_be_bytes());
+            bytes.extend_from_slice(&g.to_be_bytes());
+            bytes.extend_from_slice(&b.to_be_bytes());
+        }
+        std::fs::write(&still, bytes).unwrap();
+        let preview = preview(&json!({
+            "source": still,
+            "levels": 2,
+            "dither": "none",
+        }))
+        .expect("the preview reads a 16-bit P6 PPM still");
+        assert_eq!((preview.width, preview.height), (4, 2));
+        assert_ne!(preview.before, preview.after);
     }
 }
