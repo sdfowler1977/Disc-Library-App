@@ -19,7 +19,7 @@
 
 use crate::disc::R;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,7 +212,7 @@ impl FieldSelection {
 /// Read and write the cover-art bytes as text, so a report can carry them in
 /// JSON.
 mod base64_bytes {
-    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -1616,7 +1616,7 @@ fn read_ogg(
         let upper = key.to_ascii_uppercase();
         if upper == "METADATA_BLOCK_PICTURE" {
             if cover.is_none() {
-                use base64::{engine::general_purpose::STANDARD as B64, Engine};
+                use base64::{Engine, engine::general_purpose::STANDARD as B64};
                 if let Ok(block) = B64.decode(value.trim().as_bytes()) {
                     *cover = flac_picture_cover(&block);
                 }
@@ -1698,7 +1698,7 @@ fn read_flac(
                     let upper = key.to_ascii_uppercase();
                     if upper == "METADATA_BLOCK_PICTURE" {
                         if cover.is_none() {
-                            use base64::{engine::general_purpose::STANDARD as B64, Engine};
+                            use base64::{Engine, engine::general_purpose::STANDARD as B64};
                             if let Ok(block) = B64.decode(value.trim().as_bytes()) {
                                 *cover = flac_picture_cover(&block);
                             }
@@ -3635,7 +3635,7 @@ fn fill_mp4(
     cover: &mut Vec<CoverArt>,
     streams: &mut Vec<Stream>,
 ) -> R<()> {
-    use crate::media_pipeline::mp4::{find_box, top_level_box_budgeted, ID3V1_GENRES};
+    use crate::media_pipeline::mp4::{ID3V1_GENRES, find_box, top_level_box_budgeted};
     let yolo = crate::memory_budget::effective_config().mode.is_yolo();
     // Seek over media payloads, including when the movie header follows the samples.
     let moov = top_level_box_budgeted(path, b"moov", yolo)?;
@@ -3832,7 +3832,7 @@ fn fill_mkv(
             } else if kind == "audio" && technical.sample_rate_hz.is_none() {
                 technical.sample_rate_hz = Some(track.sample_rate);
                 technical.channels = Some(u32::from(track.channels));
-                technical.bit_depth = Some(u32::from(track.bit_depth));
+                technical.bit_depth = u32::try_from(track.bit_depth).ok();
                 technical
                     .audio_codec
                     .get_or_insert_with(|| track.codec_id.clone());
@@ -3848,7 +3848,9 @@ fn fill_mkv(
                     height: (kind == "video").then_some(track.height),
                     sample_rate_hz: (kind == "audio").then_some(track.sample_rate),
                     channels: (kind == "audio").then(|| u32::from(track.channels)),
-                    bit_depth: (kind == "audio").then(|| u32::from(track.bit_depth)),
+                    bit_depth: (kind == "audio")
+                        .then(|| u32::try_from(track.bit_depth).ok())
+                        .flatten(),
                     duration_seconds: duration,
                 });
             }
@@ -4333,7 +4335,7 @@ pub fn operation(input: &Value) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overrides::{test_env_lock, TestDataDir};
+    use crate::overrides::{TestDataDir, test_env_lock};
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -4477,7 +4479,7 @@ mod tests {
         comm.extend_from_slice(&2u16.to_be_bytes()); // channels
         comm.extend_from_slice(&44100u32.to_be_bytes()); // sample frames
         comm.extend_from_slice(&16u16.to_be_bytes()); // bit depth
-                                                      // 44100 Hz as an 80-bit IEEE extended value.
+        // 44100 Hz as an 80-bit IEEE extended value.
         comm.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let mut chunks = b"COMM".to_vec();
         chunks.extend_from_slice(&(comm.len() as u32).to_be_bytes());
@@ -4615,8 +4617,8 @@ mod tests {
         tiff.extend_from_slice(&0x2a00u16.to_le_bytes());
         tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
         tiff.extend_from_slice(&2u16.to_le_bytes()); // two entries
-                                                     // The string data starts after the directory: 2 + 2*12 + 4 = 30 bytes
-                                                     // past the IFD start, i.e. at TIFF offset 38.
+        // The string data starts after the directory: 2 + 2*12 + 4 = 30 bytes
+        // past the IFD start, i.e. at TIFF offset 38.
         tiff.extend_from_slice(&0x013b_u16.to_le_bytes()); // Artist
         tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
         tiff.extend_from_slice(&17u32.to_le_bytes()); // "Exif Test Artist\0"
@@ -5045,17 +5047,21 @@ mod tests {
         let found = probe_one(&broken, &FieldSelection::all());
         assert!(!found.ok());
         assert_eq!(found.container, "wav");
-        assert!(found
-            .errors
-            .iter()
-            .any(|error| error.contains("not a RIFF WAVE file")));
+        assert!(
+            found
+                .errors
+                .iter()
+                .any(|error| error.contains("not a RIFF WAVE file"))
+        );
         let missing = probe_one(&dir.join("missing.mp3"), &FieldSelection::all());
         assert!(!missing.ok());
         assert_eq!(missing.container, "unknown");
-        assert!(missing
-            .errors
-            .iter()
-            .any(|error| error.contains("media_metadata:")));
+        assert!(
+            missing
+                .errors
+                .iter()
+                .any(|error| error.contains("media_metadata:"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5168,9 +5174,11 @@ mod tests {
         let files = report["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|file| file["ok"] == json!(true)));
-        assert!(files
-            .iter()
-            .any(|file| file["descriptive"]["title"] == json!("Wav Test Title")));
+        assert!(
+            files
+                .iter()
+                .any(|file| file["descriptive"]["title"] == json!("Wav Test Title"))
+        );
         // The chapters group is not selected, so it stays null.
         assert!(files.iter().all(|file| file["chapters"].is_null()));
     }
@@ -5192,10 +5200,12 @@ mod tests {
             .find(|file| file["path"].as_str().unwrap().ends_with("broken.wav"))
             .unwrap();
         assert_eq!(broken["ok"], json!(false));
-        assert!(broken["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("not a RIFF WAVE file"));
+        assert!(
+            broken["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("not a RIFF WAVE file")
+        );
         assert!(files.iter().any(|file| file["ok"] == json!(true)));
     }
 

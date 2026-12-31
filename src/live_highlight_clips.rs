@@ -344,6 +344,10 @@ impl Settings {
         {
             return Err("max_bitrate_kbps requires the H.264 or HEVC bitrate controller".into());
         }
+        // Codec bit-depth capabilities: ITU-T H.264 encoder (8-bit),
+        // ITU-T H.265 Main/Main10/Main12 (8/10/12-bit), AV1 §6.4.1 (8/10-bit),
+        // SMPTE RDD 36 §6 ProRes (10-bit), SMPTE ST 2019-1 DNxHR (8/10-bit),
+        // and FFV1 (8/10-bit).
         match (self.video_codec, self.output_depth) {
             (VideoCodec::H264, OutputDepth::Bits10 | OutputDepth::Bits12) => {
                 return Err(
@@ -687,6 +691,7 @@ impl Session {
         live: bool,
     ) -> R<Self> {
         media::crop(&settings, &format)?;
+        // Integer picture samples are stored in u8 (8-bit) or u16 (9..=16-bit).
         if !(8..=16).contains(&format.bit_depth) {
             return Err(format!(
                 "Unsupported highlight picture bit depth {}; expected 8 to 16 bits",

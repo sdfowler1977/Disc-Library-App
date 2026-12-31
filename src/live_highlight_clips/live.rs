@@ -3,7 +3,7 @@
 //! conversion, detection and disk work runs off the capture thread.
 use super::*;
 use crate::media_pipeline::{color, mp4::PcmDepth};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +355,8 @@ fn run(
             let canvas = packet.picture.unwrap();
             let (width, height) = canvas.size();
             let start = packet.pts;
+            // Live timestamps use a 1000 Hz (1 ms) timescale; ISO/IEC 14496-12 §8.6.1.2
+            // stts requires a positive sample_delta of at least 1 tick.
             let delta = (1000.0 / clock.fps as f64).round().max(1.0) as u32;
             let end = incoming
                 .as_ref()

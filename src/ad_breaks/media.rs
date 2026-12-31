@@ -661,7 +661,7 @@ fn can_stream_mkv_audio(codec_id: &str) -> bool {
 
 fn decode_mkv_pcm_block(
     codec_id: &str,
-    bit_depth: u16,
+    bit_depth: u64,
     raw: &[u8],
     out: &mut Vec<f32>,
 ) -> R<()> {

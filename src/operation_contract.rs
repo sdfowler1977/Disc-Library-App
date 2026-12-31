@@ -900,6 +900,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
     if name == "live_highlight_clips" {
+        // Unit-interval [0, 1] parameters for sensitivity and crop anchor coordinates.
         for key in ["focus_x", "focus_y", "sensitivity"] {
             props[key]["minimum"] = json!(0);
             props[key]["maximum"] = json!(1);
@@ -910,6 +911,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
         props["audio_weight"]["minimum"] = json!(0);
         props["visual_weight"]["minimum"] = json!(0);
         props["baseline_ms"]["minimum"] = json!(1);
+        // ITU-T H.264 §7.4.2.2 / H.265 §7.4.3.2.2 8-bit QP scale 0..=51.
         props["quality"]["minimum"] = json!(0);
         props["quality"]["maximum"] = json!(51);
         props["keyframe_interval"]["minimum"] = json!(1);

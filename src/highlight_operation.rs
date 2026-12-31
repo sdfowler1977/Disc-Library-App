@@ -1,5 +1,5 @@
 //! Request boundary shared by the operations panel, command line and server.
-use super::{json, Path, Value, R};
+use super::{Path, R, Value, json};
 use disc_library::live_highlight_clips::{
     self as clips, AudioFormat, Container, Feed, Orientation, OutputDepth, RateControl, Settings,
     VideoCodec,
@@ -159,6 +159,7 @@ pub fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         _ => return Err(format!("Unknown highlight action {action}")),
     };
     let report = status.report;
+    // Guard against division by zero when idle Report::default() has timescale 0.
     let ms = |t: u64| t as f64 * 1000.0 / f64::from(report.timescale.max(1));
     let clips = report
         .clips

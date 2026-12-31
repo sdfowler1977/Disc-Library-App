@@ -509,6 +509,7 @@ impl MkvWriter {
                     bit_depth,
                 } => {
                     let mut abody = Vec::new();
+                    // RFC 9559 §5.1.4.1.30.1 / §5.1.4.1.30.3: SamplingFrequency > 0, Channels != 0.
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
                     if *bit_depth > 0 {
@@ -1578,7 +1579,9 @@ pub struct MkvDemuxTrack {
     pub height: u32,
     pub sample_rate: u32,
     pub channels: u16,
-    pub bit_depth: u16,
+    /// Matroska `BitDepth` (`0x6264`, RFC 9559 §5.1.4.1.30.5), kept at full
+    /// RFC 8794 §7.2 `u64` width so oversized values cannot narrow and wrap.
+    pub bit_depth: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1680,7 +1683,18 @@ fn read_ebml_f64_slice(bytes: &[u8]) -> f64 {
     }
 }
 
-fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
+fn read_ebml_uint_strict(bytes: &[u8], element_name: &str) -> R<u64> {
+    // RFC 8794 §7.2: EBML Unsigned Integer Elements declare a length from 0 to 8 octets.
+    if bytes.len() > 8 {
+        return Err(format!(
+            "Matroska {element_name} element length {} exceeds RFC 8794 8-octet uinteger limit",
+            bytes.len()
+        ));
+    }
+    Ok(read_ebml_uint_slice(bytes))
+}
+
+fn parse_mkv_track_entries(tracks_payload: &[u8]) -> R<Vec<MkvDemuxTrack>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while let Some((id, after_id)) = read_vint_id_slice(tracks_payload, pos) {
@@ -1741,8 +1755,18 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                                 .map(|s| vd.saturating_add(s as usize).min(body.len()))
                                 .unwrap_or(body.len());
                             match vid {
-                                0xB0 => tr.width = read_ebml_uint_slice(&body[vd..ve]) as u32,
-                                0xBA => tr.height = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0xB0 => {
+                                    let w = read_ebml_uint_strict(&body[vd..ve], "PixelWidth")?;
+                                    tr.width = u32::try_from(w).map_err(|_| {
+                                        format!("Matroska PixelWidth {w} exceeds u32 range")
+                                    })?;
+                                }
+                                0xBA => {
+                                    let h = read_ebml_uint_strict(&body[vd..ve], "PixelHeight")?;
+                                    tr.height = u32::try_from(h).map_err(|_| {
+                                        format!("Matroska PixelHeight {h} exceeds u32 range")
+                                    })?;
+                                }
                                 _ => {}
                             }
                             vp = ve;
@@ -1762,8 +1786,16 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                                     tr.sample_rate =
                                         read_ebml_f64_slice(&body[ad..ae]).round() as u32
                                 }
-                                0x9F => tr.channels = read_ebml_uint_slice(&body[ad..ae]) as u16,
-                                0x6264 => tr.bit_depth = read_ebml_uint_slice(&body[ad..ae]) as u16,
+                                0x9F => {
+                                    let ch = read_ebml_uint_strict(&body[ad..ae], "Channels")?;
+                                    tr.channels = u16::try_from(ch).map_err(|_| {
+                                        format!("Matroska Channels {ch} exceeds u16 range")
+                                    })?;
+                                }
+                                0x6264 => {
+                                    tr.bit_depth =
+                                        read_ebml_uint_strict(&body[ad..ae], "BitDepth")?;
+                                }
                                 _ => {}
                             }
                             ap = ae;
@@ -1779,7 +1811,7 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
         }
         pos = end;
     }
-    out
+    Ok(out)
 }
 
 #[allow(dead_code)]
@@ -2108,7 +2140,7 @@ pub fn stream_mkv_file(
                             }
                         }
                         0x1654_AE6B => {
-                            tracks = parse_mkv_track_entries(&buf);
+                            tracks = parse_mkv_track_entries(&buf)?;
                         }
                         0x1043_A770 => {
                             chapters = parse_mkv_chapters(&buf);
@@ -2500,7 +2532,7 @@ fn metadata_with_tracks(path: &Path, mut visit: impl FnMut(&[u8]) -> R<()>) -> R
                 }
                 0x1654_AE6B => {
                     read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
-                    meta.tracks = parse_mkv_track_entries(&buf);
+                    meta.tracks = parse_mkv_track_entries(&buf)?;
                     visit(&buf)?;
                 }
                 0x1043_A770 => {
@@ -2597,7 +2629,7 @@ pub fn stream_mkv_blocks(
                 0x1654_AE6B => {
                     let len = (cend.saturating_sub(cdata)) as usize;
                     read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
-                    meta.tracks = parse_mkv_track_entries(&scratch);
+                    meta.tracks = parse_mkv_track_entries(&scratch)?;
                 }
                 0x1043_A770 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
@@ -3082,7 +3114,7 @@ pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
                 }
                 0x1654_AE6B => {
                     let track_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
-                    tracks = parse_mkv_track_entries(&track_bytes);
+                    tracks = parse_mkv_track_entries(&track_bytes)?;
                 }
                 0x1F43_B675 => {
                     let mut cp = cdata;

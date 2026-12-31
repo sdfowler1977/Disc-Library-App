@@ -43,13 +43,17 @@ FFV1, MPEG-2 (streamed frame by frame in both MP4/MOV and Matroska), and DV.
 Supported input audio codecs include PCM (MP4/MOV 16/24-bit signed integer and
 32/64-bit IEEE float; Matroska 8-bit unsigned integer, 16/24/32-bit signed
 little/big-endian integer, and 32/64-bit IEEE float per RFC 9559), AAC-LC,
-AC-3, ALAC, FLAC, Opus, MP2, and MP3. Unsupported Matroska PCM bit depths are
-rejected rather than misdecoded. The reader follows presentation order and the
-source clock, including variable picture durations (falling back to `33` ms /
-30 fps on single-frame Matroska tracks without `DefaultDuration`). The file
-path retains all sound tracks, their channel counts, default selections and
-language codes. Clip chapters use the new time origin. The live feed uses the
-selected program mix.
+AC-3, ALAC, FLAC, Opus, MP2, and MP3. Matroska `BitDepth` (`0x6264`, RFC 9559
+§5.1.4.1.30.5) is parsed and validated at full RFC 8794 §7.2 `u64` width (0–8
+octets) without narrowing, so oversized values (such as `65552` or `65536`) and
+unsupported PCM bit depths are rejected rather than wrapping or misdecoding.
+The reader follows presentation order and the source clock (positive
+`sample_delta >= 1` tick per ISO/IEC 14496-12 §8.6.1.2, and minimum `1` ms
+block/segment ticks at the RFC 9559 Matroska `TimestampScale = 1_000_000` ns
+millisecond clock, falling back to `33` ms / 30 fps on single-frame Matroska
+tracks without `DefaultDuration`). The file path retains all sound tracks,
+their channel counts, default selections and language codes. Clip chapters use
+the new time origin. The live feed uses the selected program mix.
 
 ```sh
 disc-library --live-highlight-clips process '{"source":"match.mov","output":"clips","sensitivity":0.8,"orientation":"portrait","container":"mp4","video_codec":"h264","rate_control":"crf","quality":20,"audio_codec":"aac","audio_bitrate_kbps":160,"workers":4}'
@@ -74,7 +78,7 @@ disc-library --studio studio.peer live_highlight_clips '{"action":"stop"}'
 | `prefix` | A file name stem, default `Highlight`. |
 | `sensitivity` | Zero to one. Larger values pick up smaller changes. Default 0.75. |
 | `audio_weight`, `visual_weight` | Nonnegative contributions, both initially one. Set either to zero to isolate the other cue. |
-| `baseline_ms` | Background adaptation time, initially 3000 ms. |
+| `baseline_ms` | Positive background adaptation time (`>= 1` ms), initially 3000 ms. |
 | `pre_roll_ms`, `post_roll_ms` | Leading and trailing context, initially 5000 and 3000 ms. Cuts include whole overlapping pictures. |
 | `merge_gap_ms` | Join bursts up to this far apart, initially 2000 ms. Overlapping padded intervals also coalesce. |
 | `orientation` | `source` keeps the original geometry. `landscape` or `portrait` keeps a matching orientation or crops to 16:9 or 9:16 on the even chroma grid. |
@@ -86,9 +90,9 @@ disc-library --studio studio.peer live_highlight_clips '{"action":"stop"}'
 | `quality` | Quality target on the ITU-T H.264 §7.4.2.2 / H.265 §7.4.3.2.2 `0`–`51` QP scale (default `18.0`), mapped linearly to H.264/HEVC `crf`/`cqp` (`0`–`51` / `0`–`510` tenths), AV1 `base_q_idx` (`0`–`255`, AV1 Bitstream Specification §5.9.12), ProRes `qscale` (`1`–`224`, SMPTE RDD 36 §6.4), and DNxHR `qscale` (`1`–`255`, 8-bit encoder scale within SMPTE ST 2019-1). |
 | `video_bitrate_kbps` | Target video bitrate in kbps (default `8000`) for `vbr` and `cbr`. |
 | `max_bitrate_kbps` | Optional peak video bitrate ceiling in kbps (`0` disables the cap); available with H.264 and HEVC rate control. |
-| `keyframe_interval` | Maximum frames between independent keyframes (default `1` for all-intra cuts). |
-| `output_depth` | Output bit depth: `source` (default, preserves input bit depth when the chosen codec supports it), `8`, `10`, or `12`. |
-| `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth across MOV, MP4, and Matroska including 16-bit, 24-bit, 32-bit float, and 64-bit float, with 32-bit integer sources preserved losslessly in 64-bit float and 8-bit unsigned sources in 16-bit signed), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac`, or `ac3`. Matroska PCM tracks record their exact `BitDepth` (`0x6264`, RFC 9559). |
+| `keyframe_interval` | Positive maximum frames between independent keyframes (`>= 1`, default `1` for all-intra cuts). |
+| `output_depth` | Output bit depth: `source` (default, preserves input bit depth when the chosen codec supports it), `8`, `10`, or `12` (H.264 encoder: `8`; HEVC Main/Main10/Main12 per ITU-T H.265: `8`/`10`/`12`; AV1 §6.4.1, DNxHR per SMPTE ST 2019-1, and FFV1: `8`/`10`; ProRes per SMPTE RDD 36 §6: `10`). |
+| `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth across MOV, MP4, and Matroska including 16-bit signed `[-32768, 32767]`, 24-bit signed `[-8388608, 8388607]`, 32-bit float, and 64-bit float, with 32-bit integer sources preserved losslessly in 64-bit float and 8-bit unsigned sources in 16-bit signed), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac` (`1`, `2`, `3`, `4`, `5`, `6`, or `8` channels per ISO/IEC 14496-3 Table 1.19), or `ac3`. Matroska PCM tracks record their exact `BitDepth` (`0x6264`, RFC 9559). |
 | `audio_bitrate_kbps` | Target audio bitrate in kbps (default `192`) for `aac` and `ac3`. |
 
 Actions, paths and feed selection belong to the individual request. Other

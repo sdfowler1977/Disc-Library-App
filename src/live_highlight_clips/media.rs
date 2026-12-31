@@ -172,15 +172,16 @@ fn chroma_subsampling_factors(chroma: YuvChromaFormat) -> (usize, usize) {
 }
 
 fn scale_sample_u16(value: u16, src_depth: u8, dst_depth: u8) -> u16 {
+    // Target unsigned integer sample domain is 0..=(2^dst_depth - 1).
+    let max_dst = (1u32 << dst_depth) - 1;
     if src_depth == dst_depth {
         value
     } else if src_depth < dst_depth {
         let shift = dst_depth - src_depth;
-        (value << shift).min(((1u32 << dst_depth) - 1) as u16)
+        ((u32::from(value) << shift).min(max_dst)) as u16
     } else {
         let shift = src_depth - dst_depth;
         let round = 1u32 << (shift - 1);
-        let max_dst = (1u32 << dst_depth) - 1;
         (((u32::from(value) + round) >> shift).min(max_dst)) as u16
     }
 }
@@ -296,10 +297,23 @@ fn cropped_u8_420<'a>(
         }
     }
     let (y16, u16p, v16p) = cropped_u16(crop, format, p, 8, YuvChromaFormat::Yuv420);
+    // 8-bit unsigned sample domain is 0..=u8::MAX (255).
     (
-        Cow::Owned(y16.into_iter().map(|s| s.min(255) as u8).collect()),
-        Cow::Owned(u16p.into_iter().map(|s| s.min(255) as u8).collect()),
-        Cow::Owned(v16p.into_iter().map(|s| s.min(255) as u8).collect()),
+        Cow::Owned(
+            y16.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+        ),
+        Cow::Owned(
+            u16p.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+        ),
+        Cow::Owned(
+            v16p.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+        ),
     )
 }
 
@@ -415,7 +429,7 @@ fn mezzanine_qscale(settings: &Settings, max_qscale: u8) -> R<u8> {
         RateControl::Cqp => {
             // Maps ITU-T H.264/H.265 0..=51 quality scale linearly onto 1..=max_qscale.
             let mapped = 1.0 + (settings.quality / 51.0) * f64::from(max_qscale.saturating_sub(1));
-            Ok((mapped.round() as u8).clamp(1, max_qscale))
+            Ok(mapped.round().clamp(1.0, f64::from(max_qscale)) as u8)
         }
         RateControl::Lossless | RateControl::Crf | RateControl::Vbr | RateControl::Cbr => Err(
             "ProRes and DNxHR output support cqp only; their encoders do not provide lossless, crf, vbr or cbr control".into(),
@@ -632,6 +646,7 @@ fn resample_interleaved_f32(
     if src_frames == 0 {
         return Vec::new();
     }
+    // Non-empty input produces at least 1 output audio frame.
     let dst_frames = ((src_frames as u128 * u128::from(dst_rate) + u128::from(src_rate / 2))
         / u128::from(src_rate))
     .max(1) as usize;
@@ -740,6 +755,8 @@ impl Writer {
         let path = dir.join(format!("{}-{start}.{ext}", settings.prefix));
         let (stage, file) = Stage::create(dir, ext)?;
         let out_depth = settings.resolve_output_depth(format.bit_depth);
+        // ISO/IEC 14496-12 §8.4.2 / §8.6.1.2: timescale and sample delta are >= 1 tick;
+        // nominal header fps >= 1 is immediately overridden by set_picture_rate.
         let fps_f64 = f64::from(format.scale) / f64::from(format.delta.max(1));
         let rounded_fps = fps_f64.round().max(1.0) as u32;
         let topology = ComputeTopology::discover(
@@ -1011,6 +1028,7 @@ impl Writer {
                     });
                 }
                 AudioFormat::Aac => {
+                    // ISO/IEC 14496-3 Table 1.19 channelConfiguration 1..=7 supports 1,2,3,4,5,6,8 channels.
                     if !matches!(ch, 1 | 2 | 3 | 4 | 5 | 6 | 8) {
                         return Err(format!(
                             "AAC-LC supports 1, 2, 3, 4, 5, 6 or 8 channels, got {ch}"
@@ -1195,6 +1213,7 @@ impl Writer {
                 audio_track_numbers,
             } => {
                 let rate = self.audio_encoders[index].sample_rate();
+                // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum non-zero block duration is 1 ms.
                 let pts_ms = rescale(self.written_audio_ticks[index], rate, 1000);
                 let dur_ms = rescale(u64::from(dur_ticks), rate, 1000).max(1);
                 writer.write_block_with_duration(
@@ -1226,6 +1245,7 @@ impl Writer {
                 writer.write_video_sample(&sample, keyframe)?;
             }
             ContainerOut::Mkv { writer, .. } => {
+                // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum non-zero block duration is 1 ms.
                 let pts_ms = rescale(p.start - self.clip.start, format.scale, 1000);
                 let dur_ms = rescale(p.end - p.start, format.scale, 1000).max(1);
                 writer.write_block_with_duration(1, pts_ms, Some(dur_ms), keyframe, &sample)?;
@@ -1253,7 +1273,9 @@ impl Writer {
                     ContainerOut::Mkv { .. } => {
                         let mut bytes = Vec::new();
                         encode_mkv_pcm_f64(*depth, samples, &mut bytes);
-                        vec![(bytes, src_frames as u32)]
+                        let ticks = u32::try_from(src_frames)
+                            .map_err(|_| "Audio frame count exceeds u32 duration ticks")?;
+                        vec![(bytes, ticks)]
                     }
                 },
                 AudioTrackEncoder::Alac { encoder, .. } => {
@@ -1376,6 +1398,7 @@ impl Writer {
                 }
             }
             ContainerOut::Mkv { writer, .. } => {
+                // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum non-zero segment duration is 1 ms.
                 let total_ms = end_ms.saturating_sub(start_ms).max(1);
                 writer.finish_with_chapters(Some(total_ms), &chapters)?;
                 let index = mkv::index_mkv_media(&self.stage.0)?;
@@ -1396,7 +1419,9 @@ impl Writer {
                     || audio.len() != format.audio.len()
                     || audio.iter().enumerate().any(|(i, t)| {
                         let depth_mismatch = match self.audio_encoders[i] {
-                            AudioTrackEncoder::Pcm { depth, .. } => t.bit_depth != depth.bits(),
+                            AudioTrackEncoder::Pcm { depth, .. } => {
+                                t.bit_depth != u64::from(depth.bits())
+                            }
                             _ => false,
                         };
                         depth_mismatch
@@ -1817,7 +1842,8 @@ fn vp9_frame_to_decoded(frame: crate::media_pipeline::vp9::Vp9Frame) -> DecodedY
     if frame.bit_depth > 8 {
         let shift = frame.bit_depth - 8;
         let round = 1u32 << (shift - 1);
-        let down = |s: &u16| (((u32::from(*s) + round) >> shift).min(255)) as u8;
+        // 8-bit preview plane unsigned sample domain 0..=u8::MAX (255).
+        let down = |s: &u16| (((u32::from(*s) + round) >> shift).min(u32::from(u8::MAX))) as u8;
         DecodedYuvFrame {
             width: frame.width,
             height: frame.height,
@@ -1843,9 +1869,22 @@ fn vp9_frame_to_decoded(frame: crate::media_pipeline::vp9::Vp9Frame) -> DecodedY
             height: frame.height,
             bit_depth: 8,
             chroma_format: chroma,
-            y: frame.y.into_iter().map(|v| v.min(255) as u8).collect(),
-            u: frame.u.into_iter().map(|v| v.min(255) as u8).collect(),
-            v: frame.v.into_iter().map(|v| v.min(255) as u8).collect(),
+            // 8-bit unsigned sample domain 0..=u8::MAX (255).
+            y: frame
+                .y
+                .into_iter()
+                .map(|v| v.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+            u: frame
+                .u
+                .into_iter()
+                .map(|v| v.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+            v: frame
+                .v
+                .into_iter()
+                .map(|v| v.min(u16::from(u8::MAX)) as u8)
+                .collect(),
             y16: Vec::new(),
             u16_plane: Vec::new(),
             v16_plane: Vec::new(),
@@ -1889,14 +1928,21 @@ fn u16_planes_to_decoded(
     v: Vec<u16>,
 ) -> DecodedYuvFrame {
     if bit_depth <= 8 {
+        // 8-bit unsigned sample domain 0..=u8::MAX (255).
         return DecodedYuvFrame {
             width,
             height,
             bit_depth: 8,
             chroma_format: chroma,
-            y: y.into_iter().map(|s| s.min(255) as u8).collect(),
-            u: u.into_iter().map(|s| s.min(255) as u8).collect(),
-            v: v.into_iter().map(|s| s.min(255) as u8).collect(),
+            y: y.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+            u: u.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
+            v: v.into_iter()
+                .map(|s| s.min(u16::from(u8::MAX)) as u8)
+                .collect(),
             y16: Vec::new(),
             u16_plane: Vec::new(),
             v16_plane: Vec::new(),
@@ -1906,7 +1952,8 @@ fn u16_planes_to_decoded(
     }
     let shift = bit_depth - 8;
     let round = 1u32 << (shift - 1);
-    let down = |s: &u16| (((u32::from(*s) + round) >> shift).min(255)) as u8;
+    // 8-bit preview plane unsigned sample domain 0..=u8::MAX (255).
+    let down = |s: &u16| (((u32::from(*s) + round) >> shift).min(u32::from(u8::MAX))) as u8;
     DecodedYuvFrame {
         width,
         height,
@@ -1998,6 +2045,7 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 bit_depth,
                 chroma,
                 scale: video.timescale,
+                // ISO/IEC 14496-12 §8.6.1.2 stts requires a positive sample_delta >= 1 tick.
                 delta: video.sample_delta.max(1),
                 audio: pending_audio.take().unwrap_or_default(),
                 color: video.color_nclx,
@@ -2309,6 +2357,7 @@ impl MkvSound {
             return Err("Invalid Matroska audio clock or channels".into());
         }
         let (decoder, depth) = match track.codec_id.as_str() {
+            // RFC 9559 §5.1.4.1.30.5 BitDepth validated at full RFC 8794 §7.2 u64 width.
             "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => {
                 let little_endian = track.codec_id == "A_PCM/INT/LIT";
                 match track.bit_depth {
@@ -2576,6 +2625,7 @@ fn mkv_frame_timing(
     frame_count: u64,
     default_delta_ms: u64,
 ) -> (u64, Option<u64>) {
+    // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum positive frame delta is 1 ms.
     let default_delta_ms = default_delta_ms.max(1);
     let explicit_duration = block.duration_ms.filter(|&duration| duration > 0);
     let (step_ms, duration_ms) = match (explicit_duration, frame_count) {
@@ -2911,6 +2961,7 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         .find(|&delta| delta > 0)
         .unwrap_or(33);
     let default_delta_ms = if video.default_duration_ns > 0 {
+        // RFC 9559 Matroska TimestampScale = 1_000_000 ns (1 ms/tick): minimum positive frame delta is 1 ms.
         (video.default_duration_ns / 1_000_000).max(1)
     } else {
         inferred_delta

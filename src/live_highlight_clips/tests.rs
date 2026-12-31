@@ -1348,11 +1348,17 @@ fn matroska_pcm_input_decodes_8bit_and_32bit_and_rejects_unsupported_depths() {
         assert_eq!(out[3], -1.0);
     }
 
-    // Unsupported Matroska PCM bit depths must fail explicitly instead of misdecoding.
+    // Unsupported and oversized Matroska PCM bit depths must fail explicitly instead of misdecoding.
     for (codec_id, bad_depth) in [
-        ("A_PCM/INT/LIT", 12u16),
-        ("A_PCM/INT/BIG", 20u16),
-        ("A_PCM/FLOAT/IEEE", 16u16),
+        ("A_PCM/INT/LIT", 12u64),
+        ("A_PCM/INT/BIG", 20u64),
+        ("A_PCM/FLOAT/IEEE", 16u64),
+        ("A_PCM/INT/LIT", 65_552u64),
+        ("A_PCM/INT/LIT", 65_536u64),
+        ("A_PCM/INT/BIG", 65_560u64),
+        ("A_PCM/INT/LIT", 65_568u64),
+        ("A_PCM/FLOAT/IEEE", 65_600u64),
+        ("A_PCM/INT/LIT", u64::MAX),
     ] {
         let mut bad_track = t1.clone();
         bad_track.codec_id = codec_id.into();
@@ -1522,6 +1528,177 @@ fn matroska_pcm_output_preserves_selected_24bit_and_source_64bit_float_depth() {
         found_i24,
         "MKV pcm_24 output must emit signed 24-bit integer PCM samples"
     );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn ebml_vint_size(len: usize) -> Vec<u8> {
+    if len < 0x7F {
+        vec![(len as u8) | 0x80]
+    } else if len < 0x3FFF {
+        let v = (len as u16) | 0x4000;
+        v.to_be_bytes().to_vec()
+    } else {
+        let v = (len as u32) | 0x1000_0000;
+        v.to_be_bytes().to_vec()
+    }
+}
+
+fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let id_bytes = id.to_be_bytes();
+    let first = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+    out.extend_from_slice(&id_bytes[first..]);
+    out.extend_from_slice(&ebml_vint_size(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+fn ebml_uint_elem(id: u32, val: u64) -> Vec<u8> {
+    let bytes = val.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml_elem(id, &bytes[first..])
+}
+
+fn write_mkv_with_raw_bit_depth(path: &Path, audio_codec_id: &str, bit_depth_bytes: &[u8]) {
+    let w = 32usize;
+    let h = 32usize;
+    let mut ffv1 = Ffv1Encoder::new(w, h, 8).unwrap();
+    let y = vec![128u8; w * h];
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let vpkt = ffv1.encode_yuv420p_8bit(&y, &uv, &uv).unwrap();
+
+    // EBML Header
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_elem(0x4282, b"matroska"));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4287, 4));
+    ebml_body.extend_from_slice(&ebml_uint_elem(0x4285, 2));
+    let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
+
+    // Segment Info
+    let mut info_body = Vec::new();
+    info_body.extend_from_slice(&ebml_uint_elem(0x2AD7_B1, 1_000_000));
+    info_body.extend_from_slice(&ebml_elem(0x4489, &100.0f64.to_be_bytes()));
+    let info = ebml_elem(0x1549_A966, &info_body);
+
+    // Video track entry (track 1)
+    let mut v_settings = Vec::new();
+    v_settings.extend_from_slice(&ebml_uint_elem(0xB0, w as u64));
+    v_settings.extend_from_slice(&ebml_uint_elem(0xBA, h as u64));
+    let mut v_entry = Vec::new();
+    v_entry.extend_from_slice(&ebml_uint_elem(0xD7, 1));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x83, 1));
+    v_entry.extend_from_slice(&ebml_elem(0x86, b"V_FFV1"));
+    v_entry.extend_from_slice(&ebml_elem(0x63A2, ffv1.configuration_record()));
+    v_entry.extend_from_slice(&ebml_uint_elem(0x23E383, 100_000_000));
+    v_entry.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+
+    // Audio track entry (track 2) with exact raw BitDepth (0x6264) bytes
+    let mut a_settings = Vec::new();
+    a_settings.extend_from_slice(&ebml_elem(0xB5, &8000.0f64.to_be_bytes()));
+    a_settings.extend_from_slice(&ebml_uint_elem(0x9F, 1));
+    a_settings.extend_from_slice(&ebml_elem(0x6264, bit_depth_bytes));
+    let mut a_entry = Vec::new();
+    a_entry.extend_from_slice(&ebml_uint_elem(0xD7, 2));
+    a_entry.extend_from_slice(&ebml_uint_elem(0x83, 2));
+    a_entry.extend_from_slice(&ebml_elem(0x86, audio_codec_id.as_bytes()));
+    a_entry.extend_from_slice(&ebml_elem(0xE1, &a_settings));
+
+    let mut tracks_body = Vec::new();
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_entry));
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &a_entry));
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+
+    // Cluster with 1 video block and 1 audio block
+    let mut v_block = vec![0x81, 0x00, 0x00, 0x80];
+    v_block.extend_from_slice(&vpkt);
+    let mut a_block = vec![0x82, 0x00, 0x00, 0x80];
+    a_block.extend_from_slice(&[0u8; 64]);
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_uint_elem(0xE7, 0));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &v_block));
+    cluster_body.extend_from_slice(&ebml_elem(0xA3, &a_block));
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    seg_body.extend_from_slice(&cluster);
+    let segment = ebml_elem(0x1853_8067, &seg_body);
+
+    let mut bytes = ebml_hdr;
+    bytes.extend_from_slice(&segment);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn matroska_oversized_bit_depth_is_rejected_without_narrowing_wrap() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-oversized-bit-depth");
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // Values that previously wrapped modulo 65536 into valid PCM depths (16, 0, 24, 32, 64).
+    for (idx, (codec_id, depth)) in [
+        ("A_PCM/INT/LIT", 65_552u64),    // 0x1_0010 -> wrapped to 16
+        ("A_PCM/INT/LIT", 65_536u64),    // 0x1_0000 -> wrapped to 0
+        ("A_PCM/INT/BIG", 65_560u64),    // 0x1_0018 -> wrapped to 24
+        ("A_PCM/INT/LIT", 65_568u64),    // 0x1_0020 -> wrapped to 32
+        ("A_PCM/FLOAT/IEEE", 65_600u64), // 0x1_0040 -> wrapped to 64
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = depth.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let mkv_path = dir.join(format!("oversized_{idx}.mkv"));
+        write_mkv_with_raw_bit_depth(&mkv_path, codec_id, &bytes[first..]);
+
+        // Parser must retain full u64 BitDepth without u16 wrap-around.
+        let index = mkv::index_mkv_media(&mkv_path).unwrap();
+        let audio = index.tracks.iter().find(|t| t.track_type == 2).unwrap();
+        assert_eq!(audio.bit_depth, depth, "BitDepth must not narrow to u16");
+
+        // Highlight processor must reject the oversized depth explicitly.
+        let err = process(
+            &mkv_path,
+            &out,
+            Settings {
+                workers: 1,
+                ..Settings::default()
+            },
+            &cancel,
+        )
+        .err()
+        .expect("oversized Matroska BitDepth must be rejected");
+        assert!(err.contains(&depth.to_string()), "{err}");
+    }
+
+    // A 9-octet BitDepth violates RFC 8794 §7.2 (0..=8 octets) and must fail at parse time
+    // instead of truncating the 9th byte into a valid depth such as 16.
+    let nine_byte_path = dir.join("nine_byte_depth.mkv");
+    write_mkv_with_raw_bit_depth(
+        &nine_byte_path,
+        "A_PCM/INT/LIT",
+        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x01],
+    );
+    let parse_err = mkv::index_mkv_media(&nine_byte_path)
+        .err()
+        .expect("9-octet EBML BitDepth must be rejected");
+    assert!(parse_err.contains("8-octet"), "{parse_err}");
+    let proc_err = process(
+        &nine_byte_path,
+        &out,
+        Settings {
+            workers: 1,
+            ..Settings::default()
+        },
+        &cancel,
+    )
+    .err()
+    .expect("9-octet EBML BitDepth must be rejected during process");
+    assert!(proc_err.contains("8-octet"), "{proc_err}");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
 
     fs::remove_dir_all(dir).unwrap();
 }

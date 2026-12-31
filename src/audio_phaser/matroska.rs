@@ -65,12 +65,13 @@ impl Stream {
                 Decoder::Aac(aac_lc::AacLcStreamDecoder::new(ch, rate)?)
             }
             _ => {
-                let (audio, _, _, peak) = crate::legacy_footage::read_matroska_audio_track_with_peak(
-                    source,
-                    index,
-                    Some(job.policy.system_ceiling()),
-                    false,
-                )?;
+                let (audio, _, _, peak) =
+                    crate::legacy_footage::read_matroska_audio_track_with_peak(
+                        source,
+                        index,
+                        Some(job.policy.system_ceiling()),
+                        false,
+                    )?;
                 layout(audio.sample_rate, audio.channels)?;
                 Decoder::Continuous {
                     audio,
@@ -130,7 +131,7 @@ impl Stream {
                 check(job.stop)?;
                 match &mut self.decoder {
                     Decoder::Pcm => {
-                        let stride = usize::from(t.bit_depth / 8);
+                        let stride = (t.bit_depth / 8) as usize;
                         if !packet.len().is_multiple_of(stride * channels) {
                             return Err("Incomplete Matroska PCM frame".into());
                         }
