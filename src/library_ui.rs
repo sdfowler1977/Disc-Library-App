@@ -930,6 +930,15 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "versions" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:media_version_grouping")?;
+            if !self.operation.running && !self.operation.field("root").is_empty() {
+                self.operation.action = "list";
+                self.operation_action("op:execute")?;
+            }
+            return Ok(());
+        }
         if k == "playlists" {
             self.page = Page::Operations;
             return self.operation_action("op:kind:library_playlists");
@@ -3797,12 +3806,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 422,
+                span - 596,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 580, t + 17, 164, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 406, t + 17, 110, 34, "lib:playlists", "Playlists", 1);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
@@ -4253,12 +4263,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 286,
                 cat_decl.root_title("Media catalog & duplicates"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 270, t + 17, 164, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
             let undo_ready = self
                 .lib
@@ -5292,6 +5303,7 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
         fs::write(PathBuf::from(dir).join("playlist-catalog.png"), png).unwrap();
     }
     for expected in [
+        "lib:versions",
         "lib:playlists",
         "lib:watch",
         "lib:library-back",

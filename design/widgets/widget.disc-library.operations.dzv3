@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3ff990d87ff5eb471305f84632ff75afe1a135149b81caf087a61143272b7ae1",
+  "content_digest": "sha256:7a3d7e67bb05a35842fd3ae8faafd4bce276696cb44279cd4930c577567eca43",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3507,6 +3507,27 @@
         "black_min_frames:uint",
         "freeze_threshold:uint",
         "freeze_min_frames:uint"
+      ]
+    },
+    "media_version_grouping": {
+      "label": "Media versions",
+      "actions": [
+        "scan",
+        "list",
+        "group",
+        "ungroup",
+        "prefer",
+        "restore"
+      ],
+      "fields": [
+        "root:path",
+        "members:array",
+        "samples:uint",
+        "similarity_percent:float",
+        "tagged_percent:float",
+        "tolerance_ms:uint",
+        "workers:uint",
+        "recursive:bool"
       ]
     },
     "library_export": {
