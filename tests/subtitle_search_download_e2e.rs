@@ -32,17 +32,22 @@ const CATALOG: &str = r#"{"matches":[
     {"id":"different","title":"Night","year":2024,"language":"fr","format":"srt","url":"different.srt"}
 ]}"#;
 
+fn standards_reference_entries(guide: &str) -> Result<Vec<&str>, &'static str> {
+    let mut lines = guide.lines();
+    if !lines.any(|line| line == "## Standards references") {
+        return Err("subtitle guide lists its standards references");
+    }
+    Ok(lines
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with("- "))
+        .collect())
+}
+
 #[test]
 fn subtitle_guide_references_only_published_standards() {
     let guide = include_str!("../docs/subtitle-search.md");
-    let references = guide
-        .split_once("## Standards references\n")
-        .expect("subtitle guide lists its standards references")
-        .1;
-    let entries: Vec<_> = references
-        .lines()
-        .filter(|line| line.starts_with("- "))
-        .collect();
+    let entries =
+        standards_reference_entries(guide).expect("subtitle guide lists its standards references");
     assert!(!entries.is_empty(), "the standards section is populated");
     assert!(
         entries
@@ -50,6 +55,19 @@ fn subtitle_guide_references_only_published_standards() {
             .all(|line| line.starts_with("- The [ISO ") || line.starts_with("- [RFC ")),
         "the guide references published standards rather than vendor how-to material: {entries:?}"
     );
+}
+
+#[test]
+fn standards_reference_parser_accepts_both_lf_and_crlf_guides() {
+    let lf = "# Guide\n\n## Standards references\n\n- The [ISO 639-2](https://example.invalid)\n- [RFC 5646](https://example.invalid)\n\n## Next\n- ignored\n";
+    let crlf = lf.replace('\n', "\r\n");
+    let expected = vec![
+        "- The [ISO 639-2](https://example.invalid)",
+        "- [RFC 5646](https://example.invalid)",
+    ];
+    assert_eq!(standards_reference_entries(lf).unwrap(), expected);
+    assert_eq!(standards_reference_entries(&crlf).unwrap(), expected);
+    assert!(standards_reference_entries("# Guide\r\nNo section\r\n").is_err());
 }
 
 fn quoted(path: &Path) -> String {

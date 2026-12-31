@@ -17,6 +17,7 @@ fn properties_subtitle_search(_name: &str, props: &mut Value) {
     for key in ["source", "service", "title", "language", "match_id", "output"] {
         props[key]["minLength"] = json!(1);
     }
+    // Positive timeout (>= 1 ms) and u32 wire width for Request::year (0..=u32::MAX).
     props["timeout_ms"]["minimum"] = json!(1);
     props["year"]["maximum"] = json!(u32::MAX);
 }

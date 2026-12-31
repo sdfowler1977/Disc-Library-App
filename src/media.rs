@@ -402,10 +402,15 @@ impl PreviewAudio {
 }
 
 /// Decode the audio track of a preview source to 16-bit PCM, paced in real time, and record levels.
+/// Video-only containers with no audio stream complete cleanly with zero decoded samples.
 pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let _s = Session::new()?;
     let r = C::reader(src)?;
+    if r.current(A).is_err() {
+        stats.done.store(true, Relaxed);
+        return Ok(());
+    }
     r.select(ALL, false)?;
     r.select(A, true)?;
     let t = C::ty(AUD, kind(1))?;
@@ -450,4 +455,133 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
     }
     stats.done.store(true, Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn preview_audio_handles_video_only_and_embedded_subtitle_movies_silently() {
+        let dir = std::env::temp_dir().join(format!(
+            "media-preview-audio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Video-only MP4 must complete cleanly without Windows C00D36B3.
+        let video_only = dir.join("video-only.mp4");
+        {
+            use disc_library::media_pipeline::{
+                compute::ComputeTopology,
+                h264::RealH264Encoder,
+                mp4::Mp4Writer,
+                types::{MediaTags, MemoryPolicy},
+            };
+            let mut writer =
+                Mp4Writer::create(&video_only, 128, 80, 10, &MediaTags::default(), &[]).unwrap();
+            let mut enc = RealH264Encoder::new(128, 80, 10, 700);
+            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            writer.set_video_config(enc.avcc_record());
+            for frame in 0..4 {
+                let y = vec![(50 + frame * 25) as u8; 128 * 80];
+                let (pic, _) = enc.encode_yuv420p(
+                    &topology,
+                    &y,
+                    &[128; 2560],
+                    &[128; 2560],
+                    frame * 100_000,
+                    frame == 0,
+                );
+                writer
+                    .write_video_sample(&pic.avcc_sample, pic.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let silent_stats = std::sync::Arc::new(PreviewAudio::default());
+        preview_audio(&video_only, &silent_stats).expect("video-only preview_audio succeeds");
+        assert!(silent_stats.done.load(Ordering::Acquire));
+        assert_eq!(silent_stats.samples.load(Ordering::Relaxed), 0);
+
+        // 2. Real H.264 + AAC + tx3g movie decodes video past 200ms and audio PCM silently.
+        let av_path = dir.join("av-sub.mp4");
+        {
+            use disc_library::media_pipeline::{
+                aac::AacEncoder,
+                compute::ComputeTopology,
+                h264::RealH264Encoder,
+                mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
+                types::{MediaTags, MemoryPolicy},
+            };
+            let mut writer =
+                Mp4Writer::create(&av_path, 128, 80, 10, &MediaTags::default(), &[]).unwrap();
+            let mut enc = RealH264Encoder::new(128, 80, 10, 700);
+            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            writer.set_video_config(enc.avcc_record());
+            for frame in 0..5 {
+                let y = vec![(60 + frame * 20) as u8; 128 * 80];
+                let (pic, _) = enc.encode_yuv420p(
+                    &topology,
+                    &y,
+                    &[128; 2560],
+                    &[128; 2560],
+                    frame * 100_000,
+                    frame == 0,
+                );
+                writer
+                    .write_video_sample(&pic.avcc_sample, pic.keyframe)
+                    .unwrap();
+            }
+            let aac = AacEncoder::new(48_000, 2, 128);
+            let atrack = writer.add_audio(AudioTrackSpec::aac(
+                "Stereo",
+                *b"eng",
+                48_000,
+                2,
+                aac.audio_specific_config(),
+            ));
+            let pcm: Vec<i16> = (0..24_000)
+                .flat_map(|i| {
+                    let s = ((i as f32 * 0.06).sin() * 8000.0) as i16;
+                    [s, -s]
+                })
+                .collect();
+            for pkt in aac.encode_pcm(&pcm, 0) {
+                writer.write_audio_sample(atrack, &pkt.data).unwrap();
+            }
+            let sub = writer.add_text_subtitle(SubtitleTrackSpec {
+                name: "Subtitles (en)".into(),
+                language_iso639_2: *b"eng",
+                width: 128,
+                height: 80,
+                palette_yuv: [0; 64],
+                enabled: false,
+            });
+            writer
+                .write_subtitle_sample(sub, 100, 300, b"\x00\x06Hello!")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mut last_ms = -1i64;
+        preview(&av_path, 0, |_buf, _size, ms| {
+            last_ms = ms;
+            ms < 200
+        })
+        .expect("Windows preview decodes H.264 + AAC + tx3g movie");
+        assert!(last_ms >= 200, "preview clock reached {last_ms}ms");
+
+        let av_stats = std::sync::Arc::new(PreviewAudio::default());
+        preview_audio(&av_path, &av_stats).expect("AV preview_audio decodes PCM silently");
+        assert!(av_stats.done.load(Ordering::Acquire));
+        assert!(av_stats.samples.load(Ordering::Relaxed) > 0);
+        assert!(av_stats.peak.load(Ordering::Relaxed) > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

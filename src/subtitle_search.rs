@@ -156,7 +156,8 @@ fn parallel<T: Sync, U: Send>(
 }
 
 // Service movie identity: byte size plus the little-endian 64-bit words
-// in the first and last 64 KiB. Small clips have no two disjoint windows.
+// in the first and last 65,536 bytes (64 KiB). Clips smaller than 131,072
+// bytes (128 KiB) have no two disjoint 64 KiB windows and use whole-file SHA-256.
 fn movie_hash(path: &Path, bytes: u64, workers: usize, cancel: &AtomicBool) -> R<String> {
     const REGION: usize = 65536;
     let mut file = File::open(path).map_err(|e| e.to_string())?;
@@ -387,6 +388,9 @@ pub fn preview_cues(path: &Path) -> R<Vec<Cue>> {
     let mut cues = Vec::new();
     let mut start = 0u64;
     for (i, &size) in track.sizes.iter().enumerate() {
+        // RFC 4396 / 3GPP TS 26.245 tx3g sample payload starts with a 2-byte
+        // big-endian u16 text byte length (0..=65,535), so a valid plain text
+        // sample is 2..=65,537 bytes (u16::MAX + 2).
         if !(2..=u32::from(u16::MAX) + 2).contains(&size) {
             return Err("Invalid timed text sample size".into());
         }

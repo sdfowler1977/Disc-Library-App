@@ -88,9 +88,9 @@ impl<'a> Service<'a> {
             return Err("Subtitle timeout must be positive".into());
         }
         // Allow for both the raw and decoded response and the parsed record
-        // or cue structures when the memory policy sizes the response. An
-        // explicit transport limit is the caller's own operational setting
-        // and applies exactly as requested in every mode.
+        // or cue structures (1/12 of the active system memory ceiling) when
+        // max_bytes is 0. An explicit positive transport limit is the caller's
+        // own operational setting and applies verbatim in every mode.
         let limit = if request.max_bytes == 0 {
             let policy =
                 memory_budget::effective_config().to_policy(memory_budget::measure_system());
@@ -199,6 +199,8 @@ impl<'a> Service<'a> {
         )?;
         let text =
             std::str::from_utf8(&data).map_err(|_| "Subtitle service returned invalid UTF-8")?;
+        // The catalog wire schema has maximum nesting depth 3:
+        // 1 = root object, 2 = `matches` array, 3 = flat match record object.
         let document = parse_record_json(text.trim_start_matches('\u{feff}'), 3)
             .map_err(|e| format!("Invalid subtitle response: {e}"))?;
         let rows = match &document {

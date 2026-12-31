@@ -78,6 +78,8 @@ fn samples(
     let mut active = BTreeSet::<usize>::new();
     for (at, entering, index) in edges {
         check()?;
+        // ISO/IEC 14496-12 mdhd v0 duration and stts sample_delta are 32-bit
+        // unsigned integers at 1000 Hz (0..=4,294,967,295 ms, i.e. u32::MAX).
         if at > u64::from(u32::MAX) {
             return Err("Subtitle exceeds the timed text clock range".into());
         }
@@ -88,6 +90,8 @@ fn samples(
                     text.push('\n');
                 }
                 text.push_str(&cues[i].text);
+                // RFC 4396 / 3GPP TS 26.245 tx3g sample text length is a 16-bit
+                // unsigned big-endian integer (0..=65,535 bytes, i.e. u16::MAX).
                 if text.len() > u16::MAX as usize {
                     return Err("Subtitle text exceeds a timed text sample".into());
                 }
@@ -195,6 +199,7 @@ pub(crate) fn append_timed_text(
         if atom.header_len == 16 {
             output.write_all(&1u32.to_be_bytes()).map_err(io)?;
         } else {
+            // ISO/IEC 14496-12 32-bit standard box size field (0..=u32::MAX).
             let size = u32::try_from(atom.size).map_err(|_| "Open-ended media box is too large")?;
             output.write_all(&size.to_be_bytes()).map_err(io)?;
         }
@@ -227,6 +232,7 @@ pub(crate) fn append_timed_text(
     output.write_all(&size.to_be_bytes()).map_err(io)?;
     output.seek(SeekFrom::Start(start + size)).map_err(io)?;
     Mp4Writer::write_subtitle_trak_into(&mut moov, &state, id, duration, start + 16, true)?;
+    // ISO/IEC 14496-12 32-bit moov box size field (0..=u32::MAX).
     let size = u32::try_from(moov.len() + 8).map_err(|_| "Movie header too large")?;
     output.write_all(&size.to_be_bytes()).map_err(io)?;
     output.write_all(b"moov").map_err(io)?;

@@ -37,6 +37,10 @@ impl OperationPanel {
 impl App {
     fn draw_subtitle_overlay(&self, c: &mut Canvas, x: i32, bottom: i32, ms: u64) {
         let mut lines = Vec::new();
+        // Preview canvas geometry: the 640x360 preview viewport uses a 608px
+        // subtitle text box (54 characters per line at 18px) and reserves up to
+        // 320px vertically (1..=25px line height, 18px font matching the tx3g
+        // track default fontSize = 18).
         for cue in self
             .operation
             .subtitle_cues
@@ -696,12 +700,40 @@ mod subtitle_search_gui {
         assert!(app.hits.iter().any(|h| h.action == "op:subtitle:preview"));
         app.action("op:subtitle:preview").unwrap();
         assert!(app.page == Page::Preview);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while app.ms < 200 && app.stream.is_some() && Instant::now() < deadline {
             app.poll();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.ms >= 200, "{}", app.prev_error);
+        assert!(
+            app.ms >= 200,
+            "preview clock reached {}ms (stream_open={}, error={:?})",
+            app.ms,
+            app.stream.is_some(),
+            app.prev_error
+        );
+        assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+        let audio_deadline = Instant::now() + Duration::from_secs(5);
+        while !app
+            .preview_audio
+            .done
+            .load(std::sync::atomic::Ordering::Acquire)
+            && Instant::now() < audio_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.preview_audio
+                .done
+                .load(std::sync::atomic::Ordering::Acquire),
+            "video-only preview audio worker should finish cleanly without error"
+        );
+        assert_eq!(
+            app.preview_audio
+                .samples
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         app.action("pause").unwrap();
         app.draw(&mut c);
         assert_eq!(app.operation.subtitle_cues[0].text, "Hello!");

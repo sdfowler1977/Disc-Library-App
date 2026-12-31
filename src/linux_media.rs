@@ -167,12 +167,14 @@ impl PreviewAudio {
 ///
 /// The pipeline carries the soundtrack through without decoding it, so the
 /// level of the track cannot be measured here. The length of the track is
-/// reported so the interface still shows that audio is present.
+/// reported so the interface still shows that audio is present. Video-only
+/// containers with no audio stream complete cleanly with zero decoded samples.
 pub fn preview_audio(source: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let info = media_pipeline::probe(source)?;
     if info.audio == 0 {
-        return Err("The source has no audio track".into());
+        stats.done.store(true, Relaxed);
+        return Ok(());
     }
     let samples = info.ticks / 100;
     stats.samples.store(samples, Relaxed);
