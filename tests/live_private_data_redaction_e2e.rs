@@ -324,16 +324,38 @@ fn cli_redacts_moving_private_text_and_preserves_playback() {
             json!({"source":dir.0.join("missing.mp4"),"output":output,"overwrite":true})
         )
         .is_err());
-    // The second interval fails after a real first frame has been staged.
+    // Out-of-frame and partially overlapping regions clip cleanly to frame bounds
+    // as documented instead of aborting export.
+    let clipped_out = dir.0.join("clipped.mp4");
+    let clipped_report = dir
+        .cli(
+            "apply",
+            json!({"source":source,"output":clipped_out,"workers":2,
+            "emails":false,"phones":false,"cards":false,"padding":0,
+            "regions":[
+                {"x":500,"y":0,"width":5,"height":5,"start_ms":30},
+                {"x":312,"y":10,"width":24,"height":16,"start_ms":0,"end_ms":30}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(clipped_report["regions"], 1, "{clipped_report}");
+    assert_eq!(clipped_report["frames_redacted"], 1, "{clipped_report}");
+    let (clipped_frames, _) = decode(&clipped_out);
+    assert!(clipped_frames[0][14 * W + 316] <= 18);
+    assert!(clipped_frames[0][14 * W + 311] > 180);
+
+    // Scoped failure preserves existing output and leaves no staged temporary file.
     let before = fs::read_dir(&dir.0).unwrap().count();
+    let bad_source = dir.0.join("corrupt.mp4");
+    fs::write(&bad_source, &original[..original.len().min(64)]).unwrap();
     let err = dir
         .cli(
             "apply",
-            json!({"source":source,"output":output,"overwrite":true,"workers":2,
-        "regions":[{"x":500,"y":0,"width":5,"height":5,"start_ms":30}]}),
+            json!({"source":bad_source,"output":output,"overwrite":true,"workers":2}),
         )
         .unwrap_err();
-    assert!(err.contains("outside the frame"), "{err}");
+    assert!(!err.trim().is_empty(), "{err}");
+    let _ = fs::remove_file(&bad_source);
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), before);
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_eq!(fs::read(&output).unwrap(), completed);
@@ -398,6 +420,14 @@ fn served_redaction_configuration_failure_isolation_and_export() {
     );
     server.request(
         json!({"action":"configure","regions":[{"x":0,"y":2,"width":3,"height":7,"unknown":1}]}),
+        false,
+    );
+    server.request(
+        json!({"action":"configure","regions":[{"x":0,"y":2,"width":3,"height":7,"start_ms":50,"end_ms":50}]}),
+        false,
+    );
+    server.request(
+        json!({"action":"configure","regions":[{"x":0,"y":2,"width":3,"height":7,"end_ms":0}]}),
         false,
     );
     assert_eq!(fs::read(&output).unwrap(), b"keep");
@@ -596,4 +626,164 @@ fn cli_redacts_short_pans_and_international_email_in_coded_video() {
     assert_eq!(report["frames"], 4, "{report}");
     assert_eq!(report["frames_redacted"], 4, "{report}");
     verify_movie(&source, &output, [true, true, true]);
+}
+
+#[test]
+fn guided_live_capture_clips_out_of_frame_regions_and_redacts_every_frame() {
+    let dir = Folder::new("guided-live");
+    let source = dir.0.join("live_source.mp4");
+    let out_dir = dir.0.join("captures");
+    fs::create_dir(&out_dir).unwrap();
+
+    const GW: usize = 640;
+    const GH: usize = 360;
+    let mut topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    topology.default_workers = 2;
+    let mut cfg = H264EncoderConfig::new(GW, GH, 25, 0);
+    cfg.rate_control = RateControlMode::Lossless;
+    cfg.keyframe_interval = 1;
+    cfg.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let mut writer = Mp4Writer::create(
+        &source,
+        GW as u32,
+        GH as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_picture_rate(1000, 40).unwrap();
+    writer.set_color_info(1, 1, 1, false);
+
+    let chroma = vec![128; GW * GH / 4];
+    let lines = [
+        "user@example.org",
+        "202-555-0147",
+        "4111 1111 1111 1111",
+        "ORDER 12345",
+        "EXAMPLE.ORG",
+    ];
+    for i in 0..8usize {
+        let mut canvas = vec![0x00e0e0e0u32; GW * GH];
+        // Shift text horizontally each frame so every frame has distinct pixels and motion.
+        let offset = 24 + (i as i32) * 18;
+        for (row, text) in lines.iter().enumerate() {
+            disc_library::ui_font::draw_text(
+                &mut canvas,
+                GW as i32,
+                GH as i32,
+                offset,
+                24 + row as i32 * 64,
+                GW as i32 - offset - 8,
+                22,
+                text,
+                22,
+                false,
+                0x00303030,
+                0,
+            );
+        }
+        let y: Vec<u8> = canvas.iter().map(|p| *p as u8).collect();
+        let (pic, _) = encoder
+            .try_encode_yuv420p(&topology, &y, &chroma, &chroma, i as u64 * 40_000, true)
+            .unwrap();
+        writer
+            .write_video_sample(&pic.avcc_sample, pic.keyframe)
+            .unwrap();
+    }
+    writer.set_video_durations(&[40; 8]).unwrap();
+    writer.finish().unwrap();
+
+    // Enable live redaction with all three text categories AND an out-of-frame region.
+    let cfg_resp = dir
+        .cli(
+            "configure",
+            json!({
+                "enabled": true,
+                "emails": true,
+                "phones": true,
+                "cards": true,
+                "style": "solid",
+                "color": "#000000",
+                "regions": [{"x": 700, "y": 0, "width": 5, "height": 5}],
+                "workers": 0
+            }),
+        )
+        .unwrap();
+    assert_eq!(cfg_resp["enabled"], true);
+
+    let duration_ms = if cfg!(debug_assertions) {
+        "8000"
+    } else {
+        "1500"
+    };
+    let out = dir
+        .command()
+        .args([
+            "--guided",
+            "record",
+            "--source",
+            source.to_str().unwrap(),
+            "--directory",
+            out_dir.to_str().unwrap(),
+            "--duration-ms",
+            duration_ms,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "guided record with live OCR + out-of-frame region failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    eprintln!("guided-live summary ({duration_ms}ms): {summary}");
+    let rec_path = PathBuf::from(summary["output"].as_str().unwrap());
+    assert!(rec_path.is_file(), "recording missing: {summary}");
+    let rec_frames = summary["frames"].as_u64().unwrap_or(0);
+    let min_frames = if cfg!(debug_assertions) { 1 } else { 8 };
+    assert!(
+        rec_frames >= min_frames,
+        "expected at least {min_frames} recorded frames: {summary}"
+    );
+
+    // Decode every recorded frame and verify all 3 private bands are masked on
+    // every frame while both ordinary lines remain unmasked.
+    let tracks = mp4::read_tracks(&rec_path).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let vw = video.width as usize;
+    let vh = video.height as usize;
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    let mut file = File::open(&rec_path).unwrap();
+    assert!(!video.sizes.is_empty());
+    for i in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, i).unwrap();
+        let y_plane = decoder.decode_avcc_sample(&sample).unwrap().y;
+        for row in 0..5usize {
+            let y0 = (20 + row * 64) * vh / GH;
+            let y1 = ((54 + row * 64) * vh / GH).min(vh);
+            let mut near_black = 0usize;
+            for y in y0..y1 {
+                for x in 0..vw {
+                    if y_plane[y * vw + x] <= 24 {
+                        near_black += 1;
+                    }
+                }
+            }
+            if row < 3 {
+                assert!(
+                    near_black > 500,
+                    "frame {i} private band {row} was not redacted (near_black={near_black})"
+                );
+            } else {
+                assert_eq!(
+                    near_black, 0,
+                    "frame {i} ordinary band {row} had unexpected black mask (near_black={near_black})"
+                );
+            }
+        }
+    }
 }

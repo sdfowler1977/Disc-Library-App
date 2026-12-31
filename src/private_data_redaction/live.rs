@@ -24,7 +24,7 @@ pub(super) struct Rect {
 }
 
 impl Rect {
-    fn full(width: usize, height: usize) -> Self {
+    pub(super) fn full(width: usize, height: usize) -> Self {
         Self {
             x: 0,
             y: 0,
@@ -32,13 +32,23 @@ impl Rect {
             end_y: height,
         }
     }
-    fn width(self) -> usize {
-        self.end_x - self.x
+    pub(super) fn width(self) -> usize {
+        self.end_x.saturating_sub(self.x)
     }
-    fn height(self) -> usize {
-        self.end_y - self.y
+    pub(super) fn height(self) -> usize {
+        self.end_y.saturating_sub(self.y)
     }
-    fn union(self, other: Self) -> Self {
+    pub(super) fn is_empty(self) -> bool {
+        self.x >= self.end_x || self.y >= self.end_y
+    }
+    pub(super) fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let end_x = self.end_x.min(other.end_x).max(x);
+        let end_y = self.end_y.min(other.end_y).max(y);
+        Self { x, y, end_x, end_y }
+    }
+    pub(super) fn union(self, other: Self) -> Self {
         Self {
             x: self.x.min(other.x),
             y: self.y.min(other.y),
@@ -46,14 +56,13 @@ impl Rect {
             end_y: self.end_y.max(other.end_y),
         }
     }
-    fn padded(self, n: usize, w: usize, h: usize) -> Self {
+    pub(super) fn padded(self, n: usize, w: usize, h: usize) -> Self {
         // Padding is clipped only to the current frame dimensions, as documented.
-        Self {
-            x: self.x.saturating_sub(n),
-            y: self.y.saturating_sub(n),
-            end_x: self.end_x.saturating_add(n).min(w),
-            end_y: self.end_y.saturating_add(n).min(h),
-        }
+        let x = self.x.saturating_sub(n).min(w);
+        let y = self.y.saturating_sub(n).min(h);
+        let end_x = self.end_x.saturating_add(n).min(w).max(x);
+        let end_y = self.end_y.saturating_add(n).min(h).max(y);
+        Self { x, y, end_x, end_y }
     }
 }
 
@@ -288,27 +297,34 @@ impl Policy {
 
     pub(super) fn areas(&self, picture: &impl mask::Raster, pts_ms: u64) -> R<Vec<(Rect, Kind)>> {
         let (w, h) = picture.size();
+        if w == 0 || h == 0 {
+            return Ok(Vec::new());
+        }
         let mut found = if self.text() {
             recognition::detect(self, picture)?
         } else {
             vec![]
         };
+        let frame_bounds = Rect::full(w, h);
         for region in &self.regions {
             if pts_ms >= region.start_ms && region.end_ms.is_none_or(|end| pts_ms < end) {
-                if region.area.x >= w || region.area.y >= h {
-                    return Err("A protected region lies outside the frame".into());
+                // Clip each active region to the current frame bounds as documented;
+                // regions lying wholly outside the frame have an empty intersection.
+                let clipped = region.area.intersect(frame_bounds);
+                if !clipped.is_empty() {
+                    found.push((clipped, Kind::Region));
                 }
-                found.push((region.area, Kind::Region));
             }
         }
         for (area, _) in &mut found {
             *area = area.padded(self.padding, w, h);
         }
+        found.retain(|(area, _)| !area.is_empty());
         Ok(found)
     }
 
     pub(crate) fn frame(&self, frame: &mut Frame) -> R<bool> {
-        if self.enabled && self.targets() {
+        if self.enabled && self.targets() && frame.width > 0 && frame.height > 0 {
             let areas = self.areas(frame, frame.pts_ms)?;
             let changed = !areas.is_empty();
             mask::paint_all(self, frame, &areas)?;
@@ -318,11 +334,12 @@ impl Policy {
     }
 
     pub(crate) fn source_text(&self, frame: &mut Frame) -> R<()> {
-        if self.enabled && self.text() {
+        if self.enabled && self.text() && frame.width > 0 && frame.height > 0 {
             let mut areas = recognition::detect(self, frame)?;
             for (area, _) in &mut areas {
                 *area = area.padded(self.padding, frame.width as usize, frame.height as usize);
             }
+            areas.retain(|(area, _)| !area.is_empty());
             mask::paint_all(self, frame, &areas)?;
         }
         Ok(())

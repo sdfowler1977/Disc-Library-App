@@ -8,7 +8,7 @@
 //! decide whether the session survives it.
 
 use super::super::frame::{blend_over, Frame, R};
-use super::filters::{apply_color_correction, fit_frame, try_apply_chroma_key};
+use super::filters::{apply_color_correction, fit_frame, try_apply_chroma_key, FitMode};
 use super::scene::{Layer, Scene};
 use super::sources::SourceSpec;
 
@@ -24,16 +24,22 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
     // between layers is a black gap, never a transparent hole.
     let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
     let policy = crate::private_data_redaction::live()?;
+    let visible_layers = scene.layers.iter().filter(|l| l.visible).count();
     for layer in &scene.layers {
-        render_layer(&mut canvas, layer, resolve, &policy)?;
+        render_layer(&mut canvas, layer, resolve, &policy, visible_layers)?;
     }
     policy.frame(&mut canvas)?;
     Ok(canvas)
 }
 
 /// Draw one layer onto the canvas. Returns whether the layer contributed.
-fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver,
-    policy: &crate::private_data_redaction::Policy) -> R<bool> {
+fn render_layer(
+    canvas: &mut Frame,
+    layer: &Layer,
+    resolve: Resolver,
+    policy: &crate::private_data_redaction::Policy,
+    visible_layers: usize,
+) -> R<bool> {
     if !layer.visible {
         return Ok(false);
     }
@@ -50,22 +56,37 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver,
         apply_color_correction(&mut frame, color);
     }
     policy.layer(&mut frame, &layer.source.id)?;
-    // Inspect original text before downsampling or clipping can split it.
-    if frame.width != layer.transform.width || frame.height != layer.transform.height
-        || layer.transform.x != 0 || layer.transform.y != 0 {
+    // Inspect original text before downsampling, clipping, or multi-layer
+    // overlap can shrink or split it; an unclipped single non-downsampled
+    // layer is still scanned at full resolution on the composed canvas.
+    let downsampled = layer.transform.width < frame.width || layer.transform.height < frame.height;
+    let clipped = layer.transform.x < 0
+        || layer.transform.y < 0
+        || i64::from(layer.transform.x) + i64::from(layer.transform.width)
+            > i64::from(canvas.width)
+        || i64::from(layer.transform.y) + i64::from(layer.transform.height)
+            > i64::from(canvas.height)
+        || (layer.fit == FitMode::Fill
+            && u64::from(frame.width) * u64::from(layer.transform.height)
+                != u64::from(frame.height) * u64::from(layer.transform.width));
+    if downsampled || clipped || visible_layers > 1 {
         policy.source_text(&mut frame)?;
     }
-    frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
+    frame = fit_frame(
+        &frame,
+        (layer.transform.width, layer.transform.height),
+        layer.fit,
+    )?;
     blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::filters::{ChromaKey, ColorCorrection, FitMode};
     use super::super::scene::{SourceSpec, Transform};
     use super::super::sources::SourceKind;
+    use super::*;
     use std::collections::HashMap;
 
     fn camera_source() -> SourceSpec {
@@ -94,7 +115,9 @@ mod tests {
         }
     }
 
-    fn resolve_fixed(resolver: &mut FixedResolver) -> impl FnMut(&SourceSpec) -> R<Option<Frame>> + '_ {
+    fn resolve_fixed(
+        resolver: &mut FixedResolver,
+    ) -> impl FnMut(&SourceSpec) -> R<Option<Frame>> + '_ {
         move |spec: &SourceSpec| {
             resolver.calls.push(spec.id.clone());
             Ok(resolver.frames.get(&spec.id).cloned())
@@ -143,7 +166,10 @@ mod tests {
         // Inside it: the overlay is on top.
         assert_eq!(canvas.pixel(20, 20), [200, 100, 50, 255]);
         // Both sources were consulted, in layer order.
-        assert_eq!(resolver.calls, vec!["backdrop".to_string(), "overlay".to_string()]);
+        assert_eq!(
+            resolver.calls,
+            vec!["backdrop".to_string(), "overlay".to_string()]
+        );
     }
 
     #[test]
@@ -254,12 +280,7 @@ mod tests {
     #[test]
     fn colour_correction_reaches_the_canvas() {
         let mut scene = scene();
-        let mut layer = Layer::full_canvas(
-            "Camera",
-            camera_source(),
-            32,
-            32,
-        );
+        let mut layer = Layer::full_canvas("Camera", camera_source(), 32, 32);
         layer.color = Some(ColorCorrection {
             brightness: 1.0,
             ..ColorCorrection::default()

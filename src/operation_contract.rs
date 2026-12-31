@@ -46,6 +46,7 @@ fn properties_combing_detection(_name: &str, props: &mut Value) {
 #[inline(never)]
 fn properties_live_private_data_redaction(_name: &str, props: &mut Value) {
     // Match docs/private-data-redaction.md: x/y >= 0, width/height >= 1,
+    // optional start_ms >= 0 and end_ms >= 1 with end_ms > start_ms,
     // tolerance >= 0 with no maximum, contrast >= 1 with no maximum,
     // strength >= 2, min_height >= 1, and bitrate_kbps <= u32::MAX.
     let uint = json!({"type":"integer","minimum":0});
@@ -54,9 +55,18 @@ fn properties_live_private_data_redaction(_name: &str, props: &mut Value) {
         {"type":"array","items":{"anyOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1}]}}
     ]});
     props["regions"] = json!({"type":"array","items":{
-        "type":"object","additionalProperties":false,"required":["x","y","width","height"],
-        "properties":{"x":uint,"y":uint,"width":{"type":"integer","minimum":1},
-            "height":{"type":"integer","minimum":1},"start_ms":uint,"end_ms":uint}
+        "type":"object",
+        "description":"Protected rectangle; when end_ms is supplied it must be greater than start_ms (default 0)",
+        "additionalProperties":false,
+        "required":["x","y","width","height"],
+        "properties":{
+            "x":uint,
+            "y":uint,
+            "width":{"type":"integer","minimum":1},
+            "height":{"type":"integer","minimum":1},
+            "start_ms":uint,
+            "end_ms":{"type":"integer","minimum":1,"description":"Exclusive end time in milliseconds; must be greater than start_ms (default 0)"}
+        }
     }});
     props["tolerance"] = json!({"type":"number","minimum":0});
     props["contrast"] = json!({"type":"integer","minimum":1});
@@ -1414,6 +1424,34 @@ mod tests {
         request["tolerance"] = json!(2.0);
         request["contrast"] = json!(0);
         assert!(check(name, &request, false).is_err());
+        request["contrast"] = json!(36);
+
+        // Region time ordering is enforced by the published contract and matches the parser.
+        assert_eq!(
+            properties["regions"]["items"]["properties"]["end_ms"]["minimum"],
+            json!(1)
+        );
+        for bad_region in [
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "end_ms": 0}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50, "end_ms": 50}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 100, "end_ms": 40}),
+        ] {
+            let mut timed = request.clone();
+            timed["regions"] = json!([bad_region]);
+            let err = check(name, &timed, false).unwrap_err();
+            assert!(err.contains("end_ms"), "{bad_region}: {err}");
+            assert!(validate(&entry["inputSchema"], &timed, name).is_err());
+        }
+        for good_region in [
+            json!({"x": 0, "y": 0, "width": 10, "height": 10}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "end_ms": 1}),
+            json!({"x": 0, "y": 0, "width": 10, "height": 10, "start_ms": 50, "end_ms": 51}),
+        ] {
+            let mut timed = request.clone();
+            timed["regions"] = json!([good_region]);
+            check(name, &timed, false).unwrap_or_else(|e| panic!("{good_region}: {e}"));
+        }
     }
 
     #[test]

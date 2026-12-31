@@ -1,5 +1,6 @@
 use super::{reserve, Frame, Kind, Policy, Rect, Style, R};
 use disc_library::time_remap::{Colour, Picture};
+use sha2::{Digest, Sha256};
 
 type Rgb = [u16; 3];
 
@@ -10,8 +11,14 @@ pub(crate) fn stripes<T: Send>(
     workers: usize,
     process: impl Fn(usize, &mut [T]) + Sync,
 ) -> R<()> {
+    if data.is_empty() || stride == 0 {
+        return Ok(());
+    }
     let rows = data.len() / stride;
-    if workers == 1 || rows <= 1 {
+    if rows == 0 {
+        return Ok(());
+    }
+    if workers <= 1 || rows <= 1 {
         process(0, data);
         return Ok(());
     }
@@ -25,6 +32,9 @@ pub(crate) fn stripes<T: Send>(
                 break;
             }
             let take = rows / workers + usize::from(i < rows % workers);
+            if take == 0 {
+                break;
+            }
             let (stripe, tail) = rest.split_at_mut(take * stride);
             rest = tail;
             threads.push(
@@ -50,17 +60,34 @@ fn covered_rows<T: Send>(
     areas: &[(Rect, Kind)],
     fill: impl Fn(&mut [T], Rect) + Sync,
 ) -> R<()> {
-    let Some(range) = areas.iter().map(|e| e.0).reduce(Rect::union) else {
+    if plane.is_empty() || stride == 0 {
+        return Ok(());
+    }
+    let max_rows = plane.len() / stride;
+    let Some(range) = areas
+        .iter()
+        .map(|e| e.0)
+        .filter(|r| !r.is_empty())
+        .reduce(Rect::union)
+    else {
         return Ok(());
     };
+    let start_row = range.y.min(max_rows);
+    let end_row = range.end_y.min(max_rows);
+    if start_row >= end_row {
+        return Ok(());
+    }
     stripes(
-        &mut plane[range.y * stride..range.end_y * stride],
+        &mut plane[start_row * stride..end_row * stride],
         stride,
         workers,
         |offset, rows| {
-            let start = range.y + offset;
+            let start = start_row + offset;
             let end = start + rows.len() / stride;
             for &(area, _) in areas {
+                if area.is_empty() {
+                    continue;
+                }
                 for y in area.y.max(start)..area.end_y.min(end) {
                     let i = (y - start) * stride;
                     fill(&mut rows[i..i + stride], area);
@@ -73,6 +100,27 @@ fn covered_rows<T: Send>(
 pub(crate) trait Raster: Sync {
     fn size(&self) -> (usize, usize);
     fn rgb(&self, index: usize) -> Rgb;
+    fn rgb8(&self, index: usize) -> [u8; 3] {
+        self.rgb(index).map(|c| (c >> 8) as u8)
+    }
+    fn luma_and_rgb8(&self, index: usize) -> (u8, [u8; 3]) {
+        let rgb16 = self.rgb(index);
+        let [r, g, b] = rgb16.map(u32::from);
+        let luma = ((54 * r + 183 * g + 19 * b) >> 16) as u8;
+        (luma, rgb16.map(|c| (c >> 8) as u8))
+    }
+    fn hash_row(&self, y: usize, hasher: &mut Sha256) {
+        let (w, _) = self.size();
+        let base = y * w;
+        for x in 0..w {
+            let [r, g, b] = self.rgb(base + x);
+            let mut px = [0u8; 6];
+            px[0..2].copy_from_slice(&r.to_le_bytes());
+            px[2..4].copy_from_slice(&g.to_le_bytes());
+            px[4..6].copy_from_slice(&b.to_le_bytes());
+            hasher.update(px);
+        }
+    }
     fn put(&mut self, x: usize, y: usize, rgb: Rgb);
     fn solid(&mut self, areas: &[(Rect, Kind)], color: Rgb, workers: usize) -> R<()>;
 }
@@ -85,11 +133,34 @@ impl Raster for Frame {
         let p = &self.bgra[4 * i..];
         [p[2], p[1], p[0]].map(|c| u16::from(c) * 257)
     }
+    fn rgb8(&self, i: usize) -> [u8; 3] {
+        let p = &self.bgra[4 * i..];
+        [p[2], p[1], p[0]]
+    }
+    fn luma_and_rgb8(&self, i: usize) -> (u8, [u8; 3]) {
+        let p = &self.bgra[4 * i..];
+        let [r, g, b] = [p[2], p[1], p[0]];
+        // Identical to ((54 * (r*257) + 183 * (g*257) + 19 * (b*257)) >> 16) as u8.
+        let luma =
+            (((54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b)) * 257) >> 16) as u8;
+        (luma, [r, g, b])
+    }
+    fn hash_row(&self, y: usize, hasher: &mut Sha256) {
+        let stride = self.width as usize * 4;
+        let start = y * stride;
+        let end = start + stride;
+        if end <= self.bgra.len() {
+            hasher.update(&self.bgra[start..end]);
+        }
+    }
     fn put(&mut self, x: usize, y: usize, rgb: Rgb) {
         let i = 4 * (y * self.width as usize + x);
         self.bgra[i..i + 4].copy_from_slice(&bgra(rgb));
     }
     fn solid(&mut self, areas: &[(Rect, Kind)], color: Rgb, workers: usize) -> R<()> {
+        if areas.is_empty() || self.width == 0 || self.height == 0 {
+            return Ok(());
+        }
         let stride = self.width as usize * 4;
         let px = bgra(color);
         covered_rows(&mut self.bgra, stride, workers, areas, |row, r| {
@@ -120,6 +191,9 @@ impl Raster for Picture {
         }
     }
     fn solid(&mut self, areas: &[(Rect, Kind)], [red, green, blue]: Rgb, workers: usize) -> R<()> {
+        if areas.is_empty() || self.width() == 0 || self.height() == 0 {
+            return Ok(());
+        }
         let stride = self.width() as usize;
         let (pixels, alpha) = self.planes_mut();
         let color = Colour::new(red, green, blue);
@@ -136,6 +210,9 @@ impl Raster for Picture {
 }
 
 fn average(sum: [u64; 3], n: usize) -> Rgb {
+    if n == 0 {
+        return [0; 3];
+    }
     sum.map(|c| (c / n as u64) as u16)
 }
 
@@ -184,10 +261,16 @@ pub(crate) fn paint_all(
 }
 
 pub(super) fn paint(policy: &Policy, picture: &mut impl Raster, r: Rect) -> R<()> {
-    let (stride, _) = picture.size();
+    let (stride, height) = picture.size();
+    let r = r.intersect(Rect::full(stride, height));
     let (w, h) = (r.width(), r.height());
+    if w == 0 || h == 0 || stride == 0 {
+        return Ok(());
+    }
     let workers = policy.workers;
-    let size = policy.strength;
+    // Validated policies enforce strength >= 2 (docs/private-data-redaction.md);
+    // guard against zero if paint() is called directly with a constructed Policy.
+    let size = policy.strength.max(1);
     match policy.style {
         Style::Solid(color) => picture.solid(&[(r, Kind::Region)], color, workers),
         Style::Pixelate => {

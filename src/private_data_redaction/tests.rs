@@ -918,3 +918,156 @@ fn internationalized_unicode_emails_and_non_ascii_digits_are_redacted() {
         );
     }
 }
+
+#[test]
+fn out_of_frame_and_partial_regions_clip_cleanly_on_frame_and_live_scene() {
+    use crate::screen_capture::studio::{
+        compositor::render_scene,
+        scene::{Layer, Scene, SourceSpec},
+        sources::SourceKind,
+    };
+    let _lock = crate::overrides::test_env_lock();
+    let _dir = crate::overrides::TestDataDir::new("redaction-clip-region");
+    let bg = [180, 190, 200, 255];
+
+    // Wholly out-of-frame region produces no error and leaves the frame intact.
+    let policy = configured(json!({
+        "emails": false,
+        "phones": false,
+        "cards": false,
+        "padding": 3,
+        "regions": [{"x": 700, "y": 0, "width": 20, "height": 10}]
+    }));
+    let mut frame = Frame::solid(bg, 64, 32, 0);
+    let before = frame.bgra.clone();
+    assert!(!policy.frame(&mut frame).unwrap());
+    assert_eq!(frame.bgra, before);
+
+    // Partially overlapping region clips to frame bounds and masks only the overlap.
+    let partial = configured(json!({
+        "emails": false,
+        "phones": false,
+        "cards": false,
+        "padding": 0,
+        "regions": [{"x": 58, "y": 26, "width": 30, "height": 20}]
+    }));
+    let mut pframe = Frame::solid(bg, 64, 32, 0);
+    assert!(partial.frame(&mut pframe).unwrap());
+    assert_eq!(pframe.pixel(57, 26), bg);
+    assert_eq!(pframe.pixel(58, 25), bg);
+    assert_eq!(pframe.pixel(58, 26), [0, 0, 0, 255]);
+    assert_eq!(pframe.pixel(63, 31), [0, 0, 0, 255]);
+
+    // Live studio scene rendering succeeds when a saved live region lies outside the canvas.
+    crate::engine_cli::operation(
+        NAME,
+        r#"{"action":"configure","enabled":true,"emails":false,"phones":false,"cards":false,
+            "regions":[{"x":700,"y":0,"width":5,"height":5}],"workers":2}"#,
+    )
+    .unwrap();
+    let mut scene = Scene::new("Live", 64, 32);
+    scene.layers.push(Layer::full_canvas(
+        "Backdrop",
+        SourceSpec {
+            kind: SourceKind::Window,
+            id: "desk".into(),
+        },
+        64,
+        32,
+    ));
+    let rendered = render_scene(&scene, 10, &mut |_| Ok(Some(Frame::solid(bg, 64, 32, 10))))
+        .expect("out-of-frame live region must clip instead of aborting scene rendering");
+    assert_eq!(rendered.pixel(0, 0), bg);
+}
+
+#[test]
+fn workers_zero_saves_automatic_and_resolves_to_logical_cpu_count() {
+    let _lock = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("redaction-workers-zero");
+    let expected = memory_budget::host_cpu_cores();
+    let configured_resp =
+        crate::engine_cli::operation(NAME, r#"{"action":"configure","enabled":true,"workers":0}"#)
+            .unwrap();
+    assert_eq!(configured_resp["workers"], expected);
+    let status = crate::engine_cli::operation(NAME, r#"{"action":"status"}"#).unwrap();
+    assert_eq!(status["workers"], expected);
+    // Persisted studio.json keeps 0 so automatic selection remains portable across hosts.
+    let raw = std::fs::read_to_string(dir.path.join("studio.json")).unwrap();
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+    let saved: Value = serde_json::from_str(doc["overrides"][NAME].as_str().unwrap()).unwrap();
+    assert_eq!(saved["workers"], 0);
+    assert_eq!(live().unwrap().workers, expected);
+}
+
+#[test]
+fn mask_and_rect_arithmetic_guard_zero_and_out_of_bounds_inputs() {
+    let inverted = Rect {
+        x: 20,
+        y: 30,
+        end_x: 10,
+        end_y: 12,
+    };
+    assert_eq!(inverted.width(), 0);
+    assert_eq!(inverted.height(), 0);
+    assert!(inverted.is_empty());
+
+    let outside = Rect {
+        x: 100,
+        y: 80,
+        end_x: 120,
+        end_y: 90,
+    };
+    let padded = outside.padded(4, 64, 48);
+    assert_eq!(padded.x, 64);
+    assert_eq!(padded.end_x, 64);
+    assert_eq!(padded.y, 48);
+    assert_eq!(padded.end_y, 48);
+    assert!(padded.is_empty());
+    assert!(outside.intersect(Rect::full(64, 48)).is_empty());
+
+    let mut empty: Vec<u8> = Vec::new();
+    mask::stripes(&mut empty, 0, 0, |_, _| panic!("empty must not run")).unwrap();
+    let mut non_empty = vec![1u8; 8];
+    mask::stripes(&mut non_empty, 0, 2, |_, _| {
+        panic!("zero stride must not run")
+    })
+    .unwrap();
+    let mut single_worker_fallback = vec![0u8; 8];
+    mask::stripes(&mut single_worker_fallback, 2, 0, |_, rows| rows.fill(7)).unwrap();
+    assert!(single_worker_fallback.iter().all(|&v| v == 7));
+
+    let policy = configured(json!({"regions":[{"x":0,"y":0,"width":4,"height":4}]}));
+    let mut zero_frame = Frame::new(0, 0, 0);
+    assert!(!policy.frame(&mut zero_frame).unwrap());
+    policy.source_text(&mut zero_frame).unwrap();
+}
+
+#[test]
+fn frame_digest_reuse_never_exposes_changed_frames() {
+    let policy = configured(json!({"padding": 0}));
+    let first = caption("202-555-0147", 2, false);
+    let hits_first = policy.areas(&first, 0).unwrap();
+    assert_eq!(hits_first.len(), 1);
+    assert_eq!(hits_first[0].1, Kind::Phone);
+    // Identical second frame reuses the exact detection geometry.
+    let hits_repeat = policy.areas(&first, 40).unwrap();
+    assert_eq!(hits_repeat, hits_first);
+
+    // Shifting the private text to a new position invalidates the previous frame's
+    // digest immediately so the newly positioned text is fully masked.
+    let mut shifted = Frame::solid(first.pixel(0, 0), first.width + 40, first.height, 80);
+    for y in 0..first.height {
+        for x in 0..first.width {
+            shifted.set_pixel(x + 32, y, first.pixel(x, y));
+        }
+    }
+    let before = shifted.clone();
+    assert!(policy.frame(&mut shifted).unwrap());
+    for y in 0..shifted.height {
+        for x in 0..shifted.width {
+            if before.pixel(x, y) != before.pixel(0, 0) {
+                assert_eq!(shifted.pixel(x, y), [0, 0, 0, 255], "shifted ({x},{y})");
+            }
+        }
+    }
+}

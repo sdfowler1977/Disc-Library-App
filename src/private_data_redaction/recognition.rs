@@ -12,8 +12,10 @@ use super::{
     reserve, Kind, Policy, Rect, R,
 };
 use crate::screen_capture::studio::{scene_sources::glyph_8x8, sources::glyph_5x7};
-use ocr_font::{extract_features, match_glyph, HeightClass, ObservedGlyph, Script, Template};
-use std::sync::OnceLock;
+use ocr_font::{extract_features, FeatureDescriptor, HeightClass, Script, Template};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 const LIGHT: u8 = 1;
 const DARK: u8 = 2;
@@ -69,6 +71,55 @@ struct SegmentedFrame {
     next_id: u32,
 }
 
+#[derive(Clone, Copy)]
+struct TileBounds {
+    luma_lo: u8,
+    luma_hi: u8,
+    rgb_lo: [u8; 3],
+    rgb_hi: [u8; 3],
+}
+
+impl TileBounds {
+    const EMPTY: Self = Self {
+        luma_lo: 255,
+        luma_hi: 0,
+        rgb_lo: [255; 3],
+        rgb_hi: [0; 3],
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameDigestKey {
+    emails: bool,
+    phones: bool,
+    cards: bool,
+    contrast: usize,
+    min_height: usize,
+    tolerance_bits: u64,
+    width: usize,
+    height: usize,
+    digest: [u8; 32],
+}
+
+fn compute_frame_digest(picture: &impl Raster, workers: usize) -> R<[u8; 32]> {
+    let (_, h) = picture.size();
+    let mut row_digests = vec![[0u8; 32]; h];
+    stripes(&mut row_digests, 1, workers, |base_y, chunk| {
+        for (dy, out) in chunk.iter_mut().enumerate() {
+            let mut hasher = Sha256::new();
+            picture.hash_row(base_y + dy, &mut hasher);
+            out.copy_from_slice(&hasher.finalize());
+        }
+    })?;
+    let mut frame_hasher = Sha256::new();
+    for row in &row_digests {
+        frame_hasher.update(row);
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&frame_hasher.finalize());
+    Ok(digest)
+}
+
 impl SegmentedFrame {
     fn from_raster(policy: &Policy, picture: &impl Raster) -> R<Self> {
         let (w, h) = picture.size();
@@ -78,184 +129,254 @@ impl SegmentedFrame {
             .ok_or("Picture size overflow")?;
         let _lease = reserve(bytes)?;
 
-        // Stage 1a: ITU-R BT.709-6 item 3.5 fixed-point luma [54, 183, 19] / 256.
-        let mut luma = vec![0u8; w * h];
-        stripes(&mut luma, w, policy.workers, |base, stripe| {
-            for (row, out_row) in stripe.chunks_mut(w).enumerate() {
-                let y_off = (base + row) * w;
-                for (x, out) in out_row.iter_mut().enumerate() {
-                    let [r, g, b] = picture.rgb(y_off + x).map(u32::from);
-                    *out = ((54 * r + 183 * g + 19 * b) >> 16) as u8;
-                }
-            }
-        })?;
-
-        // Stage 1b: 2D local sampling tiles of size min(extent, 4 * min_height),
-        // evaluated over each tile's 3x3 neighborhood clipped to frame bounds.
+        // Stage 1a + 1b: Single parallel pass computing ITU-R BT.709-6 item 3.5
+        // fixed-point luma [54, 183, 19] / 256 and per-tile luma + RGB bounds
+        // for tiles of size min(extent, 4 * min_height).
         let cell_x = policy.min_height.saturating_mul(4).min(w);
         let cell_y = policy.min_height.saturating_mul(4).min(h);
         let tiles_x = w.div_ceil(cell_x);
         let tiles_y = h.div_ceil(cell_y);
 
-        let mut tile_minmax = vec![(255u8, 0u8); tiles_x * tiles_y];
-        stripes(
-            &mut tile_minmax,
-            tiles_x,
-            policy.workers,
-            |ty_base, stripe| {
-                for (dt, row_mm) in stripe.chunks_mut(tiles_x).enumerate() {
-                    let ty = ty_base + dt;
-                    let y0 = ty * cell_y;
-                    let y1 = (y0 + cell_y).min(h);
-                    for (tx, mm) in row_mm.iter_mut().enumerate() {
+        let mut luma = vec![0u8; w * h];
+        let mut tile_bounds = vec![TileBounds::EMPTY; tiles_x * tiles_y];
+        let tile_workers = policy.workers.min(tiles_y).max(1);
+        let compute_tile_rows = |ty_start: usize,
+                                 ty_count: usize,
+                                 luma_slice: &mut [u8],
+                                 bounds_slice: &mut [TileBounds]| {
+            let y_base = ty_start * cell_y;
+            for dt in 0..ty_count {
+                let ty = ty_start + dt;
+                let y0 = ty * cell_y;
+                let y1 = (y0 + cell_y).min(h);
+                let row_bounds = &mut bounds_slice[dt * tiles_x..(dt + 1) * tiles_x];
+                for y in y0..y1 {
+                    let src_off = y * w;
+                    let dst_row = &mut luma_slice[(y - y_base) * w..(y - y_base + 1) * w];
+                    for (tx, tb) in row_bounds.iter_mut().enumerate() {
                         let x0 = tx * cell_x;
                         let x1 = (x0 + cell_x).min(w);
-                        let mut lo = 255u8;
-                        let mut hi = 0u8;
-                        for y in y0..y1 {
-                            let base = y * w;
-                            for &v in &luma[base + x0..base + x1] {
-                                lo = lo.min(v);
-                                hi = hi.max(v);
-                            }
-                        }
-                        *mm = (lo, hi);
-                    }
-                }
-            },
-        )?;
-
-        // Stage 1c: Ridler-Calvard iterative thresholding on active 3x3 tile
-        // neighborhoods, with RGB chromatic channel fallback when luma contrast
-        // is below policy.contrast.
-        let mut packed = vec![0u16; w * h];
-        stripes(&mut packed, w, policy.workers, |base, stripe| {
-            let rows = stripe.len() / w;
-            let ty_start = base / cell_y;
-            let ty_end = (base + rows).div_ceil(cell_y);
-            for ty in ty_start..ty_end {
-                let tile_y0 = (ty * cell_y).max(base);
-                let tile_y1 = ((ty + 1) * cell_y).min(base + rows);
-                let ny0 = ty.saturating_sub(1) * cell_y;
-                let ny1 = ((ty + 2) * cell_y).min(h);
-                let nty0 = ty.saturating_sub(1);
-                let nty1 = (ty + 2).min(tiles_y);
-
-                for tx in 0..tiles_x {
-                    let x0 = tx * cell_x;
-                    let x1 = (x0 + cell_x).min(w);
-                    let nx0 = tx.saturating_sub(1) * cell_x;
-                    let nx1 = ((tx + 2) * cell_x).min(w);
-                    let ntx0 = tx.saturating_sub(1);
-                    let ntx1 = (tx + 2).min(tiles_x);
-
-                    let mut lo = 255u8;
-                    let mut hi = 0u8;
-                    for nty in nty0..nty1 {
-                        let row_off = nty * tiles_x;
-                        for ntx in ntx0..ntx1 {
-                            let (tlo, thi) = tile_minmax[row_off + ntx];
-                            lo = lo.min(tlo);
-                            hi = hi.max(thi);
-                        }
-                    }
-
-                    // Channel selector: None = luma, Some(0/1/2) = R/G/B fallback.
-                    let mut channel: Option<usize> = None;
-                    let mut range = usize::from(hi.saturating_sub(lo));
-                    if range < policy.contrast {
-                        // Chromatic fallback for colored text on equal-luma backgrounds.
-                        let mut clo = [255u8; 3];
-                        let mut chi = [0u8; 3];
-                        for y in ny0..ny1 {
-                            let row_off = y * w;
-                            for x in nx0..nx1 {
-                                let rgb = picture.rgb(row_off + x);
-                                for c in 0..3 {
-                                    let v = (rgb[c] >> 8) as u8;
-                                    clo[c] = clo[c].min(v);
-                                    chi[c] = chi[c].max(v);
-                                }
-                            }
-                        }
-                        let mut best_c = 0;
-                        let mut best_r = 0usize;
-                        for c in 0..3 {
-                            let r = usize::from(chi[c].saturating_sub(clo[c]));
-                            if r > best_r {
-                                best_r = r;
-                                best_c = c;
-                            }
-                        }
-                        if best_r < policy.contrast {
-                            continue;
-                        }
-                        channel = Some(best_c);
-                        lo = clo[best_c];
-                        hi = chi[best_c];
-                        range = best_r;
-                    }
-                    if range < policy.contrast {
-                        continue;
-                    }
-
-                    let mut hist = [0u32; 256];
-                    match channel {
-                        None => {
-                            for y in ny0..ny1 {
-                                let row_off = y * w;
-                                for &v in &luma[row_off + nx0..row_off + nx1] {
-                                    hist[usize::from(v)] += 1;
-                                }
-                            }
-                        }
-                        Some(c) => {
-                            for y in ny0..ny1 {
-                                let row_off = y * w;
-                                for x in nx0..nx1 {
-                                    let v = (picture.rgb(row_off + x)[c] >> 8) as u8;
-                                    hist[usize::from(v)] += 1;
-                                }
-                            }
-                        }
-                    }
-
-                    let (m_lo, m_hi, pivot) = ridler_calvard(&hist, lo, hi);
-                    // Require bimodal separation >= 0.75 * contrast to reject flat ringing noise.
-                    if usize::from(m_hi.saturating_sub(m_lo)) * 4 < policy.contrast * 3 {
-                        continue;
-                    }
-                    let span = u32::from(m_hi.saturating_sub(m_lo).max(1));
-                    for y in tile_y0..tile_y1 {
-                        let dst_off = (y - base) * w;
-                        let src_off = y * w;
+                        let mut l_lo = tb.luma_lo;
+                        let mut l_hi = tb.luma_hi;
+                        let mut r_lo = tb.rgb_lo[0];
+                        let mut r_hi = tb.rgb_hi[0];
+                        let mut g_lo = tb.rgb_lo[1];
+                        let mut g_hi = tb.rgb_hi[1];
+                        let mut b_lo = tb.rgb_lo[2];
+                        let mut b_hi = tb.rgb_hi[2];
                         for x in x0..x1 {
-                            let val = match channel {
-                                None => luma[src_off + x],
-                                Some(c) => (picture.rgb(src_off + x)[c] >> 8) as u8,
-                            };
-                            let (pol, cov) = if val > pivot {
-                                let c = (u32::from(val.saturating_sub(m_lo)) * 255 / span).min(255)
-                                    as u8;
-                                (LIGHT, c)
-                            } else {
-                                let c = (u32::from(m_hi.saturating_sub(val)) * 255 / span).min(255)
-                                    as u8;
-                                (DARK, c)
-                            };
-                            stripe[dst_off + x] = u16::from(pol) | (u16::from(cov) << 8);
+                            let (l, [r, g, b]) = picture.luma_and_rgb8(src_off + x);
+                            dst_row[x] = l;
+                            l_lo = l_lo.min(l);
+                            l_hi = l_hi.max(l);
+                            r_lo = r_lo.min(r);
+                            r_hi = r_hi.max(r);
+                            g_lo = g_lo.min(g);
+                            g_hi = g_hi.max(g);
+                            b_lo = b_lo.min(b);
+                            b_hi = b_hi.max(b);
                         }
+                        tb.luma_lo = l_lo;
+                        tb.luma_hi = l_hi;
+                        tb.rgb_lo = [r_lo, g_lo, b_lo];
+                        tb.rgb_hi = [r_hi, g_hi, b_hi];
                     }
                 }
             }
-        })?;
+        };
+        if tile_workers == 1 {
+            compute_tile_rows(0, tiles_y, &mut luma, &mut tile_bounds);
+        } else {
+            std::thread::scope(|scope| -> R<()> {
+                let mut handles = Vec::new();
+                let mut rest_luma = luma.as_mut_slice();
+                let mut rest_bounds = tile_bounds.as_mut_slice();
+                let mut ty_cur = 0;
+                for i in 0..tile_workers {
+                    let take_ty = tiles_y / tile_workers + usize::from(i < tiles_y % tile_workers);
+                    if take_ty == 0 {
+                        break;
+                    }
+                    let y_start = ty_cur * cell_y;
+                    let y_end = ((ty_cur + take_ty) * cell_y).min(h);
+                    let take_px = (y_end - y_start) * w;
+                    let (l_chunk, l_tail) = rest_luma.split_at_mut(take_px);
+                    rest_luma = l_tail;
+                    let (b_chunk, b_tail) = rest_bounds.split_at_mut(take_ty * tiles_x);
+                    rest_bounds = b_tail;
+                    let start = ty_cur;
+                    handles.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                compute_tile_rows(start, take_ty, l_chunk, b_chunk);
+                            })
+                            .map_err(|e| format!("Cannot start redaction worker: {e}"))?,
+                    );
+                    ty_cur += take_ty;
+                }
+                for handle in handles {
+                    handle.join().map_err(|_| "Redaction worker failed")?;
+                }
+                Ok(())
+            })?;
+        }
 
+        // Stage 1c: Ridler-Calvard iterative thresholding on active 3x3 tile
+        // neighborhoods, using precomputed per-tile RGB bounds for zero-cost
+        // flat-tile rejection and writing ink/cov directly in parallel.
         let mut ink = vec![0u8; w * h];
         let mut cov = vec![0u8; w * h];
-        for (i, &p) in packed.iter().enumerate() {
-            ink[i] = (p & 0xff) as u8;
-            cov[i] = (p >> 8) as u8;
+        let threshold_tile_rows =
+            |ty_start: usize, ty_count: usize, ink_slice: &mut [u8], cov_slice: &mut [u8]| {
+                let y_base = ty_start * cell_y;
+                for dt in 0..ty_count {
+                    let ty = ty_start + dt;
+                    let tile_y0 = ty * cell_y;
+                    let tile_y1 = (tile_y0 + cell_y).min(h);
+                    let ny0 = ty.saturating_sub(1) * cell_y;
+                    let ny1 = ((ty + 2) * cell_y).min(h);
+                    let nty0 = ty.saturating_sub(1);
+                    let nty1 = (ty + 2).min(tiles_y);
+
+                    for tx in 0..tiles_x {
+                        let x0 = tx * cell_x;
+                        let x1 = (x0 + cell_x).min(w);
+                        let nx0 = tx.saturating_sub(1) * cell_x;
+                        let nx1 = ((tx + 2) * cell_x).min(w);
+                        let ntx0 = tx.saturating_sub(1);
+                        let ntx1 = (tx + 2).min(tiles_x);
+
+                        let mut lo = 255u8;
+                        let mut hi = 0u8;
+                        let mut clo = [255u8; 3];
+                        let mut chi = [0u8; 3];
+                        for nty in nty0..nty1 {
+                            let row_off = nty * tiles_x;
+                            for ntx in ntx0..ntx1 {
+                                let tb = tile_bounds[row_off + ntx];
+                                lo = lo.min(tb.luma_lo);
+                                hi = hi.max(tb.luma_hi);
+                                for c in 0..3 {
+                                    clo[c] = clo[c].min(tb.rgb_lo[c]);
+                                    chi[c] = chi[c].max(tb.rgb_hi[c]);
+                                }
+                            }
+                        }
+
+                        // Channel selector: None = luma, Some(0/1/2) = R/G/B fallback.
+                        let mut channel: Option<usize> = None;
+                        let mut range = usize::from(hi.saturating_sub(lo));
+                        if range < policy.contrast {
+                            // Chromatic fallback for colored text on equal-luma backgrounds.
+                            let mut best_c = 0;
+                            let mut best_r = 0usize;
+                            for c in 0..3 {
+                                let r = usize::from(chi[c].saturating_sub(clo[c]));
+                                if r > best_r {
+                                    best_r = r;
+                                    best_c = c;
+                                }
+                            }
+                            if best_r < policy.contrast {
+                                continue;
+                            }
+                            channel = Some(best_c);
+                            lo = clo[best_c];
+                            hi = chi[best_c];
+                            range = best_r;
+                        }
+                        if range < policy.contrast {
+                            continue;
+                        }
+
+                        let mut hist = [0u32; 256];
+                        match channel {
+                            None => {
+                                for y in ny0..ny1 {
+                                    let row_off = y * w;
+                                    for &v in &luma[row_off + nx0..row_off + nx1] {
+                                        hist[usize::from(v)] += 1;
+                                    }
+                                }
+                            }
+                            Some(c) => {
+                                for y in ny0..ny1 {
+                                    let row_off = y * w;
+                                    for x in nx0..nx1 {
+                                        let v = picture.rgb8(row_off + x)[c];
+                                        hist[usize::from(v)] += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        let (m_lo, m_hi, pivot) = ridler_calvard(&hist, lo, hi);
+                        // Require bimodal separation >= 0.75 * contrast to reject flat ringing noise.
+                        if usize::from(m_hi.saturating_sub(m_lo)) * 4 < policy.contrast * 3 {
+                            continue;
+                        }
+                        let span = u32::from(m_hi.saturating_sub(m_lo).max(1));
+                        for y in tile_y0..tile_y1 {
+                            let dst_off = (y - y_base) * w;
+                            let src_off = y * w;
+                            for x in x0..x1 {
+                                let val = match channel {
+                                    None => luma[src_off + x],
+                                    Some(c) => picture.rgb8(src_off + x)[c],
+                                };
+                                let (pol, c) = if val > pivot {
+                                    let c = (u32::from(val.saturating_sub(m_lo)) * 255 / span)
+                                        .min(255) as u8;
+                                    (LIGHT, c)
+                                } else {
+                                    let c = (u32::from(m_hi.saturating_sub(val)) * 255 / span)
+                                        .min(255) as u8;
+                                    (DARK, c)
+                                };
+                                ink_slice[dst_off + x] = pol;
+                                cov_slice[dst_off + x] = c;
+                            }
+                        }
+                    }
+                }
+            };
+        if tile_workers == 1 {
+            threshold_tile_rows(0, tiles_y, &mut ink, &mut cov);
+        } else {
+            std::thread::scope(|scope| -> R<()> {
+                let mut handles = Vec::new();
+                let mut rest_ink = ink.as_mut_slice();
+                let mut rest_cov = cov.as_mut_slice();
+                let mut ty_cur = 0;
+                for i in 0..tile_workers {
+                    let take_ty = tiles_y / tile_workers + usize::from(i < tiles_y % tile_workers);
+                    if take_ty == 0 {
+                        break;
+                    }
+                    let y_start = ty_cur * cell_y;
+                    let y_end = ((ty_cur + take_ty) * cell_y).min(h);
+                    let take_px = (y_end - y_start) * w;
+                    let (i_chunk, i_tail) = rest_ink.split_at_mut(take_px);
+                    rest_ink = i_tail;
+                    let (c_chunk, c_tail) = rest_cov.split_at_mut(take_px);
+                    rest_cov = c_tail;
+                    let start = ty_cur;
+                    handles.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                threshold_tile_rows(start, take_ty, i_chunk, c_chunk);
+                            })
+                            .map_err(|e| format!("Cannot start redaction worker: {e}"))?,
+                    );
+                    ty_cur += take_ty;
+                }
+                for handle in handles {
+                    handle.join().map_err(|_| "Redaction worker failed")?;
+                }
+                Ok(())
+            })?;
         }
+
         Ok(Self {
             w,
             h,
@@ -413,16 +534,8 @@ impl SegmentedFrame {
         } else {
             HeightClass::Cap
         };
-        let observed = ObservedGlyph {
-            grid,
-            width: bw,
-            height: bh,
-            stroke: (ch as f32 * 0.14).max(1.0),
-            class,
-            line_vertical: Some((rel_top, rel_bottom)),
-            components: Some(1),
-        };
-        match_glyph(&observed, segmentation_templates()).score
+        let features = extract_features(&grid, bw, bh, class, Some((rel_top, rel_bottom)), Some(1));
+        fast_match_best_score(&features, fast_segmentation_bank())
     }
 
     /// Split wide horizontal touching-glyph components using mid-height hyphen
@@ -432,19 +545,20 @@ impl SegmentedFrame {
         &mut self,
         comp: Component,
         min_height: usize,
+        frame_h: usize,
         out: &mut Vec<Component>,
     ) {
         let cw = comp.area.width();
         let ch = comp.area.height();
         // Trigger splitting on non-solid components wider than 0.75 * height.
-        if ch < min_height || cw * 4 <= ch * 3 || cw <= 4 {
+        if ch < min_height || cw * 4 <= ch * 3 {
             out.push(comp);
             return;
         }
         // Reject solid bars and background slabs (fill density >= 72% or spanning
         // the full frame height wider than tall).
         if comp.pixel_count * 100 >= cw * ch * 72
-            || (comp.area.y == 0 && comp.area.end_y == self.h && cw > ch)
+            || (comp.area.y == 0 && comp.area.end_y == frame_h && cw > ch)
         {
             out.push(comp);
             return;
@@ -548,9 +662,19 @@ impl SegmentedFrame {
                     },
                     pixel_count: b.4,
                 };
-                self.split_touching_horizontal(make(left_id, bounds_acc[0]), min_height, out);
+                self.split_touching_horizontal(
+                    make(left_id, bounds_acc[0]),
+                    min_height,
+                    frame_h,
+                    out,
+                );
                 out.push(make(mid_id, bounds_acc[1]));
-                self.split_touching_horizontal(make(right_id, bounds_acc[2]), min_height, out);
+                self.split_touching_horizontal(
+                    make(right_id, bounds_acc[2]),
+                    min_height,
+                    frame_h,
+                    out,
+                );
                 return;
             }
             for y in comp.area.y..comp.area.end_y {
@@ -585,10 +709,35 @@ impl SegmentedFrame {
         }
 
         let m = nodes.len();
+        let cut_base_cost = 0.06 * ch as f32;
         let mut dp = vec![f32::NEG_INFINITY; m];
         let mut prev = vec![0usize; m];
         dp[0] = 0.0;
-        let cut_base_cost = 0.06 * ch as f32;
+        let mut whole_seeded = false;
+        if cw <= max_char_w {
+            if m <= 2 {
+                out.push(comp);
+                return;
+            }
+            // Exact DP lower bound: if keeping the single component unsplit already
+            // beats the theoretical upper bound of any multi-segment split (every
+            // segment <= 1.0 minus at least one internal cut cost), no split can win.
+            let min_seam = nodes[1..m - 1]
+                .iter()
+                .map(|&x| seam_ink[x])
+                .min()
+                .unwrap_or(0);
+            let whole_score = self.score_horizontal_slice(&comp, 0, cw);
+            let no_split = (cw as f32) * whole_score;
+            let max_split = (cw as f32) - (cut_base_cost + 0.10 * min_seam as f32);
+            if no_split >= max_split {
+                out.push(comp);
+                return;
+            }
+            dp[m - 1] = no_split;
+            prev[m - 1] = 0;
+            whole_seeded = true;
+        }
 
         for i in 0..m {
             if !dp[i].is_finite() {
@@ -601,6 +750,9 @@ impl SegmentedFrame {
                 cut_base_cost + 0.10 * seam_ink[a] as f32
             };
             for j in (i + 1)..m {
+                if whole_seeded && i == 0 && j == m - 1 {
+                    continue;
+                }
                 let b = nodes[j];
                 let seg_w = b - a;
                 if seg_w < min_part_w {
@@ -706,8 +858,18 @@ impl SegmentedFrame {
                             },
                             pixel_count: b.4,
                         };
-                        self.split_touching_horizontal(make(left_id, acc[0]), min_height, out);
-                        self.split_touching_horizontal(make(right_id, acc[1]), min_height, out);
+                        self.split_touching_horizontal(
+                            make(left_id, acc[0]),
+                            min_height,
+                            frame_h,
+                            out,
+                        );
+                        self.split_touching_horizontal(
+                            make(right_id, acc[1]),
+                            min_height,
+                            frame_h,
+                            out,
+                        );
                         return;
                     }
                     for y in comp.area.y..comp.area.end_y {
@@ -766,17 +928,17 @@ impl SegmentedFrame {
         }
     }
 
-    /// Extract continuous soft coverage [0.0, 1.0] for one glyph's owned components,
+    /// Extract exact 8-bit soft coverage for one glyph's owned components,
     /// rotating it into upright reading orientation. Neighboring components never bleed in.
-    fn extract_glyph_bitmap(
+    fn extract_glyph_bitmap_u8(
         &self,
         glyph: &GlyphBox,
         polarity: u8,
         orientation: Orientation,
-    ) -> (Vec<f32>, usize, usize) {
+    ) -> (Vec<u8>, usize, usize) {
         let r = glyph.area;
         let (rw, rh) = (r.width(), r.height());
-        let mut raw = vec![0.0f32; rw * rh];
+        let mut raw = vec![0u8; rw * rh];
         let owned = |id: u32| id != 0 && glyph.ids.contains(&id);
 
         for dy in 0..rh {
@@ -787,7 +949,7 @@ impl SegmentedFrame {
                 let idx = row_off + x;
                 let o = self.owner[idx];
                 if owned(o) {
-                    raw[dy * rw + dx] = f32::from(self.cov[idx]) / 255.0;
+                    raw[dy * rw + dx] = self.cov[idx];
                 } else if self.ink[idx] & 3 != polarity && self.ink[idx] != 0 {
                     // Anti-aliased background fringe adjacent to this glyph only.
                     let touches_owned = (x > 0 && owned(self.owner[idx - 1]))
@@ -795,7 +957,7 @@ impl SegmentedFrame {
                         || (y > 0 && owned(self.owner[idx - self.w]))
                         || (y + 1 < self.h && owned(self.owner[idx + self.w]));
                     if touches_owned {
-                        raw[dy * rw + dx] = f32::from(255u8.saturating_sub(self.cov[idx])) / 255.0;
+                        raw[dy * rw + dx] = 255u8.saturating_sub(self.cov[idx]);
                     }
                 }
             }
@@ -804,7 +966,7 @@ impl SegmentedFrame {
         match orientation {
             Orientation::Deg0 => (raw, rw, rh),
             Orientation::Deg180 => {
-                let mut out = vec![0.0f32; rw * rh];
+                let mut out = vec![0u8; rw * rh];
                 for y in 0..rh {
                     for x in 0..rw {
                         out[y * rw + x] = raw[(rh - 1 - y) * rw + (rw - 1 - x)];
@@ -815,7 +977,7 @@ impl SegmentedFrame {
             Orientation::Deg90Ccw => {
                 // Text rotated 90° CCW on screen -> rotate bitmap 90° CW to make upright.
                 let (ow, oh) = (rh, rw);
-                let mut out = vec![0.0f32; ow * oh];
+                let mut out = vec![0u8; ow * oh];
                 for oy in 0..oh {
                     for ox in 0..ow {
                         out[oy * ow + ox] = raw[(rh - 1 - ox) * rw + oy];
@@ -826,7 +988,7 @@ impl SegmentedFrame {
             Orientation::Deg90Cw => {
                 // Text rotated 90° CW on screen -> rotate bitmap 90° CCW to make upright.
                 let (ow, oh) = (rh, rw);
-                let mut out = vec![0.0f32; ow * oh];
+                let mut out = vec![0u8; ow * oh];
                 for oy in 0..oh {
                     for ox in 0..ow {
                         out[oy * ow + ox] = raw[ox * rw + (rw - 1 - oy)];
@@ -903,6 +1065,7 @@ fn ridler_calvard(hist: &[u32; 256], lo: u8, hi: u8) -> (u8, u8, u8) {
 }
 
 pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kind)>> {
+    static LAST_FRAME_CACHE: Mutex<Option<(FrameDigestKey, Vec<(Rect, Kind)>)>> = Mutex::new(None);
     let (w, h) = picture.size();
     if w == 0 || h == 0 {
         return Err("Empty redaction picture".into());
@@ -911,6 +1074,38 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
         return Ok(Vec::new());
     }
 
+    // Reuse the immediately preceding frame's detections when dimensions, OCR
+    // policy parameters, and exact per-row SHA-256 frame digest all match.
+    // Only the 32-byte digest and geometry/category results are retained.
+    let digest = compute_frame_digest(picture, policy.workers)?;
+    let key = FrameDigestKey {
+        emails: policy.emails,
+        phones: policy.phones,
+        cards: policy.cards,
+        contrast: policy.contrast,
+        min_height: policy.min_height,
+        tolerance_bits: policy.tolerance.to_bits(),
+        width: w,
+        height: h,
+        digest,
+    };
+    if let Ok(guard) = LAST_FRAME_CACHE.lock() {
+        if let Some((cached_key, cached_hits)) = guard.as_ref() {
+            if *cached_key == key {
+                return Ok(cached_hits.clone());
+            }
+        }
+    }
+
+    let found = detect_uncached(policy, picture)?;
+    if let Ok(mut guard) = LAST_FRAME_CACHE.lock() {
+        *guard = Some((key, found.clone()));
+    }
+    Ok(found)
+}
+
+fn detect_uncached(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kind)>> {
+    let (_w, h) = picture.size();
     let mut seg = SegmentedFrame::from_raster(policy, picture)?;
     let raw_pieces = seg.extract_components(None);
     let mut found = Vec::new();
@@ -1016,21 +1211,168 @@ pub(super) fn detect(policy: &Policy, picture: &impl Raster) -> R<Vec<(Rect, Kin
     }
 
     // Pass 1b: Split touching/joined horizontal components among remaining
-    // unhit components and re-run horizontal 0° / 180° recognition.
+    // unhit components in parallel across compact per-component patches, then
+    // apply splits to `seg.owner` and re-run horizontal 0° / 180° recognition.
     for (pol_idx, raw_list) in raw_pieces.into_iter().enumerate() {
         let polarity = pol_idx as u8 + 1;
-        let mut split_parts = Vec::new();
-        let mut did_split = false;
+        let mut candidates = Vec::new();
+        let mut passthrough = Vec::new();
         for comp in raw_list {
             if covered_by_hit(comp.area, &found) || overlaps_hit(comp.area, &found) {
                 continue;
             }
-            let before_len = split_parts.len();
-            seg.split_touching_horizontal(comp, policy.min_height, &mut split_parts);
-            if split_parts.len() > before_len + 1 {
-                did_split = true;
+            let cw = comp.area.width();
+            let ch = comp.area.height();
+            let min_part_w = (ch / 5).max(2);
+            if ch >= policy.min_height
+                && cw * 4 > ch * 3
+                && comp.pixel_count * 100 < cw * ch * 72
+                && !(comp.area.y == 0 && comp.area.end_y == seg.h && cw > ch)
+                && cw >= min_part_w * 2
+            {
+                candidates.push(comp);
+            } else {
+                passthrough.push(comp);
             }
         }
+        if candidates.is_empty() {
+            continue;
+        }
+        let _ = fast_segmentation_bank();
+        let mut patches: Vec<(Component, SegmentedFrame)> = candidates
+            .into_iter()
+            .map(|comp| {
+                let cw = comp.area.width();
+                let ch = comp.area.height();
+                let mut owner = vec![0u32; cw * ch];
+                let mut cov = vec![0u8; cw * ch];
+                for dy in 0..ch {
+                    let src_off = (comp.area.y + dy) * seg.w + comp.area.x;
+                    let dst_off = dy * cw;
+                    for dx in 0..cw {
+                        if seg.owner[src_off + dx] == comp.id {
+                            owner[dst_off + dx] = 1;
+                            cov[dst_off + dx] = seg.cov[src_off + dx];
+                        }
+                    }
+                }
+                let patch = SegmentedFrame {
+                    w: cw,
+                    h: ch,
+                    ink: Vec::new(),
+                    cov,
+                    owner,
+                    next_id: 2,
+                };
+                (comp, patch)
+            })
+            .collect();
+
+        let workers = policy.workers.min(patches.len()).max(1);
+        let mut results: Vec<Vec<Component>> = vec![Vec::new(); patches.len()];
+        let min_height = policy.min_height;
+        if workers == 1 {
+            for (slot, (comp, patch)) in results.iter_mut().zip(&mut patches) {
+                let local = Component {
+                    id: 1,
+                    area: Rect {
+                        x: 0,
+                        y: 0,
+                        end_x: comp.area.width(),
+                        end_y: comp.area.height(),
+                    },
+                    pixel_count: comp.pixel_count,
+                };
+                patch.split_touching_horizontal(local, min_height, usize::MAX, slot);
+            }
+        } else {
+            std::thread::scope(|scope| -> R<()> {
+                let mut handles = Vec::new();
+                let total = patches.len();
+                let mut rest_patches = patches.as_mut_slice();
+                let mut rest_results = results.as_mut_slice();
+                for i in 0..workers {
+                    let take = total / workers + usize::from(i < total % workers);
+                    if take == 0 {
+                        break;
+                    }
+                    let (p_chunk, p_tail) = rest_patches.split_at_mut(take);
+                    rest_patches = p_tail;
+                    let (r_chunk, r_tail) = rest_results.split_at_mut(take);
+                    rest_results = r_tail;
+                    handles.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                for (slot, (comp, patch)) in r_chunk.iter_mut().zip(p_chunk) {
+                                    let local = Component {
+                                        id: 1,
+                                        area: Rect {
+                                            x: 0,
+                                            y: 0,
+                                            end_x: comp.area.width(),
+                                            end_y: comp.area.height(),
+                                        },
+                                        pixel_count: comp.pixel_count,
+                                    };
+                                    patch.split_touching_horizontal(
+                                        local,
+                                        min_height,
+                                        usize::MAX,
+                                        slot,
+                                    );
+                                }
+                            })
+                            .map_err(|e| format!("Cannot start recognition worker: {e}"))?,
+                    );
+                }
+                for handle in handles {
+                    handle.join().map_err(|_| "Recognition worker failed")?;
+                }
+                Ok(())
+            })?;
+        }
+
+        let mut split_parts = passthrough;
+        let mut did_split = false;
+        for ((orig, patch), parts) in patches.into_iter().zip(results) {
+            if parts.len() <= 1 {
+                split_parts.push(orig);
+                continue;
+            }
+            did_split = true;
+            let base_id = seg.next_id;
+            seg.next_id = seg.next_id.saturating_add(parts.len() as u32);
+            let mut id_map = HashMap::with_capacity(parts.len());
+            for (idx, part) in parts.iter().enumerate() {
+                let global_id = base_id + idx as u32;
+                id_map.insert(part.id, global_id);
+                split_parts.push(Component {
+                    id: global_id,
+                    area: Rect {
+                        x: orig.area.x + part.area.x,
+                        y: orig.area.y + part.area.y,
+                        end_x: orig.area.x + part.area.end_x,
+                        end_y: orig.area.y + part.area.end_y,
+                    },
+                    pixel_count: part.pixel_count,
+                });
+            }
+            let cw = orig.area.width();
+            let ch = orig.area.height();
+            for dy in 0..ch {
+                let dst_off = (orig.area.y + dy) * seg.w + orig.area.x;
+                let src_off = dy * cw;
+                for dx in 0..cw {
+                    let local_id = patch.owner[src_off + dx];
+                    if local_id != 0 {
+                        if let Some(&global_id) = id_map.get(&local_id) {
+                            seg.owner[dst_off + dx] = global_id;
+                        }
+                    }
+                }
+            }
+        }
+
         if did_split {
             let split_boxes: Vec<GlyphBox> = split_parts
                 .iter()
@@ -1211,6 +1553,13 @@ fn find_tilted_chains(
             .total_cmp(&centers[a].2)
             .then_with(|| a.cmp(&b))
     });
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_unstable_by(|&a, &b| {
+        centers[a]
+            .0
+            .total_cmp(&centers[b].0)
+            .then_with(|| a.cmp(&b))
+    });
     let mut used = vec![false; n];
     let mut chains = Vec::new();
 
@@ -1222,19 +1571,22 @@ fn find_tilted_chains(
         if ss < min_height as f64 {
             continue;
         }
+        let max_dist = ss * 2.5;
+        let x_lo = by_x.partition_point(|&i| centers[i].0 < sx - max_dist);
+        let x_hi = by_x.partition_point(|&i| centers[i].0 <= sx + max_dist);
         let mut best_chain: Vec<usize> = Vec::new();
-        for nb in 0..n {
+        for &nb in &by_x[x_lo..x_hi] {
             if nb == seed || used[nb] {
                 continue;
             }
             let (nx, ny, ns) = centers[nb];
-            if ns < ss * 0.4 || ns > ss * 2.2 {
+            if (ny - sy).abs() > max_dist || ns < ss * 0.4 || ns > ss * 2.2 {
                 continue;
             }
             let dx = nx - sx;
             let dy = ny - sy;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist < ss * 0.3 || dist > ss * 2.5 {
+            if dist < ss * 0.3 || dist > max_dist {
                 continue;
             }
             let ux = dx / dist;
@@ -1430,7 +1782,7 @@ fn detect_deskewed_strip(
         let mut did_split = false;
         for comp in raw_comps.iter().cloned() {
             let before = parts.len();
-            strip.split_touching_horizontal(comp, policy.min_height, &mut parts);
+            strip.split_touching_horizontal(comp, policy.min_height, strip.h, &mut parts);
             if parts.len() > before + 1 {
                 did_split = true;
             }
@@ -1619,14 +1971,17 @@ fn classify_and_recognize_lines(
     if lines.is_empty() {
         return Ok(Vec::new());
     }
-    // Ensure the template bank is initialized before spawning worker threads.
-    let _ = templates();
+    // Ensure the fast template bank is initialized before spawning worker threads.
+    let _ = fast_templates_bank();
     let mut per_line = vec![Vec::new(); lines.len()];
     // Spawn threads only for nonempty line chunks, matching mask::stripes.
     let workers = policy.workers.min(lines.len()).max(1);
     if workers == 1 {
+        let mut memo = HashMap::new();
         for (slot, line) in per_line.iter_mut().zip(lines) {
-            recognize_oriented_line(seg, line, polarity, primary, flipped, policy, slot);
+            recognize_oriented_line(
+                seg, line, polarity, primary, flipped, policy, &mut memo, slot,
+            );
         }
     } else {
         std::thread::scope(|scope| -> R<()> {
@@ -1646,9 +2001,10 @@ fn classify_and_recognize_lines(
                 handles.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
+                            let mut memo = HashMap::new();
                             for (slot, line) in chunk_out.iter_mut().zip(chunk_in) {
                                 recognize_oriented_line(
-                                    seg, line, polarity, primary, flipped, policy, slot,
+                                    seg, line, polarity, primary, flipped, policy, &mut memo, slot,
                                 );
                             }
                         })
@@ -1668,6 +2024,7 @@ fn classify_and_recognize_lines(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recognize_oriented_line(
     seg: &SegmentedFrame,
     line: &[GlyphBox],
@@ -1675,10 +2032,11 @@ fn recognize_oriented_line(
     primary: Orientation,
     flipped: Option<Orientation>,
     policy: &Policy,
+    memo: &mut HashMap<LineGlyphKey, GlyphMatchSummary>,
     out: &mut Vec<(Rect, Kind)>,
 ) {
     let mut primary_hits = Vec::new();
-    let glyphs = classify_line(seg, line, polarity, primary);
+    let glyphs = classify_line(seg, line, polarity, primary, memo);
     recognize(&glyphs, policy, &mut primary_hits);
 
     let line_fully_covered =
@@ -1698,7 +2056,7 @@ fn recognize_oriented_line(
                 };
             }
             let mut alt_hits = Vec::new();
-            let alt_glyphs = classify_line(seg, &reversed, polarity, alt);
+            let alt_glyphs = classify_line(seg, &reversed, polarity, alt, memo);
             recognize(&alt_glyphs, policy, &mut alt_hits);
             let area_of = |hits: &[(Rect, Kind)]| -> usize {
                 hits.iter().map(|(r, _)| r.width() * r.height()).sum()
@@ -2069,11 +2427,322 @@ struct Glyph {
     at: f64,
 }
 
+struct FastTemplate {
+    char_first_order: usize,
+    ch: char,
+    ascii_digit: Option<u8>,
+    intl_digit: Option<(u8, DigitScript)>,
+    is_at: bool,
+    features: FeatureDescriptor,
+    ink_indices: Vec<u8>,
+    inv_ink_count: f32,
+}
+
+#[derive(Clone, Copy)]
+struct GlyphMatchSummary {
+    best: char,
+    best_distance: f64,
+    digit: u8,
+    distance: f64,
+    intl_digit: Option<(u8, DigitScript)>,
+    intl_distance: f64,
+    at: f64,
+}
+
+fn build_fast_bank(raw: &[Template], prioritize_core: bool) -> Vec<FastTemplate> {
+    let mut first_order: HashMap<char, usize> = HashMap::with_capacity(256);
+    for (idx, t) in raw.iter().enumerate() {
+        first_order.entry(t.ch).or_insert(idx);
+    }
+    let mut core = Vec::new();
+    let mut rest = Vec::new();
+    let mut seen_core: HashMap<char, usize> = HashMap::new();
+    for t in raw {
+        let ink_indices: Vec<u8> = t
+            .features
+            .ink_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i as u8))
+            .collect();
+        let inv_ink_count = if ink_indices.is_empty() {
+            0.0
+        } else {
+            1.0 / ink_indices.len() as f32
+        };
+        let (ascii_digit, intl_digit) = match digit_value_and_script(t.ch) {
+            Some((v, DigitScript::Ascii)) => (Some(v), None),
+            Some((v, s)) => (None, Some((v, s))),
+            None => (None, None),
+        };
+        let ft = FastTemplate {
+            char_first_order: first_order[&t.ch],
+            ch: t.ch,
+            ascii_digit,
+            intl_digit,
+            is_at: t.ch == '@',
+            features: t.features.clone(),
+            ink_indices,
+            inv_ink_count,
+        };
+        if prioritize_core {
+            let is_core_char = t.ch.is_ascii_alphanumeric()
+                || matches!(t.ch, '@' | '.' | '-' | '+' | '(' | ')' | ':')
+                || intl_digit.is_some();
+            let entry = seen_core.entry(t.ch).or_insert(0);
+            // Evaluate the first variant of each core character first so
+            // exact branch-and-bound raises the lower bound immediately.
+            if is_core_char && *entry == 0 {
+                *entry = 1;
+                core.push(ft);
+            } else {
+                rest.push(ft);
+            }
+        } else {
+            rest.push(ft);
+        }
+    }
+    core.extend(rest);
+    core
+}
+
+fn fast_segmentation_bank() -> &'static [FastTemplate] {
+    static FAST_SEG: OnceLock<Vec<FastTemplate>> = OnceLock::new();
+    FAST_SEG.get_or_init(|| build_fast_bank(segmentation_templates(), true))
+}
+
+fn fast_templates_bank() -> &'static [FastTemplate] {
+    static FAST_MAIN: OnceLock<Vec<FastTemplate>> = OnceLock::new();
+    FAST_MAIN.get_or_init(|| build_fast_bank(templates(), true))
+}
+
+/// Exact branch-and-bound evaluation of `ocr_font::score_descriptors`
+/// (`src/subtitle_image_recognition/font.rs`): returns `None` only when the
+/// exact remaining weight sum (`0.71`, `0.63`, `0.47`, `0.23`) plus `1e-5`
+/// IEEE-754 `f32` summation margin falls strictly below `min_needed`,
+/// guaranteeing identical winners and tie-breaking (see docs/private-data-redaction.md).
+#[inline]
+fn score_with_bound(
+    obs: &FeatureDescriptor,
+    obs_ink: &[u8],
+    inv_obs_ink: f32,
+    tmpl: &FastTemplate,
+    min_needed: f32,
+) -> Option<f32> {
+    let tf = &tmpl.features;
+    // Tier 0: 5 scalar features (combined weight 0.29, remaining max 0.71).
+    let aspect_sim = (1.0 - (obs.log_aspect - tf.log_aspect).abs() / 0.85).clamp(0.0, 1.0);
+    let vert_sim = if obs.has_line_metrics && tf.has_line_metrics {
+        let err = (obs.rel_top - tf.rel_top).abs() + (obs.rel_bottom - tf.rel_bottom).abs();
+        (1.0 - err / 0.65).clamp(0.0, 1.0)
+    } else if obs.class == tf.class {
+        1.0
+    } else {
+        0.35
+    };
+    let hole_sim = if obs.holes == tf.holes {
+        if obs.holes > 0 {
+            (1.0 - 0.35 * (obs.hole_y - tf.hole_y).abs()).clamp(0.65, 1.0)
+        } else {
+            1.0
+        }
+    } else if obs.holes.abs_diff(tf.holes) == 1 {
+        0.45
+    } else {
+        0.15
+    };
+    let comp_sim = if obs.components == tf.components {
+        1.0
+    } else if obs.components.abs_diff(tf.components) == 1 {
+        0.45
+    } else {
+        0.20
+    };
+    let density_sim = (1.0 - (obs.density - tf.density).abs() / 0.45).clamp(0.0, 1.0);
+    let s0 = 0.08 * aspect_sim
+        + 0.10 * vert_sim
+        + 0.05 * hole_sim
+        + 0.03 * comp_sim
+        + 0.03 * density_sim;
+    if s0 + 0.71001 < min_needed {
+        return None;
+    }
+
+    // Tier 1: horizontal + vertical projections (weight 0.08, remaining max 0.63).
+    let mut ph = 0.0f32;
+    let mut pv = 0.0f32;
+    for i in 0..16 {
+        ph += obs.proj_h[i] * tf.proj_h[i];
+        pv += obs.proj_v[i] * tf.proj_v[i];
+    }
+    let proj_sim = (0.5 * (ph + pv)).clamp(0.0, 1.0);
+    let s1 = s0 + 0.08 * proj_sim;
+    if s1 + 0.63001 < min_needed {
+        return None;
+    }
+
+    // Tier 2: 4x4x4 HOG cosine similarity (weight 0.16, remaining max 0.47).
+    let mut hog = 0.0f32;
+    for i in 0..64 {
+        hog += obs.hog[i] * tf.hog[i];
+    }
+    let hog_sim = hog.clamp(0.0, 1.0);
+    let s2 = s1 + 0.16 * hog_sim;
+    if s2 + 0.47001 < min_needed {
+        return None;
+    }
+
+    // Tier 3: 16x16 Normalized Cross-Correlation (weight 0.24, remaining max 0.23).
+    let mut ncc = 0.0f32;
+    for i in 0..256 {
+        ncc += obs.norm_grid[i] * tf.norm_grid[i];
+    }
+    let ncc_sim = ncc.clamp(0.0, 1.0);
+    let s3 = s2 + 0.24 * ncc_sim;
+    if s3 + 0.23001 < min_needed {
+        return None;
+    }
+
+    // Tier 4: Bidirectional Chamfer distance over precomputed ink indices (weight 0.23).
+    let chamfer_dist = if !obs_ink.is_empty() && !tmpl.ink_indices.is_empty() {
+        let mut d_o2t = 0.0f32;
+        for &idx in obs_ink {
+            d_o2t += tf.chamfer_dt[usize::from(idx)];
+        }
+        let mut d_t2o = 0.0f32;
+        for &idx in &tmpl.ink_indices {
+            d_t2o += obs.chamfer_dt[usize::from(idx)];
+        }
+        0.5 * (d_o2t * inv_obs_ink + d_t2o * tmpl.inv_ink_count)
+    } else {
+        1.0
+    };
+    let chamfer_sim = (-chamfer_dist * 6.5).exp().clamp(0.0, 1.0);
+    Some((s3 + 0.23 * chamfer_sim).clamp(0.0, 1.0))
+}
+
+fn fast_match_best_score(obs: &FeatureDescriptor, bank: &[FastTemplate]) -> f32 {
+    let obs_ink: Vec<u8> = obs
+        .ink_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i as u8))
+        .collect();
+    let inv_obs_ink = if obs_ink.is_empty() {
+        0.0
+    } else {
+        1.0 / obs_ink.len() as f32
+    };
+    let mut best = 0.0f32;
+    for tmpl in bank {
+        if let Some(score) = score_with_bound(obs, &obs_ink, inv_obs_ink, tmpl, best) {
+            if score > best {
+                best = score;
+            }
+        }
+    }
+    best
+}
+
+fn fast_match_glyph(obs: &FeatureDescriptor, bank: &[FastTemplate]) -> GlyphMatchSummary {
+    let obs_ink: Vec<u8> = obs
+        .ink_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i as u8))
+        .collect();
+    let inv_obs_ink = if obs_ink.is_empty() {
+        0.0
+    } else {
+        1.0 / obs_ink.len() as f32
+    };
+    let mut best_ch = '?';
+    let mut best_score = -1.0f32;
+    let mut best_order = usize::MAX;
+    let mut digit = 0u8;
+    let mut digit_score = -1.0f32;
+    let mut digit_order = usize::MAX;
+    let mut intl_digit: Option<(u8, DigitScript)> = None;
+    let mut intl_score = -1.0f32;
+    let mut intl_order = usize::MAX;
+    let mut at_score = -1.0f32;
+
+    for tmpl in bank {
+        let mut min_needed = best_score;
+        if tmpl.ascii_digit.is_some() {
+            min_needed = min_needed.min(digit_score);
+        } else if tmpl.intl_digit.is_some() {
+            min_needed = min_needed.min(intl_score);
+        } else if tmpl.is_at {
+            min_needed = min_needed.min(at_score);
+        }
+        let Some(score) = score_with_bound(obs, &obs_ink, inv_obs_ink, tmpl, min_needed) else {
+            continue;
+        };
+        if score > best_score || (score == best_score && tmpl.char_first_order < best_order) {
+            best_score = score;
+            best_ch = tmpl.ch;
+            best_order = tmpl.char_first_order;
+        }
+        if let Some(val) = tmpl.ascii_digit {
+            if score > digit_score || (score == digit_score && tmpl.char_first_order < digit_order)
+            {
+                digit_score = score;
+                digit = val;
+                digit_order = tmpl.char_first_order;
+            }
+        } else if let Some(iv) = tmpl.intl_digit {
+            if score > intl_score || (score == intl_score && tmpl.char_first_order < intl_order) {
+                intl_score = score;
+                intl_digit = Some(iv);
+                intl_order = tmpl.char_first_order;
+            }
+        }
+        if tmpl.is_at && score > at_score {
+            at_score = score;
+        }
+    }
+
+    GlyphMatchSummary {
+        best: best_ch,
+        best_distance: 1.0 - f64::from(best_score.max(0.0)),
+        digit,
+        distance: if digit_score >= 0.0 {
+            1.0 - f64::from(digit_score)
+        } else {
+            f64::INFINITY
+        },
+        intl_digit,
+        intl_distance: if intl_score >= 0.0 {
+            1.0 - f64::from(intl_score)
+        } else {
+            f64::INFINITY
+        },
+        at: if at_score >= 0.0 {
+            1.0 - f64::from(at_score)
+        } else {
+            f64::INFINITY
+        },
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct LineGlyphKey {
+    width: usize,
+    height: usize,
+    class: u8,
+    rel_top_bits: u32,
+    rel_bottom_bits: u32,
+    components: u8,
+    pixels: Vec<u8>,
+}
+
 fn classify_line(
     seg: &SegmentedFrame,
     line: &[GlyphBox],
     polarity: u8,
     orientation: Orientation,
+    memo: &mut HashMap<LineGlyphKey, GlyphMatchSummary>,
 ) -> Vec<Glyph> {
     let mut heights: Vec<_> = line.iter().map(|b| b.oriented.height()).collect();
     heights.sort_unstable();
@@ -2101,64 +2770,57 @@ fn classify_line(
         .unwrap_or(cap_top + ref_h);
     let cap_h = baseline.saturating_sub(cap_top).max(ref_h) as f32;
 
-    let bank = templates();
+    let bank = fast_templates_bank();
     line.iter()
         .map(|gbox| {
-            let (grid, bw, bh) = seg.extract_glyph_bitmap(gbox, polarity, orientation);
+            let (raw_u8, bw, bh) = seg.extract_glyph_bitmap_u8(gbox, polarity, orientation);
             let rel_top = (gbox.oriented.y as f32 - cap_top as f32) / cap_h;
             let rel_bottom = (gbox.oriented.end_y as f32 - cap_top as f32) / cap_h;
-            let class = if rel_bottom > 1.12 {
-                HeightClass::Desc
+            let (class, class_id) = if rel_bottom > 1.12 {
+                (HeightClass::Desc, 2u8)
             } else if rel_top > 0.18 && (rel_bottom - rel_top) < 0.80 {
-                HeightClass::X
+                (HeightClass::X, 1u8)
             } else {
-                HeightClass::Cap
+                (HeightClass::Cap, 0u8)
             };
-            let observed = ObservedGlyph {
-                grid,
+            // ocr_font's component-count descriptor field is capped at 4
+            // (see docs/private-data-redaction.md).
+            let components = gbox.ids.len().min(4) as u8;
+            let key = LineGlyphKey {
                 width: bw,
                 height: bh,
-                // Typographic stroke estimate (max(1.0, 0.14 * ref_h)) and ocr_font's
-                // 4-component descriptor field (see docs/private-data-redaction.md).
-                stroke: (ref_h as f32 * 0.14).max(1.0),
-                class,
-                line_vertical: Some((rel_top, rel_bottom)),
-                components: Some(gbox.ids.len().min(4) as u8),
+                class: class_id,
+                rel_top_bits: rel_top.to_bits(),
+                rel_bottom_bits: rel_bottom.to_bits(),
+                components,
+                pixels: raw_u8,
             };
-            let matched = match_glyph(&observed, bank);
-            let best_distance = 1.0 - f64::from(matched.score);
-            let mut digit = 0u8;
-            let mut distance = f64::INFINITY;
-            let mut intl_digit = None;
-            let mut intl_distance = f64::INFINITY;
-            let mut at = f64::INFINITY;
-            for cand in &matched.candidates {
-                let d = 1.0 - f64::from(cand.score);
-                if let Some((val, script)) = digit_value_and_script(cand.ch) {
-                    if script == DigitScript::Ascii {
-                        if d < distance {
-                            digit = val;
-                            distance = d;
-                        }
-                    } else if d < intl_distance {
-                        intl_digit = Some((val, script));
-                        intl_distance = d;
-                    }
-                }
-                if cand.ch == '@' && d < at {
-                    at = d;
-                }
-            }
+            let summary = if let Some(&cached) = memo.get(&key) {
+                cached
+            } else {
+                let grid: Vec<f32> = key.pixels.iter().map(|&v| f32::from(v) / 255.0).collect();
+                let features = extract_features(
+                    &grid,
+                    bw,
+                    bh,
+                    class,
+                    Some((rel_top, rel_bottom)),
+                    Some(components),
+                );
+                let computed = fast_match_glyph(&features, bank);
+                memo.insert(key, computed);
+                computed
+            };
             Glyph {
                 area: gbox.area,
                 oriented: gbox.oriented,
-                best: matched.ch,
-                best_distance,
-                digit,
-                distance,
-                intl_digit,
-                intl_distance,
-                at,
+                best: summary.best,
+                best_distance: summary.best_distance,
+                digit: summary.digit,
+                distance: summary.distance,
+                intl_digit: summary.intl_digit,
+                intl_distance: summary.intl_distance,
+                at: summary.at,
             }
         })
         .collect()

@@ -4681,7 +4681,7 @@ mod tests {
         crate::engine_cli::operation(
             crate::private_data_redaction::NAME,
             r#"{"action":"configure","enabled":true,"emails":false,"cards":false,"phones":false,
-                "regions":[{"x":8,"y":8,"width":24,"height":24,"end_ms":40}],"workers":2}"#,
+                "regions":[{"x":8,"y":8,"width":24,"height":24,"end_ms":40},{"x":700,"y":0,"width":5,"height":5}],"workers":2}"#,
         )
         .unwrap();
         for sequence in 0..6 {
