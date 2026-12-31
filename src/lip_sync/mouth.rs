@@ -251,6 +251,9 @@ impl MouthTracker {
         }
         global_change /= (w * h) as f64;
         let old = self.region;
+        // ITU-R BT.601 8-bit luma full-scale range is [0, 255]; a mean absolute
+        // frame-wide shift of >= 50 levels (~19.6% of full scale) resets the
+        // spatial prior and exposure reference across a hard scene cut.
         if !self.fixed {
             let prev = (self.seen && global_change < 50.).then_some(old);
             let mut next = self.locate(prev);
@@ -275,20 +278,24 @@ impl MouthTracker {
         } else {
             self.exposure += 0.1 * (reference - self.exposure);
         }
+        // Floor at 1 LSB of 8-bit ITU-R BT.601 luma (1/255) so dark-cavity
+        // normalization never divides by zero on an all-black frame.
         let edge = (self.exposure * 0.45).max(1.);
         let mut area = 0.;
         let mut motion = 0.;
         for v in 0..r.h {
             for u in 0..r.w {
                 let pixel = self.current[(r.y + v) * w + r.x + u] as f64;
-                // Integrate the dark cavity relative to nearby skin. Bound
-                // the contribution of an exceptionally dark individual pixel.
+                // Normalized per-pixel cavity membership fraction in [0, 1]
+                // (0 = bright skin, 1 = full dark oral cavity).
                 area += ((edge - pixel) / (edge * 0.5)).clamp(0., 1.);
                 let last = self.previous[(r.y + v) * w + r.x + u];
                 motion += (pixel - last as f64).abs();
             }
         }
         let n = (r.w * r.h) as f64;
+        // Excess local motion above global frame delta, non-negative and
+        // normalized by 8-bit ITU-R BT.601 full-scale luma (u8::MAX = 255).
         let motion = if self.seen {
             (motion / n - global_change).max(0.) / 255.
         } else {

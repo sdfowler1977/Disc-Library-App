@@ -500,6 +500,8 @@ fn encode_mkv_pcm_bytes(
     out.clear();
     for &x in samples {
         let s = if x.is_finite() { x } else { 0.0 };
+        // RFC 9559 (Matroska A_PCM/INT/*): 8-bit unsigned offset-binary [0, 255]
+        // and 16/24/32-bit signed two's-complement [-2^(N-1), 2^(N-1) - 1].
         match (float, big_endian, bit_depth) {
             (true, _, 64) => out.extend_from_slice(&s.to_le_bytes()),
             (true, _, 32) => out.extend_from_slice(&(s as f32).to_le_bytes()),
@@ -719,6 +721,7 @@ fn encode_mkv_replacement_audio(
     if webm && !matches!(resolved_codec, OutputCodec::Opus | OutputCodec::Vorbis) {
         return Err("WebM output supports only Opus or Vorbis audio".into());
     }
+    // RFC 9559 (Matroska Cluster/SimpleBlock): track timestamps are unsigned (>= 0 ms).
     let start_ms = audio_start_ms.max(0.0);
     let total_frames = pcm.len() / channels;
     let pts_for_frame = |frame: usize| -> u64 {
@@ -854,14 +857,16 @@ fn encode_mkv_replacement_audio(
                         .into(),
                 );
             }
+            // ISO/IEC 14496-3 Table 1.19 channelConfiguration 1..=7 maps to 1, 2, 3, 4, 5, 6, or 8 channels.
             if !matches!(channels, 1 | 2 | 3 | 4 | 5 | 6 | 8) {
                 return Err(format!("AAC-LC does not support {channels} channels"));
             }
             if AacEncoder::nearest_sample_rate(rate) != rate {
                 return Err(format!("AAC-LC does not support {rate} Hz"));
             }
+            // Match AacEncoder default per-channel rate (96 kbps/ch, src/media_pipeline/aac.rs).
             let bitrate = if spec.bitrate_kbps == 0 {
-                (96 * channels as u32).clamp(128, 512)
+                96 * channels as u32
             } else {
                 spec.bitrate_kbps
             };
@@ -907,6 +912,7 @@ fn encode_mkv_replacement_audio(
                         .into(),
                 );
             }
+            // ATSC A/52 Section 5.4.1: AC-3 supports 32/44.1/48 kHz and 1..=6 channels.
             if !matches!(rate, 32_000 | 44_100 | 48_000) || !(1..=6).contains(&channels) {
                 return Err(format!(
                     "AC-3 requires 32/44.1/48 kHz and 1..=6 channels, got {rate} Hz / {channels} ch"
@@ -952,14 +958,9 @@ fn encode_mkv_replacement_audio(
                         .into(),
                 );
             }
-            let bitrate = if spec.bitrate_kbps == 0 {
-                (64 * channels as u32).clamp(96, 256)
-            } else {
-                spec.bitrate_kbps
-            };
             let track = PcmTrack::new(rate, channels, pcm.iter().map(|&v| v as f32).collect());
             check()?;
-            let (head, raw_pkts, _) = opus::encode_opus_packets(&track, bitrate)?;
+            let (head, raw_pkts, _) = opus::encode_opus_packets(&track, spec.bitrate_kbps)?;
             let mut packets = Vec::with_capacity(raw_pkts.len());
             for (i, bytes) in raw_pkts.into_iter().enumerate() {
                 let pts = (start_ms + i as f64 * 20.0).round() as u64;
@@ -974,14 +975,9 @@ fn encode_mkv_replacement_audio(
                         .into(),
                 );
             }
-            let bitrate = if spec.bitrate_kbps == 0 {
-                (80 * channels as u32).clamp(128, 320)
-            } else {
-                spec.bitrate_kbps
-            };
             let track = PcmTrack::new(rate, channels, pcm.iter().map(|&v| v as f32).collect());
             check()?;
-            let (headers, raw_pkts) = ogg::encode_vorbis_packets(&track, bitrate)?;
+            let (headers, raw_pkts) = ogg::encode_vorbis_packets(&track, spec.bitrate_kbps)?;
             let private = mkv::xiph_lace_vorbis_headers(&headers)?;
             let mut packets = Vec::with_capacity(raw_pkts.len());
             let mut prev_granule = 0u64;
@@ -1532,7 +1528,14 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         Container::Mkv { video_pts_ms, .. } => Some(video_pts_ms.as_slice()),
         _ => None,
     };
+    // RFC 9559 Section 5.1.3.1: Matroska TimestampScale defaults to 1,000,000 ns (1 ms)
+    // when a track does not declare DefaultDuration.
     let default_frame_ms = 1000. * info.default_duration as f64 / info.timescale.max(1) as f64;
+    let fallback_frame_ms = if default_frame_ms > 0.0 {
+        default_frame_ms
+    } else {
+        1.0
+    };
     let mut last_end_ms = movie.video_origin;
     loop {
         check()?;
@@ -1546,11 +1549,11 @@ pub(super) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
                     .get(frames + 1)
                     .map(|&next| next as f64)
                     .filter(|&next| next > s)
-                    .unwrap_or(s + default_frame_ms.max(1.0));
+                    .unwrap_or(s + fallback_frame_ms);
                 (s, e)
             } else {
                 let s = last_end_ms;
-                (s, s + default_frame_ms.max(1.0))
+                (s, s + fallback_frame_ms)
             }
         } else {
             let start = time(ticks).max(movie.video_start);

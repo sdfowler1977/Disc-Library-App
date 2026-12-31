@@ -45,6 +45,8 @@ fn matching_start(
     if first >= last || natural > len - overlap {
         return Ok(target);
     }
+    // Coarse WSOLA pre-search decimated to ITU-T G.711 narrowband speech rate (8000 Hz),
+    // with minimum step of 1 sample to prevent zero-stride iteration.
     let coarse = (audio.rate as usize / 8000).max(1);
     let mut best = target;
     // Refine around the best coarse match at single-sample resolution.
@@ -164,7 +166,8 @@ pub fn correct(
 /// full original soundtrack so shifts across internal boundaries pull real
 /// source samples instead of injecting artificial silence. Internal segment
 /// boundaries are crossfaded over `fade_ms` milliseconds, never longer than
-/// the waveform `search_ms` radius or a quarter of the rendered segment.
+/// the waveform `search_ms` radius or the non-overlapping segment geometry
+/// (`fade_in + fade_out <= seg_len`, i.e. `seg_len / 2` when both edges fade).
 pub fn correct_segments(
     audio: Audio<'_>,
     segments: &[SegmentPlan],
@@ -212,7 +215,7 @@ pub fn correct_segments(
     let len = audio.samples.len() / ch;
     let hop = ((grain_ms * rate / 2000.).round() as usize).min(len);
     let radius = ((search_ms * rate / 1000.).round() as usize).min(len);
-    let max_fade = ((search_ms.min(fade_ms) * rate / 1000.).round() as usize).min(len / 4);
+    let max_fade = (search_ms.min(fade_ms) * rate / 1000.).round() as usize;
 
     let mut output = storage(audio.samples.len(), 0.)?;
     for (src, dst) in audio.samples.chunks(16384).zip(output.chunks_mut(16384)) {
@@ -294,21 +297,30 @@ pub fn correct_segments(
             }
         }
 
-        // Blend internal boundaries with a short raised-cosine fade to prevent clicks
-        // when timing jumps abruptly across a seam.
-        let fade_in = if out_begin > 0 {
-            max_fade.min(seg_len / 4)
-        } else {
-            0
-        };
+        // Blend internal boundaries with a raised-cosine fade to prevent clicks
+        // when timing jumps abruptly across a seam. Geometric non-overlap bound:
+        // fade_in + fade_out <= seg_len (seg_len / 2 per side when both edges fade,
+        // or seg_len when only one edge fades).
+        let has_fade_in = out_begin > 0;
         let next_starts_here = segments.get(seg_idx + 1).is_some_and(|next| {
             let next_begin = ((next.start_ms - audio.start_ms) * rate / 1000.)
                 .round()
                 .clamp(0., len as f64) as usize;
             next_begin == out_end
         });
-        let fade_out = if out_end < len && !next_starts_here {
-            max_fade.min(seg_len / 4)
+        let has_fade_out = out_end < len && !next_starts_here;
+        let seg_fade_limit = if has_fade_in && has_fade_out {
+            seg_len / 2
+        } else {
+            seg_len
+        };
+        let fade_in = if has_fade_in {
+            max_fade.min(seg_fade_limit)
+        } else {
+            0
+        };
+        let fade_out = if has_fade_out {
+            max_fade.min(seg_fade_limit)
         } else {
             0
         };

@@ -820,3 +820,59 @@ fn segment_fade_is_configurable_via_cli_and_rpc() {
     assert_eq!(view["origin"], json!("user override"));
     assert_eq!(view["value"], json!(r#"{"fade_ms":0}"#));
 }
+
+#[test]
+fn cli_default_lossy_bitrates_succeed_without_artificial_clamps() {
+    use disc_library::media_pipeline::mkv;
+    let data = Workspace::new("default-bitrates");
+    let source_mov = data.0.join("speech.mov");
+    let aac_mov = data.0.join("aac-auto-br.mov");
+    fixture::movie(&source_mov, 80, 0, 3);
+
+    // Mono commentary track (audio_track=1, 1 channel) with audio_bitrate_kbps=0
+    // uses the unclamped 96 kbps/channel AAC-LC default and real avgBitrate in esds.
+    let aac_report = data.run(json!({
+        "source": source_mov,
+        "output": aac_mov,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 80,
+        "audio_track": 1,
+        "audio_codec": "aac",
+        "audio_bitrate_kbps": 0
+    }));
+    assert_eq!(aac_report["audio_codec"], "mp4a");
+    let aac_tracks = mp4::read_tracks(&aac_mov).unwrap();
+    assert_eq!(aac_tracks[2].codec, "mp4a");
+    assert_eq!(aac_tracks[2].channels, 1);
+
+    // MKV Opus and Vorbis with audio_bitrate_kbps=0 delegate directly to codec defaults.
+    let source_mkv = data.0.join("dialogue.mkv");
+    let opus_mkv = data.0.join("opus-auto-br.mkv");
+    let vorbis_mkv = data.0.join("vorbis-auto-br.mkv");
+    fixture::mkv_movie(&source_mkv, 80, 3);
+
+    let opus_report = data.run(json!({
+        "source": source_mkv,
+        "output": opus_mkv,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 80,
+        "audio_codec": "opus",
+        "audio_bitrate_kbps": 0
+    }));
+    assert_eq!(opus_report["audio_codec"], "A_OPUS");
+    assert_eq!(mkv::read_mkv_metadata(&opus_mkv).unwrap().tracks[1].codec_id, "A_OPUS");
+
+    let vorbis_report = data.run(json!({
+        "source": source_mkv,
+        "output": vorbis_mkv,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 80,
+        "audio_codec": "vorbis",
+        "audio_bitrate_kbps": 0
+    }));
+    assert_eq!(vorbis_report["audio_codec"], "A_VORBIS");
+    assert_eq!(mkv::read_mkv_metadata(&vorbis_mkv).unwrap().tracks[1].codec_id, "A_VORBIS");
+}

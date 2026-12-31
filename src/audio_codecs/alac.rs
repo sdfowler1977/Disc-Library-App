@@ -318,6 +318,8 @@ fn alac_elements(channels: usize) -> Result<Vec<(u8, Vec<usize>)>, String> {
     })
 }
 
+// Apple ALAC specification: signed two's-complement N-bit PCM sample range
+// [-2^(N-1), 2^(N-1) - 1] for N in {16, 24, 32}.
 fn f64_to_alac_i32(sample: f64, bit_depth: u8) -> i32 {
     if !sample.is_finite() {
         return 0;

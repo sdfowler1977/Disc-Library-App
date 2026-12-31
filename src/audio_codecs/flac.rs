@@ -721,6 +721,8 @@ fn build_vorbis_comment(language: [u8; 3], name: &str) -> Vec<u8> {
     body
 }
 
+// RFC 9639 Section 8.2 / Section 9: FLAC signed two's-complement N-bit PCM
+// sample range [-2^(N-1), 2^(N-1) - 1] for N in {8, 16, 24}.
 fn f64_to_flac_i64(sample: f64, bps: u8) -> i64 {
     if !sample.is_finite() {
         return 0;
@@ -742,6 +744,8 @@ pub fn encode_flac_packets_f64(
     if channels == 0 || samples.is_empty() || samples.len() % channels != 0 {
         return Err("FLAC track has no complete audio frames".into());
     }
+    // RFC 9639 Section 8.2 (STREAMINFO): 3-bit channel count encodes 1..=8 channels
+    // and 20-bit sample rate encodes 1..=655_350 Hz.
     if channels > 8 {
         return Err(format!("FLAC supports 1 to 8 channels, got {channels}"));
     }
@@ -806,6 +810,7 @@ pub fn encode_flac_packets_f64(
         total_frames as u64,
         min_block,
         max_block,
+        // RFC 9639 Section 8.2 (STREAMINFO): minimum/maximum frame size fields are 24-bit unsigned (max 0xFF_FFFF).
         min_frame.min(0xFF_FFFF),
         max_frame.min(0xFF_FFFF),
         digest,
@@ -893,6 +898,7 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
         total_frames as u64,
         min_block,
         max_block,
+        // RFC 9639 Section 8.2 (STREAMINFO): minimum/maximum frame size fields are 24-bit unsigned (max 0xFF_FFFF).
         min_frame.min(0xFF_FFFF),
         max_frame.min(0xFF_FFFF),
         digest,
@@ -1639,6 +1645,7 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
     if samples.is_empty() {
         return Err("FLAC stream decoded zero frames".into());
     }
+    // RFC 9639 Section 8.2: trim final-frame padding to STREAMINFO.total_samples.
     if info.total_samples > 0 {
         let expected = (info.total_samples as usize).saturating_mul(info.channels);
         if samples.len() > expected {
@@ -1708,6 +1715,7 @@ pub fn decode_flac_packets_f64(
     if samples.is_empty() {
         return Err("FLAC track decoded zero frames".into());
     }
+    // RFC 9639 Section 8.2: trim final-frame padding to STREAMINFO.total_samples.
     if info.total_samples > 0 {
         let expected = (info.total_samples as usize).saturating_mul(info.channels);
         if samples.len() > expected {
@@ -1763,6 +1771,7 @@ pub fn decode_flac_packets(header: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrac
     if samples.is_empty() {
         return Err("FLAC track decoded zero frames".into());
     }
+    // RFC 9639 Section 8.2: trim final-frame padding to STREAMINFO.total_samples.
     if info.total_samples > 0 {
         let expected = (info.total_samples as usize).saturating_mul(info.channels);
         if samples.len() > expected {

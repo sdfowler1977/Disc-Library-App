@@ -10592,6 +10592,11 @@ fn operation_tool_audio_vibrato(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_stereo_widening(entry: &mut V) {
+    entry["inputSchema"] = crate::stereo_media::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_phaser(entry: &mut V) {
                 entry["inputSchema"] = json!({
                     "type":"object", "additionalProperties":false,
@@ -12363,7 +12368,6 @@ fn operation_tool_stream_health(entry: &mut V) {
                     "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
                 });
-            
 }
 
 #[inline(never)]
@@ -12425,7 +12429,67 @@ fn operation_tool_jpeg2000(entry: &mut V) {
             
 }
 
+#[inline(never)]
+fn operation_tool_capture_performance(entry: &mut V) {
+// The capture performance tool is strict on the wire: the
+                // engine refuses a field or an action this schema does not
+                // declare, and every level a warning speaks against is a
+                // number an operator sets, not a cap this tool hides. The
+                // threshold levels travel either as the nested thresholds
+                // object or as the flat fields the settings panel binds.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::capture_performance::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "yolo": {"type": "boolean"},
+                    "thresholds": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "cpu_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "cpu_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "memory_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "memory_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "encoder_ms_warn": {"type": "number", "minimum": 0},
+                            "encoder_ms_critical": {"type": "number", "minimum": 0},
+                            "render_ms_warn": {"type": "number", "minimum": 0},
+                            "render_ms_critical": {"type": "number", "minimum": 0},
+                            "write_lag_ms_warn": {"type": "number", "minimum": 0},
+                            "write_lag_ms_critical": {"type": "number", "minimum": 0},
+                            "dropped_frames_warn": {"type": "integer", "minimum": 0},
+                            "dropped_frames_critical": {"type": "integer", "minimum": 0},
+                            "audio_underruns_warn": {"type": "integer", "minimum": 0},
+                            "audio_underruns_critical": {"type": "integer", "minimum": 0},
+                            "window_frames": {"type": "integer", "minimum": 1},
+                            "ring_capacity": {"type": "integer", "minimum": 0}
+                        }
+                    },
+                    "cpu_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "cpu_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "memory_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "memory_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "encoder_ms_warn": {"type": "number", "minimum": 0},
+                    "encoder_ms_critical": {"type": "number", "minimum": 0},
+                    "render_ms_warn": {"type": "number", "minimum": 0},
+                    "render_ms_critical": {"type": "number", "minimum": 0},
+                    "write_lag_ms_warn": {"type": "number", "minimum": 0},
+                    "write_lag_ms_critical": {"type": "number", "minimum": 0},
+                    "dropped_frames_warn": {"type": "integer", "minimum": 0},
+                    "dropped_frames_critical": {"type": "integer", "minimum": 0},
+                    "audio_underruns_warn": {"type": "integer", "minimum": 0},
+                    "audio_underruns_critical": {"type": "integer", "minimum": 0},
+                    "window_frames": {"type": "integer", "minimum": 1},
+                    "ring_capacity": {"type": "integer", "minimum": 0}
+                });
+}
+
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
+    ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
     ("autopilot", operation_tool_autopilot),
     ("network_delivery", operation_tool_network_delivery),
@@ -12461,6 +12525,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("loudness_normalizer", operation_tool_loudness_normalizer),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
+    ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("surround_upmix", operation_tool_surround_upmix),
     ("clip_color_match", operation_tool_clip_color_match),
     ("radio_hub", operation_tool_radio_hub),
@@ -12617,6 +12682,15 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "teletext_subtitles" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teletext_operation(&merged, cancel);
+        }
+        if k == "generation_loss_detection" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::generation_loss_operation::operation(&merged, cancel, &Default::default());
+        }
         if k == "combing_detection" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -12643,6 +12717,10 @@ impl App for Desktop {
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "audio_stereo_widening" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::stereo_media::operation(&merged, cancel);
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

@@ -1221,6 +1221,7 @@ impl FrameReader for MkvFrameReader {
                     if (pic.width, pic.height) != (w, h) {
                         return Err("Matroska VP9 picture dimensions differ from track".into());
                     }
+                    // VP9 bitstream specification (8/10/12-bit) scaled to 8-bit u8::MAX (255) for RGB24 analysis frames.
                     let shift = pic.bit_depth.saturating_sub(8);
                     let y: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
                     let u: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();

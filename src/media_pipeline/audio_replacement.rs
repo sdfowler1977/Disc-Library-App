@@ -187,6 +187,9 @@ fn sound_entry_stsd(fourcc: &[u8; 4], t: &Mp4Track, sample_bits: u16, cfg: &[u8]
     entry[6..8].copy_from_slice(&1u16.to_be_bytes());
     entry[16..18].copy_from_slice(&t.channels.to_be_bytes());
     entry[18..20].copy_from_slice(&sample_bits.to_be_bytes());
+    // ISO/IEC 14496-12 Section 12.2.3 (AudioSampleEntry): samplerate is an unsigned
+    // 16.16 fixed-point field whose integer part fits in u16 (max 65535); higher rates
+    // are carried in mdhd timescale and codec configuration.
     entry[24..28].copy_from_slice(&(t.sample_rate.min(65535) << 16).to_be_bytes());
     entry.extend_from_slice(cfg);
     let mut sd = 1u32.to_be_bytes().to_vec();
@@ -382,6 +385,7 @@ fn sound_tables(
                         .into(),
                 );
             }
+            // ISO/IEC 14496-3 Table 1.19 channelConfiguration 1..=7 maps to 1, 2, 3, 4, 5, 6, or 8 channels.
             if !matches!(channels, 1 | 2 | 3 | 4 | 5 | 6 | 8) {
                 return Err(format!("AAC-LC does not support {channels} channels"));
             }
@@ -391,8 +395,9 @@ fn sound_tables(
                     t.sample_rate
                 ));
             }
+            // Match AacEncoder default per-channel rate (96 kbps/ch, src/media_pipeline/aac.rs).
             let bitrate_kbps = if spec.bitrate_kbps == 0 {
-                (96 * channels as u32).clamp(128, 512)
+                96 * channels as u32
             } else {
                 spec.bitrate_kbps
             };
@@ -424,8 +429,11 @@ fn sound_tables(
                 packet(&frame.data, take as u32)?;
                 encoded_frames += take;
             }
-            let dur_secs = (total_frames as f64 / f64::from(t.sample_rate)).max(0.1);
-            let avg_bps = ((total_bytes as f64 * 8.0) / dur_secs).clamp(32_000.0, 2_000_000.0) as u32;
+            // ISO/IEC 14496-1 DecoderConfigDescriptor.avgBitrate is an unsigned 32-bit bits/s field.
+            let dur_secs = total_frames as f64 / f64::from(t.sample_rate);
+            let avg_bps = ((total_bytes as f64 * 8.0) / dur_secs)
+                .round()
+                .clamp(0.0, f64::from(u32::MAX)) as u32;
             (
                 sound_entry_stsd(b"mp4a", t, 16, &write_esds_aac(&asc, avg_bps)),
                 None,
@@ -438,6 +446,7 @@ fn sound_tables(
                         .into(),
                 );
             }
+            // ATSC A/52 Section 5.4.1: AC-3 supports 32/44.1/48 kHz (`fscod`) and 1..=6 channels (`acmod` + `lfeon`).
             if !matches!(t.sample_rate, 32_000 | 44_100 | 48_000) {
                 return Err(format!(
                     "AC-3 requires 32000, 44100, or 48000 Hz audio, got {} Hz",

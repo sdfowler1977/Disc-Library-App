@@ -40,6 +40,26 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
+    let mut settings = SettingsRegistry::new();
+    assert!(settings.get_bool("capture_performance.enabled").unwrap());
+    assert!(!settings.get_bool("capture_performance.record_summary").unwrap());
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        let key = format!("capture_performance.{name}");
+        assert!(settings.set_user(&key, SettingValue::Int(0)).is_err());
+        settings.set_user(&key, SettingValue::Int(7777)).unwrap();
+    }
+    settings.set_user("capture_performance.record_summary", SettingValue::Bool(true)).unwrap();
+    settings.set_user("capture_performance.ring_capacity", SettingValue::Int(0)).unwrap();
+    let saved = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert!(saved.get_bool("capture_performance.record_summary").unwrap());
+    assert_eq!(saved.get_u64("capture_performance.ring_capacity").unwrap(), 0);
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        assert_eq!(saved.get_u64(&format!("capture_performance.{name}")).unwrap(), 7777);
+    }
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 
@@ -1394,6 +1414,30 @@ fn music_video_rip_settings_match_effective_defaults() {
             )
             .unwrap();
         assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
+    }
+}
+
+#[test]
+fn generation_loss_detection_defaults_match_live_controls() {
+    let defaults: Value = serde_json::from_str(settings_registry::OPERATIONS.iter()
+        .find(|op| op.0 == "generation_loss_detection").unwrap().2).unwrap();
+    let mut registry = SettingsRegistry::new();
+    for (name, value) in defaults.as_object().unwrap() {
+        let key = format!("generation_loss_detection.{name}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for name in ["source", "output", "action", "overwrite"] {
+        assert!(defaults.get(name).is_none());
+    }
+    for (name, value) in [("frame_count", 0), ("frame_start", 12), ("workers", 1_000_000), ("min_repetitions", 5)] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Int(value)).unwrap();
+        assert_eq!(registry.get(&key).unwrap().to_json(), json!(value));
+    }
+    for name in ["cut_threshold", "sensitivity"] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Float(35.25)).unwrap();
+        assert!(registry.set_user(&key, SettingValue::Float(101.0)).is_err());
     }
 }
 
@@ -2794,6 +2838,18 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn teletext_subtitles_settings_keep_service_and_worker_preferences() {
+    let mut registry = SettingsRegistry::new();
+    let key = "teletext_subtitles";
+    let defaults = registry.get_text(key).unwrap();
+    let preferences = r#"{"page":777,"language":"deu","pid":258,"format":"vtt","workers":512,"resource_mode":"yolo"}"#;
+    registry.set_user(key, SettingValue::Text(preferences.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), preferences);
+    assert_eq!(SettingsRegistry::new().get_text(key).unwrap(), defaults);
+}
+
+#[test]
 fn intro_credits_markers_workers_has_no_256_cap() {
     let mut registry = SettingsRegistry::new();
     let descriptor = registry
@@ -3169,6 +3225,25 @@ fn media_metadata_refresh_fields_and_sort_round_trip() {
     assert_eq!(loaded.get_text("library.search.refresh").unwrap(), "always");
     assert_eq!(loaded.get_text("library.search.fields").unwrap(), "streams,cover_art");
     assert_eq!(loaded.get_text("library.search.default_sort").unwrap(), "track");
+}
+
+#[test]
+fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
+    let key = "audio_stereo_widening";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["workers"], 0);
+    assert!(settings["low_crossover_hz"].as_f64() < settings["high_crossover_hz"].as_f64());
+    settings["low_width"] = json!(0.5);
+    settings["mid_width"] = json!(1.375);
+    settings["high_width"] = json!(2.125);
+    settings["bass_mono_hz"] = json!(103.75);
+    settings["resource_mode"] = json!("yolo");
+    settings["workers"] = json!(513);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings, saved);
 }
 
 #[test]

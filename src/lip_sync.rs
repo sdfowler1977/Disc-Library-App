@@ -500,4 +500,53 @@ mod tests {
             assert!(err.is_err(), "fade {bad} accepted");
         }
     }
+
+    #[test]
+    fn segment_fade_uses_non_overlapping_geometry_without_quarter_cap() {
+        // 30 ms at 8000 Hz stereo = 240 frames (3 segments of 80 frames = 10 ms each).
+        let frames = 240usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = ((i + 1) as f64) / (frames as f64);
+            samples.push(v);
+            samples.push(-v);
+        }
+        let cancel = || AtomicBool::new(false);
+
+        // Two-segment layout: segment 2 [10, 20ms) has only a leading fade_in, so its
+        // geometric limit is the full segment length (10 ms = 80 frames), not 1/4 (2.5 ms).
+        let two_seg = [
+            SegmentPlan {
+                start_ms: 0.,
+                end_ms: 10.,
+                lag: Lag { offset_ms: 2., drift_ppm: 0. },
+            },
+            SegmentPlan {
+                start_ms: 10.,
+                end_ms: 30.,
+                lag: Lag { offset_ms: -2., drift_ppm: 0. },
+            },
+        ];
+        let quarter = correct_segments(voice(&samples), &two_seg, 40., 20., 5., &cancel()).unwrap();
+        let half = correct_segments(voice(&samples), &two_seg, 40., 20., 10., &cancel()).unwrap();
+        let full = correct_segments(voice(&samples), &two_seg, 40., 20., 20., &cancel()).unwrap();
+        assert_ne!(quarter, half);
+        assert_ne!(half, full);
+
+        // Standalone middle segment [10, 20ms) (80 frames) has both fade_in and fade_out,
+        // so its non-overlapping geometric bound is seg_len / 2 = 40 frames (5 ms), not 1/4 (2.5 ms).
+        let mid_only = [SegmentPlan {
+            start_ms: 10.,
+            end_ms: 20.,
+            lag: Lag { offset_ms: 2., drift_ppm: 0. },
+        }];
+        let mid_quarter =
+            correct_segments(voice(&samples), &mid_only, 40., 10., 2.5, &cancel()).unwrap();
+        let mid_half =
+            correct_segments(voice(&samples), &mid_only, 40., 10., 5.0, &cancel()).unwrap();
+        let mid_over =
+            correct_segments(voice(&samples), &mid_only, 40., 10., 10.0, &cancel()).unwrap();
+        assert_ne!(mid_quarter, mid_half);
+        assert_eq!(mid_half, mid_over);
+    }
 }

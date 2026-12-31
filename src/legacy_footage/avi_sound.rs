@@ -276,8 +276,10 @@ impl AudioLayout {
                             bytes.extend((x as f32).to_le_bytes());
                         }
                     } else if self.depth == 1 {
-                        bytes.push((x * 128. + 128.).round() as u8);
+                        // Microsoft RIFF WAVE WAVE_FORMAT_PCM (RFC 2361): 8-bit PCM is unsigned offset-binary [0, 255].
+                        bytes.push((x * 128. + 128.).round().clamp(0., 255.) as u8);
                     } else {
+                        // Microsoft RIFF WAVE WAVE_FORMAT_PCM: 16/24/32-bit PCM is signed two's-complement [-2^(N-1), 2^(N-1) - 1].
                         let scale = (1u64 << (self.depth * 8 - 1)) as f64;
                         let value = (x * scale).round().clamp(-scale, scale - 1.) as i32;
                         bytes.extend_from_slice(&value.to_le_bytes()[..self.depth]);

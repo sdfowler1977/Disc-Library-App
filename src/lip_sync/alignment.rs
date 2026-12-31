@@ -32,10 +32,12 @@ struct Envelope {
 impl Envelope {
     fn new(audio: Audio<'_>, settings: Analysis, cancel: &AtomicBool) -> R<Self> {
         let rate = audio.rate as f64;
+        // Nyquist-Shannon sampling theorem: discrete-time frequency cannot exceed fs / 2.
         if settings.speech_low_hz >= rate / 2. {
             return Err("Speech band lies above the audio Nyquist frequency".into());
         }
         let frames = audio.samples.len() / audio.channels;
+        // Discrete envelope bin spans at least 1 audio frame and at most the full track.
         let size = ((settings.step_ms * rate / 1000.).floor() as usize)
             .max(1)
             .min(frames);
@@ -49,6 +51,7 @@ impl Envelope {
         let mut state = storage(audio.channels, [0.; 2])?;
         let pole = |hz: f64| 1. - (-std::f64::consts::TAU * hz / rate).exp();
         let low = pole(settings.speech_low_hz);
+        // Nyquist-Shannon sampling theorem: cap upper band edge at Nyquist (fs / 2).
         let high = pole(settings.speech_high_hz.min(rate / 2.));
         for (i, block) in audio.samples.chunks(size * audio.channels).enumerate() {
             if i % 128 == 0 {
@@ -99,6 +102,7 @@ impl Envelope {
         }
         let power = (self.integral(b) - self.integral(a)) / (b - a);
         // Compress the dynamic range so stressed syllables do not dominate.
+        // Physical signal power after noise-floor subtraction is non-negative (>= 0).
         Some((power - self.noise).max(0.).sqrt().sqrt())
     }
 }
@@ -129,6 +133,8 @@ impl Correlation {
         if xx <= (self.n * floor).powi(2) || yy <= f64::EPSILON * self.y * self.y {
             return 0.;
         }
+        // Cauchy-Schwarz inequality bounds Pearson correlation r to [-1, 1];
+        // clamp guards IEEE 754 rounding drift at the endpoints.
         ((self.n * self.xy - self.x * self.y) / (xx * yy).sqrt()).clamp(-1., 1.)
     }
 }
@@ -159,7 +165,8 @@ fn score(
         }
         last = Some(level);
     }
-    // An accidental match on a tiny sliver of overlap has no evidential value.
+    // Require at least 6 displayed pictures (>= 5 inter-frame motion pairs,
+    // df = n - 2 >= 3 for Pearson correlation) and at least 50% window overlap.
     if opening.n < 6. || opening.n < pictures.len() as f64 / 2. {
         return Ok(0.);
     }
@@ -200,6 +207,8 @@ fn peak(values: &[f64], step: f64, time_ms: f64, period: f64) -> Observation {
         .filter(|(i, _)| i.abs_diff(best) as f64 * step > 2. * period)
         .map(|(_, v)| *v)
         .fold(0., f64::max);
+    // Normalized [0, 1] confidence: convex combination of peak correlation [0, 1]
+    // and non-negative prominence margin [0, 1], clamped for IEEE 754 rounding.
     let confidence = (maximum * 0.5 + (maximum - alternative).max(0.) * 0.5).clamp(0., 1.);
     Observation {
         time_ms,
@@ -296,6 +305,7 @@ pub fn measure(
     {
         return Err("Mouth analysis requires ordered presentation intervals".into());
     }
+    // Minimum 6 displayed pictures yields >= 5 inter-frame motion pairs (df >= 3).
     if pictures.len() < 6 {
         return Ok(Measurement::Inconclusive(
             "Mouth analysis needs six displayed pictures".into(),
@@ -307,9 +317,12 @@ pub fn measure(
     let envelope = Envelope::new(audio, settings, cancel)?;
     let audio_end = audio.start_ms
         + audio.samples.len() as f64 / audio.channels as f64 * 1000. / audio.rate as f64;
+    // Exact temporal overlap bound: lags beyond max(|end - audio_start|, |audio_end - start|)
+    // leave zero overlap between video and audio.
     let limit = settings
         .max_offset_ms
         .min((end - audio.start_ms).abs().max((audio_end - start).abs()));
+    // Discrete audio temporal resolution limit: 1 sample period = 1000 / fs ms, with >= 1 lag bin per side.
     let side = (limit / settings.step_ms.max(1000. / audio.rate as f64))
         .ceil()
         .max(1.) as usize;
@@ -408,9 +421,12 @@ pub fn measure(
         .copied()
         .filter(|p| p.confidence > 0. && p.confidence >= settings.min_confidence)
         .collect();
+    // Linear drift regression (offset + slope * t) has 2 parameters and requires
+    // at least 3 observations (df = n - 2 >= 1) to estimate slope and outliers.
     if reliable.len() >= 3 {
         let mut line = fit(&reliable, period.max(step));
         let across = (line.at(end) - line.at(start)).abs();
+        // Forward-time clock invariant: slope = 1 + drift_ppm * 1e-6 > 0 => drift_ppm > -1_000_000 ppm.
         if line.drift_ppm > -1e6
             && across >= step
             && line.at(start).abs() <= settings.max_offset_ms

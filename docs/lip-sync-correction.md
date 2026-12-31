@@ -52,7 +52,7 @@ underscores with hyphens.
 | `analysis_width` | 160 | Analysis grid width in pixels, 0 for full resolution. Output resolution is unchanged. |
 | `speech_low_hz`, `speech_high_hz` | 100, 3800 | Filter band for speech activity. The upper edge cannot exceed the available bandwidth. |
 | `grain_ms`, `search_ms` | 40, 8 | Overlap-add grain duration and waveform matching radius for drift. |
-| `fade_ms` | 4 | Raised-cosine crossfade applied at internal segment boundaries, in milliseconds. `0` hard-cuts the seam; the fade never exceeds `search_ms`. |
+| `fade_ms` | 4 | Raised-cosine crossfade applied at internal segment boundaries, in milliseconds. `0` hard-cuts the seam; the fade never exceeds `search_ms` or the non-overlapping segment length (`fade_in + fade_out <= segment_frames`). |
 | `workers` | 0 | Automatic CPU scheduling, or an explicit positive worker count. |
 | `overwrite` | false | Allow replacement for this run only, after the new movie has been written and checked. |
 
@@ -98,6 +98,55 @@ Supported containers and audio tracks:
 Other tracks, picture timing, geometry, captions, attachments, and chapter
 markers remain in the movie. A failed or cancelled render discards its staged
 file.
+
+## Numeric bounds and specification references
+
+Operational parameters (`workers`, `offset_ms`, `target_ms`, `max_offset_ms`,
+`window_ms`, `fade_ms`, `search_ms`, `grain_ms`, `analysis_width`,
+`audio_bitrate_kbps`) carry no artificial software ceilings. Every remaining
+numeric bound in the feature is required by mathematics, signal geometry, or an
+exact container/codec specification:
+
+- **Nyquist frequency (`sample_rate / 2`)**: Upper bound on the speech filter
+  band (`speech_low_hz < fs / 2`, `speech_high_hz` capped at `fs / 2`) per the
+  Nyquist-Shannon sampling theorem (Shannon 1949).
+- **Pearson correlation `[-1, 1]` and confidence `[0, 1]`**: Exact range from
+  the Cauchy-Schwarz inequality and normalized convex scoring, guarded against
+  IEEE 754 endpoint rounding.
+- **Forward audio clock (`drift_ppm > -1,000,000`)**: Required so the playback
+  slope `1 + drift_ppm * 1e-6` stays strictly positive.
+- **Minimum evidence (`6` pictures, `50%` overlap, `3` drift windows)**: Six
+  pictures provide at least 5 inter-frame motion pairs (`df = n - 2 >= 3`) for
+  correlation; linear drift regression (`offset + slope * t`) has 2 parameters
+  and requires at least 3 windows (`df = n - 2 >= 1`).
+- **Discrete audio resolution (`1000 / sample_rate` ms) and WSOLA coarse step
+  (`sample_rate / 8000`, min `1`)**: Lag search cannot resolve finer than one
+  audio sample; coarse waveform pre-search decimates toward the ITU-T G.711
+  8 kHz narrowband speech reference before single-sample refinement.
+- **Mouth region and 8-bit ITU-R BT.601 luma (`[0, 1]`, `[0, 255]`, scene-cut
+  reset `50 / 255`, exposure floor `1 / 255`, minimum grid `4×4` / ROI `2×2`)**:
+  Normalized picture coordinates, 8-bit BT.601 luma full scale (`u8::MAX = 255`),
+  non-zero denominator guard on black frames, and integral-image contrast kernel
+  minimum dimensions.
+- **Segment crossfade geometry (`fade_in + fade_out <= segment_frames`)**:
+  Prevents raised-cosine boundary ramps from overlapping inside a segment
+  (`segment_frames / 2` per side when both ends fade, `segment_frames` when one
+  end fades), bounded by the runtime `search_ms` setting.
+- **Integer PCM, ALAC, and FLAC sample ranges (`[-2^(N-1), 2^(N-1) - 1]`, 8-bit
+  unsigned `[0, 255]`)**: Exact signed two's-complement and offset-binary ranges
+  per Apple ALAC specification (16/24/32-bit), RFC 9639 FLAC (8/16/24-bit;
+  `STREAMINFO` 1..=8 channels, 1..=655,350 Hz, 24-bit `0xFF_FFFF` frame size
+  fields, `total_samples` padding trim), QuickTime File Format (`sowt`/`twos`/
+  `in24`/`in32`), Matroska RFC 9559 (`A_PCM/INT/*`, non-negative unsigned block
+  timestamps, 1 ms default `TimestampScale` fallback), and Microsoft RIFF WAVE
+  / RFC 2361 (`WAVE_FORMAT_PCM = 0x0001`, `WAVE_FORMAT_IEEE_FLOAT = 0x0003`).
+- **ISO/IEC 14496-12 / 14496-1 / 14496-3 / ATSC A/52 / VP9 container limits**:
+  `AudioSampleEntry.samplerate` 16.16 fixed-point integer ceiling `65535`
+  (ISO/IEC 14496-12 Section 12.2.3), `DecoderConfigDescriptor.avgBitrate`
+  `u32` bits/s range (ISO/IEC 14496-1), AAC-LC channel layouts
+  `{1, 2, 3, 4, 5, 6, 8}` (ISO/IEC 14496-3 Table 1.19), AC-3 rates
+  `{32, 44.1, 48}` kHz and `1..=6` channels (ATSC A/52 Section 5.4.1), and VP9
+  8/10/12-bit plane scaling to `u8::MAX = 255` for 8-bit RGB24 analysis frames.
 
 ## Research references
 
