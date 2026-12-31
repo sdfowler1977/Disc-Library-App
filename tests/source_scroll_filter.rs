@@ -200,7 +200,11 @@ impl Server {
 
     fn fails(&self, name: &str, arguments: Value) -> String {
         let result = self.rpc("tools/call", json!({"name":name,"arguments":arguments}));
-        assert_eq!(result["isError"], json!(true), "the {name} call fails: {result}");
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the {name} call fails: {result}"
+        );
         result["content"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -230,8 +234,14 @@ fn the_scroll_engine_carries_a_picture_at_the_set_rate() {
     // moves the picture by the speed times the time that has passed.
     engine.advance(100);
     let (off_x, off_y) = engine.offset();
-    assert!((off_x - 10.0).abs() < 1e-9, "one tenth of a second at 100 px per second: {off_x}");
-    assert!((off_y + 5.0).abs() < 1e-9, "one tenth of a second at -50 px per second: {off_y}");
+    assert!(
+        (off_x - 10.0).abs() < 1e-9,
+        "one tenth of a second at 100 px per second: {off_x}"
+    );
+    assert!(
+        (off_y + 5.0).abs() < 1e-9,
+        "one tenth of a second at -50 px per second: {off_y}"
+    );
     assert_eq!(engine.elapsed_ms(), 100);
     engine.advance(200);
     assert!(
@@ -278,7 +288,9 @@ fn the_scroll_engine_carries_a_picture_at_the_set_rate() {
         "a speed that is not a number is refused"
     );
     assert!(
-        engine.set_spec(ScrollSpec::new(0.0, f64::INFINITY)).is_err(),
+        engine
+            .set_spec(ScrollSpec::new(0.0, f64::INFINITY))
+            .is_err(),
         "an infinite speed is refused"
     );
 
@@ -291,12 +303,17 @@ fn the_scroll_engine_carries_a_picture_at_the_set_rate() {
 #[test]
 fn the_control_carries_the_scroll_of_every_source() {
     let mut control = ScrollControl::new();
-    assert!(!control.default_spec().enabled, "a new control scrolls nothing");
+    assert!(
+        !control.default_spec().enabled,
+        "a new control scrolls nothing"
+    );
 
     control.set_default(ScrollSpec::new(200.0, 0.0));
     control.set("camera:0", ScrollSpec::new(40.0, -10.0));
     assert_eq!(
-        control.spec("camera:0").map(|spec| (spec.speed_x, spec.speed_y)),
+        control
+            .spec("camera:0")
+            .map(|spec| (spec.speed_x, spec.speed_y)),
         Some((40.0, -10.0)),
         "the source carries its own scroll"
     );
@@ -382,7 +399,13 @@ fn the_scroll_is_kept_in_the_settings_registry() {
     let answer = cli(&data, json!({"action":"clear","source":"camera:0"}));
     assert_eq!(answer["removed"], json!(true));
     let answer = cli(&data, json!({"action":"list"}));
-    assert_eq!(answer["sources"].as_array().expect("the listed sources").len(), 0);
+    assert_eq!(
+        answer["sources"]
+            .as_array()
+            .expect("the listed sources")
+            .len(),
+        0
+    );
     let answer = cli(&data, json!({"action":"status"}));
     assert_eq!(answer["default"]["speed_x"], json!(40.0));
 
@@ -413,7 +436,10 @@ fn the_saved_scroll_document_holds_the_speed_and_bounds_it_names() {
     );
     assert_eq!(answer["ok"], json!(true));
     assert_eq!(answer["scroll"]["bounds_x"], json!({"min":0.0,"max":120.0}));
-    assert_eq!(answer["scroll"]["bounds_y"], json!({"min":-30.0,"max":30.0}));
+    assert_eq!(
+        answer["scroll"]["bounds_y"],
+        json!({"min":-30.0,"max":30.0})
+    );
 
     let saved = fs::read_to_string(data.join("studio.json")).expect("the settings are saved");
     let document: Value = serde_json::from_str(&saved).expect("the saved settings are JSON");
@@ -428,8 +454,14 @@ fn the_saved_scroll_document_holds_the_speed_and_bounds_it_names() {
     // A restart reads the saved scroll back.
     let answer = cli(&data, json!({"action":"status"}));
     assert_eq!(answer["default"]["speed_x"], json!(60.0));
-    assert_eq!(answer["default"]["bounds_x"], json!({"min":0.0,"max":120.0}));
-    assert_eq!(answer["default"]["bounds_y"], json!({"min":-30.0,"max":30.0}));
+    assert_eq!(
+        answer["default"]["bounds_x"],
+        json!({"min":0.0,"max":120.0})
+    );
+    assert_eq!(
+        answer["default"]["bounds_y"],
+        json!({"min":-30.0,"max":30.0})
+    );
     let _ = fs::remove_dir_all(&data);
 }
 
@@ -447,8 +479,7 @@ fn the_command_line_takes_the_action_on_its_own() {
         "--source-scroll status failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answer: Value =
-        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("the answer is JSON");
     assert_eq!(answer["ok"], json!(true));
     assert_eq!(answer["action"], json!("status"));
 
@@ -461,14 +492,16 @@ fn the_command_line_takes_the_action_on_its_own() {
         "--source-scroll set failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let answer: Value =
-        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("the answer is JSON");
     assert_eq!(answer["scroll"]["speed_x"], json!(90.0));
 
     // The action may also stand in the body, but the two must agree.
-    let output = command(&data, &["--source-scroll", "status", r#"{"action":"list"}"#])
-        .output()
-        .expect("the binary spawns");
+    let output = command(
+        &data,
+        &["--source-scroll", "status", r#"{"action":"list"}"#],
+    )
+    .output()
+    .expect("the binary spawns");
     assert!(
         !output.status.success(),
         "--source-scroll status with an action of list unexpectedly succeeded"
@@ -651,7 +684,10 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
         "{answer}"
     );
     let answer = server.call("source_scroll", json!({"action":"status"}));
-    assert_eq!(answer["structuredContent"]["default"]["speed_x"], json!(120.0));
+    assert_eq!(
+        answer["structuredContent"]["default"]["speed_x"],
+        json!(120.0)
+    );
 
     // A field the schema does not declare is refused.
     let fault = server.fails(
@@ -664,10 +700,7 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
     );
 
     // A field the chosen action does not read is refused.
-    let fault = server.fails(
-        "source_scroll",
-        json!({"action":"status","speed_x":120}),
-    );
+    let fault = server.fails("source_scroll", json!({"action":"status","speed_x":120}));
     assert!(
         fault.contains("speed_x"),
         "the served surface must refuse the field: {fault}"
@@ -703,10 +736,7 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
 #[test]
 fn the_saved_sources_document_names_the_scroll_of_each_source() {
     let mut specs = BTreeMap::new();
-    specs.insert(
-        "camera:0".to_owned(),
-        ScrollSpec::new(120.0, 0.0),
-    );
+    specs.insert("camera:0".to_owned(), ScrollSpec::new(120.0, 0.0));
     let mut slow = ScrollSpec::new(-40.0, 10.0);
     slow.edge_mode = ScrollEdgeMode::Transparent;
     slow.bounds.x = Some(ScrollAxisBounds {
@@ -720,7 +750,8 @@ fn the_saved_sources_document_names_the_scroll_of_each_source() {
     assert_eq!(read.len(), 2);
     assert_eq!(read.get("camera:0").map(|spec| spec.speed_x), Some(120.0));
     assert_eq!(
-        read.get("screen:0").map(|spec| (spec.speed_x, spec.speed_y)),
+        read.get("screen:0")
+            .map(|spec| (spec.speed_x, spec.speed_y)),
         Some((-40.0, 10.0))
     );
     assert_eq!(
@@ -740,8 +771,13 @@ fn the_saved_sources_document_names_the_scroll_of_each_source() {
         fast_sources.get("camera:0").map(|spec| spec.speed_x),
         Some(9999.0)
     );
-    assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"speed_x":"fast"}}"#).is_err());
-    assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"bounds_x":{"min":10,"max":2}}}"#).is_err());
+    assert!(
+        source_scroll_filter::parse_sources_json(r#"{"camera:0":{"speed_x":"fast"}}"#).is_err()
+    );
+    assert!(source_scroll_filter::parse_sources_json(
+        r#"{"camera:0":{"bounds_x":{"min":10,"max":2}}}"#
+    )
+    .is_err());
     assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"unknown":1}}"#).is_err());
     assert!(source_scroll_filter::parse_sources_json("not json").is_err());
     assert!(source_scroll_filter::parse_sources_json("").is_ok());

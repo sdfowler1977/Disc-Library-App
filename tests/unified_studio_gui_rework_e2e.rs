@@ -1220,6 +1220,145 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
     }
 }
 
+#[test]
+fn mpeg_ts_live_studio_recording_sustains_realtime_framerate() {
+    let work = Work::new("studio-ts-regression-h264-ac3");
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "ts");
+    work.set_setting("output.video_encoder", "h264");
+    work.set_setting("output.audio_encoder", "ac3");
+    work.set_setting("audio.bit_depth", "16");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
+
+    let server = Server::start(&work);
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("scene_new", json!({"name": "TsScene", "width": 96, "height": 64}));
+    server.call("source_switch", json!({"kind": "media", "id": media_src, "scene": "TsScene"}));
+
+    server.call("capture_start", json!({"name": "rec_ts_regression", "scene": "TsScene"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        let frames = st["capture"]["frames"].as_u64().unwrap_or(0);
+        if frames >= 12 {
+            break;
+        }
+        assert_ne!(
+            st["capture"]["state"].as_str(),
+            Some("finished"),
+            "capture finished early with {frames} frames in ts: {st}"
+        );
+        assert!(Instant::now() < deadline, "timeout waiting for frames in ts: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped = server.call("capture_stop", json!({}));
+    let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert!(out_path.is_file(), "missing output for ts: {stopped}");
+    let bytes = fs::read(&out_path).unwrap();
+    assert_eq!(out_path.extension().unwrap(), "ts");
+    assert_eq!(bytes.len() % 188, 0, "MPEG-TS must be 188-byte aligned");
+    assert_eq!(bytes[0], 0x47, "MPEG-TS missing 0x47 sync byte");
+    assert_eq!(bytes[188], 0x47, "MPEG-TS missing second packet 0x47 sync byte");
+
+    let kind = disc_library::media_pipeline::source::detect(&out_path)
+        .expect("in-house source::detect failed on MPEG-TS recording");
+    assert_eq!(
+        kind,
+        disc_library::media_pipeline::source::SourceKind::TransportStream,
+        "ts: expected TransportStream container"
+    );
+    let info = disc_library::media_pipeline::source::probe(&out_path)
+        .expect("in-house source::probe failed on MPEG-TS recording");
+    assert_eq!(
+        info.video,
+        disc_library::media_pipeline::source::VIDEO_H264,
+        "ts: expected h264 video stream, got {info:?}"
+    );
+    assert_eq!(
+        info.audio,
+        disc_library::media_pipeline::source::AUDIO_AC3,
+        "ts: expected ac3 audio stream, got {info:?}"
+    );
+    assert_eq!(info.size, (96, 64), "ts: unexpected probed video dimensions");
+
+    let mut demuxer = disc_library::media_pipeline::transport::TsDemuxer::open(&out_path)
+        .expect("in-house TsDemuxer::open failed");
+    assert_eq!(demuxer.packet_size(), 188, "ts: expected 188-byte TS packets");
+
+    let mut h264_decoder =
+        disc_library::media_pipeline::h264::AnnexBH264StreamDecoder::new(16);
+    let mut ac3_decoder = disc_library::media_pipeline::ac3::Ac3StreamDecoder::new();
+    let mut video_bytes = 0usize;
+    let mut audio_bytes = 0usize;
+    let mut decoded_video_frames = 0usize;
+    let mut decoded_audio_samples = Vec::<f32>::new();
+
+    while let Some(chunk) = demuxer
+        .next_chunk()
+        .expect("in-house TsDemuxer::next_chunk failed")
+    {
+        match chunk.codec {
+            disc_library::media_pipeline::transport::Codec::H264 => {
+                video_bytes += chunk.data.len();
+                h264_decoder
+                    .push(&chunk.data)
+                    .expect("in-house H.264 stream decode failed");
+                while let Some(frame) = h264_decoder.next_frame() {
+                    assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+                    assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+                    assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+                    decoded_video_frames += 1;
+                }
+            }
+            disc_library::media_pipeline::transport::Codec::Ac3 => {
+                audio_bytes += chunk.data.len();
+                ac3_decoder
+                    .decode_chunk(&chunk.data, &mut decoded_audio_samples)
+                    .expect("in-house AC-3 stream decode failed");
+            }
+            _ => {}
+        }
+    }
+
+    h264_decoder
+        .finish()
+        .expect("in-house H.264 decoder finish failed");
+    while let Some(frame) = h264_decoder.next_frame() {
+        assert_eq!(frame.width, 96, "ts: decoded frame width mismatch");
+        assert_eq!(frame.height, 64, "ts: decoded frame height mismatch");
+        assert_eq!(frame.y.len(), 96 * 64, "ts: decoded luma plane length mismatch");
+        decoded_video_frames += 1;
+    }
+    ac3_decoder
+        .finish()
+        .expect("in-house AC-3 decoder finish failed");
+
+    assert!(video_bytes > 0, "ts: demuxed no H.264 elementary stream bytes");
+    assert!(audio_bytes > 0, "ts: demuxed no AC-3 elementary stream bytes");
+    assert!(
+        decoded_video_frames >= 12,
+        "ts: expected at least 12 decoded H.264 frames, got {decoded_video_frames}"
+    );
+    assert!(
+        ac3_decoder.sample_rate().is_some(),
+        "ts: AC-3 decoder did not report sample rate"
+    );
+    assert!(
+        ac3_decoder.channels().is_some_and(|ch| ch >= 1),
+        "ts: AC-3 decoder did not report valid channel count"
+    );
+    assert!(
+        !decoded_audio_samples.is_empty(),
+        "ts: AC-3 decoder produced no audio samples"
+    );
+    assert!(
+        decoded_audio_samples.iter().all(|s| s.is_finite()),
+        "ts: decoded AC-3 samples contain non-finite values"
+    );
+}
+
 #[derive(Debug)]
 struct VerifiedFlvReport {
     has_video_flag: bool,
