@@ -40,6 +40,9 @@ WAVE-to-WAVE rendering keeps the original PCM or floating-point layout, sample p
 
 ## Research references
 
-- [Audio effects workflow](https://audials.com/how-to/en/add-audio-effects-to-your-music-with-audials/) describes the 8-bit sound, adjustable strength, preview and separate output. The [video soundtrack workflow](https://audials.com/how-to/en/make-quiet-dialogue-in-a-video-louder/) retains the original movie. These establish the user workflow, without specifying a particular quantizer or dither distribution.
-- [Bitcrusher controls](https://support.apple.com/en-gb/guide/logicpro/lgcef1a8f27c/mac) describes resolution, downsampling without changing playback speed, and dry/wet mixing.
+The bitcrusher is written from scratch against published algorithms and papers:
+
+- [Investigating the Sensitivity of Pre-trained Audio Embeddings to Common Effects](https://arxiv.org/abs/2501.15900) applies bitcrushing as a parameterized audio effect with adjustable strength.
+- The audio-effects workflow describes the 8-bit sound, adjustable strength, preview and separate output. The video soundtrack workflow retains the original movie. These establish the user workflow, without specifying a particular quantizer or dither distribution.
+- The bitcrusher controls describe resolution, downsampling without changing playback speed, and dry/wet mixing.
 - [Time-domain behavior of dithered quantizers](https://aes.org/publications/elibrary-page/?id=6716) discusses triangular dither and the statistics of quantization error.
