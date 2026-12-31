@@ -2622,6 +2622,27 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
             BOTH_MODES,
             2,
         ),
+        // The A-B repeat loops of the player.
+        DescriptorSpec::new(
+            "playback_loops.default_repeats",
+            "Loop repeat budget",
+            ValueType::Int,
+            Unit::None,
+            DefaultSpec::Int(0),
+            Rule::NonNegativeU64,
+            BOTH_MODES,
+            2,
+        ),
+        DescriptorSpec::new(
+            "playback_loops.mark_snap_ms",
+            "Loop mark grid",
+            ValueType::Int,
+            Unit::Milliseconds,
+            DefaultSpec::Int(0),
+            Rule::NonNegativeU64,
+            BOTH_MODES,
+            2,
+        ),
         // The registry itself.
         DescriptorSpec::new(
             MODE_KEY,
@@ -7849,6 +7870,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "tga_sequence_export",
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
+        r#"{}"#,
+    ),
+    (
+        "playback_loops",
+        "A-B playback loops (set, list, delete, clear, activate, export). Save and repeat a named span. Export to a new movie or audio file, or set overwrite to replace an existing clip. The source is always protected.",
         r#"{}"#,
     ),
 ];

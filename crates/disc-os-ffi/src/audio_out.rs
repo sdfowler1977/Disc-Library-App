@@ -475,8 +475,22 @@ mod platform_out {
     // SAFETY: exclusive ownership of an audio output handle moved once to its worker thread.
     unsafe impl Send for SendPtr {}
 
+    enum OutputQueue {
+        Device(mpsc::SyncSender<AudioCommand>),
+        Stream(Sender<AudioCommand>),
+    }
+
+    impl OutputQueue {
+        fn send(&self, command: AudioCommand) -> Result<(), mpsc::SendError<AudioCommand>> {
+            match self {
+                Self::Device(tx) => tx.send(command),
+                Self::Stream(tx) => tx.send(command),
+            }
+        }
+    }
+
     pub(super) struct PlatformHandle {
-        tx: Sender<AudioCommand>,
+        tx: OutputQueue,
         worker: Option<JoinHandle<()>>,
         backend: &'static str,
     }
@@ -487,6 +501,27 @@ mod platform_out {
                 return Some(h);
             }
             Self::open_alsa(sample_rate, channels)
+        }
+
+        pub(super) fn open_pcm(rate: u32) -> Option<Self> {
+            let mut device = crate::audio_linux::PcmOutput::open(rate)?;
+            // Apply backpressure if the device clock lags behind the
+            // presentation clock. Never queue a whole pass behind a reset.
+            let (tx, rx) = mpsc::sync_channel(1);
+            let worker = thread::Builder::new().name("preview-pcm".into()).spawn(move || {
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        AudioCommand::Pcm(samples) if device.play(&samples) => {}
+                        AudioCommand::Reset if device.reset() => {}
+                        _ => break,
+                    }
+                }
+            }).ok()?;
+            Some(Self { tx: OutputQueue::Device(tx), worker: Some(worker), backend: "pcm" })
+        }
+
+        pub(super) fn connected(&self) -> bool {
+            self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
         }
 
         fn open_pulse(sample_rate: u32, channels: u16) -> Option<Self> {
@@ -576,7 +611,7 @@ mod platform_out {
                 })
                 .ok()?;
             Some(Self {
-                tx,
+                tx: OutputQueue::Stream(tx),
                 worker: Some(worker),
                 backend,
             })
@@ -690,7 +725,7 @@ mod platform_out {
                 })
                 .ok()?;
             Some(Self {
-                tx,
+                tx: OutputQueue::Stream(tx),
                 worker: Some(worker),
                 backend: "alsa",
             })
@@ -749,6 +784,27 @@ pub struct AudioOutputSink {
 }
 
 impl AudioOutputSink {
+    /// Use only the system device interface. Keep the same monitor tap if
+    /// hardware is busy, disabled, absent or disconnected during playback.
+    pub fn open_device(rate: u32, enabled: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let mut sink = Self::open(rate, false);
+            if enabled {
+                sink.platform = platform_out::PlatformHandle::open_pcm(sink.sample_rate);
+                if sink.platform.is_none() && sink.sample_rate != 48_000 {
+                    if let Some(device) = platform_out::PlatformHandle::open_pcm(48_000) {
+                        sink.sample_rate = 48_000;
+                        sink.platform = Some(device);
+                    }
+                }
+            }
+            sink
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::open(rate, enabled)
+    }
+
     /// Open an audio output sink at `sample_rate` Hz (stereo). When
     /// `allow_hardware` is true, opens the native OS playback device
     /// (WinMM `waveOut` on Windows, PipeWire/PulseAudio or ALSA on Linux) and
@@ -852,13 +908,14 @@ impl AudioOutputSink {
 
     /// Current truthful audio sink telemetry.
     pub fn stats(&self) -> AudioOutputStats {
+        let platform = self.platform.as_ref();
+        #[cfg(target_os = "linux")]
+        let platform = platform.filter(|output| output.connected());
         AudioOutputStats {
-            backend: self
-                .platform
-                .as_ref()
+            backend: platform
                 .map_or("headless_monitor", platform_out::PlatformHandle::backend)
                 .to_owned(),
-            hardware_active: self.platform.is_some(),
+            hardware_active: platform.is_some(),
             sample_rate: self.sample_rate,
             channels: self.channels,
             chunks_written: self.chunks_written,
