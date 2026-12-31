@@ -277,10 +277,8 @@ impl Encoded {
         exact: bool,
         resident: usize,
     ) -> Result<Encoded, String> {
-        let lease = crate::memory_budget::reserve_host_memory(
-            bytes.capacity() as u64,
-            resident as u64,
-        )?;
+        let lease =
+            crate::memory_budget::reserve_host_memory(bytes.capacity() as u64, resident as u64)?;
         Ok(Encoded {
             exact,
             bytes,
@@ -649,7 +647,9 @@ pub fn probe_header(bytes: &[u8]) -> Result<HeaderInfo, String> {
     }
     let version = bytes[1];
     if !KNOWN_VERSIONS.contains(&version) {
-        return Err(format!("the file carries the unknown PCX version {version}"));
+        return Err(format!(
+            "the file carries the unknown PCX version {version}"
+        ));
     }
     let compression = match bytes[2] {
         0 => Compression::None,
@@ -720,9 +720,12 @@ pub fn probe_header(bytes: &[u8]) -> Result<HeaderInfo, String> {
 /// Worst-case host memory (in bytes) leased simultaneously by [`encode`] for
 /// one picture of the given dimensions, pixel format, and compression.
 ///
-/// Accounts for the raw planar scanline buffer and worst-case encoded output
-/// buffer (up to 2x expansion for RLE plus header and optional palette
-/// trailer), as well as palette quantisation temporaries for `Palette8`.
+/// Enforces the ZSoft PCX Technical Reference Manual Rev. 5 16-bit header
+/// coordinate and even `BytesPerLine` limits (`u16::MAX`), accounts for the
+/// raw planar scanline buffer and worst-case encoded output buffer (up to 2x
+/// expansion for PCX RLE when every byte is `>= 0xC0`, plus the 128-byte
+/// header and optional 769-byte VGA palette trailer), as well as palette
+/// quantisation temporaries for `Palette8`.
 pub fn encode_peak_bytes(
     width: u32,
     height: u32,
@@ -786,15 +789,20 @@ pub fn encode_peak_bytes(
     u64::try_from(peak).map_err(|_| "the picture data size overflows".to_owned())
 }
 
-/// Maximum number of distinct 24-bit RGB colours a picture with `pixels`
-/// pixels can hold.
+/// Maximum number of distinct 24-bit RGB colours a picture can hold:
+/// 3 channels x 8 bits = `2^24` = 16,777,216 distinct RGB triples (ZSoft PCX
+/// Technical Reference Manual Rev. 5 24-bit RGB format).
 const MAX_RGB24_COLOURS: usize = 1 << 24;
 
-/// Initial capacity step used when growing Palette8 quantisation tables.
+/// Initial capacity step used when growing Palette8 quantisation tables:
+/// `PALETTE_COLOURS` = 256 (exact VGA 256-colour palette size in the ZSoft PCX
+/// Technical Reference Manual Rev. 5).
 const QUANTISE_INITIAL_CAPACITY: usize = PALETTE_COLOURS;
 
-/// Bucket count allocated by `std::collections::HashMap` (hashbrown, 7/8 load
-/// factor) for a given logical `capacity`.
+/// Bucket count allocated by Rust's `std::collections::HashMap` (hashbrown
+/// SwissTable `RawTable`: minimum 4 buckets, 7/8 = 87.5% max load factor for
+/// `buckets >= 8` and `buckets - 1` for `buckets < 8`, power-of-two table
+/// sizes) for a given logical `capacity`.
 fn hash_map_buckets(capacity: usize) -> Result<usize, String> {
     if capacity == 0 {
         return Ok(0);
@@ -815,8 +823,10 @@ fn hash_map_buckets(capacity: usize) -> Result<usize, String> {
 }
 
 /// Conservative backing allocation in bytes for a `HashMap<u32, u32>` with
-/// logical `capacity` (bucket key-value pairs plus control bytes and SIMD
-/// group padding).
+/// logical `capacity`: `buckets * (size_of::<(u32, u32)>() + 1)` for bucket
+/// key-value slots and 1 SwissTable control byte per bucket, plus 32 bytes for
+/// the SIMD `Group::WIDTH` mirrored control tail (covers AVX2 32-byte and
+/// SSE2/NEON 16-byte hashbrown SwissTable groups).
 fn hash_map_bytes(capacity: usize) -> Result<usize, String> {
     let buckets = hash_map_buckets(capacity)?;
     if buckets == 0 {
@@ -829,7 +839,9 @@ fn hash_map_bytes(capacity: usize) -> Result<usize, String> {
         .ok_or_else(|| "the picture colour table size overflows".to_owned())
 }
 
-/// Maximum logical capacity `HashMap` exposes for `buckets` buckets.
+/// Maximum logical capacity `std::collections::HashMap` (hashbrown SwissTable)
+/// exposes for `buckets` buckets: `buckets - 1` for `buckets < 8` and
+/// `buckets - buckets / 8` (7/8 load factor) for `buckets >= 8`.
 fn hash_map_usable_capacity(buckets: usize) -> usize {
     if buckets < 8 {
         buckets.saturating_sub(1)
@@ -1173,16 +1185,15 @@ pub fn decode_file_with_resident(
     path: &std::path::Path,
     resident: usize,
 ) -> Result<Decoded, String> {
-    let bytes = crate::preview_media_io::reserve_file_within_budget(path, resident).map_err(
-        |e| {
+    let bytes =
+        crate::preview_media_io::reserve_file_within_budget(path, resident).map_err(|e| {
             let prefix = format!("{}: ", path.display());
             if e.starts_with(&prefix) {
                 e
             } else {
                 format!("{prefix}{e}")
             }
-        },
-    )?;
+        })?;
     decode_with_resident(&bytes, resident).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -1405,7 +1416,10 @@ fn unpack_plane_sample(row_plane: &[u8], column: usize, bits: u8) -> u8 {
     (byte >> shift) & mask
 }
 
-/// Exact encoded byte length of one scanline or plane-line under PCX RLE.
+/// Exact encoded byte length of one scanline or plane-line under PCX RLE
+/// (ZSoft PCX Technical Reference Manual Rev. 5: top 2 bits `0xC0` mark a
+/// run-count byte, leaving 6 bits = max run length 63; any single literal byte
+/// `>= 0xC0` encodes as a 2-byte run of length 1).
 fn run_length_encoded_len(data: &[u8]) -> usize {
     let mut total = 0usize;
     let mut at = 0usize;
@@ -1551,7 +1565,8 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
     let pixel_colour_cap_bytes = pixel_colour
         .capacity()
         .checked_mul(std::mem::size_of::<u32>())
-        .ok_or_else(|| "the picture colour buffer overflows".to_owned())? as u64;
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?
+        as u64;
     sync_lease(&mut work_lease, pixel_colour_cap_bytes, resident_u64)?;
 
     // Leases are declared before their paired containers so each heap buffer
@@ -1631,7 +1646,8 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         let entries_bytes = colours
             .len()
             .checked_mul(std::mem::size_of::<[u8; 3]>())
-            .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+            .ok_or_else(|| "the picture palette overflows".to_owned())?
+            as u64;
         let mut palette_lease =
             crate::memory_budget::reserve_host_memory(entries_bytes, resident_u64)?;
         let mut entries = Vec::new();
@@ -1644,7 +1660,8 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         let live_entries_bytes = entries
             .capacity()
             .checked_mul(std::mem::size_of::<[u8; 3]>())
-            .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+            .ok_or_else(|| "the picture palette overflows".to_owned())?
+            as u64;
         sync_lease(&mut palette_lease, live_entries_bytes, resident_u64)?;
 
         let mut indices_lease =
@@ -1743,8 +1760,7 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         .len()
         .checked_mul(std::mem::size_of::<[u8; 3]>())
         .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
-    let mut palette_lease =
-        crate::memory_budget::reserve_host_memory(entries_bytes, resident_u64)?;
+    let mut palette_lease = crate::memory_budget::reserve_host_memory(entries_bytes, resident_u64)?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(groups.len())
@@ -1768,7 +1784,8 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
     let live_entries_bytes = entries
         .capacity()
         .checked_mul(std::mem::size_of::<[u8; 3]>())
-        .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+        .ok_or_else(|| "the picture palette overflows".to_owned())?
+        as u64;
     sync_lease(&mut palette_lease, live_entries_bytes, resident_u64)?;
 
     // Drop median-cut temporaries and shrink `work_lease` before reserving
@@ -1782,8 +1799,7 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
     sync_lease(&mut work_lease, remaining_work_bytes, resident_u64)?;
 
-    let mut indices_lease =
-        crate::memory_budget::reserve_host_memory(pixels as u64, resident_u64)?;
+    let mut indices_lease = crate::memory_budget::reserve_host_memory(pixels as u64, resident_u64)?;
     let mut indices = Vec::new();
     indices
         .try_reserve_exact(pixels)
@@ -1806,11 +1822,7 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
 
 /// The three colour samples of a packed colour.
 fn colour_bytes(colour: u32) -> [u8; 3] {
-    [
-        (colour >> 16) as u8,
-        (colour >> 8) as u8,
-        colour as u8,
-    ]
+    [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8]
 }
 
 /// The colour of one channel of a packed colour.
@@ -1872,7 +1884,8 @@ mod tests {
     #[test]
     fn a_true_colour_picture_survives_the_trip() {
         let image = picture(7, 5);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
         assert!(encoded.exact);
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgb24);
@@ -1885,7 +1898,8 @@ mod tests {
     #[test]
     fn an_uncompressed_picture_survives_the_trip() {
         let image = picture(4, 4);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::None).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::None).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.compression, Compression::None);
         assert_eq!(decoded.image.rgb, image.rgb);
@@ -1895,7 +1909,8 @@ mod tests {
     fn a_paletted_picture_keeps_every_colour_it_has() {
         let rgb = vec![10, 20, 30, 40, 50, 60, 70, 80, 90];
         let image = Image::new(3, 1, rgb.clone(), None).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
         assert!(encoded.exact, "three colours fit in the palette");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Palette8);
@@ -1908,8 +1923,12 @@ mod tests {
             .flat_map(|colour| [(colour % 256) as u8, (colour / 256) as u8, 0x10])
             .collect();
         let image = Image::new(300, 1, rgb, None).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
-        assert!(!encoded.exact, "three hundred colours do not fit in the palette");
+        let encoded =
+            encode(&image, PixelFormat::Palette8, Compression::Rle).expect("the write works");
+        assert!(
+            !encoded.exact,
+            "three hundred colours do not fit in the palette"
+        );
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.image.width, 300);
         assert_eq!(decoded.image.height, 1);
@@ -1920,7 +1939,8 @@ mod tests {
         let rgb = vec![1, 2, 3, 4, 5, 6];
         let alpha = vec![7, 8];
         let image = Image::new(2, 1, rgb, Some(alpha)).expect("the picture is built");
-        let encoded = encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.format, PixelFormat::Rgba32);
         assert_eq!(decoded.image.alpha, Some(vec![7, 8]));
@@ -1930,7 +1950,8 @@ mod tests {
     #[test]
     fn a_picture_without_an_alpha_plane_is_written_opaque() {
         let image = picture(2, 2);
-        let encoded = encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("the write works");
         let decoded = decode(&encoded.bytes).expect("the file reads back");
         assert_eq!(decoded.image.alpha, Some(vec![255; 4]));
     }
@@ -1953,7 +1974,8 @@ mod tests {
     #[test]
     fn a_truncated_file_is_refused() {
         let image = picture(4, 4);
-        let encoded = encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
+        let encoded =
+            encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("the write works");
         let cut = &encoded.bytes[..encoded.bytes.len() - 4];
         assert!(decode(cut).is_err(), "a truncated file is refused");
     }
@@ -2033,7 +2055,16 @@ mod tests {
         // plane 1 (bit 1): 0,0,1,1 -> 0b0011_0000
         // plane 2 (bit 2): 0,1,0,1 -> 0b0101_0000
         // plane 3 (bit 3): 0,0,1,1 -> 0b0011_0000
-        let ega_raw = [0b0101_0000u8, 0, 0b0011_0000, 0, 0b0101_0000, 0, 0b0011_0000, 0];
+        let ega_raw = [
+            0b0101_0000u8,
+            0,
+            0b0011_0000,
+            0,
+            0b0101_0000,
+            0,
+            0b0011_0000,
+            0,
+        ];
         let ega_bytes = build_low_bit_pcx(5, Compression::Rle, 1, 4, 4, 1, 2, Some(&pal), &ega_raw);
         assert!(looks_like_pcx(&ega_bytes));
         let decoded = decode(&ega_bytes).expect("1-bit 4-plane EGA PCX decodes");
@@ -2093,7 +2124,10 @@ mod tests {
         let image = Image::new(3, 1, rgb.clone(), None).expect("picture built");
         for compression in [Compression::Rle, Compression::None] {
             let encoded = encode(&image, PixelFormat::Palette8, compression).expect("encode works");
-            assert_eq!(encoded.bytes[1], 5, "Palette8 with 256-colour palette must write version 5");
+            assert_eq!(
+                encoded.bytes[1], 5,
+                "Palette8 with 256-colour palette must write version 5"
+            );
             let marker_at = encoded.bytes.len() - PALETTE_BYTES - 1;
             assert_eq!(encoded.bytes[marker_at], PALETTE_MARKER);
             let decoded = decode(&encoded.bytes).expect("decode works");
@@ -2135,7 +2169,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(at, data.len(), "RLE stream consumed cleanly with no trailing bytes");
+            assert_eq!(
+                at,
+                data.len(),
+                "RLE stream consumed cleanly with no trailing bytes"
+            );
         }
 
         // A crafted PCX whose single RLE run crosses a scanline boundary is refused.
@@ -2182,13 +2220,33 @@ mod tests {
     fn dropping_non_opaque_alpha_reports_exact_false() {
         let rgb = vec![10, 20, 30, 40, 50, 60];
         let transparent = Image::new(2, 1, rgb.clone(), Some(vec![128, 255])).unwrap();
-        assert!(!encode(&transparent, PixelFormat::Rgb24, Compression::Rle).unwrap().exact);
-        assert!(!encode(&transparent, PixelFormat::Palette8, Compression::Rle).unwrap().exact);
-        assert!(encode(&transparent, PixelFormat::Rgba32, Compression::Rle).unwrap().exact);
+        assert!(
+            !encode(&transparent, PixelFormat::Rgb24, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            !encode(&transparent, PixelFormat::Palette8, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            encode(&transparent, PixelFormat::Rgba32, Compression::Rle)
+                .unwrap()
+                .exact
+        );
 
         let opaque = Image::new(2, 1, rgb, Some(vec![255, 255])).unwrap();
-        assert!(encode(&opaque, PixelFormat::Rgb24, Compression::Rle).unwrap().exact);
-        assert!(encode(&opaque, PixelFormat::Palette8, Compression::Rle).unwrap().exact);
+        assert!(
+            encode(&opaque, PixelFormat::Rgb24, Compression::Rle)
+                .unwrap()
+                .exact
+        );
+        assert!(
+            encode(&opaque, PixelFormat::Palette8, Compression::Rle)
+                .unwrap()
+                .exact
+        );
     }
 
     #[test]
@@ -2243,7 +2301,9 @@ mod tests {
 
     #[test]
     fn hash_map_buckets_and_bytes_match_std_hashmap() {
-        for req in [0usize, 1, 3, 4, 7, 8, 14, 15, 256, 448, 1000, 28_672, 28_673, 65_536] {
+        for req in [
+            0usize, 1, 3, 4, 7, 8, 14, 15, 256, 448, 1000, 28_672, 28_673, 65_536,
+        ] {
             let mut map: HashMap<u32, u32> = HashMap::new();
             if req > 0 {
                 map.try_reserve(req).expect("try_reserve succeeds");
@@ -2277,7 +2337,11 @@ mod tests {
         let rgb: Vec<u8> = (0..pixels)
             .flat_map(|p| {
                 let c = (p as u32) * 4099;
-                [((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8]
+                [
+                    ((c >> 16) & 0xFF) as u8,
+                    ((c >> 8) & 0xFF) as u8,
+                    (c & 0xFF) as u8,
+                ]
             })
             .collect();
         let image = Image::new(width, height, rgb, None).expect("high-cardinality image builds");
@@ -2291,7 +2355,10 @@ mod tests {
 
         let encoded =
             encode(&image, PixelFormat::Palette8, Compression::Rle).expect("Palette8 encodes");
-        assert!(!encoded.exact, "2048 unique colours must trigger median cut");
+        assert!(
+            !encoded.exact,
+            "2048 unique colours must trigger median cut"
+        );
         let decoded = decode(encoded.bytes()).expect("Palette8 decodes");
         assert_eq!(decoded.format, PixelFormat::Palette8);
         assert_eq!(decoded.width(), width);

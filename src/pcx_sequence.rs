@@ -24,7 +24,9 @@ use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReade
 use crate::media_pipeline::compute;
 use crate::media_pipeline::mp4::Mp4Writer;
 use crate::media_pipeline::types::MediaTags;
-use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease, ResourceMode};
+use crate::memory_budget::{
+    reserve_host_chunk, reserve_host_memory, HostMemoryLease, ResourceMode,
+};
 use crate::time_remap::Picture;
 use disc_library::pcx::{self, Compression, Image, PixelFormat};
 
@@ -163,7 +165,11 @@ impl Default for Options {
 }
 
 /// What the operation did.
-#[derive(Clone, Debug)]
+///
+/// `_files_lease` is declared after `files` so the retained `Vec<PathBuf>`
+/// drops before its R16 host-memory reservation is released, keeping the file
+/// list accounted for through `Report::to_json` until the report is dropped.
+#[derive(Debug)]
 pub struct Report {
     /// What the operation did with the source.
     pub action: Action,
@@ -196,9 +202,18 @@ pub struct Report {
     pub bytes_written: u64,
     /// Effective manifest write buffer size in bytes used when saving the manifest.
     pub manifest_write_buffer_bytes: usize,
+    /// Active R16 host-memory reservation keeping `files` (and its JSON
+    /// serialization headroom) tracked until this `Report` is dropped.
+    _files_lease: HostMemoryLease,
 }
 
 impl Report {
+    /// Host bytes currently reserved in the shared R16 ledger for `self.files`.
+    #[cfg(test)]
+    pub fn files_leased_bytes(&self) -> u64 {
+        self._files_lease.bytes()
+    }
+
     /// The report as the operation result.
     pub fn to_json(&self) -> Value {
         json!({
@@ -223,11 +238,17 @@ impl Report {
 }
 
 /// Default manifest write buffer size in Standard mode when
-/// `manifest_write_buffer_bytes` is automatic (`0`).
+/// `manifest_write_buffer_bytes` is automatic (`0`) and `compute.io_chunk_bytes`
+/// is unset: 64 KiB, matching the Standard-mode I/O chunk default in
+/// `src/conversion_resources.rs` (`64 << 10`). This is an overridable default,
+/// not an upper bound; positive `manifest_write_buffer_bytes` values are
+/// honoured with no cap, and YOLO mode lifts buffering to the full manifest.
 pub const DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Default manifest write buffer size in Performance mode when
-/// `manifest_write_buffer_bytes` is automatic (`0`).
+/// `manifest_write_buffer_bytes` is automatic (`0`) and `compute.io_chunk_bytes`
+/// is unset: 256 KiB (4x the 64 KiB Standard I/O chunk default). Overridable at
+/// runtime with no cap, and lifted in YOLO mode.
 pub const DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Resolve the manifest write buffer size in bytes from the runtime setting,
@@ -285,16 +306,22 @@ impl ManifestLoadError {
     }
 }
 
-/// Standard-library `BTreeMap` branching factor (`B = 6`).
+/// Rust standard-library `alloc::collections::btree::node::B = 6` branching
+/// factor (exact value from Rust `alloc/src/collections/btree/node.rs`).
 const BTREE_B: usize = 6;
-/// Maximum keys stored in one `BTreeMap` node (`2 * B - 1`).
+/// Maximum keys stored in one `BTreeMap` node (`CAPACITY = 2 * B - 1 = 11` per
+/// Rust `alloc::collections::btree::node`).
 const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
-/// Maximum child edges stored in one `BTreeMap` internal node (`2 * B`).
+/// Maximum child edges stored in one `BTreeMap` internal node (`2 * B = 12` per
+/// Rust `alloc::collections::btree::node`).
 const BTREE_MAX_EDGES: usize = 2 * BTREE_B;
 
 /// Conservative byte size of one `BTreeMap<String, String>` internal node
-/// (strictly larger than a leaf node, covering parent/length metadata, all
-/// key/value slots, child edge pointers, and allocator rounding).
+/// (strictly larger than a leaf node): header covers Rust
+/// `alloc::collections::btree::node::LeafNode` metadata (`parent` pointer,
+/// `parent_idx: u16`, `len: u16`, alignment padding, and allocator rounding,
+/// bounded conservatively by `4 * size_of::<usize>()`), plus all `2B - 1`
+/// key/value slots and `2B` child edge pointers.
 const fn btree_node_bytes() -> usize {
     let header = 4 * std::mem::size_of::<usize>();
     let kv_slots = BTREE_MAX_KEYS * std::mem::size_of::<(String, String)>();
@@ -388,7 +415,11 @@ impl BudgetedFileWriter {
         let mut buf = Vec::new();
         buf.try_reserve_exact(capacity)
             .map_err(|e| format!("{OPERATION_NAME}: cannot allocate manifest write buffer: {e}"))?;
-        sync_host_lease(&mut lease, buf.capacity() as u64, "cannot write the manifest")?;
+        sync_host_lease(
+            &mut lease,
+            buf.capacity() as u64,
+            "cannot write the manifest",
+        )?;
         Ok(Self {
             file,
             buf,
@@ -475,8 +506,9 @@ impl<'a> JsonStr<'a> {
         }
     }
 
-    /// Compare against a short ASCII field name (such as `"files"` or `"rate"`)
-    /// using stack storage only, with zero heap allocation.
+    /// Compare against a field name (such as `"files"` or `"rate"`) by
+    /// streaming decoded UTF-8 bytes directly against `expected`, with zero
+    /// heap allocation and no fixed length limit.
     fn eq_ascii(self, expected: &str) -> bool {
         match self {
             JsonStr::Borrowed(s) => s == expected,
@@ -484,12 +516,10 @@ impl<'a> JsonStr<'a> {
                 raw_inner,
                 decoded_len,
             } => {
-                if decoded_len != expected.len() || decoded_len > 16 {
+                if decoded_len != expected.len() {
                     return false;
                 }
-                let mut buf = [0u8; 16];
-                let written = decode_json_escaped_to_stack(raw_inner, &mut buf);
-                written == expected.len() && &buf[..written] == expected.as_bytes()
+                eq_json_escaped(raw_inner, expected.as_bytes())
             }
         }
     }
@@ -589,15 +619,19 @@ fn decode_json_escaped_into(raw_inner: &str, out: &mut String) {
     }
 }
 
-/// Decode a pre-validated short escaped JSON string body into a stack buffer.
-fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
+/// Compare a pre-validated escaped JSON string body against `expected` bytes
+/// by streaming each decoded UTF-8 byte directly (RFC 8259 Section 7 escape
+/// sequences and UTF-16 surrogate pairs `U+D800..=U+DBFF` / `U+DC00..=U+DFFF`,
+/// RFC 3629 up to 4-byte UTF-8 scalars) with zero heap allocation and no fixed
+/// key-length limit.
+fn eq_json_escaped(raw_inner: &str, expected: &[u8]) -> bool {
     let bytes = raw_inner.as_bytes();
     let mut pos = 0usize;
     let mut out = 0usize;
     while pos < bytes.len() {
         if bytes[pos] != b'\\' {
-            if out < dst.len() {
-                dst[out] = bytes[pos];
+            if expected.get(out) != Some(&bytes[pos]) {
+                return false;
             }
             out += 1;
             pos += 1;
@@ -608,6 +642,7 @@ fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
             b'"' => Some(b'"'),
             b'\\' => Some(b'\\'),
             b'/' => Some(b'/'),
+            // RFC 8259 Section 7: `\b` = U+0008, `\f` = U+000C.
             b'b' => Some(0x08),
             b'f' => Some(0x0C),
             b'n' => Some(b'\n'),
@@ -616,8 +651,8 @@ fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
             _ => None,
         };
         if let Some(b) = single {
-            if out < dst.len() {
-                dst[out] = b;
+            if expected.get(out) != Some(&b) {
+                return false;
             }
             out += 1;
             pos += 1;
@@ -634,11 +669,12 @@ fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
             } else {
                 char::from_u32(u32::from(u1)).unwrap_or(char::REPLACEMENT_CHARACTER)
             };
+            // RFC 3629: any Unicode scalar encodes to at most 4 UTF-8 bytes.
             let mut enc = [0u8; 4];
             let s = ch.encode_utf8(&mut enc);
             for &b in s.as_bytes() {
-                if out < dst.len() {
-                    dst[out] = b;
+                if expected.get(out) != Some(&b) {
+                    return false;
                 }
                 out += 1;
             }
@@ -646,16 +682,79 @@ fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
             pos += 1;
         }
     }
-    out
+    out == expected.len()
+}
+
+/// Push one container flag onto `JsonScanner::skip_value`'s explicit nesting
+/// stack while reserving both steady-state and transient reallocation peaks
+/// against the active R16 host-memory ledger strictly before allocating.
+fn push_skip_container(
+    stack: &mut Vec<bool>,
+    lease: &mut HostMemoryLease,
+    path: &Path,
+    is_object: bool,
+) -> Result<(), ManifestLoadError> {
+    if stack.len() == stack.capacity() {
+        let old_cap = stack.capacity();
+        let next_cap = if old_cap == 0 {
+            1
+        } else {
+            old_cap.checked_mul(2).ok_or_else(|| {
+                ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"))
+            })?
+        };
+        let new_bytes = next_cap
+            .checked_mul(std::mem::size_of::<bool>())
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| {
+                ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"))
+            })?;
+        // Reserve the incoming backing array while the existing array is still
+        // live so transient reallocation peak stays inside the active budget.
+        lease.expand(new_bytes, 0).map_err(|e| {
+            ManifestLoadError::Budget(format!(
+                "{OPERATION_NAME}: manifest {}: {e}",
+                path.display()
+            ))
+        })?;
+        stack
+            .try_reserve_exact(next_cap - stack.len())
+            .map_err(|e| {
+                ManifestLoadError::Allocation(format!(
+                    "{OPERATION_NAME}: cannot allocate manifest nesting stack for {}: {e}",
+                    path.display()
+                ))
+            })?;
+        let live_bytes = stack
+            .capacity()
+            .checked_mul(std::mem::size_of::<bool>())
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| {
+                ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"))
+            })?;
+        if live_bytes > lease.bytes() {
+            lease.expand(live_bytes - lease.bytes(), 0).map_err(|e| {
+                ManifestLoadError::Budget(format!(
+                    "{OPERATION_NAME}: manifest {}: {e}",
+                    path.display()
+                ))
+            })?;
+        } else if live_bytes < lease.bytes() {
+            lease.shrink(live_bytes);
+        }
+    }
+    stack.push(is_object);
+    Ok(())
 }
 
 /// Zero-allocation RFC 8259 streaming JSON scanner for manifest documents.
 ///
-/// Heap allocation happens only inside `Manifest::record_json_entry`, strictly
-/// after reserving the exact decoded byte count and `BTreeMap` node overhead
-/// against the active R16 host-memory ledger, and inside the explicit
+/// Heap allocation happens only inside `Manifest::record_json_entry` (after
+/// reserving exact decoded byte counts and `BTreeMap` node overhead against
+/// the active R16 host-memory ledger) and inside the leased, fallible explicit
 /// container stack that `skip_value` carries, so a manifest nested arbitrarily
-/// deep costs heap, never call-stack frames.
+/// deep is bounded by the active host-memory budget and never overflows the
+/// call stack.
 struct JsonScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -749,8 +848,9 @@ impl<'a> JsonScanner<'a> {
                         }
                         b'u' => {
                             self.pos += 1;
-                            let u1 = parse_hex4(&self.bytes[self.pos..])
-                                .ok_or_else(|| format!("invalid \\u escape at byte {}", self.pos))?;
+                            let u1 = parse_hex4(&self.bytes[self.pos..]).ok_or_else(|| {
+                                format!("invalid \\u escape at byte {}", self.pos)
+                            })?;
                             self.pos += 4;
                             let ch_len = if (0xD800..=0xDBFF).contains(&u1) {
                                 if !self.bytes[self.pos..].starts_with(b"\\u") {
@@ -842,11 +942,14 @@ impl<'a> JsonScanner<'a> {
 
     /// Validate and skip any JSON value.
     ///
-    /// Open containers ride an explicit heap stack instead of the call stack,
-    /// so a manifest nested arbitrarily deep costs heap, never frames; the
-    /// recursive scanner this replaces refused nesting past a fixed cap and
-    /// would still have overflowed the call stack below it.
-    fn skip_value(&mut self) -> Result<(), String> {
+    /// Open containers ride an explicit heap stack reserved against the active
+    /// R16 host-memory ledger via [`push_skip_container`] instead of the call
+    /// stack, so deeply nested input stays accounted for in the ledger, uses
+    /// fallible allocation, and never overflows call-stack frames.
+    fn skip_value(&mut self, path: &Path) -> Result<(), ManifestLoadError> {
+        // Declare `stack_lease` before `stack` so `stack` drops before its
+        // reservation is released on normal return or early error.
+        let mut stack_lease = HostMemoryLease::empty();
         // One flag per open container: `true` is an object, `false` an array.
         let mut stack: Vec<bool> = Vec::new();
         let mut expect = SkipExpect::Value;
@@ -855,23 +958,30 @@ impl<'a> JsonScanner<'a> {
             match expect {
                 SkipExpect::Value => match self.peek() {
                     Some(b'"') => {
-                        let _ = self.scan_string()?;
+                        let _ = self
+                            .scan_string()
+                            .map_err(|msg| Self::parse_err(path, msg))?;
                         expect = SkipExpect::After;
                     }
                     Some(b't') => {
-                        self.expect_literal(b"true")?;
+                        self.expect_literal(b"true")
+                            .map_err(|msg| Self::parse_err(path, msg))?;
                         expect = SkipExpect::After;
                     }
                     Some(b'f') => {
-                        self.expect_literal(b"false")?;
+                        self.expect_literal(b"false")
+                            .map_err(|msg| Self::parse_err(path, msg))?;
                         expect = SkipExpect::After;
                     }
                     Some(b'n') => {
-                        self.expect_literal(b"null")?;
+                        self.expect_literal(b"null")
+                            .map_err(|msg| Self::parse_err(path, msg))?;
                         expect = SkipExpect::After;
                     }
                     Some(b'-' | b'0'..=b'9') => {
-                        let _ = self.scan_number()?;
+                        let _ = self
+                            .scan_number()
+                            .map_err(|msg| Self::parse_err(path, msg))?;
                         expect = SkipExpect::After;
                     }
                     Some(b'[') => {
@@ -881,7 +991,7 @@ impl<'a> JsonScanner<'a> {
                             self.pos += 1;
                             expect = SkipExpect::After;
                         } else {
-                            stack.push(false);
+                            push_skip_container(&mut stack, &mut stack_lease, path, false)?;
                         }
                     }
                     Some(b'{') => {
@@ -891,15 +1001,23 @@ impl<'a> JsonScanner<'a> {
                             self.pos += 1;
                             expect = SkipExpect::After;
                         } else {
-                            stack.push(true);
+                            push_skip_container(&mut stack, &mut stack_lease, path, true)?;
                             expect = SkipExpect::Key;
                         }
                     }
-                    _ => return Err(format!("unexpected JSON token at byte {}", self.pos)),
+                    _ => {
+                        return Err(Self::parse_err(
+                            path,
+                            format!("unexpected JSON token at byte {}", self.pos),
+                        ));
+                    }
                 },
                 SkipExpect::Key => {
-                    let _ = self.scan_string()?;
-                    self.expect_byte(b':')?;
+                    let _ = self
+                        .scan_string()
+                        .map_err(|msg| Self::parse_err(path, msg))?;
+                    self.expect_byte(b':')
+                        .map_err(|msg| Self::parse_err(path, msg))?;
                     expect = SkipExpect::Value;
                 }
                 SkipExpect::After => {
@@ -924,10 +1042,16 @@ impl<'a> JsonScanner<'a> {
                             stack.pop();
                         }
                         (false, _) => {
-                            return Err(format!("expected ',' or ']' at byte {}", self.pos));
+                            return Err(Self::parse_err(
+                                path,
+                                format!("expected ',' or ']' at byte {}", self.pos),
+                            ));
                         }
                         (true, _) => {
-                            return Err(format!("expected ',' or '}}' at byte {}", self.pos));
+                            return Err(Self::parse_err(
+                                path,
+                                format!("expected ',' or '}}' at byte {}", self.pos),
+                            ));
                         }
                     }
                 }
@@ -935,23 +1059,28 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_optional_u64(&mut self) -> Result<Option<u64>, String> {
+    fn parse_optional_u64(&mut self, path: &Path) -> Result<Option<u64>, ManifestLoadError> {
         self.skip_ws();
         if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
-            let text = self.scan_number()?;
+            let text = self
+                .scan_number()
+                .map_err(|msg| Self::parse_err(path, msg))?;
             if text.bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(text.parse::<u64>().ok());
             }
             return Ok(None);
         }
-        self.skip_value()?;
+        self.skip_value(path)?;
         Ok(None)
     }
 
-    fn parse_optional_rate(&mut self) -> Result<Option<(u32, u32)>, String> {
+    fn parse_optional_rate(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<(u32, u32)>, ManifestLoadError> {
         self.skip_ws();
         if self.peek() != Some(b'[') {
-            self.skip_value()?;
+            self.skip_value(path)?;
             return Ok(None);
         }
         self.pos += 1;
@@ -960,7 +1089,7 @@ impl<'a> JsonScanner<'a> {
             self.pos += 1;
             return Ok(None);
         }
-        let first = self.parse_optional_u64()?;
+        let first = self.parse_optional_u64(path)?;
         self.skip_ws();
         match self.peek() {
             Some(b']') => {
@@ -968,19 +1097,27 @@ impl<'a> JsonScanner<'a> {
                 return Ok(None);
             }
             Some(b',') => self.pos += 1,
-            _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+            _ => {
+                return Err(Self::parse_err(
+                    path,
+                    format!("expected ',' or ']' at byte {}", self.pos),
+                ));
+            }
         }
-        let second = self.parse_optional_u64()?;
+        let second = self.parse_optional_u64(path)?;
         self.skip_ws();
         let mut extra = false;
         while self.peek() == Some(b',') {
             extra = true;
             self.pos += 1;
-            self.skip_value()?;
+            self.skip_value(path)?;
             self.skip_ws();
         }
         if self.peek() != Some(b']') {
-            return Err(format!("expected ']' at byte {}", self.pos));
+            return Err(Self::parse_err(
+                path,
+                format!("expected ']' at byte {}", self.pos),
+            ));
         }
         self.pos += 1;
         if extra {
@@ -1008,9 +1145,7 @@ impl<'a> JsonScanner<'a> {
     fn parse_files_object(&mut self, manifest: &mut Manifest) -> Result<(), ManifestLoadError> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
-            return self
-                .skip_value()
-                .map_err(|msg| Self::parse_err(&manifest.path, msg));
+            return self.skip_value(&manifest.path);
         }
         self.pos += 1;
         self.skip_ws();
@@ -1031,8 +1166,7 @@ impl<'a> JsonScanner<'a> {
                     .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
                 manifest.record_json_entry(name, digest)?;
             } else {
-                self.skip_value()
-                    .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                self.skip_value(&manifest.path)?;
             }
             self.skip_ws();
             match self.peek() {
@@ -1068,15 +1202,11 @@ impl<'a> JsonScanner<'a> {
                     if key.eq_ascii("files") {
                         self.parse_files_object(manifest)?;
                     } else if key.eq_ascii("rate") {
-                        if let Some(rate) = self
-                            .parse_optional_rate()
-                            .map_err(|msg| Self::parse_err(&manifest.path, msg))?
-                        {
+                        if let Some(rate) = self.parse_optional_rate(&manifest.path)? {
                             manifest.rate = Some(rate);
                         }
                     } else {
-                        self.skip_value()
-                            .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                        self.skip_value(&manifest.path)?;
                     }
                     self.skip_ws();
                     match self.peek() {
@@ -1095,8 +1225,7 @@ impl<'a> JsonScanner<'a> {
                 }
             }
         } else {
-            self.skip_value()
-                .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+            self.skip_value(&manifest.path)?;
         }
         self.skip_ws();
         if self.pos != self.bytes.len() {
@@ -1255,7 +1384,9 @@ impl Manifest {
     /// Whether the file is one the operation wrote and still holds what it
     /// wrote.
     fn owns(&self, name: &str, digest: &str) -> bool {
-        self.files.get(name).is_some_and(|written| written == digest)
+        self.files
+            .get(name)
+            .is_some_and(|written| written == digest)
     }
 
     /// Record a parsed JSON `(name, digest)` entry, reserving any escaped-key
@@ -1268,11 +1399,13 @@ impl Manifest {
     ) -> Result<(), ManifestLoadError> {
         let prev_lease = self.memory_lease.bytes();
         let budget_err = |path: &Path, error: String| {
-            ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest {}: {error}", path.display()))
+            ManifestLoadError::Budget(format!(
+                "{OPERATION_NAME}: manifest {}: {error}",
+                path.display()
+            ))
         };
-        let overflow_err = || {
-            ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"))
-        };
+        let overflow_err =
+            || ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"));
 
         // If `name` contains JSON escapes, reserve its exact decoded length
         // before allocating and unescaping so the temporary key is fully
@@ -1295,7 +1428,9 @@ impl Manifest {
             let name_cap = u64::try_from(buf.capacity()).map_err(|_| overflow_err())?;
             let after_name = prev_lease.checked_add(name_cap).ok_or_else(overflow_err)?;
             if after_name > self.memory_lease.bytes() {
-                if let Err(e) = self.memory_lease.expand(after_name - self.memory_lease.bytes(), 0)
+                if let Err(e) = self
+                    .memory_lease
+                    .expand(after_name - self.memory_lease.bytes(), 0)
                 {
                     drop(buf);
                     self.memory_lease.shrink(prev_lease);
@@ -1331,7 +1466,8 @@ impl Manifest {
                 )));
             }
             digest.write_into(&mut new_digest);
-            let new_digest_cap = u64::try_from(new_digest.capacity()).map_err(|_| overflow_err())?;
+            let new_digest_cap =
+                u64::try_from(new_digest.capacity()).map_err(|_| overflow_err())?;
             if new_digest_cap > digest_est {
                 if let Err(e) = self.memory_lease.expand(new_digest_cap - digest_est, 0) {
                     drop(new_digest);
@@ -1358,8 +1494,7 @@ impl Manifest {
         let next_len = self.files.len().checked_add(1).ok_or_else(overflow_err)?;
         let curr_node_bytes =
             btree_map_node_bytes(self.files.len()).map_err(ManifestLoadError::Budget)?;
-        let next_node_bytes =
-            btree_map_node_bytes(next_len).map_err(ManifestLoadError::Budget)?;
+        let next_node_bytes = btree_map_node_bytes(next_len).map_err(ManifestLoadError::Budget)?;
         let node_delta = next_node_bytes.saturating_sub(curr_node_bytes);
         let name_need = if escaped_name.is_some() {
             0
@@ -1463,7 +1598,9 @@ impl Manifest {
     fn save(&self, requested_buffer_bytes: u64) -> Result<usize, String> {
         let wire = ManifestWire {
             files: &self.files,
-            rate: self.rate.map(|(numerator, denominator)| [numerator, denominator]),
+            rate: self
+                .rate
+                .map(|(numerator, denominator)| [numerator, denominator]),
         };
         let mut counter = ByteCounter(0);
         serde_json::to_writer_pretty(&mut counter, &wire)
@@ -1520,12 +1657,15 @@ fn digest(bytes: &[u8]) -> String {
     format_digest(hasher.finalize())
 }
 
-/// The digest of a file on disk, streamed in fixed-size chunks so large
-/// pictures or imported movies never need to be read wholesale into memory.
+/// The digest of a file on disk, streamed to EOF in fixed 64 KiB stack chunks
+/// (`DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES`, matching the Standard I/O
+/// chunk default in `src/conversion_resources.rs` and an exact multiple of the
+/// 64-byte SHA-256 block size in FIPS 180-4) so files of any size are hashed
+/// without wholesale heap allocation or truncation.
 fn digest_file(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = [0u8; DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES];
     loop {
         let read = file.read(&mut chunk)?;
         if read == 0 {
@@ -1763,10 +1903,7 @@ fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<(Image, 
 /// The clip reader retains packet indexes and may decode a whole legacy clip
 /// before returning. Its fallback holds packed RGB and precision frames
 /// together during conversion, plus the source bytes and decoded audio.
-fn reader_peak(
-    header: &crate::footage::PrecisionHeader,
-    source_len: u64,
-) -> Result<u64, String> {
+fn reader_peak(header: &crate::footage::PrecisionHeader, source_len: u64) -> Result<u64, String> {
     let pixels = header.width as u128 * header.height as u128;
     let count = header.frame_count as u128;
     let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
@@ -1804,8 +1941,7 @@ fn export_non_encode_slot_bytes(
     } else {
         0
     };
-    let result_slot =
-        std::mem::size_of::<Result<(pcx::Encoded, bool, bool), String>>() as u128;
+    let result_slot = std::mem::size_of::<Result<(pcx::Encoded, bool, bool), String>>() as u128;
     bytes(frame + cache_frame + yuv_conversion + image_rgb + image_alpha + result_slot)
 }
 
@@ -1886,7 +2022,11 @@ fn validate_options(options: &Options) -> Result<(), String> {
             "{OPERATION_NAME}: start_number must be a positive number"
         ));
     }
-    validate_name(&options.prefix, options.digits, u64::from(options.start_number))
+    validate_name(
+        &options.prefix,
+        options.digits,
+        u64::from(options.start_number),
+    )
 }
 
 /// The pictures the exporter reads.
@@ -1934,7 +2074,9 @@ pub fn export(options: &Options) -> Result<Report, String> {
         || (probe.supports_streaming
             && (header.frame_count, header.fps) != (probe.frame_count, probe.fps))
     {
-        return Err(format!("{OPERATION_NAME}: source changed during preparation"));
+        return Err(format!(
+            "{OPERATION_NAME}: source changed during preparation"
+        ));
     }
     drop(probe);
     if header.supports_streaming {
@@ -1957,7 +2099,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
     }
 
     let (rate, fps) = selection(options, header)?;
-    let _files_lease = reserve_files(options, rate.len)?;
+    let files_lease = reserve_files(options, rate.len)?;
     let (non_encode_slot, _encode_slot, total_slot) = export_slot_bytes(header, options)?;
     let desired_workers = topology.resolve_workers(0, rate.len).max(1);
     let preferred = bytes(u128::from(total_slot) * desired_workers as u128)?;
@@ -2006,9 +2148,9 @@ pub fn export(options: &Options) -> Result<Report, String> {
             for step in start..start + batch_len {
                 let index = options.frame_start as usize + rate.offset(step);
                 batch.push(
-                    reader
-                        .load_frame(index)
-                        .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+                    reader.load_frame(index).map_err(|e| {
+                        format!("{OPERATION_NAME}: cannot read picture {index}: {e}")
+                    })?,
                 );
             }
             let (encoded, _receipt) = compute::parallel_map_workers(
@@ -2033,7 +2175,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
                 let (encoded, frame_exact, frame_alpha) = result?;
                 let number = u64::from(options.start_number) + files.len() as u64;
                 let name = file_name(options, number)?;
-                let path = options.output.join(&name);
+                let path = try_join_path(&options.output, OsStr::new(&name))?;
                 write_file(&path, encoded.bytes(), options.overwrite, &mut manifest)?;
                 written_names.insert(name);
                 manifest_dirty = true;
@@ -2140,7 +2282,6 @@ pub fn export(options: &Options) -> Result<Report, String> {
     drop(reader);
     drop(batch_lease);
     drop(reader_lease);
-    drop(_files_lease);
     Ok(Report {
         action: Action::Export,
         output: options.output.clone(),
@@ -2157,6 +2298,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
         fps,
         bytes_written,
         manifest_write_buffer_bytes,
+        _files_lease: files_lease,
     })
 }
 
@@ -2169,10 +2311,19 @@ struct CollectedFiles {
     memory_lease: HostMemoryLease,
 }
 
-/// Scratch headroom reserved while reading directory entry names from
-/// `fs::read_dir` (covers the transient `DirEntry` / `OsString` file name
-/// before a candidate `PathBuf` is reserved or skipped).
-const DIR_ENTRY_SCRATCH_BYTES: u64 = 1024;
+/// Initial scratch reservation covering one transient `fs::DirEntry` and its
+/// `OsString` filename before a candidate `PathBuf` is reserved or skipped.
+///
+/// Derived from `std::mem::size_of::<fs::DirEntry>()` +
+/// `std::mem::size_of::<OsString>()` + `MAX_FILENAME_UNITS * 3 + 1`: POSIX
+/// `<limits.h>` `NAME_MAX` is 255 bytes (256 bytes with NUL), and NTFS allows
+/// 255 UTF-16 code units whose worst-case WTF-8 encoding is 3 bytes per BMP
+/// unit (RFC 3629) plus NUL. Expanded dynamically via `sync_host_lease` if a
+/// filesystem returns a larger `OsString` capacity.
+const DIR_ENTRY_SCRATCH_BYTES: u64 = (std::mem::size_of::<fs::DirEntry>()
+    + std::mem::size_of::<OsString>()) as u64
+    + MAX_FILENAME_UNITS * 3
+    + 1;
 
 /// Memory (in bytes) attributed to one collected path outside the `Vec<PathBuf>`
 /// slot array given its OS string byte length and allocated capacity: the
@@ -2292,7 +2443,7 @@ fn collect_pcx_files(source: &Path) -> Result<CollectedFiles, String> {
         if paths.len() == paths.capacity() {
             let old_cap = paths.capacity();
             let next_cap = if old_cap == 0 {
-                16
+                1
             } else {
                 old_cap
                     .checked_mul(2)
@@ -2459,18 +2610,20 @@ pub fn import(options: &Options) -> Result<Report, String> {
 
     let staging = staging_path(&options.output)?;
     let mut staging_guard = StagingGuard(Some(staging.clone()));
-    let mut writer = Mp4Writer::create_exclusive(
-        &staging,
-        width,
-        height,
-        fps.0,
-        &MediaTags::default(),
-        &[],
-    )
-    .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
-    writer
-        .set_picture_rate(fps.0, fps.1)
-        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    let mut writer =
+        Mp4Writer::create_exclusive(&staging, width, height, fps.0, &MediaTags::default(), &[])
+            .map_err(|e| {
+                format!(
+                    "{OPERATION_NAME}: cannot write {}: {e}",
+                    options.output.display()
+                )
+            })?;
+    writer.set_picture_rate(fps.0, fps.1).map_err(|e| {
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {e}",
+            options.output.display()
+        )
+    })?;
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
 
     let mut bytes_written = 0u64;
@@ -2506,9 +2659,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
             .checked_add(sample.len() as u64)
             .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
     }
-    writer
-        .finish()
-        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    writer.finish().map_err(|e| {
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {e}",
+            options.output.display()
+        )
+    })?;
 
     let name = options
         .output
@@ -2573,7 +2729,6 @@ pub fn import(options: &Options) -> Result<Report, String> {
         paths,
         memory_lease,
     } = collected;
-    drop(memory_lease);
     Ok(Report {
         action: Action::Import,
         output: options.output.clone(),
@@ -2590,6 +2745,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
         fps,
         bytes_written,
         manifest_write_buffer_bytes,
+        _files_lease: memory_lease,
     })
 }
 
@@ -2597,7 +2753,10 @@ pub fn import(options: &Options) -> Result<Report, String> {
 /// the file the caller named.
 fn staging_path(output: &Path) -> Result<PathBuf, String> {
     let nonce = getrandom::u64().map_err(|error| {
-        format!("{OPERATION_NAME}: cannot write {}: {error}", output.display())
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {error}",
+            output.display()
+        )
     })?;
     let name = output
         .file_name()
@@ -2876,31 +3035,17 @@ mod tests {
     #[test]
     fn manifest_load_record_and_save_are_accounted_against_memory_budget() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static BUDGET_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = BUDGET_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
+        let _budget_guard = SharedBudgetTestGuard::lock();
         struct CleanupDir(PathBuf);
         impl Drop for CleanupDir {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-
-        let previous = shared_config();
-        let _restore = RestoreBudget(previous);
 
         let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
@@ -2986,11 +3131,14 @@ mod tests {
             ceiling: Ceiling::Bytes(64 * 1024 * 1024),
             reserve: None,
         });
-        let mut loaded = Manifest::load_lenient(Manifest::folder(&scratch_dir))
-            .expect("roomy load succeeds");
+        let mut loaded =
+            Manifest::load_lenient(Manifest::folder(&scratch_dir)).expect("roomy load succeeds");
         assert_eq!(loaded.files.len(), 400);
         assert_eq!(loaded.rate, Some((24, 1)));
-        assert_eq!(shared_reserved_host_bytes(), base + loaded.memory_lease.bytes());
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + loaded.memory_lease.bytes()
+        );
         loaded.remove("frame000000.pcx");
         assert_eq!(loaded.files.len(), 399);
         drop(loaded);
@@ -3023,31 +3171,17 @@ mod tests {
     #[test]
     fn collect_pcx_files_accounts_for_large_folder_against_memory_budget() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static COLLECT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = COLLECT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
+        let _budget_guard = SharedBudgetTestGuard::lock();
         struct CleanupDir(PathBuf);
         impl Drop for CleanupDir {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-
-        let previous = shared_config();
-        let _restore = RestoreBudget(previous);
 
         let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
@@ -3072,7 +3206,10 @@ mod tests {
         let roomy = collect_pcx_files(&scratch_dir).expect("roomy collection succeeds");
         assert_eq!(roomy.paths.len(), 400);
         let leased = roomy.memory_lease.bytes();
-        assert!(leased > 400 * 100, "leased bytes ({leased}) must cover all 400 paths");
+        assert!(
+            leased > 400 * 100,
+            "leased bytes ({leased}) must cover all 400 paths"
+        );
         assert_eq!(shared_reserved_host_bytes(), base + leased);
         drop(roomy);
         assert_eq!(shared_reserved_host_bytes(), base);
@@ -3100,7 +3237,10 @@ mod tests {
         });
         let yolo = collect_pcx_files(&scratch_dir).expect("YOLO collects uncapped");
         assert_eq!(yolo.paths.len(), 400);
-        assert_eq!(shared_reserved_host_bytes(), base + yolo.memory_lease.bytes());
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + yolo.memory_lease.bytes()
+        );
         drop(yolo);
         assert_eq!(shared_reserved_host_bytes(), base);
     }
@@ -3108,23 +3248,11 @@ mod tests {
     #[test]
     fn btree_map_node_overhead_is_reserved_before_first_insert_and_across_splits() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static NODE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = NODE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
-        let _restore = RestoreBudget(shared_config());
+        let _budget_guard = SharedBudgetTestGuard::lock();
 
         let node_size = btree_node_bytes() as u64;
         assert!(
@@ -3179,7 +3307,10 @@ mod tests {
             .record(key, &long_digest)
             .expect_err("update must refuse when old + new digest exceed ceiling");
         assert!(update_err.contains("memory budget"), "{update_err}");
-        assert_eq!(manifest.files.get(key).map(String::as_str), Some(digest.as_str()));
+        assert_eq!(
+            manifest.files.get(key).map(String::as_str),
+            Some(digest.as_str())
+        );
 
         // Removing the final entry releases both string and node reservations to zero.
         manifest.remove(key);
@@ -3198,7 +3329,9 @@ mod tests {
                 .record(&format!("frame{i:04}.pcx"), &digest)
                 .expect("split insert succeeds");
         }
-        assert!(manifest.memory_lease.bytes() >= btree_map_node_bytes(30).unwrap() + 30 * strings_only);
+        assert!(
+            manifest.memory_lease.bytes() >= btree_map_node_bytes(30).unwrap() + 30 * strings_only
+        );
         drop(manifest);
         assert_eq!(shared_reserved_host_bytes(), base);
     }
@@ -3206,22 +3339,11 @@ mod tests {
     #[test]
     fn escaped_manifest_strings_are_reserved_before_allocation() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static ESCAPE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = ESCAPE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
+        let _budget_guard = SharedBudgetTestGuard::lock();
         struct CleanupDir(PathBuf);
         impl Drop for CleanupDir {
             fn drop(&mut self) {
@@ -3229,7 +3351,6 @@ mod tests {
             }
         }
 
-        let _restore = RestoreBudget(shared_config());
         let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("tmp")
@@ -3306,22 +3427,11 @@ mod tests {
     #[test]
     fn collect_pcx_files_reserves_single_and_folder_paths_before_allocation() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static PRE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = PRE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
+        let _budget_guard = SharedBudgetTestGuard::lock();
         struct CleanupDir(PathBuf);
         impl Drop for CleanupDir {
             fn drop(&mut self) {
@@ -3329,11 +3439,13 @@ mod tests {
             }
         }
 
-        let _restore = RestoreBudget(shared_config());
         let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("tmp")
-            .join(format!("pcx-collect-prereserve-unit-{}", std::process::id()));
+            .join(format!(
+                "pcx-collect-prereserve-unit-{}",
+                std::process::id()
+            ));
         let _ = fs::remove_dir_all(&scratch_dir);
         fs::create_dir_all(&scratch_dir).expect("scratch dir created");
         let _cleanup = CleanupDir(scratch_dir.clone());
@@ -3359,12 +3471,12 @@ mod tests {
         );
         assert_eq!(shared_reserved_host_bytes(), base);
 
-        // Folder collection must refuse when ceiling covers scratch + vec slots
+        // Folder collection must refuse when ceiling covers scratch + 1 vec slot
         // but NOT the candidate `.pcx` PathBuf, leaving zero leased bytes.
-        let vec_16_bytes = (16 * std::mem::size_of::<PathBuf>()) as u64;
+        let vec_1_bytes = std::mem::size_of::<PathBuf>() as u64;
         apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
-            ceiling: Ceiling::Bytes(base + DIR_ENTRY_SCRATCH_BYTES + vec_16_bytes + 16),
+            ceiling: Ceiling::Bytes(base + DIR_ENTRY_SCRATCH_BYTES + vec_1_bytes + 16),
             reserve: None,
         });
         let folder_err = collect_pcx_files(&scratch_dir)
@@ -3396,30 +3508,17 @@ mod tests {
     #[test]
     fn manifest_write_buffer_is_runtime_configurable_and_uncapped_in_yolo() {
         use crate::memory_budget::{
-            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
-            ResourceMode,
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
-        use std::sync::{Mutex, OnceLock};
 
-        static BUF_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = BUF_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        struct RestoreBudget(BudgetConfig);
-        impl Drop for RestoreBudget {
-            fn drop(&mut self) {
-                let _ = apply_shared_config(self.0);
-            }
-        }
+        let _budget_guard = SharedBudgetTestGuard::lock();
         struct CleanupDir(PathBuf);
         impl Drop for CleanupDir {
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-
-        let _restore = RestoreBudget(shared_config());
 
         // Pure resolver unit assertions across all modes and explicit overrides.
         let large_manifest = 300 * 1024usize;
@@ -3481,14 +3580,12 @@ mod tests {
         }))
         .expect("u64::MAX buffer setting parses");
         assert_eq!(parsed.manifest_write_buffer_bytes, u64::MAX);
-        assert!(
-            options_from_request(&json!({
-                "source": "/tmp/a.mov",
-                "output": "/tmp/out",
-                "manifest_write_buffer_bytes": -1
-            }))
-            .is_err()
-        );
+        assert!(options_from_request(&json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "manifest_write_buffer_bytes": -1
+        }))
+        .is_err());
 
         // Real Manifest::save (> 64 KiB manifest on disk) verifies actual buffer behavior.
         let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3517,7 +3614,9 @@ mod tests {
 
         // Standard default uses 64 KiB for > 64 KiB manifest.
         let std_buf = manifest.save(0).expect("Standard default save succeeds");
-        let on_disk_len = fs::metadata(&manifest.path).expect("manifest written").len() as usize;
+        let on_disk_len = fs::metadata(&manifest.path)
+            .expect("manifest written")
+            .len() as usize;
         assert!(
             on_disk_len > 80 * 1024,
             "manifest must exceed 64 KiB (actual {on_disk_len})"
@@ -3571,23 +3670,16 @@ mod tests {
     /// Standard ceiling held until the scratch drops.
     struct ScannerScratch {
         dir: PathBuf,
-        _guard: std::sync::MutexGuard<'static, ()>,
-        _restore: RestoreBudget,
+        _budget_guard: crate::memory_budget::SharedBudgetTestGuard,
     }
 
     impl ScannerScratch {
         fn new(label: &str) -> Self {
             use crate::memory_budget::{
-                apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+                apply_shared_config, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
             };
-            use std::sync::{Mutex, OnceLock};
 
-            static SCANNER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            let guard = SCANNER_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let restore = RestoreBudget(shared_config());
+            let budget_guard = SharedBudgetTestGuard::lock();
 
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("bloat")
@@ -3602,8 +3694,7 @@ mod tests {
             });
             ScannerScratch {
                 dir,
-                _guard: guard,
-                _restore: restore,
+                _budget_guard: budget_guard,
             }
         }
 
@@ -3615,15 +3706,6 @@ mod tests {
     impl Drop for ScannerScratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// Restores the budget configuration the scanner scratch replaced.
-    struct RestoreBudget(crate::memory_budget::BudgetConfig);
-
-    impl Drop for RestoreBudget {
-        fn drop(&mut self) {
-            let _ = crate::memory_budget::apply_shared_config(self.0);
         }
     }
 
@@ -3723,5 +3805,264 @@ mod tests {
                 "the refusal of {text} names {reason:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn skip_value_nesting_stack_is_accounted_against_memory_budget() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        let scratch = ScannerScratch::new("skip-stack-budget");
+        const DEPTH: usize = 65_536;
+
+        // Build three deeply nested manifests exercising `skip_value` via an
+        // unknown top-level key, a non-string value inside `"files"`, and an
+        // extra/nested element inside `"rate"`.
+        let mut deep_unknown = String::with_capacity(2 * DEPTH + 160);
+        deep_unknown.push_str("{\"files\":{\"frame0001.pcx\":\"");
+        deep_unknown.push_str(&"a".repeat(64));
+        deep_unknown.push_str("\"},\"rate\":[24,1],\"deep\":");
+        for _ in 0..DEPTH {
+            deep_unknown.push('[');
+        }
+        for _ in 0..DEPTH {
+            deep_unknown.push(']');
+        }
+        deep_unknown.push('}');
+
+        let mut deep_in_rate = String::with_capacity(2 * DEPTH + 64);
+        deep_in_rate.push_str("{\"rate\":[24,1,");
+        for _ in 0..DEPTH {
+            deep_in_rate.push('[');
+        }
+        for _ in 0..DEPTH {
+            deep_in_rate.push(']');
+        }
+        deep_in_rate.push_str("]}");
+
+        let mut deep_in_files = String::with_capacity(2 * DEPTH + 64);
+        deep_in_files.push_str("{\"files\":{\"non_string\":");
+        for _ in 0..DEPTH {
+            deep_in_files.push('{');
+            deep_in_files.push_str("\"k\":");
+        }
+        deep_in_files.push('0');
+        for _ in 0..DEPTH {
+            deep_in_files.push('}');
+        }
+        deep_in_files.push_str("}}");
+
+        let base = shared_reserved_host_bytes();
+
+        for (label, doc) in [
+            ("unknown-key", deep_unknown.as_str()),
+            ("rate-extra", deep_in_rate.as_str()),
+            ("files-object", deep_in_files.as_str()),
+        ] {
+            fs::write(scratch.path().join(MANIFEST_NAME), doc).expect("manifest written");
+            let file_len = doc.len() as u64;
+
+            // Ceiling admits the raw file buffer plus 4 KiB (enough for small
+            // manifest entries/metadata) but NOT the 65 536-byte nesting stack
+            // (and its transient doubling peak of 98 304 bytes). Both strict
+            // `load` and `load_lenient` must propagate the budget refusal and
+            // release all leases cleanly.
+            apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(base + file_len + 4096),
+                reserve: None,
+            });
+            let strict_err = Manifest::load(Manifest::folder(scratch.path()))
+                .err()
+                .expect("tight ceiling must refuse skip_value nesting stack")
+                .into_message();
+            assert!(
+                strict_err.contains("memory budget"),
+                "{label} strict refusal must name memory budget: {strict_err}"
+            );
+            assert_eq!(
+                shared_reserved_host_bytes(),
+                base,
+                "{label} strict refusal must leave zero leaked reservation"
+            );
+
+            let lenient_err = Manifest::load_lenient(Manifest::folder(scratch.path()))
+                .err()
+                .expect("load_lenient must propagate skip_value budget refusal");
+            assert!(
+                lenient_err.contains("memory budget"),
+                "{label} lenient refusal must name memory budget: {lenient_err}"
+            );
+            assert_eq!(
+                shared_reserved_host_bytes(),
+                base,
+                "{label} lenient refusal must leave zero leaked reservation"
+            );
+        }
+
+        // Roomy Standard ceiling admits the deep unknown-key manifest, parses
+        // sibling `files` and `rate`, and releases the stack reservation once
+        // `skip_value` returns.
+        fs::write(scratch.path().join(MANIFEST_NAME), &deep_unknown).expect("manifest written");
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + 16 * 1024 * 1024),
+            reserve: None,
+        });
+        let loaded = Manifest::load_lenient(Manifest::folder(scratch.path()))
+            .expect("roomy ceiling loads deeply nested manifest");
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.rate, Some((24, 1)));
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + loaded.memory_lease.bytes(),
+            "skip_value stack lease must be released before Manifest::load returns"
+        );
+        drop(loaded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // YOLO mode loads the deep manifest even with a 1-byte ceiling and
+        // still tracks and releases every lease cleanly.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let yolo = Manifest::load_lenient(Manifest::folder(scratch.path()))
+            .expect("YOLO loads deeply nested manifest uncapped");
+        assert_eq!(yolo.files.len(), 1);
+        assert_eq!(yolo.rate, Some((24, 1)));
+        drop(yolo);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn report_files_stays_tracked_until_report_is_released() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        let scratch = ScannerScratch::new("report-files-lease");
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+
+        // Build a 3-frame PCX sequence using the product's own codec so we can
+        // exercise both `import` and `export` with real media and zero external
+        // tools.
+        let seed_dir = scratch.path().join("seed");
+        fs::create_dir_all(&seed_dir).expect("seed dir created");
+        for frame_idx in 1..=3u32 {
+            let mut rgb = Vec::with_capacity(8 * 4 * 3);
+            for pixel in 0..(8 * 4) {
+                rgb.push((frame_idx * 40 + pixel as u32) as u8);
+                rgb.push((pixel as u32 * 7) as u8);
+                rgb.push(180);
+            }
+            let image = Image::new(8, 4, rgb, None).expect("seed image builds");
+            let encoded =
+                pcx::encode(&image, PixelFormat::Rgb24, Compression::Rle).expect("seed encodes");
+            fs::write(
+                seed_dir.join(format!("frame{frame_idx:04}.pcx")),
+                encoded.bytes(),
+            )
+            .expect("seed frame written");
+        }
+
+        let base = shared_reserved_host_bytes();
+
+        // 1. Import keeps `Report.files` tracked until the `Report` drops.
+        let imported_movie = scratch.path().join("imported.mov");
+        let import_opts = Options {
+            action: Action::Import,
+            source: seed_dir.clone(),
+            output: imported_movie.clone(),
+            frame_rate: Some((24, 1)),
+            ..Options::default()
+        };
+        let import_report = import(&import_opts).expect("import succeeds");
+        assert_eq!(import_report.files.len(), 3);
+        let import_leased = import_report.files_leased_bytes();
+        assert!(
+            import_leased > 0,
+            "import report must hold a nonzero lease for Report.files"
+        );
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + import_leased,
+            "import Report.files must remain reserved in the shared ledger while Report is live"
+        );
+        let import_json = import_report.to_json();
+        assert_eq!(
+            import_json["files"].as_array().map(Vec::len),
+            Some(3),
+            "import JSON serializes retained files"
+        );
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + import_leased,
+            "import Report.files must stay reserved through Report::to_json"
+        );
+        drop(import_report);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base,
+            "dropping import Report must release its file-list reservation"
+        );
+
+        // 2. Export keeps `Report.files` tracked until the `Report` drops.
+        let export_dir = scratch.path().join("exported");
+        let export_opts = Options {
+            action: Action::Export,
+            source: imported_movie,
+            output: export_dir,
+            pixel_format: PixelFormat::Rgb24,
+            compression: Compression::Rle,
+            ..Options::default()
+        };
+        let export_report = export(&export_opts).expect("export succeeds");
+        assert_eq!(export_report.files.len(), 3);
+        let export_leased = export_report.files_leased_bytes();
+        assert!(
+            export_leased > 0,
+            "export report must hold a nonzero lease for Report.files"
+        );
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + export_leased,
+            "export Report.files must remain reserved in the shared ledger while Report is live"
+        );
+        let export_json = export_report.to_json();
+        assert_eq!(
+            export_json["files"].as_array().map(Vec::len),
+            Some(3),
+            "export JSON serializes retained files"
+        );
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + export_leased,
+            "export Report.files must stay reserved through Report::to_json"
+        );
+        drop(export_report);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base,
+            "dropping export Report must release its file-list reservation"
+        );
+    }
+
+    #[test]
+    fn escaped_key_matching_has_no_length_limit() {
+        let long_expected = "manifest_custom_field_name_over_sixteen_bytes";
+        let escaped_raw = "manifest\\u005fcustom_field_name_over_sixteen_bytes";
+        let key = JsonStr::Escaped {
+            raw_inner: escaped_raw,
+            decoded_len: long_expected.len(),
+        };
+        assert!(key.eq_ascii(long_expected));
+        assert!(!key.eq_ascii("manifest_custom_field_name_over_sixteen_byteX"));
     }
 }
