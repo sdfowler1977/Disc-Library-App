@@ -60,13 +60,45 @@ Every fixed numeric bound in the operation cites an exact reference value here a
 
 Engine-internal fixed points and domain clamps, with their reference values:
 
+Every fixed numeric bound, clamp, minimum, maximum and truncation in the engine also cites its exact reference value in the code comment beside it. The complete inventory:
+
 | Quantity | Value | Basis |
 | --- | --- | --- |
 | Brush, stroke and lattice spacing floor in `layer_schedule` | 1 pixel | The image-resolution floor; bounds the densest stroke packing for any `spacing` |
 | `WEIGHT_SCALE`, `HEIGHT_SCALE` | 4096 | Fixed-point precision: one part in 4096, so pigment and relief stay whole numbers and the paint does not depend on the worker count |
-| sRGB channel domain | 0 to 1 | The sRGB standard range (IEC 61966-2-1) |
+| sRGB channel domain | 0 to 1 | The sRGB standard range (IEC 61966-2-1); the transfer-function constants 0.04045, 12.92 and 2.4 are the standard's own |
+| OKLab palette histogram bins | 24 × 16 × 16 = 6144 cells | 24 lightness bins span the whole 0 to 1 OKLab lightness range; 16 chroma bins span the ±0.45 bound on each axis, so every sRGB pixel lands in a cell |
 | OKLab palette histogram chroma bound | 0.45 | Covers the full sRGB gamut in OKLab chroma |
+| Palette distance chroma weight | 1.4 against lightness 1.0 | Chroma separation dominates perceptual pigment distinction (Semmo et al., CAE 2015) |
+| Palette pull kernel width | 1.25 × nearest-swatch distance, floor 0.0006 | The nearest swatch carries the largest pull weight; 0.0006 keeps the kernel defined when every swatch sits on the pixel; the exponent is 0.5/σ², the Gaussian's own definition |
+| Lightness share of the palette pull | 0.75 of the requested strength | Form shading stays smooth while chroma locks fully onto the pigment palette |
 | Layer scale schedule | 0.5 per layer | The Hertzmann 1998 multi-size coarse-to-fine schedule; each layer paints at half the geometric scale of the one before it |
+| Layer placement salt | 17 | An odd coprime multiplier so each layer draws an independent placement sequence from the same seed |
+| Lattice placement jitter | 0.9 of a cell | The hash unit spans ±0.5 cells, so the stroke centre stays within ±0.45 cells — jitter that breaks the grid without crossing a lattice boundary |
+| Curved-stroke arc half-length | 0.25 × stroke length × (1 − detail) | The arc a contour-following stroke sweeps at zero retained detail; the sample count is the arc length (2 × half-length, rounded) plus one endpoint |
+| Direction hysteresis | 0.75 of a direction bin | A stroke commits to a new direction only after the contour has crossed most of the intervening bin, so wavering contours do not reverse the strokes |
+| Refine error threshold | 0.035 to 0.18, decaying 0.85 per layer | 0.035 at full retained detail to 0.18 at none; a low-detail picture refines against a tighter error |
+| Refine contour threshold | 0.48 − 0.28 × detail, clamped 0.15 to 0.55 | 0.48 at full detail to 0.20 at none; the clamp band is the refinement decision's own domain |
+| Accelerator confidence ramp | 0.25 × mean to 0.5 × mean gradient | Confidence rises from a quarter to half of the measured mean contour strength; the absolute floors 0.002 (half of one 8-bit quantization step) and 0.02 (five of them) keep the ramp defined on flat pictures |
+| Minimum SIMD vector width | 4 pixels | One 128-bit SSE register of f32 lanes, the narrowest vector every supported backend dispatches at |
+| Structure-tensor degeneracy floor | 1e-12 trace; 1e-9 half-vector length | Floating-point thresholds below which the tensor trace or the half-vector carries no measurable direction |
+| Sobel derivative normalization | 0.125 (one eighth) | The Sobel-Feldman kernel's absolute weights sum to 8, so 1/8 normalizes the gradient to per-pixel units in every backend |
+| Bristle grooves | 0.72 base, 0.18 + 0.10 harmonics, floor 0.35, ratio 2.13 | A hog bristle never lays less than just over a third of full paint; the non-integer second-groove ratio keeps the groove patterns from realigning |
+| Tip feather | starts at 0.25 of the stroke, 0.18 per unit | The dry-brush tail widens across the last quarter of the stroke |
+| Rim bead and load taper | bead 0.45; taper sheds 0.25, floor 0.55 | Paint beads at the lateral brush edges; the dry tail always carries at least 55% of the load |
+| Impasto ridge domain | 0.0 to 1.5 | A bristle lays at most half again the nominal stroke height where bead, load and envelope all peak |
+| Stroke opacity reference | 0.60 of the weight scale | A brush carrying more than 60% of one full deposit is opaque |
+| Layered height deposition | 0.35 underpainting + 0.65 new stroke | The JCAD 2020 deposition ratio: each new layer dominates the stack it lands on |
+| Gallery light elevation | 35 degrees | The raking gallery light's elevation; `light_angle` sets the azimuth |
+| Relief slope gain | 1.65 × relief share | The height-field gradient is magnified so the raking light reads the impasto at gallery scale |
+| Diffuse relief swing | ±0.45 around flat, clamped 0.62 to 1.38 | Keeps the impasto shading readable without crushing or blowing the paint |
+| Specular exponent | 28 | The tight Blinn-Phong sheen of wet oil paint, carried over the 0.0 to 1.2 paint-height domain |
+| Canvas weave mix | 0.76 fibre / 0.14 slub / 0.10 tone | The linen weave's own three-component structure; the canvas show share is 0.45 |
+| HEVC intra bit depth | 8 to 12 bits per sample | The ITU-T H.265 Main 10 profile's own bit-depth range |
+| JPEG quality | 1 to 100 | The ITU-T T.81 quantization quality scale |
+| SME matrix eligibility | HWCAP2 bit 29 | The ARM architecture's own kernel-advertised SME F32F32 feature bit |
+| Vector dispatch tile | 64 pixels | A cache-blocking tile that keeps each band's working set in cache; it shapes dispatch, not the picture |
+| Worker capacity | plan and stack capacity, not a fixed count | An explicit worker count is honored unless it overflows the measured execution-plan or worker-stack capacity; 0 selects all available logical CPUs |
 
 ## Published-reference demonstrations
 

@@ -5440,6 +5440,9 @@ fn oil_paint_matrix_features() -> (bool, bool) {
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // The exact reference value is the ARM architecture's own HWCAP2 bit
+        // 29 (1 << 29), the kernel-advertised SME F32F32 outer-product
+        // feature; without it the streaming matrix path is not eligible.
         const HWCAP2_SME_F32F32: usize = 1 << 29;
         if arm_hwcap2() & HWCAP2_SME_F32F32 == 0 {
             return (false, false);
@@ -5672,6 +5675,9 @@ unsafe fn oil_paint_luma_row_sse42(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sve")]
 unsafe fn oil_paint_luma_row_sve(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    // 64 is the exact reference value: a 64-pixel cache-blocking tile, the
+    // dispatch unit that keeps each band's working set in cache while the
+    // vector kernel streams through it. It shapes dispatch, not the picture.
     const TILE: usize = 64;
     let n = rgb.len().min(out.len());
     let mut r_tile = [0.0f32; TILE];
@@ -5963,6 +5969,10 @@ fn oil_paint_structure_tensor_pixel_scalar(
         - (upper[left] + 2.0 * middle[left] + lower[left]);
     let vertical = (lower[left] + 2.0 * lower[x] + lower[right])
         - (upper[left] + 2.0 * upper[x] + upper[right]);
+    // 0.125 (one eighth) is the exact reference value: the Sobel-Feldman
+    // derivative kernel's absolute weights sum to 8 (1+2+1 on each of the two
+    // sides), so the 1/8 factor normalizes the gradient to per-pixel units.
+    // Every vector backend applies the same eighth.
     let gx = horizontal * 0.125;
     let gy = vertical * 0.125;
     jxx[x] = gx * gx;

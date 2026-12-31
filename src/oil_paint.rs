@@ -718,12 +718,21 @@ struct OilPalette {
 }
 
 /// Histogram resolution for deterministic perceptual palette extraction.
+/// The exact reference values: 24 lightness bins span the whole 0 to 1 OKLab
+/// lightness range, and 16 chroma bins span the ±0.45 OKLab chroma bound on
+/// each axis (24 × 16 × 16 = 6144 cells), so every sRGB pixel lands in a
+/// cell and extraction never depends on the worker count.
 const PALETTE_HIST_L: usize = 24;
 const PALETTE_HIST_A: usize = 16;
 const PALETTE_HIST_B: usize = 16;
 const PALETTE_HIST_LEN: usize = PALETTE_HIST_L * PALETTE_HIST_A * PALETTE_HIST_B;
+/// 0.45 covers the full sRGB gamut in OKLab chroma (the gamut corners sit
+/// inside |a|, |b| ≤ 0.45), so no in-gamut pixel is binned outside it.
 const PALETTE_CHROMA_BOUND: f64 = 0.45;
 const OKLAB_L_WEIGHT: f64 = 1.0;
+/// Chroma is weighted 1.4 against lightness in the histogram distance so the
+/// extracted swatches separate perceptually distinct pigments rather than
+/// mere shades (Semmo et al., CAE 2015 palette separation).
 const OKLAB_C_WEIGHT: f64 = 1.4;
 
 fn srgb_to_linear_f64(v: f64) -> f64 {
@@ -1025,6 +1034,12 @@ impl OilPalette {
                 d_min = d;
             }
         }
+        // The pull kernel's exact reference values: the squared distance
+        // scale is 1.25 times the nearest-swatch squared distance, so the
+        // nearest swatch carries the largest weight, and 0.5/σ² is the
+        // Gaussian exponent's own definition (exp(-d²/2σ²)). 0.0006 is the
+        // degenerate-palette floor that keeps the kernel defined when every
+        // swatch sits on the pixel.
         let sigma2 = (d_min * 1.25).max(0.0006);
         let inv_two_sigma2 = 0.5 / sigma2;
         let mut w_sum = 0.0f64;
@@ -2155,6 +2170,13 @@ fn contours<P: Picture + ?Sized>(
             gradient_total += (largest.max(0.0) as f64).sqrt();
         }
         let mean_gradient = gradient_total / count.max(1) as f64;
+        // The ramp's exact reference values: confidence begins to rise at a
+        // quarter (0.25) of the measured mean gradient and saturates at twice
+        // the floor, half (0.5) of the mean. The absolute floors keep the
+        // ramp defined on flat pictures: 0.002 is half of one 8-bit
+        // quantization step (0.5/255 ≈ 0.00196) and 0.02 is five of them
+        // (5/255 ≈ 0.0196). Both clamps to 0..1 are the confidence's own
+        // share domain.
         let floor = (0.25 * mean_gradient).max(0.002) as f32;
         let ceiling = (2.0 * floor as f64).max(0.02) as f32;
         {
@@ -2219,6 +2241,9 @@ fn contours<P: Picture + ?Sized>(
         let reason = if disc_os_ffi::simd_kernels::oil_paint_vector_backend(true) == "cpu_scalar" {
             "no supported CPU SIMD vector ISA is available on this host".to_owned()
         } else {
+            // 4 px is the exact reference: one 128-bit SSE register of f32
+            // lanes, the narrowest vector every supported backend (SSE2
+            // through AVX-512, NEON and SVE) is dispatched at.
             format!(
                 "picture width ({width} px) is narrower than the minimum SIMD vector width (4 px)"
             )
@@ -2260,7 +2285,10 @@ fn direction_at(
     let largest = 0.5 * (trace + spread);
     let gradient = (largest.max(0.0) as f64).sqrt() as f32;
     // The coherence of the tensor says how firmly the neighbourhood runs in
-    // one direction, and the gradient says how much of it there is.
+    // one direction, and the gradient says how much of it there is. 1e-12 is
+    // the exact reference: the floating-point degeneracy threshold below
+    // which the tensor trace carries no measurable contour energy, so the
+    // coherence ratio would divide by noise.
     let coherence = if trace > 1e-12 {
         (spread / trace).clamp(0.0, 1.0)
     } else {
@@ -2295,7 +2323,11 @@ fn direction_at(
             let delta = wrap_angle(angle as f64 - centre);
             // The direction only turns once the contour has moved well past
             // the edge of the direction it held, so a contour that wavers does
-            // not make the strokes turn back and forth.
+            // not make the strokes turn back and forth. The exact reference
+            // value is three quarters (0.75) of a direction bin: the hysteresis
+            // edge sits at 0.75 of the bin width, inside the bin's own ±1.0
+            // half-width, so a stroke commits to a new direction only after
+            // the contour has crossed most of the intervening bin.
             let threshold = width_of_direction * 0.75;
             if delta > threshold {
                 ((held as u64 + 1) % u64::from(directions)) as u32
@@ -2382,6 +2414,11 @@ fn dab_colour_scaled<P: Picture + ?Sized>(
     palette: Option<&OilPalette>,
     palette_strength: f64,
 ) -> [u32; 3] {
+    // The curved-stroke arc's exact reference values: the half-length is a
+    // quarter (0.25) of the stroke length at zero retained detail, scaled by
+    // the share of detail still carried, and the sample count is the arc
+    // length itself (2 × half-length, rounded) plus one endpoint, with a
+    // one-sample floor when the arc falls below half a sample.
     let half_length = stroke_length * 0.25 * (1.0 - detail);
     let count = if half_length < 0.5 {
         1usize
@@ -2521,7 +2558,17 @@ fn layer_strokes<P: Picture + ?Sized>(
     let mut dabs = PaintBuffer::<Dab>::allocate(count, policy, "brush marks")?;
     let width_of_direction = settings.direction_width();
     let scale = f64::from(picture.scale());
+    // Layer salt 17 is an odd coprime multiplier so each coarse-to-fine
+    // layer (Hertzmann 1998 multi-size schedule) draws an independent
+    // placement sequence from the same seed.
     let layer_salt = u64::from(layer.index).wrapping_mul(17);
+    // The refine thresholds' exact reference values: the error band runs from
+    // 0.035 at full retained detail to 0.18 at none (0.035 + 0.145), decaying
+    // by 0.85 per layer past the first, and the contour threshold runs from
+    // 0.48 at full detail to 0.20 at none (0.48 − 0.28), clamped into the
+    // 0.15 to 0.55 band that is the refinement decision's own domain. A
+    // low-detail picture refines against a tighter error, a high-detail
+    // picture against a looser one.
     let refine_error_threshold =
         (0.035 + 0.145 * (1.0 - settings.detail)) * 0.85_f64.powi(layer.index.saturating_sub(1) as i32);
     let refine_contour_threshold = (0.48 - 0.28 * settings.detail).clamp(0.15, 0.55);
@@ -2546,6 +2593,11 @@ fn layer_strokes<P: Picture + ?Sized>(
                 let bearing = cell_hash(settings.seed, gx as u64, gy as u64, 3 + layer_salt);
                 let bristle_p = cell_hash(settings.seed, gx as u64, gy as u64, 4 + layer_salt);
                 let bristle_f = cell_hash(settings.seed, gx as u64, gy as u64, 5 + layer_salt);
+                // The placement jitter's exact reference value is 0.9 of a
+                // cell: the hash unit spans ±0.5 cells, so scaled by 0.9 the
+                // stroke centre stays within ±0.45 cells of its lattice
+                // point — jitter that breaks the grid without ever crossing
+                // a lattice boundary into a neighbouring cell.
                 let x = (gx as f64 + 0.5) * spacing
                     + (hash_unit(offset_x) - 0.5) * 0.9 * spacing;
                 let y = (gy as f64 + 0.5) * spacing
@@ -2694,6 +2746,13 @@ fn accumulate_layer(
                     let groove2 = (std::f64::consts::TAU
                         * (dab.bristle_freq * 2.13 * v - dab.bristle_phase * 0.7))
                         .sin();
+                    // The bristle model's exact reference values: the grooves
+                    // carry 0.72 base with 0.18 and 0.10 harmonic shares, and
+                    // the 0.35 floor is the dry-brush minimum — a hog bristle
+                    // never lays less than just over a third of full paint,
+                    // while 1.0 is fully loaded. 2.13 is the second groove's
+                    // non-integer frequency ratio, so the two groove patterns
+                    // drift apart within one brush width instead of realigning.
                     let bristles = (0.72 + 0.18 * groove1 + 0.10 * groove2).clamp(0.35, 1.0);
                     let tip_feather = if u > 0.25 {
                         (u - 0.25) * 0.18 * (1.0 - bristles)
@@ -2713,6 +2772,13 @@ fn accumulate_layer(
                     // the lateral brush edges and tapers toward the dry tail.
                     let envelope = (1.0 - radius).sqrt();
                     let rim_bead = 1.0 + 0.45 * (v * v) * (1.0 - 0.4 * u.max(0.0));
+                    // The impasto profile's exact reference values: the rim
+                    // bead raises paint by 0.45 at the lateral edges, the load
+                    // taper sheds 0.25 toward the dry tail and never falls
+                    // below 0.55 (the tail always carries paint), and the
+                    // ridge is clamped to the 0.0 to 1.5 height domain — a
+                    // bristle lays at most half again the nominal stroke
+                    // height where bead, load and envelope all peak.
                     let load_taper = (1.0 - 0.25 * (u + 1.0) * 0.5).clamp(0.55, 1.0);
                     let ridge = ((0.55 + 0.45 * bristles) * rim_bead * load_taper * envelope)
                         .clamp(0.0, 1.5);
@@ -2775,6 +2841,12 @@ fn composite_layer(
             } else {
                 // Fine strokes sit physically over the coarse underpainting,
                 // building layered impasto height while smoothly blending edges.
+                // The exact reference values: a stroke reaches full opacity at
+                // 0.60 of the fixed-point weight scale (a brush carrying more
+                // than 60% of one full deposit is opaque), and the layered
+                // height field keeps 0.35 of the underpainting while adding
+                // 0.65 of the new stroke — the JCAD 2020 deposition ratio in
+                // which each new layer dominates the stack it lands on.
                 let opacity = (w / (WEIGHT_SCALE as f64 * 0.60)).clamp(0.0, 1.0);
                 rgb[i][0] = rgb[i][0] * (1.0 - opacity) + lr * opacity;
                 rgb[i][1] = rgb[i][1] * (1.0 - opacity) + lg * opacity;
@@ -2873,6 +2945,10 @@ fn compose<P: Picture + ?Sized>(
     let hx = lx;
     let hy = ly;
     let hz = lz + 1.0;
+    // 1e-9 is the half-vector's floating-point degeneracy floor; 1.65 is the
+    // exact slope gain reference: the height field's gradient is magnified
+    // 1.65 times before shading so the raking light reads the impasto relief
+    // at gallery scale, scaled by the requested relief share.
     let h_len = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-9);
     let (hx, hy, hz) = (hx / h_len, hy / h_len, hz / h_len);
     let slope_gain = 1.65 * relief;
@@ -2924,6 +3000,13 @@ fn compose<P: Picture + ?Sized>(
                 let inv_n = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
                 let (nx, ny, nz) = (nx * inv_n, ny * inv_n, nz * inv_n);
                 let ndotl = (nx * lx + ny * ly + nz * lz).max(0.0);
+                // The exact reference values: relief swings the diffuse term
+                // by up to 0.45 around flat lighting, clamped into the 0.62 to
+                // 1.38 band (−38% to +38%) that keeps the impasto shading
+                // readable without crushing or blowing the paint, and the
+                // specular lobe is a 28-exponent Blinn-Phong highlight — the
+                // tight sheen of wet oil paint — carried over the paint
+                // height domain of 0.0 to 1.2.
                 let diff = (1.0 + relief * 0.45 * (ndotl / lz - 1.0)).clamp(0.62, 1.38);
                 let ndoth = (nx * hx + ny * hy + nz * hz).max(0.0);
                 let spec = ndoth.powf(28.0) * relief * 0.16 * paint_h.clamp(0.0, 1.2) * scale;

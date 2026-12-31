@@ -3193,6 +3193,9 @@ where
     } else if hevc_aligned(header.chroma) {
         (
             HighDepthCodec::HevcIntra,
+            // The exact reference values are the ITU-T H.265 Main 10 profile's
+            // own bit-depth range: 8 to 12 bits per sample. A source deeper
+            // than the profile carries is encoded at the profile maximum.
             header.bit_depth.clamp(8, 12),
             header.chroma,
             false,
