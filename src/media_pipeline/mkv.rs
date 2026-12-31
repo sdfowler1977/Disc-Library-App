@@ -21,6 +21,9 @@ use super::profile::Colour;
 
 type R<T> = Result<T, String>;
 
+#[path = "mkv_soundtrack.rs"]
+pub mod soundtrack;
+
 // ---------------------------------------------------------------------------
 // EBML Variable-Length Integer (VINT) & Element Encoding
 // ---------------------------------------------------------------------------
