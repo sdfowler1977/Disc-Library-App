@@ -10397,6 +10397,11 @@ fn operation_tool_layout_scaling(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_studio_compositor(entry: &mut V) {
+    entry["inputSchema"] = crate::engine_cli::studio_compositor_input_schema();
+}
+
+#[inline(never)]
 fn operation_tool_scene_collections(entry: &mut V) {
     entry["inputSchema"]["additionalProperties"] = json!(false);
     entry["inputSchema"]["properties"] = json!({
@@ -10733,6 +10738,48 @@ fn operation_tool_auto_reframe(entry: &mut V) {
         }),
     );
     entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+}
+
+#[inline(never)]
+fn operation_tool_emboss_effect(entry: &mut V) {
+
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert("source".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("output".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("angle".into(), json!({"type": "number", "minimum": 0.0}));
+                for key in ["strength", "depth", "contrast", "blend"] {
+                    props.insert(key.into(), json!({"type": "number", "minimum": 0.0}));
+                }
+                props.insert("grayscale".into(), json!({"type": "boolean"}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+                props.insert("time_range_start".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert("time_range_end".into(), json!({"type": "number", "minimum": 0.0}));
+                props.insert(
+                    "keyframes".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["time"],
+                            "properties": {
+                                "time": {"type": "number", "minimum": 0.0},
+                                "angle": {"type": "number", "minimum": 0.0},
+                                "strength": {"type": "number", "minimum": 0.0},
+                                "depth": {"type": "number", "minimum": 0.0},
+                                "contrast": {"type": "number", "minimum": 0.0},
+                                "blend": {"type": "number", "minimum": 0.0},
+                                "grayscale": {"type": "boolean"}
+                            }
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+
 }
 
 #[inline(never)]
@@ -11159,6 +11206,12 @@ fn operation_tool_caption_burn_in(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_replay_gain_tagging(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = crate::replay_gain_tagging::properties();
+}
+
+#[inline(never)]
 fn operation_tool_loudness_normalizer(entry: &mut V) {
     entry["inputSchema"]["additionalProperties"] = json!(false);
     let mut props = serde_json::Map::new();
@@ -11259,6 +11312,26 @@ fn operation_tool_loudness_normalizer(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_declipping(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type":"string","enum":["render","analyze"]},
+                    "source": {"type":"string","minLength":1},
+                    "output": {"type":"string","minLength":1},
+                    "track": {"type":"integer","minimum":0},
+                    "threshold": {"type":"number","exclusiveMinimum":0},
+                    "negative_threshold": {"type":"number","exclusiveMinimum":0},
+                    "sensitivity": {"type":"number","minimum":0,"maximum":1},
+                    "min_run": {"type":"integer","minimum":1},
+                    "max_lift_db": {"type":"number","exclusiveMinimum":0},
+                    "headroom_db": {"type":"number","minimum":0},
+                    "workers": {"type":"integer","minimum":0},
+                    "resource_mode": {"type":"string","enum":["auto","standard","performance","yolo"]},
+                    "overwrite": {"type":"boolean"}
+                });
+}
+
 fn operation_tool_audio_vibrato(entry: &mut V) {
     entry["inputSchema"] = crate::vibrato::schema();
 }
@@ -11596,6 +11669,91 @@ fn operation_tool_surround_upmix(entry: &mut V) {
         props.insert(flag_key.into(), json!({"type": "boolean"}));
     }
     props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert(
+        "format".into(),
+        json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+    );
+    props.insert(
+        "bitrate_kbps".into(),
+        json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+    );
+    props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+    props.insert(
+        "resource_mode".into(),
+        json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+    );
+    entry["inputSchema"]["properties"] = V::Object(props);
+}
+
+#[inline(never)]
+fn operation_tool_flanger_effect(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    let mut props = serde_json::Map::new();
+    props.insert("input".into(), json!({"type": ["object", "string"]}));
+    props.insert(
+        "action".into(),
+        json!({"type": "string", "enum": ["render", "monitor"]}),
+    );
+    for path_key in ["source", "output", "output_directory", "report"] {
+        props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+    }
+    props.insert(
+        "sources".into(),
+        json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+    );
+    props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+    props.insert(
+        "rate_hz".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep rate in hertz, zero is the floor and every nonnegative rate is read"}),
+    );
+    props.insert(
+        "depth_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Sweep depth in milliseconds, zero is no depth"}),
+    );
+    props.insert(
+        "base_delay_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Base delay in milliseconds, zero is no base delay"}),
+    );
+    props.insert(
+        "feedback".into(),
+        json!({"type": "number", "minimum": 0, "description": "Comb feedback, zero is no feedback and no value is capped"}),
+    );
+    props.insert(
+        "mix".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is dry, 1 is wet"}),
+    );
+    props.insert(
+        "waveform".into(),
+        json!({"type": "string", "enum": ["sine", "triangle"]}),
+    );
+    props.insert(
+        "phase".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "Starting position in the oscillator's one turn"}),
+    );
+    props.insert("link_channels".into(), json!({"type": "boolean"}));
+    props.insert(
+        "stereo_spread".into(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "description": "0 is one oscillator, 1 is half a turn (180 degrees) apart"}),
+    );
+    props.insert(
+        "output_gain_db".into(),
+        json!({"type": "number", "description": "Output trim in decibels, the whole finite range is read"}),
+    );
+    props.insert(
+        "peak_ceiling_db".into(),
+        json!({"type": "number", "maximum": 0, "description": "Peak ceiling in dBFS, 0 dBFS is full scale"}),
+    );
+    props.insert(
+        "smoothing_ms".into(),
+        json!({"type": "number", "minimum": 0, "description": "Smoothing time in milliseconds, zero moves the figures at once"}),
+    );
+    props.insert(
+        "track".into(),
+        json!({"type": "integer", "minimum": 0, "description": "Zero-based physical audio track, omitted for all"}),
+    );
+    for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+        props.insert(flag_key.into(), json!({"type": "boolean"}));
+    }
     props.insert(
         "format".into(),
         json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
@@ -12468,6 +12626,14 @@ fn operation_tool_ad_breaks(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_crate_post_save_verification_operation(entry: &mut V) {
+
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::post_save_verification::properties();
+
+}
+
+#[inline(never)]
 fn operation_tool_crate_iso_archive_operation(entry: &mut V) {
     entry["inputSchema"]["additionalProperties"] = json!(false);
     entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
@@ -13252,6 +13418,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("output_projector", operation_tool_output_projector),
     ("restore_presets", operation_tool_restore_presets),
     ("layout_scaling", operation_tool_layout_scaling),
+    ("studio_compositor", operation_tool_studio_compositor),
     ("scene_collections", operation_tool_scene_collections),
     ("scene_cut", operation_tool_scene_cut),
     (
@@ -13262,6 +13429,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("vhs_calibration", operation_tool_vhs_calibration),
     ("vhs_restore", operation_tool_vhs_calibration),
     ("auto_reframe", operation_tool_auto_reframe),
+    ("emboss_effect", operation_tool_emboss_effect),
     ("recording_pause", operation_tool_recording_pause),
     ("ab_compare", operation_tool_ab_compare),
     ("color_scopes", operation_tool_color_scopes),
@@ -13270,7 +13438,9 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
         operation_tool_motion_tracking_masks,
     ),
     ("caption_burn_in", operation_tool_caption_burn_in),
+    ("replay_gain_tagging", operation_tool_replay_gain_tagging),
     ("loudness_normalizer", operation_tool_loudness_normalizer),
+    ("audio_declipping", operation_tool_audio_declipping),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
     (
@@ -13278,6 +13448,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
         operation_tool_audio_stereo_widening,
     ),
     ("surround_upmix", operation_tool_surround_upmix),
+    ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
     ("radio_hub", operation_tool_radio_hub),
     ("podcast_hub", operation_tool_podcast_hub),
@@ -13301,6 +13472,10 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),
     ("ad_breaks", operation_tool_ad_breaks),
+    (
+        crate::post_save_verification::OPERATION,
+        operation_tool_crate_post_save_verification_operation,
+    ),
     (
         crate::iso_archive::OPERATION,
         operation_tool_crate_iso_archive_operation,
@@ -13482,7 +13657,26 @@ impl App for Desktop {
     fn operation_error(&self, name: &str, request: &V, error: String) -> String {
         crate::engine_cli::operation_error(name, request, error)
     }
-    fn dispatch_cancellable(&self, k: &str, x: &V, cancel: &std::sync::atomic::AtomicBool) -> R<V> {
+    fn dispatch_cancellable(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<V> {
+        if k == "audio_bitcrusher" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));
+        }
+        if k == "replay_gain_tagging" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::replay_gain_tagging::operation(&merged, cancel);
+        }
+        if k == "audio_declipping" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::audio_declipping_media::operation(&merged, Some(cancel));
+        }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

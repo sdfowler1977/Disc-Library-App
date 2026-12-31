@@ -1051,10 +1051,7 @@ impl App {
         let preview_peak = if monitoring_muted {
             0.0
         } else {
-            self.preview_audio
-                .recent_peak
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                / 32768.0
+            self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
