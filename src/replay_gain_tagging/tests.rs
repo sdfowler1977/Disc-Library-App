@@ -2,6 +2,7 @@ use super::*;
 use crate::overrides::{test_env_lock, TestDataDir};
 use disc_library::audio_codecs::{flac, PcmTrack};
 use publication::Stage;
+use std::fs;
 
 fn sine(freq: f64, phase: f64, frames: usize) -> Soundtrack {
     Soundtrack::new(
@@ -189,4 +190,90 @@ fn arbitrary_track_splits_preserve_continuous_album_loudness() {
         );
         assert_eq!(album.peak, reference.peak);
     }
+}
+
+#[test]
+fn distinct_sibling_files_are_not_aliases_while_hard_links_and_replacements_are_blocked() {
+    let _lock = test_env_lock();
+    let tmp = TestDataDir::new("gain-identity");
+    let track = sine(1000.0, 0.0, 4800);
+    let flac_bytes = flac::encode_flac(&PcmTrack::new(48000, 1, track.samples)).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // Distinct files created back-to-back with identical content/timestamps must not collide.
+    let src_a = tmp.path.join("a.flac");
+    let src_b = tmp.path.join("b.flac");
+    let dst_a = tmp.path.join("out_a.flac");
+    let dst_b = tmp.path.join("out_b.flac");
+    fs::write(&src_a, &flac_bytes).unwrap();
+    fs::write(&src_b, &flac_bytes).unwrap();
+    fs::write(&dst_a, &flac_bytes).unwrap();
+    fs::write(&dst_b, &flac_bytes).unwrap();
+
+    let sources = vec![
+        (
+            src_a.canonicalize().unwrap(),
+            publication::source(&src_a).unwrap(),
+        ),
+        (
+            src_b.canonicalize().unwrap(),
+            publication::source(&src_b).unwrap(),
+        ),
+    ];
+    let mut stages = Vec::new();
+    for dst in [&dst_a, &dst_b] {
+        let stage = Stage::new(dst, &sources, &stages, true, false).unwrap();
+        stage.write(b"updated", &cancel).unwrap();
+        stages.push(stage);
+    }
+    publication::commit(&mut stages, &cancel).unwrap();
+    assert_eq!(fs::read(&dst_a).unwrap(), b"updated");
+    assert_eq!(fs::read(&dst_b).unwrap(), b"updated");
+    assert_eq!(fs::read(&src_a).unwrap(), flac_bytes);
+    assert_eq!(fs::read(&src_b).unwrap(), flac_bytes);
+
+    // Hard link to a source must be blocked as an alias unless in_place is true.
+    let source_alias = tmp.path.join("alias.flac");
+    fs::hard_link(&src_a, &source_alias).unwrap();
+    let alias_err = Stage::new(&source_alias, &sources, &[], true, false)
+        .err()
+        .expect("hard-linked output must be rejected as a source alias");
+    assert!(alias_err.contains("aliases a source"), "{alias_err}");
+
+    // Hard-linked duplicate album sources must be rejected.
+    let dup_source_req = json!({"action":"analyze","sources":[src_a, source_alias]});
+    let dup_source_err = operation(&dup_source_req, &cancel)
+        .err()
+        .expect("hard-linked album sources must be rejected");
+    assert!(
+        dup_source_err.contains("Duplicate album source"),
+        "{dup_source_err}"
+    );
+
+    // Hard-linked duplicate album outputs must be rejected.
+    let dup_out_1 = tmp.path.join("dup1.flac");
+    let dup_out_2 = tmp.path.join("dup2.flac");
+    fs::write(&dup_out_1, b"prior-output").unwrap();
+    fs::hard_link(&dup_out_1, &dup_out_2).unwrap();
+    let first_stage = Stage::new(&dup_out_1, &sources, &[], true, false).unwrap();
+    let dup_out_err = Stage::new(&dup_out_2, &sources, &[first_stage], true, false)
+        .err()
+        .expect("hard-linked album outputs must be rejected");
+    assert!(
+        dup_out_err.contains("Duplicate album output"),
+        "{dup_out_err}"
+    );
+    assert_eq!(fs::read(&dup_out_1).unwrap(), b"prior-output");
+
+    // Replacing a file with a new file of identical length must fail unchanged().
+    let watch = tmp.path.join("watch.bin");
+    fs::write(&watch, b"12345678").unwrap();
+    let before = publication::source(&watch).unwrap();
+    publication::unchanged(&watch, &before).unwrap();
+    fs::remove_file(&watch).unwrap();
+    fs::write(&watch, b"abcdefgh").unwrap();
+    let changed_err = publication::unchanged(&watch, &before)
+        .err()
+        .expect("replaced file must fail unchanged()");
+    assert!(changed_err.contains("File changed"), "{changed_err}");
 }

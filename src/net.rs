@@ -1039,6 +1039,8 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "replay_gain_tagging"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_vibrato"
+                | "audio_stereo_widening"
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"

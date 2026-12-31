@@ -9,7 +9,6 @@ use crate::memory_budget::{self, BudgetLease, ResourceMode};
 use disc_library::replay_gain::{edit, Format, Tags};
 use disc_os_ffi::audio_out::AudioOutputSink;
 use serde_json::{json, Map, Value};
-use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -71,34 +70,31 @@ fn path(value: &Value) -> R<PathBuf> {
     Ok(path)
 }
 
-fn inputs(x: &Value) -> R<Vec<(PathBuf, Metadata)>> {
+fn inputs(x: &Value) -> R<Vec<(PathBuf, publication::Snapshot)>> {
     let values: &[Value] = match (x.get("source"), x.get("sources").and_then(Value::as_array)) {
         (Some(one), None) => std::slice::from_ref(one),
         (None, Some(many)) if !many.is_empty() => many,
         _ => return Err("Provide one source or a nonempty sources list in album order".into()),
     };
-    let mut files = Vec::new();
+    let mut files: Vec<(PathBuf, publication::Snapshot)> = Vec::new();
     for value in values {
         let p = path(value)?;
-        let m = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if !m.is_file() || m.len() == 0 {
-            return Err(format!(
-                "Expected a nonempty regular audio file: {}",
-                p.display()
-            ));
-        }
+        let snap = publication::source(&p)?;
         let canonical = p.canonicalize().map_err(|e| e.to_string())?;
-        if files.iter().any(|(s, _)| s == &canonical) {
+        if files
+            .iter()
+            .any(|(s, existing)| s == &canonical || existing.same_identity(&snap))
+        {
             return Err(format!("Duplicate album source: {}", p.display()));
         }
-        files.push((canonical, m));
+        files.push((canonical, snap));
     }
     Ok(files)
 }
 
 fn outputs(
     x: &Value,
-    inputs: &[(PathBuf, Metadata)],
+    inputs: &[(PathBuf, publication::Snapshot)],
     modify: bool,
     in_place: bool,
 ) -> R<Vec<PathBuf>> {

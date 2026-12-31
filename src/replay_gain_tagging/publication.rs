@@ -18,44 +18,121 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn identity(a: &Metadata, b: &Metadata) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+pub(super) struct Snapshot {
+    meta: Metadata,
+    id: FileId,
+}
+
+impl Snapshot {
+    pub(super) fn len(&self) -> u64 {
+        self.meta.len()
+    }
+
+    pub(super) fn same_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.meta.len() == other.meta.len()
+            && self.meta.modified().ok() == other.meta.modified().ok()
+    }
+}
+
+fn inspect(path: &Path, non_regular_error: &str) -> R<Option<Snapshot>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!("{non_regular_error}: {}", path.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+        let id = FileId(meta.dev(), meta.ino());
+        Ok(Some(Snapshot { meta, id }))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        a.created().ok() == b.created().ok()
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = match OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let open_meta = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !open_meta.is_file() || (open_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(format!("{non_regular_error}: {}", path.display()));
+        }
+        let (volume, index) = disc_os_ffi::fs::file_identity(&file)
+            .ok_or_else(|| format!("Cannot identify file: {}", path.display()))?;
+        Ok(Some(Snapshot {
+            meta: open_meta,
+            id: FileId(u64::from(volume), index),
+        }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(format!(
+            "File identity is unsupported on this platform: {}",
+            path.display()
+        ))
     }
 }
 
-fn same(a: &Metadata, b: &Metadata) -> bool {
-    identity(a, b) && a.len() == b.len() && a.modified().ok() == b.modified().ok()
+pub(super) fn source(path: &Path) -> R<Snapshot> {
+    let Some(snap) = inspect(path, "Expected a nonempty regular audio file")? else {
+        return Err(format!(
+            "{}: {}",
+            path.display(),
+            std::io::Error::from(ErrorKind::NotFound)
+        ));
+    };
+    if snap.len() == 0 {
+        return Err(format!(
+            "Expected a nonempty regular audio file: {}",
+            path.display()
+        ));
+    }
+    Ok(snap)
 }
 
-pub(super) fn unchanged(path: &Path, before: &Metadata) -> R<()> {
-    if !path.metadata().is_ok_and(|now| same(&now, before)) {
+pub(super) fn unchanged(path: &Path, before: &Snapshot) -> R<()> {
+    if !inspect(path, "Expected a regular file")
+        .ok()
+        .flatten()
+        .is_some_and(|now| now.same_file(before))
+    {
         return Err(format!("File changed during analysis: {}", path.display()));
     }
     Ok(())
 }
 
-fn existing(path: &Path) -> R<Option<Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(meta)),
-        Ok(_) => Err(format!(
-            "Expected a regular output file: {}",
-            path.display()
-        )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+fn existing(path: &Path) -> R<Option<Snapshot>> {
+    inspect(path, "Expected a regular output file")
 }
 
 pub(super) struct Stage {
     target: PathBuf,
-    prior: Option<Metadata>,
+    prior: Option<Snapshot>,
     dir: PathBuf,
     published: bool,
     retain_prior: bool,
@@ -74,7 +151,7 @@ impl Drop for Stage {
 impl Stage {
     pub fn new(
         target: &Path,
-        sources: &[(PathBuf, Metadata)],
+        sources: &[(PathBuf, Snapshot)],
         staged: &[Stage],
         overwrite: bool,
         in_place: bool,
@@ -89,7 +166,7 @@ impl Stage {
                 || s.prior
                     .as_ref()
                     .zip(prior.as_ref())
-                    .is_some_and(|(a, b)| identity(a, b))
+                    .is_some_and(|(a, b)| a.same_identity(b))
         }) {
             return Err(format!("Duplicate album output: {}", target.display()));
         }
@@ -100,11 +177,11 @@ impl Stage {
             if !in_place
                 && sources
                     .iter()
-                    .any(|(p, m)| p == &target || identity(old, m))
+                    .any(|(p, m)| p == &target || old.same_identity(m))
             {
                 return Err("An output aliases a source. Use in_place for source edits".into());
             }
-            if in_place && !same(old, &sources[staged.len()].1) {
+            if in_place && !old.same_file(&sources[staged.len()].1) {
                 return Err("Source changed before staging".into());
             }
         } else if in_place {
@@ -140,8 +217,8 @@ impl Stage {
             check(cancel)?;
             file.write_all(part).map_err(|e| e.to_string())?;
         }
-        if let Some(meta) = &self.prior {
-            file.set_permissions(meta.permissions())
+        if let Some(prior) = &self.prior {
+            file.set_permissions(prior.meta.permissions())
                 .map_err(|e| e.to_string())?;
         }
         file.sync_all().map_err(|e| e.to_string())
@@ -150,7 +227,7 @@ impl Stage {
     fn publish(&mut self) -> R<()> {
         let pending = self.dir.join("pending");
         if let Some(prior) = &self.prior {
-            if !existing(&self.target)?.is_some_and(|m| same(prior, &m)) {
+            if !existing(&self.target)?.is_some_and(|m| prior.same_file(&m)) {
                 return Err(format!(
                     "Output changed during processing: {}",
                     self.target.display()
