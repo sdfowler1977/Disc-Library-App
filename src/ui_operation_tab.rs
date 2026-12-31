@@ -7410,6 +7410,84 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_playback_loops_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let span = |a: u64, b: u64| {
+        format!(
+            "{:.1}s to {:.1}s",
+            a as f64 / 1000.0,
+            b as f64 / 1000.0
+        )
+    };
+    let budget = |repeats: u64| match repeats {
+        0 => "without end".to_string(),
+        1 => "once".to_string(),
+        count => format!("{count} times"),
+    };
+    let name = response["name"].as_str().unwrap_or("");
+    match response["action"].as_str().unwrap_or("") {
+        "set" => lines.push(format!(
+            "Loop {name:?} saved: {} · repeating {}",
+            span(
+                response["start_ms"].as_u64().unwrap_or(0),
+                response["end_ms"].as_u64().unwrap_or(0),
+            ),
+            budget(response["repeats"].as_u64().unwrap_or(0)),
+        )),
+        "list" => {
+            lines.push(format!(
+                "{} saved loop(s)",
+                response["count"].as_u64().unwrap_or(0)
+            ));
+            if let Some(loops) = response["loops"].as_array() {
+                for entry in loops {
+                    let active = if entry["active"].as_bool().unwrap_or(false) {
+                        " · active"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "  {} · {} · repeating {}{active}",
+                        entry["name"].as_str().unwrap_or(""),
+                        span(
+                            entry["start_ms"].as_u64().unwrap_or(0),
+                            entry["end_ms"].as_u64().unwrap_or(0),
+                        ),
+                        budget(entry["repeats"].as_u64().unwrap_or(0)),
+                    ));
+                }
+            }
+        }
+        "delete" => lines.push(format!("Loop {name:?} deleted.")),
+        "clear" => lines.push(format!(
+            "{} loop(s) cleared for the source.",
+            response["cleared"].as_u64().unwrap_or(0)
+        )),
+        "activate" => lines.push(format!(
+            "Loop {name:?} is the one the item plays."
+        )),
+        "export" => {
+            lines.push(format!(
+                "Loop {name:?} exported: {} · {} track(s)",
+                span(
+                    response["start_ms"].as_u64().unwrap_or(0),
+                    response["end_ms"].as_u64().unwrap_or(0),
+                ),
+                response["tracks"].as_u64().unwrap_or(0),
+            ));
+            lines.push(format!(
+                "Clip length: {:.1}s",
+                response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+            ));
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => lines.push(format!("Loop action {other:?} completed.")),
+    }
+    lines
+}
+
 fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -12101,6 +12179,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "playback_loops" {
+            let lines = format_playback_loops_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "legacy_intake" {
             let lines = format_legacy_intake_lines(resp);
             if !lines.is_empty() {
@@ -12511,6 +12595,7 @@ fn operation_result_lines(
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
+                | "playback_loops"
                 | "halftone_print"
                 | "kaleidoscope"
                 | "tilt_shift"
@@ -13319,6 +13404,15 @@ impl OperationPanel {
                     self.action == "configure"
                         && matches!(key, "power" | "countdown_seconds" | "failed_jobs" | "backend")
                 }
+            });
+            return fields;
+        }
+        if self.kind == "playback_loops" {
+            fields.retain(|field| match *field {
+                "source:path" => true,
+                "name:text" => !matches!(self.action, "list" | "clear"),
+                "output:path" | "overwrite:bool" => self.action == "export",
+                _ => self.action == "set",
             });
             return fields;
         }
@@ -14637,6 +14731,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "playback_loops"
                 | "library_playlists"
                 | "network_delivery"
                 | "dlna"
@@ -15935,13 +16030,20 @@ impl App {
         match crate::comparison::preview(&input, index) {
             Ok(pair) => {
                 let view = self.operation.ab_view.as_mut().expect("open inspection view");
-                view.set_picture(crate::preview_viewport::Picture {
+                let picture = crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
                     pixel_aspect: (1, 1),
                     duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
                         .time_at(pair.frames as u64),
                     cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
-                });
+                };
+                // Moving within this pair must preserve its validated loop marks.
+                if view.viewport.size != picture.size
+                    || view.transport.duration_ms != picture.duration_ms
+                    || view.transport.cadence != picture.cadence
+                {
+                    view.set_picture(picture);
+                }
                 view.transport.seek_frame(pair.index as u64);
                 self.operation.ab_pair = Some(pair);
                 self.operation.result.clear();
@@ -16017,6 +16119,8 @@ impl App {
                     crate::preview_viewport::Control::Scrub => "op:ab:scrub",
                     crate::preview_viewport::Control::Split => "op:ab:split",
                     crate::preview_viewport::Control::Compare => "op:ab:compare",
+                    crate::preview_viewport::Control::MarkA => "op:ab:mark_a",
+                    crate::preview_viewport::Control::MarkB => "op:ab:mark_b",
                 };
                 self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
             }
@@ -16120,6 +16224,7 @@ impl App {
                     self.operation.fields.insert("split_ratio".into(), ratio.to_string());
                 }
                 "op:ab:compare" => { view.comparison.toggle(); }
+                "op:ab:mark_a" | "op:ab:mark_b" => self.run_loop_mark(true, key == "op:ab:mark_a"),
                 _ => return Ok(()),
             }
             if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
@@ -16797,7 +16902,7 @@ impl App {
                 "export"
             } else if value == "captions" {
                 "report"
-            } else if value == "render_delay" {
+            } else if matches!(value, "render_delay" | "playback_loops") {
                 "set"
             } else if value == "source_scroll" {
                 "set"
@@ -19764,6 +19869,13 @@ impl App {
                                 .or_else(|| job["output"].as_str())
                                 .or_else(|| job["saved"].as_str())
                                 .or_else(|| {
+                                    if self.operation.kind == "playback_loops" && v["action"] == "activate" {
+                                        v["source"].as_str()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
                                     v["files"].as_array().and_then(|files| {
                                         files
                                             .iter()
@@ -20245,6 +20357,8 @@ impl App {
                         crate::preview_viewport::Control::Compare => "pv:compare",
                         crate::preview_viewport::Control::Scrub => "pv:scrub",
                         crate::preview_viewport::Control::Split => "pv:split",
+                        crate::preview_viewport::Control::MarkA => "pv:mark_a",
+                        crate::preview_viewport::Control::MarkB => "pv:mark_b",
                     };
                     self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
                 }
@@ -22296,7 +22410,11 @@ impl App {
                 160,
                 40,
                 "op:preview",
-                "Preview output",
+                if self.operation.kind == "playback_loops" && self.operation.action == "activate" {
+                    "Preview loop"
+                } else {
+                    "Preview output"
+                },
                 0,
             );
         }
@@ -22906,6 +23024,7 @@ impl App {
                                     | "audio_route"
                                     | "speech_boost"
                                     | "live_voice_chain"
+                                    | "playback_loops"
                             )
                         {
                             CYAN
@@ -26287,6 +26406,293 @@ mod operation_tests {
         assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
         assert!(app.preview_pointer_release());
         assert!(app.operation.preview_view.comparison.enabled);
+    }
+
+    #[test]
+    fn playback_loop_keeps_explicit_marks_inside_an_automatic_intro_skip() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        use crate::intro_credits_markers::store::{sidecar_path_for, Marker, MarkerStore};
+        use crate::settings_registry::SettingValue;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-intro");
+        let path = data.path.join("recording.wav");
+        let mut samples = vec![-0.5; 48_000];
+        samples[36_000..].fill(0.25);
+        write_wave(&path, &Soundtrack::new(48_000, 1, samples), WaveFormat::Float32).unwrap();
+        let mut store = MarkerStore::new(&path);
+        store.markers.push(Marker::from_value(&json!({
+            "kind":"intro", "start_ms":0, "end_ms":750
+        })).unwrap());
+        store.save(&sidecar_path_for(&path), false).unwrap();
+
+        let mut app = App::new(start(true));
+        app.studio_settings.set_user("audio.monitoring_device", SettingValue::Text("Disabled".into())).unwrap();
+        app.studio_settings.set_user("intro_credits_markers.auto_skip", SettingValue::Bool(true)).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        app.operation.preview = Some(path.clone());
+        let play = |app: &mut App| {
+            app.action("op:preview").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                app.poll();
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(app.preview_audio.error, None);
+            app.preview_audio.sink.as_ref().unwrap().recent_pcm_i16()
+        };
+
+        // Ordinary playback skips the intro's sound along with its pictures.
+        let tail = play(&mut app);
+        assert_eq!(app.preview_audio.samples, 12_000);
+        assert!(tail.iter().all(|&s| s == 8192));
+        crate::playback_loops::operation(&json!({"action":"set","source":path,
+            "name":"theme","start_ms":100,"end_ms":200,"repeats":1})).unwrap();
+        crate::playback_loops::operation(&json!({"action":"activate","source":path,"name":"theme"})).unwrap();
+        let repeated = play(&mut app);
+        assert_eq!(app.preview_view.transport.loop_completed(), 2);
+        assert_eq!(repeated.len(), 200 * 48 * 2);
+        assert!(repeated.iter().all(|&s| s == -16384));
+        assert!(app.preview_view_command("pv:skip_intro"));
+        assert!(app.paused && app.ms >= 700);
+        app.action("close").unwrap();
+    }
+
+    #[test]
+    fn playback_loop_repeats_decoded_sound_at_both_marks_with_the_picture() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        use serde_json::json;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-sound");
+        let mut clip = crate::footage::read(&crate::guided::tests::playback(&data.path, true)).unwrap();
+        let samples = (0..48_000)
+            .flat_map(|frame| {
+                let v = ((frame % 283) as f32 - 141.0) / 256.0;
+                [v, -v]
+            })
+            .collect();
+        let sound = Soundtrack::new(48_000, 2, samples);
+        let wave = data.path.join("audio.wav");
+        write_wave(&wave, &sound, WaveFormat::Float32).unwrap();
+        clip.audio.push(sound);
+        let movie = data.path.join("movie.mp4");
+        crate::footage::write(&movie, &clip, 1600).unwrap();
+
+        for path in [&movie, &wave] {
+            // Both marks fall within audio packets and between picture times.
+            crate::playback_loops::operation(&json!({"action":"set","source":path,"name":"sample",
+                "start_ms":251,"end_ms":342,"repeats":1}))
+            .unwrap();
+            crate::playback_loops::operation(&json!({"action":"activate","source":path,"name":"sample"}))
+                .unwrap();
+            let mut app = App::new(start(true));
+            app.studio_settings
+                .set_user(
+                    "audio.monitoring_device",
+                    crate::settings_registry::SettingValue::Text("Disabled".into()),
+                )
+                .unwrap();
+            app.action("operations_page").unwrap();
+            app.action("op:kind:playback_loops").unwrap();
+            app.operation.preview = Some(path.clone());
+            app.action("op:preview").unwrap();
+            assert_eq!(app.preview_view.transport.loop_spec(), Some((251, 342, 1)));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                app.poll();
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(app.preview_audio.error, None);
+            assert!(app.paused && app.ms == 342);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.viewport.stats().published >= 2);
+            let sink = app.preview_audio.sink.as_ref().unwrap();
+            assert_eq!(sink.stats().samples_written, 2 * 91 * 48);
+            let pcm = sink.recent_pcm_i16();
+            let (first, second) = pcm.split_at(91 * 48 * 2);
+            assert!(first.iter().any(|x| x.unsigned_abs() > 1000));
+            assert!(first == second, "the repeat must emit the same PCM span");
+            if path == &wave {
+                let expected = clip.audio[0].samples[251 * 96..342 * 96]
+                    .iter()
+                    .map(|v| (v * 32768.0) as i16);
+                assert!(first.iter().copied().eq(expected));
+                let mut canvas = Canvas::new(1200, 750);
+                app.draw(&mut canvas);
+                if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                    let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+                    fs::write(PathBuf::from(dir).join("loop-sound.png"), image).unwrap();
+                }
+                assert!(app.hits.iter().any(|hit| hit.action == "pause"));
+                app.action("pause").unwrap();
+                while app.preview_audio.samples == pcm.len() as u64 {
+                    assert!(Instant::now() < deadline && app.stream.is_some());
+                    app.poll();
+                    thread::sleep(Duration::from_millis(3));
+                }
+                app.action("pause").unwrap();
+                let paused_at = app.preview_audio.samples;
+                assert!(app.preview_audio.sink.as_ref().unwrap().stats().paused);
+                app.action("pv:step_forward").unwrap();
+                assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+                app.poll();
+                assert_eq!(app.preview_audio.samples, paused_at);
+            }
+            app.action("close").unwrap();
+            assert!(app.preview_audio.sink.is_none());
+        }
+    }
+
+    #[test]
+    fn playback_loop_export_only_replaces_a_clip_after_the_toggle_is_selected() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-export");
+        let source = data.path.join("recording.wav");
+        let output = data.path.join("excerpt.flac");
+        write_wave(
+            &source,
+            &Soundtrack::new(48_000, 1, vec![0.25; 48_000]),
+            WaveFormat::Pcm16,
+        )
+        .unwrap();
+        crate::playback_loops::operation(&serde_json::json!({"action":"set","source":source,
+            "name":"part","start_ms":100,"end_ms":500}))
+        .unwrap();
+        fs::write(&output, b"earlier clip").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert!(!app.operation.visible_fields().contains(&"overwrite:bool"));
+        app.action("op:action:export").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("name", "part"),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
+        assert!(!app.operation.effective_bool("overwrite"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("loop-export.png"), image).unwrap();
+        }
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("already exists"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"earlier clip");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect(&app.operation.result)["duration_ms"],
+            400
+        );
+        let audio = disc_library::audio_codecs::flac::decode_flac(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(audio.frames(), 19_200);
+    }
+
+    #[test]
+    fn playback_loop_at_media_end_replays_once_and_rejects_marks_beyond_it() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-loop");
+        let path = crate::guided::tests::playback(&data.path, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert_eq!(app.operation.action, "set");
+        let name = "Chorus ".repeat(24);
+        for (field, value) in [
+            ("source", path.to_str().unwrap()),
+            ("name", name.trim()),
+            ("start_ms", "500"),
+            ("end_ms", "1000"),
+            ("repeats", "1"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(saved["name"], name.trim());
+        assert!(format_playback_loops_lines(saved)[0].contains("repeating once"));
+        app.action("op:action:activate").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["active"], true);
+
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        app.action("op:preview").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        let play_twice = |app: &mut App, end_ms| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut starts = 0;
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                let published = app.viewport.stats().published;
+                let completed = app.preview_view.transport.loop_completed();
+                app.poll();
+                // Count decoded pictures at A, excluding a clock wrap on B.
+                if app.viewport.stats().published > published
+                    && app.preview_view.transport.loop_completed() == completed
+                    && app.ms == 500
+                {
+                    starts += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(starts, 2);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.paused);
+            assert_eq!(app.ms, end_ms);
+        };
+        play_twice(&mut app, 1_000);
+
+        app.studio_settings.set_user(
+            crate::playback_loops::SNAP_SETTING,
+            crate::settings_registry::SettingValue::Int(600),
+        ).unwrap();
+        app.draw(&mut canvas);
+        let row = app.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, row.mark_b.x + 4, row.mark_b.y + 4));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        app.draw(&mut canvas);
+        assert!(app.preview_view.loop_message.contains("past the end"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("playback-loop.png"), image).unwrap();
+        }
+
+        // A new B marked while paused must resume the decoder at A. Starting
+        // at B would spend one pass before displaying any of the span.
+        for (key, value) in [
+            (crate::playback_loops::SNAP_SETTING, 0),
+            (crate::playback_loops::REPEATS_SETTING, 1),
+        ] {
+            app.studio_settings
+                .set_user(key, crate::settings_registry::SettingValue::Int(value))
+                .unwrap();
+        }
+        app.action("pv:step_back").unwrap();
+        app.action("pv:step_back").unwrap();
+        app.action("pv:mark_b").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 750, 1)));
+        app.action("pause").unwrap();
+        play_twice(&mut app, 750);
+        app.action("close").unwrap();
     }
 
     fn write_solid_prores_quicktime_mkv(

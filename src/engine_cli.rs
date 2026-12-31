@@ -7729,6 +7729,13 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
 --auto-reframe '{"source":"movie.mp4","output":"square.mkv","aspect":"1:1"}'
 --auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
+--playback-loops set      '{"source":"movie.mp4","name":"chorus","start_ms":30000,"end_ms":45000,"repeats":3}'
+--playback-loops activate '{"source":"movie.mp4","name":"chorus"}'
+--playback-loops list
+--playback-loops delete   '{"source":"movie.mp4","name":"chorus"}'
+--playback-loops clear    '{"source":"movie.mp4"}'
+--playback-loops export   '{"source":"movie.mp4","name":"chorus","output":"chorus.mp4"}'
+--playback-loops export   '{"source":"song.flac","name":"solo","output":"solo.wav","overwrite":false}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -7767,7 +7774,7 @@ Watch state: continue, library, history, status, update, watched, unwatched, res
 Use source for a file or disc, title for a disc title, position_ms for update. Omit source with clear to clear all saved entries.
 Watch settings: watch_state.threshold_percent, watch_state.auto_resume, watch_state.checkpoint_ms.
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations, playback_loops.default_repeats, playback_loops.mark_snap_ms.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -7969,6 +7976,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spectral_audio_editor"
             | "audio_fingerprint"
             | "pcx_sequence"
+            | "playback_loops"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -8668,6 +8676,9 @@ fn operation_defaults_inner(
     }
     if name == "preview_viewport" {
         crate::preview_viewport::validate_defaults(&values)?;
+    }
+    if name == "playback_loops" {
+        crate::playback_loops::validate_defaults(&values)?;
     }
     if name == "output_projector" {
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
@@ -11419,6 +11430,9 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::auto_reframe::operation(&x)
         }
+        "playback_loops" => crate::playback_loops::operation_with_renderer(
+            &x, &crate::playback_loops::store_path(), crate::audio_io::render_loop,
+        ),
         "legacy_intake" => {
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
