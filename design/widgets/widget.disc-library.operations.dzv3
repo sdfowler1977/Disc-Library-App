@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:07bd69ce7fc4aa4e4e8c16059d6734baa305b79c25263b927f74f7a0cb133214",
+  "content_digest": "sha256:86d5717ea3e826770e70a932fcedfcbbb1893dee17c57af726358b39709b2392",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1827,6 +1827,29 @@
         "dynamics_ratio:float"
       ]
     },
+    "audio_stereo_widening": {
+      "label": "Stereo widening",
+      "actions": ["render", "preview", "mono"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "width:float",
+        "mix:float",
+        "bass_mono_hz:float",
+        "low_width:float",
+        "mid_width:float",
+        "high_width:float",
+        "low_crossover_hz:float",
+        "high_crossover_hz:float",
+        "meter_window_ms:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "hardware:bool"
+      ]
+    },
     "audio_tremolo": {
       "label": "Tremolo and stereo pan",
       "fields": [
@@ -3507,6 +3530,27 @@
         "black_min_frames:uint",
         "freeze_threshold:uint",
         "freeze_min_frames:uint"
+      ]
+    },
+    "media_version_grouping": {
+      "label": "Media versions",
+      "actions": [
+        "scan",
+        "list",
+        "group",
+        "ungroup",
+        "prefer",
+        "restore"
+      ],
+      "fields": [
+        "root:path",
+        "members:array",
+        "samples:uint",
+        "similarity_percent:float",
+        "tagged_percent:float",
+        "tolerance_ms:uint",
+        "workers:uint",
+        "recursive:bool"
       ]
     },
     "library_export": {

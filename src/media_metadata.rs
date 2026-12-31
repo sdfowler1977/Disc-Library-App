@@ -1780,6 +1780,20 @@ fn embedded_id3(
     }
 }
 
+/// Read embedded INFO and ID3 fields from an already buffered recording.
+pub(crate) fn wave_tags(bytes: &[u8]) -> R<Descriptive> {
+    let mut tags = Descriptive::default();
+    read_wav(
+        bytes,
+        &mut tags,
+        &mut Technical::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )?;
+    Ok(tags)
+}
+
 /// Reads one RIFF WAVE file.
 fn read_wav(
     bytes: &[u8],
