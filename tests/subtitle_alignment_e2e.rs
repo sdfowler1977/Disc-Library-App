@@ -2644,3 +2644,128 @@ fn fractional_vad_durations_and_uncapped_offsets_work_across_cli_settings_and_rp
         far_res["files"][0]["offset_ms"]
     );
 }
+
+#[test]
+fn continuous_speech_small_frame_fps_ratio_and_sources_type_guards_end_to_end() {
+    let dir = scratch("audit-repairs-e2e");
+    let data = dir.data();
+
+    // 1. Continuous near-uniform speech (no silent quintile) succeeds for analyze, apply, and mux.
+    let rate = RATE as u32;
+    let total = rate as usize * 3;
+    let mut continuous_samples = Vec::with_capacity(total);
+    for i in 0..total {
+        let t = i as f64 / f64::from(rate);
+        let env = 0.25 + 0.15 * (0.5 + 0.5 * (2.0 * std::f64::consts::PI * 2.0 * t).sin());
+        continuous_samples
+            .push(((2.0 * std::f64::consts::PI * 330.0 * t).sin() * env * 32_767.0).round() as i16);
+    }
+    let continuous_wav = dir.join("continuous.wav");
+    write_wav(&continuous_wav, &continuous_samples, 1, rate);
+    let cont_sub = dir.join("continuous.srt");
+    fs::write(&cont_sub, srt_text(&[(400, 2_000, "Continuous dialogue")])).unwrap();
+
+    let analyzed = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": continuous_wav.to_string_lossy(),
+            "subtitles": cont_sub.to_string_lossy(),
+        }),
+    );
+    assert_eq!(analyzed["files"][0]["matched"], json!(1));
+    assert_eq!(analyzed["files"][0]["speech_segments"], json!(1));
+
+    let applied_srt = dir.join("continuous_aligned.srt");
+    let applied = operation(
+        &data,
+        json!({
+            "action": "apply",
+            "source": continuous_wav.to_string_lossy(),
+            "subtitles": cont_sub.to_string_lossy(),
+            "output": applied_srt.to_string_lossy(),
+        }),
+    );
+    assert!(applied_srt.exists());
+    assert_eq!(applied["files"][0]["matched"], json!(1));
+
+    let muxed_mkv = dir.join("continuous_aligned.mkv");
+    let muxed = operation(
+        &data,
+        json!({
+            "action": "mux",
+            "source": continuous_wav.to_string_lossy(),
+            "subtitles": cont_sub.to_string_lossy(),
+            "media_output": muxed_mkv.to_string_lossy(),
+        }),
+    );
+    assert!(muxed_mkv.exists());
+    assert_eq!(muxed["files"][0]["subtitle_samples"], json!(1));
+
+    // 2. Very small frame_ms (0.001 ms -> hop = 1 sample) succeeds via streaming VAD without rejection.
+    let mut dc_bursts = vec![0i16; rate as usize * 3];
+    for (s_ms, e_ms) in [(500usize, 800usize), (1_700usize, 2_000usize)] {
+        let a = s_ms * rate as usize / 1_000;
+        let b = e_ms * rate as usize / 1_000;
+        dc_bursts[a..b].fill(14_745);
+    }
+    let burst_wav = dir.join("dc_bursts.wav");
+    write_wav(&burst_wav, &dc_bursts, 1, rate);
+    let burst_sub = dir.join("dc_bursts.srt");
+    fs::write(
+        &burst_sub,
+        srt_text(&[(750, 1_050, "First"), (1_950, 2_250, "Second")]),
+    )
+    .unwrap();
+    let tiny_frame_res = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": burst_wav.to_string_lossy(),
+            "subtitles": burst_sub.to_string_lossy(),
+            "frame_ms": 0.001,
+        }),
+    );
+    assert_eq!(tiny_frame_res["files"][0]["matched"], json!(2));
+    assert_eq!(tiny_frame_res["files"][0]["confidence"], json!("high"));
+    assert!(
+        (tiny_frame_res["files"][0]["offset_ms"].as_f64().unwrap() + 250.0).abs() <= 5.0,
+        "offset {}",
+        tiny_frame_res["files"][0]["offset_ms"]
+    );
+
+    // 3. Overflowing and underflowing finite source_fps / target_fps ratios are rejected before writing.
+    let blocked_out = dir.join("blocked_fps.srt");
+    for (src_fps, tgt_fps) in [(1e308, 1e-308), (1e-308, 1e308)] {
+        let err = operation_fails(
+            &data,
+            json!({
+                "action": "apply",
+                "source": burst_wav.to_string_lossy(),
+                "subtitles": burst_sub.to_string_lossy(),
+                "output": blocked_out.to_string_lossy(),
+                "source_fps": src_fps,
+                "target_fps": tgt_fps,
+            }),
+        );
+        assert!(err.contains("positive finite scale"), "{err}");
+        assert!(!blocked_out.exists());
+    }
+
+    // 4. Non-array sources value returns a type error even when a valid source is also present.
+    for malformed in [json!(burst_wav.to_string_lossy()), json!(42), json!(true)] {
+        let err = operation_fails(
+            &data,
+            json!({
+                "action": "analyze",
+                "source": burst_wav.to_string_lossy(),
+                "sources": malformed,
+                "subtitles": burst_sub.to_string_lossy(),
+            }),
+        );
+        assert!(
+            err.contains("sources") || err.contains("not a list of paths"),
+            "expected sources type error for {malformed}, got: {err}"
+        );
+    }
+}

@@ -25,7 +25,9 @@
 //!     IETF RFC 6716 §2.1.1 / §2.1.4 (Opus baseline speech frame duration = `20 ms`).
 //!   - `speech_margin_db = 10.0`: ITU-R BS.1770-4 §2 / EBU R128 (`-10 LU` /
 //!     `10.0 dB` relative silence-gating threshold separating active audio from
-//!     background).
+//!     background; paired with the normative `-70.0 dBFS` absolute silence gate
+//!     `Γ_a` for continuous, near-uniform programmes whose 20th-percentile
+//!     level lies inside the active programme envelope).
 //!   - `attack_ms = 30.0`: ITU-T P.56 Table 2 (Method B active speech level
 //!     measurement envelope smoothing time constant `T = 0.03 s = 30 ms`).
 //!   - `min_speech_ms = 60.0`: 3GPP TS 26.094 §5.1 (AMR VAD Option 1 minimum
@@ -62,8 +64,11 @@
 //!   one analysis frame (`frame_ms`), OLS variance checks against `f64::EPSILON`
 //!   (IEEE 754-2008 binary64 machine epsilon), frame RMS uses `2^-31`
 //!   (`-186.6 dBFS`, exact 32-bit signed PCM quantization step) to guard
-//!   `log10(0.0)`, video framerate rationals floor numerator and denominator at
-//!   `1` (ISO/IEC 14496-12 positive timescale/rate), `Iterator::step_by` and
+//!   `log10(0.0)`, streaming 20th-percentile selection uses `1 << u8::BITS`
+//!   (`256`) byte-radix buckets over IEEE 754-2008 binary64 `u64` keys,
+//!   video framerate rationals floor numerator and denominator at `1`
+//!   (ISO/IEC 14496-12 positive timescale/rate), explicit framerate ratios
+//!   `source_fps / target_fps` must remain strictly positive and finite,
 //!   budget denominators floor at `1`, and parallel worker partitions satisfy
 //!   `[1, item_count]`.
 
@@ -419,6 +424,24 @@ impl Default for Config {
     }
 }
 
+/// Compute and validate the explicit framerate ratio `source_fps / target_fps`
+/// when both rates are provided, refusing overflow to infinity or underflow to
+/// zero.
+fn explicit_fps_scale(source_fps: Option<f64>, target_fps: Option<f64>) -> R<Option<f64>> {
+    match (source_fps, target_fps) {
+        (Some(source), Some(target)) => {
+            let scale = source / target;
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(format!(
+                    "source_fps ({source}) / target_fps ({target}) does not produce a positive finite scale"
+                ));
+            }
+            Ok(Some(scale))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Read and validate the tuning fields of a request or a saved default.
 ///
 /// `segment_gap_ms` enforces the `1 ms` integer millisecond timestamp quantum
@@ -448,6 +471,7 @@ fn config_of(input: &Value) -> R<Config> {
             }
         }
     }
+    explicit_fps_scale(config.source_fps, config.target_fps)?;
     config.detect_drift = flag_of(input, "detect_drift", config.detect_drift)?;
     config.min_drift_scale = number_of(input, "min_drift_scale")?.unwrap_or(config.min_drift_scale);
     if config.min_drift_scale <= 0.0 {
@@ -821,6 +845,18 @@ pub struct SpeechSegment {
 /// 2^-31: exact 32-bit signed PCM least-significant-bit quantum (`-186.6 dBFS`),
 /// used as the log-domain zero guard so digital silence never produces `-inf`.
 const PCM_32_LSB: f64 = 1.0 / ((1u64 << 31) as f64);
+
+/// Normative absolute silence-gating threshold `-70.0 dBFS` (`Γ_a = -70 LKFS`,
+/// ITU-R BS.1770-4 §2 / EBU R128).
+const ITU_BS1770_ABSOLUTE_GATE_DB: f64 = -70.0;
+
+/// Normative relative gating offset `10.0 dB` (`-10 LU` below active programme
+/// level, ITU-R BS.1770-4 §2 / EBU R128).
+const ITU_BS1770_RELATIVE_GATE_DB: f64 = 10.0;
+
+/// Exact 1-byte (`1 << u8::BITS = 256`) radix bucket count used for streaming
+/// O(1)-memory order-statistic selection over IEEE 754-2008 binary64 keys.
+const VAD_RADIX_BUCKETS: usize = 1 << u8::BITS;
 
 /// Runtime-dispatched CPU vector facility for per-channel frame energy kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1316,6 +1352,7 @@ unsafe fn frame_max_channel_sum_sq_neon(frame: &[f32], channels: usize) -> f64 {
 /// Returns `(frame_levels_db, workers_used, actual_frame_ms)` where
 /// `actual_frame_ms = hop * 1000.0 / sample_rate` eliminates cumulative
 /// rounding drift for fractional `frame_ms` values.
+#[cfg(test)]
 fn frame_levels_with_kernel(
     track: &Soundtrack,
     frame_ms: f64,
@@ -1374,78 +1411,539 @@ fn frame_levels(track: &Soundtrack, frame_ms: f64, workers: usize) -> (Vec<f64>,
     (levels, used)
 }
 
-/// The noise floor is global (20th-percentile lower-quintile frame energy).
-/// Run the attack and release state machine in frame order so speech can begin
-/// in one range and end in another.
+#[derive(Clone, Copy)]
+struct VadRadixBucket {
+    count: usize,
+    min_ord: u64,
+    max_ord: u64,
+}
+
+impl Default for VadRadixBucket {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            min_ord: u64::MAX,
+            max_ord: 0,
+        }
+    }
+}
+
+/// Summary of one parallel worker's streaming scan over `[start, end)` for a
+/// fixed speech threshold, carrying both clean-entry (Track A) and
+/// incoming-open-segment (Track B) state so merging across workers is
+/// bit-for-bit identical to a sequential frame scan without materializing a
+/// per-frame energy vector.
+struct WorkerSpeechScan {
+    start: usize,
+    end: usize,
+    lead_below: usize,
+    lead_above: usize,
+    lead_above_peak: f64,
+    a_segments: AccountedVec<(usize, usize, f64)>,
+    a_seg_start: Option<usize>,
+    a_seg_end: Option<usize>,
+    a_seg_peak: f64,
+    a_below_run: usize,
+    a_run_start: Option<usize>,
+    a_run_peak: f64,
+    b_sync_index: Option<usize>,
+    b_end: usize,
+    b_peak: f64,
+    b_below_run: usize,
+}
+
+/// Stream frame energies in parallel across `groups` workers to compute the
+/// exact `target_rank`-th order statistic (`floor_db`) and the ITU-R BS.1770-4
+/// §2 Stage-1 active mean-square energy (`db > -70.0 dBFS`) using only
+/// O(groups) bounded radix-bucket storage accounted against R16 `memory_budget`.
+#[allow(clippy::too_many_arguments)]
+fn stream_floor_and_active_level(
+    track: &Soundtrack,
+    hop: usize,
+    frames: usize,
+    channels: usize,
+    stride: usize,
+    groups: usize,
+    kernel: SimdKernel,
+    target_rank: usize,
+    yolo: bool,
+) -> R<(f64, Option<f64>, usize)> {
+    let radix_bytes = ((groups + 1) as u64)
+        .checked_mul((VAD_RADIX_BUCKETS * std::mem::size_of::<VadRadixBucket>()) as u64)
+        .ok_or_else(|| "Voice-activity radix table overflows memory accounting".to_string())?;
+    let _radix_lease = BudgetLease::reserve("subtitle-alignment-vad-radix", radix_bytes, yolo)?;
+
+    let size = frames / groups;
+    let extra = frames % groups;
+    let mut lo_ord: u64 = 0;
+    let mut hi_ord: u64 = u64::MAX;
+    let mut rank_in_range: usize = target_rank;
+    let mut shift: u32 = 56;
+    let mut active_power_sum: f64 = 0.0;
+    let mut active_count: u64 = 0;
+    let mut used: usize = 0;
+    let mut pass: usize = 0;
+
+    let floor = loop {
+        let collect_active = pass == 0;
+        let (parts, pass_used) = ordered_work(groups, groups, |index| {
+            let start = size * index + index.min(extra);
+            let end = start + size + usize::from(index < extra);
+            let mut buckets = [VadRadixBucket::default(); VAD_RADIX_BUCKETS];
+            let mut local_active_power = 0.0f64;
+            let mut local_active_count = 0u64;
+            for frame in track.samples[start * stride..end * stride].chunks_exact(stride) {
+                let mean_sq = frame_max_channel_mean_square(frame, hop, channels, kernel);
+                let rms = mean_sq.sqrt();
+                // 2^-31 (-186.6 dBFS, exact 32-bit signed PCM quantum) log-domain zero guard.
+                let db = 20.0 * rms.max(PCM_32_LSB).log10();
+                if collect_active && db > ITU_BS1770_ABSOLUTE_GATE_DB {
+                    local_active_power += mean_sq;
+                    local_active_count += 1;
+                }
+                let ord = f64_to_ord_u64(db);
+                if ord >= lo_ord && ord <= hi_ord {
+                    let b = ((ord >> shift) & 0xFF) as usize;
+                    let entry = &mut buckets[b];
+                    entry.count += 1;
+                    if ord < entry.min_ord {
+                        entry.min_ord = ord;
+                    }
+                    if ord > entry.max_ord {
+                        entry.max_ord = ord;
+                    }
+                }
+            }
+            (buckets, local_active_power, local_active_count)
+        });
+        used = used.max(pass_used);
+
+        let mut merged = [VadRadixBucket::default(); VAD_RADIX_BUCKETS];
+        for (worker_buckets, worker_power, worker_active) in parts {
+            if collect_active {
+                active_power_sum += worker_power;
+                active_count += worker_active;
+            }
+            for b in 0..VAD_RADIX_BUCKETS {
+                let src = worker_buckets[b];
+                if src.count > 0 {
+                    let dst = &mut merged[b];
+                    dst.count += src.count;
+                    if src.min_ord < dst.min_ord {
+                        dst.min_ord = src.min_ord;
+                    }
+                    if src.max_ord > dst.max_ord {
+                        dst.max_ord = src.max_ord;
+                    }
+                }
+            }
+        }
+
+        let mut seen = 0usize;
+        let mut chosen = 0usize;
+        for (b, bucket) in merged.iter().enumerate() {
+            if rank_in_range < seen + bucket.count {
+                chosen = b;
+                break;
+            }
+            seen += bucket.count;
+        }
+        rank_in_range -= seen;
+        lo_ord = merged[chosen].min_ord;
+        hi_ord = merged[chosen].max_ord;
+        let diff = lo_ord ^ hi_ord;
+        if diff == 0 {
+            break ord_u64_to_f64(lo_ord);
+        }
+        let diff_bits = 64 - diff.leading_zeros();
+        shift = diff_bits.saturating_sub(8);
+        pass += 1;
+    };
+
+    let active_level_db = if active_count > 0 {
+        let mean_sq = (active_power_sum / active_count as f64).max(PCM_32_LSB * PCM_32_LSB);
+        Some(10.0 * mean_sq.log10())
+    } else {
+        None
+    };
+
+    Ok((floor, active_level_db, used))
+}
+
+/// Stream frame energies in parallel across `groups` workers and run the
+/// attack/release state machine without storing per-frame dB values. Emitted
+/// segment buffers are accounted against the active R16 memory budget.
+#[allow(clippy::too_many_arguments)]
+fn scan_speech_segments(
+    track: &Soundtrack,
+    hop: usize,
+    frames: usize,
+    channels: usize,
+    stride: usize,
+    actual_frame_ms: f64,
+    groups: usize,
+    kernel: SimdKernel,
+    threshold: f64,
+    attack_frames: usize,
+    gap_frames: usize,
+    config: &Config,
+    yolo: bool,
+) -> R<(Vec<SpeechSegment>, usize)> {
+    let size = frames / groups;
+    let extra = frames % groups;
+    let (worker_results, used) = ordered_work(groups, groups, |index| -> R<WorkerSpeechScan> {
+        let start = size * index + index.min(extra);
+        let end = start + size + usize::from(index < extra);
+
+        let mut lead_below = 0usize;
+        let mut in_lead_below = true;
+        let mut lead_above = 0usize;
+        let mut in_lead_above = true;
+        let mut lead_above_peak = f64::NEG_INFINITY;
+
+        let mut a_segments: AccountedVec<(usize, usize, f64)> =
+            AccountedVec::new("subtitle-alignment-vad-segments", yolo);
+        let mut a_seg_start: Option<usize> = None;
+        let mut a_seg_end: Option<usize> = None;
+        let mut a_seg_peak = f64::NEG_INFINITY;
+        let mut a_below_run = 0usize;
+        let mut a_run_start: Option<usize> = None;
+        let mut a_run_peak = f64::NEG_INFINITY;
+
+        let mut b_started = false;
+        let mut b_open = false;
+        let mut b_sync_index: Option<usize> = None;
+        let mut b_end = start;
+        let mut b_peak = f64::NEG_INFINITY;
+        let mut b_below_run = 0usize;
+
+        for (offset, frame) in track.samples[start * stride..end * stride]
+            .chunks_exact(stride)
+            .enumerate()
+        {
+            let frame_idx = start + offset;
+            let mean_sq = frame_max_channel_mean_square(frame, hop, channels, kernel);
+            let rms = mean_sq.sqrt();
+            // 2^-31 (-186.6 dBFS, exact 32-bit signed PCM quantum) log-domain zero guard.
+            let db = 20.0 * rms.max(PCM_32_LSB).log10();
+
+            if db > threshold {
+                in_lead_below = false;
+                if in_lead_above {
+                    lead_above += 1;
+                    if db > lead_above_peak {
+                        lead_above_peak = db;
+                    }
+                }
+
+                // Track A (clean entry at `start`).
+                a_below_run = 0;
+                if a_run_start.is_none() {
+                    a_run_start = Some(frame_idx);
+                    a_run_peak = db;
+                } else if db > a_run_peak {
+                    a_run_peak = db;
+                }
+                if a_seg_start.is_none() {
+                    if frame_idx + 1 - a_run_start.unwrap() >= attack_frames {
+                        a_seg_start = a_run_start;
+                        a_seg_end = Some(frame_idx);
+                        a_seg_peak = a_run_peak;
+                    }
+                } else {
+                    a_seg_end = Some(frame_idx);
+                    if db > a_seg_peak {
+                        a_seg_peak = db;
+                    }
+                }
+
+                // Track B (incoming open segment continuing from `start + lead_below`).
+                if !b_started {
+                    b_started = true;
+                    b_open = true;
+                    b_end = frame_idx;
+                    b_peak = db;
+                    b_below_run = 0;
+                } else if b_open {
+                    b_end = frame_idx;
+                    if db > b_peak {
+                        b_peak = db;
+                    }
+                    b_below_run = 0;
+                }
+            } else {
+                in_lead_above = false;
+                if in_lead_below {
+                    lead_below += 1;
+                }
+
+                // Track A.
+                a_run_start = None;
+                a_run_peak = f64::NEG_INFINITY;
+                if a_seg_start.is_some() {
+                    a_below_run += 1;
+                    if a_below_run >= gap_frames {
+                        a_segments.push((a_seg_start.unwrap(), a_seg_end.unwrap(), a_seg_peak))?;
+                        a_seg_start = None;
+                        a_seg_end = None;
+                        a_seg_peak = f64::NEG_INFINITY;
+                        a_below_run = 0;
+                    }
+                }
+
+                // Track B.
+                if b_open {
+                    b_below_run += 1;
+                    if b_below_run >= gap_frames {
+                        b_open = false;
+                        b_sync_index = Some(frame_idx);
+                        b_below_run = 0;
+                    }
+                }
+            }
+        }
+
+        Ok(WorkerSpeechScan {
+            start,
+            end,
+            lead_below,
+            lead_above,
+            lead_above_peak,
+            a_segments,
+            a_seg_start,
+            a_seg_end,
+            a_seg_peak,
+            a_below_run,
+            a_run_start,
+            a_run_peak,
+            b_sync_index,
+            b_end,
+            b_peak,
+            b_below_run,
+        })
+    });
+
+    let scans: Vec<WorkerSpeechScan> = worker_results.into_iter().collect::<R<_>>()?;
+    let mut segments: AccountedVec<SpeechSegment> =
+        AccountedVec::new("subtitle-alignment-vad-output", yolo);
+    let mut seg_start: Option<usize> = None;
+    let mut seg_end: Option<usize> = None;
+    let mut seg_peak = f64::NEG_INFINITY;
+    let mut below_run = 0usize;
+    let mut run_start: Option<usize> = None;
+    let mut run_peak = f64::NEG_INFINITY;
+
+    let mut push_closed = |first: usize, last: usize, peak_db: f64| -> R<()> {
+        if let Some(segment) = close_segment_bounds(first, last, peak_db, actual_frame_ms, config) {
+            segments.push(segment)?;
+        }
+        Ok(())
+    };
+
+    for w in scans {
+        let w_len = w.end - w.start;
+        if let Some(open_start) = seg_start {
+            if below_run + w.lead_below >= gap_frames {
+                push_closed(open_start, seg_end.unwrap(), seg_peak)?;
+                for &(first, last, peak) in w.a_segments.as_slice() {
+                    push_closed(first, last, peak)?;
+                }
+                seg_start = w.a_seg_start;
+                seg_end = w.a_seg_end;
+                seg_peak = w.a_seg_peak;
+                below_run = w.a_below_run;
+                run_start = w.a_run_start;
+                run_peak = w.a_run_peak;
+            } else if w.lead_below == w_len {
+                below_run += w_len;
+                run_start = None;
+                run_peak = f64::NEG_INFINITY;
+            } else if let Some(sync_idx) = w.b_sync_index {
+                push_closed(open_start, w.b_end, seg_peak.max(w.b_peak))?;
+                for &(first, last, peak) in w.a_segments.as_slice() {
+                    if first > sync_idx {
+                        push_closed(first, last, peak)?;
+                    }
+                }
+                seg_start = w.a_seg_start;
+                seg_end = w.a_seg_end;
+                seg_peak = w.a_seg_peak;
+                below_run = w.a_below_run;
+                run_start = w.a_run_start;
+                run_peak = w.a_run_peak;
+            } else {
+                seg_end = Some(w.b_end);
+                seg_peak = seg_peak.max(w.b_peak);
+                below_run = w.b_below_run;
+                run_start = w.a_run_start;
+                run_peak = w.a_run_peak;
+            }
+        } else {
+            let in_run = run_start.map_or(0, |rs| w.start - rs);
+            if in_run > 0 && w.lead_above > 0 && in_run + w.lead_above >= attack_frames {
+                let new_seg_start = run_start.unwrap();
+                if let Some(sync_idx) = w.b_sync_index {
+                    push_closed(new_seg_start, w.b_end, run_peak.max(w.b_peak))?;
+                    for &(first, last, peak) in w.a_segments.as_slice() {
+                        if first > sync_idx {
+                            push_closed(first, last, peak)?;
+                        }
+                    }
+                    seg_start = w.a_seg_start;
+                    seg_end = w.a_seg_end;
+                    seg_peak = w.a_seg_peak;
+                    below_run = w.a_below_run;
+                    run_start = w.a_run_start;
+                    run_peak = w.a_run_peak;
+                } else {
+                    seg_start = Some(new_seg_start);
+                    seg_end = Some(w.b_end);
+                    seg_peak = run_peak.max(w.b_peak);
+                    below_run = w.b_below_run;
+                    run_start = w.a_run_start;
+                    run_peak = w.a_run_peak;
+                }
+            } else if in_run > 0 && w.lead_above == w_len {
+                run_peak = run_peak.max(w.lead_above_peak);
+            } else {
+                for &(first, last, peak) in w.a_segments.as_slice() {
+                    push_closed(first, last, peak)?;
+                }
+                seg_start = w.a_seg_start;
+                seg_end = w.a_seg_end;
+                seg_peak = w.a_seg_peak;
+                below_run = w.a_below_run;
+                run_start = w.a_run_start;
+                run_peak = w.a_run_peak;
+            }
+        }
+    }
+
+    if let (Some(first), Some(last)) = (seg_start, seg_end) {
+        push_closed(first, last, seg_peak)?;
+    }
+
+    Ok((segments.as_slice().to_vec(), used))
+}
+
+/// Detect speech segments by streaming per-frame energy in O(workers) memory.
+///
+/// The primary noise floor is the global 20th-percentile (lower-quintile) frame
+/// energy, computed via exact streaming byte-radix selection so arbitrarily
+/// small `frame_ms` values never allocate a per-frame `Vec<f64>` or sort clone.
+/// When a continuous, near-uniform programme has no quiet quintile separated
+/// from its active level (the 20th percentile lies above the ITU-R BS.1770-4 §2
+/// `-70.0 dBFS` absolute silence gate and within the `10.0 dB` relative active
+/// window of the Stage-1 active level) and the primary threshold finds no
+/// speech, the detector falls back to the ITU-R BS.1770-4 §2 relative gate
+/// below the programme's active level, floored at `-70.0 dBFS`.
 fn detect_speech(
     track: &Soundtrack,
     config: &Config,
     workers: usize,
-) -> (Vec<SpeechSegment>, usize) {
-    let (frame_db, used, actual_frame_ms) =
-        frame_levels_with_kernel(track, config.frame_ms, workers, active_simd_kernel());
-    if frame_db.is_empty() || actual_frame_ms <= 0.0 {
-        return (Vec::new(), used);
+) -> R<(Vec<SpeechSegment>, usize)> {
+    if track.sample_rate == 0 || !config.frame_ms.is_finite() || config.frame_ms <= 0.0 {
+        return Ok((Vec::new(), 0));
     }
-    let mut sorted = frame_db.clone();
-    let percentile = (sorted.len() - 1) / 5;
-    let floor = *sorted.select_nth_unstable_by(percentile, f64::total_cmp).1;
-    let threshold = floor + config.speech_margin_db;
+    let hop_f = (f64::from(track.sample_rate) * config.frame_ms / 1000.0).round();
+    if !hop_f.is_finite() || hop_f > track.frames() as f64 {
+        return Ok((Vec::new(), 0));
+    }
+    // At least 1 PCM sample per analysis frame (`chunks_exact(0)` is undefined).
+    let hop = hop_f.max(1.0) as usize;
+    let frames = track.frames() / hop;
+    if frames == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let actual_frame_ms = (hop as f64) * 1000.0 / f64::from(track.sample_rate);
+    if actual_frame_ms <= 0.0 {
+        return Ok((Vec::new(), 0));
+    }
+    // Minimum channel count is 1 (mono).
+    let channels = track.channels.max(1);
+    let stride = hop * channels;
+    // Partition invariant: at least 1 group and at most `frames` groups so
+    // every group processes at least 1 complete frame.
+    let groups = workers.max(1).min(frames);
+    let kernel = active_simd_kernel();
+    let yolo = memory_budget::effective_config().mode.is_yolo();
+    let percentile = (frames - 1) / 5;
+
+    let (floor, active_level_db, radix_used) = stream_floor_and_active_level(
+        track, hop, frames, channels, stride, groups, kernel, percentile, yolo,
+    )?;
     // Discrete onset and gap thresholds require at least 1 analysis frame.
     let attack_frames = (config.attack_ms / actual_frame_ms).ceil().max(1.0) as usize;
     let gap_frames = (config.min_gap_ms / actual_frame_ms).ceil().max(1.0) as usize;
-    let mut segments: Vec<SpeechSegment> = Vec::new();
-    let mut seg_start: Option<usize> = None;
-    let mut seg_end: Option<usize> = None;
-    let mut run_start: Option<usize> = None;
-    let mut below_run = 0usize;
-    for (index, &db) in frame_db.iter().enumerate() {
-        if db > threshold {
-            below_run = 0;
-            if run_start.is_none() {
-                run_start = Some(index);
-            }
-            if seg_start.is_none() {
-                if index + 1 - run_start.unwrap() >= attack_frames {
-                    seg_start = run_start;
-                    seg_end = Some(index);
-                }
-            } else {
-                seg_end = Some(index);
-            }
-        } else {
-            run_start = None;
-            if seg_start.is_some() {
-                below_run += 1;
-                if below_run >= gap_frames {
-                    if let Some(segment) =
-                        close_segment(&frame_db, seg_start, seg_end, actual_frame_ms, config)
-                    {
-                        segments.push(segment);
-                    }
-                    seg_start = None;
-                    seg_end = None;
-                    below_run = 0;
-                }
+
+    let primary_threshold = floor + config.speech_margin_db;
+    let (segments, scan_used) = scan_speech_segments(
+        track,
+        hop,
+        frames,
+        channels,
+        stride,
+        actual_frame_ms,
+        groups,
+        kernel,
+        primary_threshold,
+        attack_frames,
+        gap_frames,
+        config,
+        yolo,
+    )?;
+    let mut used = radix_used.max(scan_used);
+
+    if segments.is_empty() {
+        if let Some(mean_active_db) = active_level_db {
+            // ITU-R BS.1770-4 §2 / EBU R128 two-stage gating fallback: when the
+            // 20th-percentile floor lies inside the active programme envelope
+            // (above -70.0 dBFS and within 10.0 dB of the Stage-1 active level),
+            // there is no quiet section separated from speech; gate relative to
+            // the active level instead, floored at -70.0 dBFS.
+            if floor > ITU_BS1770_ABSOLUTE_GATE_DB
+                && floor >= mean_active_db - ITU_BS1770_RELATIVE_GATE_DB
+            {
+                let fallback_margin = if config.speech_margin_db > 0.0 {
+                    config.speech_margin_db
+                } else {
+                    ITU_BS1770_RELATIVE_GATE_DB
+                };
+                let fallback_threshold =
+                    (mean_active_db - fallback_margin).max(ITU_BS1770_ABSOLUTE_GATE_DB);
+                let (fallback_segments, fb_used) = scan_speech_segments(
+                    track,
+                    hop,
+                    frames,
+                    channels,
+                    stride,
+                    actual_frame_ms,
+                    groups,
+                    kernel,
+                    fallback_threshold,
+                    attack_frames,
+                    gap_frames,
+                    config,
+                    yolo,
+                )?;
+                used = used.max(fb_used);
+                return Ok((fallback_segments, used));
             }
         }
     }
-    if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, actual_frame_ms, config) {
-        segments.push(segment);
-    }
-    (segments, used)
+
+    Ok((segments, used))
 }
 
 /// Close one open speech span into a segment, dropping it when it is shorter
 /// than the minimum.
-fn close_segment(
-    frame_db: &[f64],
-    seg_start: Option<usize>,
-    seg_end: Option<usize>,
+fn close_segment_bounds(
+    first: usize,
+    last: usize,
+    peak_db: f64,
     actual_frame_ms: f64,
     config: &Config,
 ) -> Option<SpeechSegment> {
-    let (first, last) = (seg_start?, seg_end?);
     let exact_duration_ms = ((last + 1 - first) as f64) * actual_frame_ms;
     // IEEE 754 binary64 rounding tolerance so exact multiples (e.g., 3 * 20.0 == 60.0) are kept.
     let ulp_guard = config.min_speech_ms * f64::EPSILON * 4.0;
@@ -1454,10 +1952,6 @@ fn close_segment(
     }
     let start_ms = ((first as f64) * actual_frame_ms).round() as u64;
     let end_ms = (((last + 1) as f64) * actual_frame_ms).round() as u64;
-    let peak_db = frame_db[first..=last]
-        .iter()
-        .cloned()
-        .fold(f64::MIN, f64::max);
     Some(SpeechSegment {
         start_ms,
         end_ms,
@@ -1847,19 +2341,15 @@ fn find_offset_peaks(
     let yolo = memory_budget::effective_config().mode.is_yolo();
     let mut target_cues = cue_indices.len();
     if offset_pair_budget > 0 && cue_indices.len() > 1 {
-        // `Iterator::step_by(0)` panics in Rust std, so stride is floored at 1.
-        let probe_step = (cue_indices.len() / 16).max(1);
-        let mut probe_sum = 0usize;
-        let mut probe_count = 0usize;
-        for &idx in cue_indices.iter().step_by(probe_step) {
+        let mut total_pairs = 0usize;
+        for &idx in cue_indices {
             let raw = cues[idx].start_ms as f64;
             let lo = segments.partition_point(|seg| (seg.start_ms as f64) < raw - window_ms);
             let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= raw + window_ms);
-            probe_sum += hi.saturating_sub(lo);
-            probe_count += 1;
+            total_pairs = total_pairs.saturating_add(hi.saturating_sub(lo));
         }
         // Floor divisors and target sample count at 1 to prevent division by zero and keep >= 1 sample.
-        let avg_per_cue = (probe_sum / probe_count.max(1)).max(1);
+        let avg_per_cue = (total_pairs / cue_indices.len().max(1)).max(1);
         let budget_cues = (offset_pair_budget / avg_per_cue).max(1);
         target_cues = target_cues.min(budget_cues);
     }
@@ -2357,10 +2847,15 @@ fn match_cues_with_config(
             .max((max_cue - min_seg).abs())
             .max(1.0)
     };
-    let prior_scale = match (config.source_fps, config.target_fps) {
-        (Some(source), Some(target)) => source / target,
-        _ => 1.0,
-    };
+    let prior_scale = explicit_fps_scale(config.source_fps, config.target_fps)?.unwrap_or(1.0);
+    if cues
+        .iter()
+        .any(|cue| !(prior_scale * cue.start_ms as f64).is_finite())
+    {
+        return Err(format!(
+            "source_fps / target_fps scale ({prior_scale}) overflows subtitle cue timings"
+        ));
+    }
 
     if cues.len() == 1 {
         let cue = &cues[0];
@@ -2488,6 +2983,12 @@ fn match_cues_with_config(
         }
     };
 
+    let cue_span_ms = cues
+        .last()
+        .zip(cues.first())
+        .map(|(last, first)| last.start_ms.saturating_sub(first.start_ms) as f64)
+        .unwrap_or(0.0);
+
     for &(scale, offset) in &priors {
         let med_match = match_around_targets(
             cues,
@@ -2501,12 +3002,14 @@ fn match_cues_with_config(
         // configured drift scale range unless explicit FPS fixes the scale.
         let pairs = pairs_from_matches(cues, segments, &med_match);
         if pairs.len() >= 2 {
-            let (ref_offset, ref_scale) = fit_piece(&pairs, config);
+            let (ref_offset, ref_scale) = fit_piece(&pairs, config)?;
             let ref_scale_ok = (config.source_fps.is_some() && config.target_fps.is_some())
                 || (config.min_drift_scale..=config.max_drift_scale).contains(&ref_scale);
-            // Re-run around the refit when it shifts by at least 1 ms (cue quantum) or 1 ppm.
+            // Re-run around the refit when it shifts timings by at least 1 ms
+            // (SRT / W3C WebVTT §4.4 integer millisecond timestamp quantum).
             if ref_scale_ok
-                && ((ref_offset - offset).abs() >= 1.0 || (ref_scale - scale).abs() > 1.0e-6)
+                && ((ref_offset - offset).abs() >= 1.0
+                    || (ref_scale - scale).abs() * cue_span_ms >= 1.0)
             {
                 let refined = match_around_targets(
                     cues,
@@ -2612,7 +3115,7 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
     if pairs.is_empty() {
         return Err("no subtitle cue matched a detected speech segment".to_string());
     }
-    let (offset, scale) = fit_piece(pairs, config);
+    let (offset, scale) = fit_piece(pairs, config)?;
     let drift_detected = (scale - 1.0).abs() > config.drift_threshold;
 
     // Each split leaves at least min_segment_cues pairs on both sides.
@@ -2625,16 +3128,20 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
             if let Some(split) = residual_boundary(piece, piece_offset, piece_scale, config) {
                 let (left, right) = piece.split_at(split);
                 for child in [right, left] {
-                    let (child_offset, child_scale) = fit_piece(child, config);
+                    let (child_offset, child_scale) = fit_piece(child, config)?;
                     pending.push((child, child_offset, child_scale));
                 }
                 continue;
             }
         }
+        let final_offset = piece_offset + config.offset_ms;
+        if !final_offset.is_finite() || !piece_scale.is_finite() || piece_scale <= 0.0 {
+            return Err("Alignment fit produced non-finite transform parameters".to_string());
+        }
         segments.push(SegmentFit {
             first_cue: piece[0].cue_index,
             last_cue: piece[piece.len() - 1].cue_index,
-            offset_ms: piece_offset + config.offset_ms,
+            offset_ms: final_offset,
             scale: piece_scale,
             pairs: piece.len(),
         });
@@ -2678,24 +3185,40 @@ fn fit_alignment(pairs: &[Pair], config: &Config) -> R<AlignmentFit> {
 
 /// Fit one piece of the timeline: a constant offset, or a drift scale when
 /// the request asks for one and the piece carries enough varied pairs.
-fn fit_piece(pairs: &[Pair], config: &Config) -> (f64, f64) {
-    if let (Some(source), Some(target)) = (config.source_fps, config.target_fps) {
-        let scale = source / target;
-        let residuals: Vec<f64> = pairs
-            .iter()
-            .map(|pair| pair.seg_ms - (scale * pair.cue_ms))
-            .collect();
-        return (median(&residuals), scale);
+fn fit_piece(pairs: &[Pair], config: &Config) -> R<(f64, f64)> {
+    if let Some(scale) = explicit_fps_scale(config.source_fps, config.target_fps)? {
+        let mut residuals = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let scaled = scale * pair.cue_ms;
+            let residual = pair.seg_ms - scaled;
+            if !scaled.is_finite() || !residual.is_finite() {
+                return Err(format!(
+                    "source_fps / target_fps scale ({scale}) overflows cue timing at {} ms",
+                    pair.cue_ms
+                ));
+            }
+            residuals.push(residual);
+        }
+        let offset = median(&residuals);
+        if !offset.is_finite() {
+            return Err(format!(
+                "source_fps / target_fps scale ({scale}) produces a non-finite offset"
+            ));
+        }
+        return Ok((offset, scale));
     }
     if config.detect_drift {
         if let Some((scale, offset)) = robust_linear_fit(pairs, config.frame_ms) {
-            if (config.min_drift_scale..=config.max_drift_scale).contains(&scale) {
-                return (offset, scale);
+            if scale.is_finite()
+                && offset.is_finite()
+                && (config.min_drift_scale..=config.max_drift_scale).contains(&scale)
+            {
+                return Ok((offset, scale));
             }
         }
     }
     let deltas: Vec<f64> = pairs.iter().map(|pair| pair.seg_ms - pair.cue_ms).collect();
-    (median(&deltas), 1.0)
+    Ok((median(&deltas), 1.0))
 }
 
 /// Largest change in mean residual, including splits exactly at either
@@ -2778,12 +3301,20 @@ fn request_of(input: &Value) -> R<Request> {
     if let Some(text) = text_of(input, "source")? {
         sources.push(PathBuf::from(text));
     }
-    if let Some(Value::Array(entries)) = input.get("sources") {
-        for entry in entries {
-            let text = entry.as_str().ok_or_else(|| {
-                "the sources list carries an entry that is not a path".to_string()
-            })?;
-            sources.push(PathBuf::from(text));
+    match input.get("sources") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                let text = entry.as_str().ok_or_else(|| {
+                    "the sources list carries an entry that is not a path".to_string()
+                })?;
+                sources.push(PathBuf::from(text));
+            }
+        }
+        Some(value) => {
+            return Err(format!(
+                "sources carries {value}, which is not a list of paths"
+            ));
         }
     }
     if sources.is_empty() {
@@ -2877,20 +3408,36 @@ struct Analysis {
 /// the non-negative media timeline (`0 ms`, SubRip / W3C WebVTT §4.4 /
 /// ISO/IEC 14496-12 origin) with the end kept at least 1 ms (integer
 /// millisecond timestamp quantum) past the new start.
-fn transform_cue(cue: &Cue, segment: &SegmentFit) -> Cue {
+fn transform_cue(cue: &Cue, segment: &SegmentFit) -> R<Cue> {
+    if !segment.scale.is_finite() || segment.scale <= 0.0 || !segment.offset_ms.is_finite() {
+        return Err(format!(
+            "Alignment transform carries invalid parameters (scale {}, offset {} ms)",
+            segment.scale, segment.offset_ms
+        ));
+    }
+    let raw_start = segment.scale * cue.start_ms as f64 + segment.offset_ms;
+    let raw_end = segment.scale * cue.end_ms as f64 + segment.offset_ms;
+    if !raw_start.is_finite() || !raw_end.is_finite() {
+        return Err(format!(
+            "Alignment transform overflows cue timing at {} ms",
+            cue.start_ms
+        ));
+    }
     // 0 ms = media timeline origin (`Cue.start_ms: u64` is non-negative).
-    let start = (segment.scale * cue.start_ms as f64 + segment.offset_ms)
-        .round()
-        .max(0.0);
+    let start = raw_start.round().max(0.0);
     // 1 ms = minimum positive cue duration (integer millisecond quantum of SRT / WebVTT).
-    let end = (segment.scale * cue.end_ms as f64 + segment.offset_ms)
-        .round()
-        .max(start + 1.0);
-    Cue {
+    let end = raw_end.round().max(start + 1.0);
+    if !start.is_finite() || !end.is_finite() || end >= u64::MAX as f64 {
+        return Err(format!(
+            "Alignment transform exceeds integer millisecond timestamp range at {} ms",
+            cue.start_ms
+        ));
+    }
+    Ok(Cue {
         start_ms: start as u64,
         end_ms: end as u64,
         ..cue.clone()
-    }
+    })
 }
 
 /// Analyse one source: decode its audio, detect the speech, match the cues,
@@ -2927,7 +3474,7 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         .as_ref()
         .map(|video| f64::from(video.fps.0.max(1)) / f64::from(video.fps.1.max(1)));
 
-    let (speech, used) = detect_speech(track, &request.config, workers);
+    let (speech, used) = detect_speech(track, &request.config, workers)?;
     if speech.is_empty() {
         return Err(format!(
             "The media {} carries no detectable speech at the requested sensitivity",
@@ -2975,7 +3522,7 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         .iter()
         .enumerate()
         .map(|(index, cue)| transform_cue(cue, &fit.segments[assignment[index]]))
-        .collect();
+        .collect::<R<_>>()?;
 
     Ok(Analysis {
         source: source.to_path_buf(),
@@ -4227,14 +4774,15 @@ mod tests {
     #[test]
     fn the_transform_applies_scale_and_offset() {
         let segment = segment_fit(0, 0, 500.0, 1.001);
-        let moved = transform_cue(&cue(1_000, 1_200, "line"), &segment);
+        let moved = transform_cue(&cue(1_000, 1_200, "line"), &segment).expect("valid transform");
         assert_eq!(moved.start_ms, 1_501);
         assert_eq!(moved.end_ms, 1_701);
         assert_eq!(moved.text, "line");
         let clamped = transform_cue(
             &cue(1_000, 1_200, "line"),
             &segment_fit(0, 0, -2_000.0, 1.0),
-        );
+        )
+        .expect("clamped transform");
         assert_eq!(clamped.start_ms, 0);
         assert_eq!(clamped.end_ms, 1);
     }
@@ -4450,14 +4998,17 @@ mod tests {
     fn speech_segments_are_found_between_silences() {
         let config = config_of(&json!({})).expect("the configuration validates");
         let audio = Soundtrack::new(48_000, 1, burst_audio());
-        let (segments, _) = detect_speech(&audio, &config, 2);
+        let (segments, _) = detect_speech(&audio, &config, 2).expect("speech detection succeeds");
         assert_eq!(segments.len(), 2, "both bursts are detected");
         assert!((segments[0].start_ms as i64 - 1_000).abs() <= 20);
         assert!((segments[1].start_ms as i64 - 2_200).abs() <= 20);
         assert!(segments[0].peak_db < -6.0 && segments[0].peak_db > -12.0);
         for samples in [vec![], vec![0.0f32; 48_000]] {
             let silent = Soundtrack::new(48_000, 1, samples);
-            assert!(detect_speech(&silent, &config, 2).0.is_empty());
+            assert!(detect_speech(&silent, &config, 2)
+                .expect("silent detection succeeds")
+                .0
+                .is_empty());
         }
     }
 
@@ -4527,9 +5078,15 @@ mod tests {
         let (parallel, used) = frame_levels(&stereo, config.frame_ms, 7);
         assert_eq!(levels, parallel);
         assert!((memory_budget::host_cpu_cores().min(2)..=7).contains(&used));
-        let (speech, participants) = detect_speech(&stereo, &config, 7);
+        let (speech, participants) =
+            detect_speech(&stereo, &config, 7).expect("parallel stereo detection succeeds");
         assert_eq!(participants, used);
-        assert_eq!(speech, detect_speech(&mono, &config, 1).0);
+        assert_eq!(
+            speech,
+            detect_speech(&mono, &config, 1)
+                .expect("serial mono detection succeeds")
+                .0
+        );
         assert_eq!(frame_levels(&mono, f64::MAX, 7), (Vec::new(), 0));
     }
 
@@ -4543,13 +5100,21 @@ mod tests {
             "attack_ms": 20, "min_speech_ms": 20, "min_gap_ms": 20,
         }))
         .unwrap();
-        let (both, _) = detect_speech(&track, &config, 3);
+        let (both, _) = detect_speech(&track, &config, 3).expect("attack detection succeeds");
         assert_eq!(both.len(), 2);
         assert_eq!(both[0].start_ms, 20);
         config.attack_ms = 20.5;
-        assert_eq!(detect_speech(&track, &config, 3).0, both[1..]);
+        assert_eq!(
+            detect_speech(&track, &config, 3)
+                .expect("fractional attack detection succeeds")
+                .0,
+            both[1..]
+        );
         config.attack_ms = 40.5;
-        assert!(detect_speech(&track, &config, 3).0.is_empty());
+        assert!(detect_speech(&track, &config, 3)
+            .expect("long attack detection succeeds")
+            .0
+            .is_empty());
     }
 
     #[test]
@@ -5845,9 +6410,11 @@ mod tests {
             );
         }
 
-        let (mono_speech, _) = detect_speech(&mono, &config, 2);
-        let (anti_speech, _) = detect_speech(&anti_phase_stereo, &config, 2);
-        let (center_speech, _) = detect_speech(&surround_51_center, &config, 2);
+        let (mono_speech, _) = detect_speech(&mono, &config, 2).expect("mono speech");
+        let (anti_speech, _) =
+            detect_speech(&anti_phase_stereo, &config, 2).expect("anti-phase speech");
+        let (center_speech, _) =
+            detect_speech(&surround_51_center, &config, 2).expect("center speech");
         assert_eq!(mono_speech.len(), 2);
         assert_eq!(anti_speech, mono_speech);
         assert_eq!(center_speech.len(), 2);
@@ -5962,7 +6529,7 @@ mod tests {
             "min_gap_ms": 50.5,
         }))
         .expect("fractional config validates");
-        let (merged, _) = detect_speech(&track, &merged_cfg, 2);
+        let (merged, _) = detect_speech(&track, &merged_cfg, 2).expect("merged fractional speech");
         assert_eq!(merged.len(), 1, "50 ms gap bridged by 50.5 ms min_gap_ms");
         assert_eq!(merged[0].start_ms, 50);
         assert_eq!(merged[0].end_ms, 300);
@@ -5976,7 +6543,7 @@ mod tests {
             "min_gap_ms": 37.5,
         }))
         .expect("fractional split config validates");
-        let (split, _) = detect_speech(&track, &split_cfg, 2);
+        let (split, _) = detect_speech(&track, &split_cfg, 2).expect("split fractional speech");
         assert_eq!(split.len(), 2, "50 ms gap splits with 37.5 ms min_gap_ms");
         assert_eq!((split[0].start_ms, split[0].end_ms), (50, 150));
         assert_eq!((split[1].start_ms, split[1].end_ms), (200, 300));
@@ -5989,7 +6556,10 @@ mod tests {
             "min_gap_ms": 37.5,
         }))
         .expect("fractional min_speech_ms validates");
-        assert!(detect_speech(&track, &tight_speech_cfg, 2).0.is_empty());
+        assert!(detect_speech(&track, &tight_speech_cfg, 2)
+            .expect("tight fractional speech")
+            .0
+            .is_empty());
 
         // Saved defaults accept fractional values as well.
         let saved = serde_json::from_str::<Map<String, Value>>(
@@ -6090,5 +6660,319 @@ mod tests {
             file["offset_ms"]
         );
         assert!(summary["vector_kernel"].as_str().is_some());
+    }
+
+    #[test]
+    fn continuous_near_uniform_speech_is_detected_while_silence_and_strict_margins_still_reject() {
+        let rate = 48_000u32;
+        let len = rate as usize * 3;
+
+        // 1. Continuous near-uniform speech with levels staying within a 5 dB range
+        //    (amplitude 0.25..0.44 => -15..-10 dBFS, no quiet quintile).
+        let mut uniform_samples = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = i as f64 / f64::from(rate);
+            let env = 0.25 + 0.19 * (0.5 + 0.5 * (2.0 * std::f64::consts::PI * 2.0 * t).sin());
+            uniform_samples.push(((2.0 * std::f64::consts::PI * 300.0 * t).sin() * env) as f32);
+        }
+        let uniform_track = Soundtrack::new(rate, 1, uniform_samples);
+        let default_cfg = Config::default();
+        let (u_serial, _) = detect_speech(&uniform_track, &default_cfg, 1)
+            .expect("serial continuous uniform speech detection");
+        let (u_parallel, _) = detect_speech(&uniform_track, &default_cfg, 7)
+            .expect("parallel continuous uniform speech detection");
+        assert_eq!(u_serial, u_parallel);
+        assert_eq!(u_serial.len(), 1);
+        assert_eq!(u_serial[0].start_ms, 0);
+        assert_eq!(u_serial[0].end_ms, 3_000);
+
+        // Full analyze, apply, and mux actions succeed on continuous near-uniform speech.
+        let dir = scratch("continuous-uniform-speech");
+        let wav = dir.join("continuous.wav");
+        let program = MediaProgram::audio_only(vec![uniform_track]);
+        audio_io::write_media(&wav, &program, None, 0).expect("continuous WAV writes");
+        let subtitles = dir.join("subtitles.srt");
+        std::fs::write(
+            &subtitles,
+            "1\n00:00:00,500 --> 00:00:02,000\nContinuous narration\n\n",
+        )
+        .expect("subtitles write");
+        let analyzed = operation(&json!({
+            "action": "analyze",
+            "source": wav.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("continuous speech analyzes without failing as silence");
+        assert_eq!(analyzed["files"][0]["matched"], json!(1));
+        assert_eq!(analyzed["files"][0]["speech_segments"], json!(1));
+
+        let out_srt = dir.join("aligned.srt");
+        let applied = operation(&json!({
+            "action": "apply",
+            "source": wav.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": out_srt.display().to_string(),
+        }))
+        .expect("continuous speech applies cleanly");
+        assert!(out_srt.exists());
+        assert_eq!(applied["files"][0]["matched"], json!(1));
+
+        let out_mkv = dir.join("aligned.mkv");
+        let muxed = operation(&json!({
+            "action": "mux",
+            "source": wav.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "media_output": out_mkv.display().to_string(),
+        }))
+        .expect("continuous speech muxes cleanly");
+        assert!(out_mkv.exists());
+        assert_eq!(muxed["files"][0]["subtitle_samples"], json!(1));
+
+        // 2. Dense continuous speech (> 80% speech, < 20% brief silence pauses) preserves pauses.
+        let mut dense_samples = vec![0.0f32; rate as usize * 4];
+        for (start_ms, end_ms) in [
+            (0usize, 1_100usize),
+            (1_350usize, 2_550usize),
+            (2_800usize, 4_000usize),
+        ] {
+            let first = start_ms * rate as usize / 1_000;
+            let last = end_ms * rate as usize / 1_000;
+            for (i, s) in dense_samples[first..last].iter_mut().enumerate() {
+                let t = (first + i) as f64 / f64::from(rate);
+                *s = (2.0 * std::f64::consts::PI * 350.0 * t).sin() as f32 * 0.35;
+            }
+        }
+        let dense_track = Soundtrack::new(rate, 1, dense_samples);
+        let (dense_segs, _) =
+            detect_speech(&dense_track, &default_cfg, 4).expect("dense speech detection");
+        assert_eq!(
+            dense_segs.len(),
+            3,
+            "all 3 dense speech spans must be detected across brief pauses: {dense_segs:?}"
+        );
+
+        // 3. Sub-gate noise (-80 dBFS, below ITU-R BS.1770-4 §2 -70 dBFS) stays silent.
+        let sub_gate_amp = 10.0f64.powf(-80.0 / 20.0) as f32;
+        let sub_gate = Soundtrack::new(rate, 1, vec![sub_gate_amp; rate as usize * 2]);
+        assert!(detect_speech(&sub_gate, &default_cfg, 2)
+            .expect("sub-gate noise detection")
+            .0
+            .is_empty());
+
+        // 4. Separated -40 dBFS floor (40%) + -10 dBFS speech (60%) with strict 50 dB margin
+        //    still rejects because the 20th-percentile floor is genuinely separated from speech.
+        let noise_amp = 10.0f64.powf(-40.0 / 20.0) as f32;
+        let speech_amp = 10.0f64.powf(-10.0 / 20.0) as f32;
+        let mut separated = vec![noise_amp; rate as usize * 2];
+        separated[(rate as usize * 4 / 5)..].fill(speech_amp);
+        let separated_track = Soundtrack::new(rate, 1, separated);
+        let strict_cfg = config_of(&json!({ "speech_margin_db": 50.0 })).unwrap();
+        assert!(detect_speech(&separated_track, &strict_cfg, 2)
+            .expect("separated strict margin detection")
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn small_frame_ms_streams_in_bounded_memory_and_matches_buffered_reference_across_workers() {
+        // 10 seconds at 48 kHz = 480,000 samples. With frame_ms = 0.001 (hop = 1 sample),
+        // materializing frame_db + sorted clone would allocate 480,000 * 8 * 2 = 7.68 MB.
+        // Streaming radix + parallel Track-A/Track-B scan uses ~12 KiB for 1 worker, so
+        // it succeeds even when headroom above the live ledger baseline is capped at 2 MiB.
+        let rate = 48_000u32;
+        let mut samples = vec![0.0f32; rate as usize * 10];
+        // DC-envelope speech bursts so hop = 1 sample has continuous above-threshold runs.
+        for (start_ms, end_ms) in [
+            (400usize, 700usize),
+            (1_300usize, 1_650usize),
+            (2_500usize, 2_900usize),
+        ] {
+            let first = start_ms * rate as usize / 1_000;
+            let last = end_ms * rate as usize / 1_000;
+            samples[first..last].fill(0.4);
+        }
+        let track = Soundtrack::new(rate, 1, samples);
+        let tiny_frame_cfg = config_of(&json!({
+            "frame_ms": 0.001,
+            "attack_ms": 20.0,
+            "min_speech_ms": 60.0,
+            "min_gap_ms": 150.0,
+        }))
+        .expect("tiny frame_ms validates without rejection");
+
+        let _guard = memory_budget::shared_budget_test_lock();
+        let baseline = memory_budget::shared_status().resident_system;
+        let tight_std = memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(baseline.saturating_add(2 * 1024 * 1024)),
+            ..memory_budget::effective_config()
+        };
+        let (serial_segs, _) = {
+            let _local = memory_budget::enter_local_config(tight_std);
+            detect_speech(&track, &tiny_frame_cfg, 1).expect(
+                "streaming VAD succeeds on frame_ms=0.001 well below 7.68 MB unstreamed footprint",
+            )
+        };
+        assert_eq!(serial_segs.len(), 3);
+        assert_eq!((serial_segs[0].start_ms, serial_segs[0].end_ms), (400, 700));
+        assert_eq!(
+            (serial_segs[1].start_ms, serial_segs[1].end_ms),
+            (1_300, 1_650)
+        );
+        assert_eq!(
+            (serial_segs[2].start_ms, serial_segs[2].end_ms),
+            (2_500, 2_900)
+        );
+
+        // Verify exact equivalence across odd/prime worker partitions that split inside
+        // attack runs, open segments, and silence gaps.
+        for workers in [2usize, 3, 7, 13] {
+            let (par_segs, _) =
+                detect_speech(&track, &tiny_frame_cfg, workers).expect("parallel streaming VAD");
+            assert_eq!(
+                par_segs, serial_segs,
+                "worker count {workers} must match serial streaming VAD bit-for-bit"
+            );
+        }
+
+        // Verify BudgetLease enforcement: an impossibly tiny 1 KiB ceiling truthfully
+        // refuses the radix table in Standard mode, while YOLO mode lifts the software cap.
+        let tiny_ceiling = memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(1_024),
+            ..memory_budget::effective_config()
+        };
+        {
+            let _local = memory_budget::enter_local_config(tiny_ceiling);
+            let err = detect_speech(&track, &tiny_frame_cfg, 2)
+                .expect_err("1 KiB Standard ceiling must refuse radix working set");
+            assert!(
+                err.to_lowercase().contains("memory") || err.to_lowercase().contains("budget"),
+                "{err}"
+            );
+        }
+        let yolo_cfg = memory_budget::BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: memory_budget::Ceiling::Bytes(1_024),
+            ..memory_budget::effective_config()
+        };
+        {
+            let _local = memory_budget::enter_local_config(yolo_cfg);
+            let (yolo_segs, _) = detect_speech(&track, &tiny_frame_cfg, 2)
+                .expect("YOLO lifts software budget ceiling for streaming VAD");
+            assert_eq!(yolo_segs, serial_segs);
+        }
+    }
+
+    #[test]
+    fn non_finite_or_underflowed_fps_ratios_and_overflowing_transforms_are_refused() {
+        // Overflow to +inf: 1e308 / 1e-308 = inf.
+        let overflow_err = config_of(&json!({
+            "source_fps": 1e308,
+            "target_fps": 1e-308,
+        }))
+        .expect_err("overflowing FPS ratio must be rejected");
+        assert!(
+            overflow_err.contains("positive finite scale"),
+            "{overflow_err}"
+        );
+
+        // Underflow to 0.0: 1e-308 / 1e308 = 0.0.
+        let underflow_err = config_of(&json!({
+            "source_fps": 1e-308,
+            "target_fps": 1e308,
+        }))
+        .expect_err("underflowing FPS ratio must be rejected");
+        assert!(
+            underflow_err.contains("positive finite scale"),
+            "{underflow_err}"
+        );
+
+        // Saved defaults also reject invalid FPS ratios.
+        let saved = serde_json::from_str::<Map<String, Value>>(
+            r#"{"source_fps":1e308,"target_fps":1e-308}"#,
+        )
+        .unwrap();
+        assert!(validate_defaults(&saved).is_err());
+
+        // Operation refuses before writing output.
+        let (media, subtitles) = fixture("non-finite-fps-scale");
+        let out = media.with_file_name("should-not-exist.srt");
+        let err = operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": out.display().to_string(),
+            "source_fps": 1e308,
+            "target_fps": 1e-308,
+        }))
+        .expect_err("operation must refuse infinite FPS ratio before writing");
+        assert!(err.contains("positive finite scale"), "{err}");
+        assert!(!out.exists());
+
+        // Finite but huge ratio whose product with cue timing overflows f64 or u64 is also refused.
+        let huge_err = operation(&json!({
+            "action": "apply",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "output": out.display().to_string(),
+            "source_fps": 1e305,
+            "target_fps": 1.0,
+        }))
+        .expect_err("operation must refuse cue timing overflow");
+        assert!(huge_err.contains("overflow"), "{huge_err}");
+        assert!(!out.exists());
+
+        // Direct transform_cue guards non-finite or non-positive scale and u64 overflow.
+        assert!(transform_cue(
+            &cue(1_000, 1_200, "x"),
+            &segment_fit(0, 0, 0.0, f64::INFINITY)
+        )
+        .is_err());
+        assert!(transform_cue(&cue(1_000, 1_200, "x"), &segment_fit(0, 0, 0.0, 0.0)).is_err());
+        assert!(transform_cue(&cue(1_000, 1_200, "x"), &segment_fit(0, 0, 0.0, 1e20)).is_err());
+    }
+
+    #[test]
+    fn non_array_sources_returns_a_type_error_even_when_source_is_present() {
+        let (media, subtitles) = fixture("non-array-sources");
+        for malformed in [
+            json!("movie.wav"),
+            json!(42),
+            json!(true),
+            json!({"path": "movie.wav"}),
+        ] {
+            let err_alone = request_of(&json!({
+                "sources": malformed,
+                "subtitles": subtitles.display().to_string(),
+            }))
+            .expect_err("malformed sources alone must fail");
+            assert!(
+                err_alone.contains("not a list of paths"),
+                "expected type error for {malformed}: {err_alone}"
+            );
+
+            let err_with_source = operation(&json!({
+                "action": "analyze",
+                "source": media.display().to_string(),
+                "sources": malformed,
+                "subtitles": subtitles.display().to_string(),
+            }))
+            .expect_err("malformed sources alongside valid source must not be ignored");
+            assert!(
+                err_with_source.contains("not a list of paths"),
+                "expected type error for {malformed}: {err_with_source}"
+            );
+        }
+
+        // Explicit null sources alongside a valid source remains allowed.
+        let ok = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "sources": Value::Null,
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("null sources alongside valid source succeeds");
+        assert_eq!(ok["processed"], json!(1));
     }
 }
