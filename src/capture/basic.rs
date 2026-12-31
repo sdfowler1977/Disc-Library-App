@@ -1634,6 +1634,7 @@ pub fn start_basic_capture_with_pause(
     // The worker thread owns its settings: a borrowed reference would not be
     // 'static, and the caller may drop the settings as soon as this returns.
     let settings = settings.clone();
+    let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
 
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         use disc_os_ffi::capture_win as win;
@@ -1741,7 +1742,6 @@ pub fn start_basic_capture_with_pause(
             flag: stop_c.clone(),
             grabber: Some(grabber),
         };
-        let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
 
         while !stop_c.load(Ordering::Relaxed) {
             // A worker that falls behind prefers the freshest picture: the
@@ -2386,6 +2386,7 @@ pub fn start_basic_capture_with_pause(
         Ok(None)
     };
 
+    let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         let started = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
@@ -2399,7 +2400,6 @@ pub fn start_basic_capture_with_pause(
             session.start_manual();
         }
         let mut sink_opt: Option<ActiveBasicSink> = None;
-        let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
         let mut last_output: Option<PathBuf> = None;
         let mut last_backend: Option<String> = None;
         let mut last_stop_reason = None;

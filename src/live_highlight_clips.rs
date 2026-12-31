@@ -256,6 +256,8 @@ impl Settings {
         {
             return Err("Clip prefix must be a single file name without path separators".into());
         }
+        // Normalized unit-interval [0, 1] parameters for detection threshold
+        // and crop anchor coordinates.
         for (name, value) in [
             ("sensitivity", self.sensitivity),
             ("focus_x", self.focus_x),
@@ -275,6 +277,7 @@ impl Settings {
         if self.baseline_ms == 0 {
             return Err("baseline_ms must be positive".into());
         }
+        // ITU-T H.264 §7.4.2.2 / H.265 §7.4.3.2.2 8-bit QP scale 0..=51.
         if !self.quality.is_finite() || !(0.0..=51.0).contains(&self.quality) {
             return Err("quality must be between 0 and 51".into());
         }
@@ -561,7 +564,8 @@ impl Detector {
         // reduction in every worker configuration.
         let motion = previous.map_or(0.0, |prev| {
             let count = schedule.workers;
-            let max_sample = ((1u32 << bit_depth.clamp(8, 16)) - 1) as f64;
+            // Session::new validates format.bit_depth in 8..=16 (u8 / u16 sample domain).
+            let max_sample = ((1u32 << bit_depth) - 1) as f64;
             match (&picture.planes, &prev.planes) {
                 (
                     Planes::U8 { y, u, v },
@@ -683,6 +687,12 @@ impl Session {
         live: bool,
     ) -> R<Self> {
         media::crop(&settings, &format)?;
+        if !(8..=16).contains(&format.bit_depth) {
+            return Err(format!(
+                "Unsupported highlight picture bit depth {}; expected 8 to 16 bits",
+                format.bit_depth
+            ));
+        }
         if format.scale == 0 || format.delta == 0 {
             return Err("Missing highlight picture clock".into());
         }

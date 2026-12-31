@@ -32,14 +32,24 @@ remain available.
 
 A saved program can run through the same detector. Supported inputs include
 MP4, MOV, and Matroska/WebM containers across 8-bit, 10-bit, 12-bit, and
-16-bit precision and 4:0:0, 4:2:0, 4:2:2, and 4:4:4 chroma subsampling.
-Supported input video codecs include AVC (H.264), HEVC (H.265), AV1, VP9,
-VP8, ProRes (SMPTE RDD 36), DNxHR (VC-3), FFV1, MPEG-2, and DV. Supported
-input audio codecs include PCM, AAC-LC, AC-3, ALAC, FLAC, Opus, MP2, and
-MP3. The reader follows presentation order and the source clock, including
-variable picture durations. The file path retains all sound tracks, their
-channel counts, default selections and language codes. Clip chapters use the
-new time origin. The live feed uses the selected program mix.
+16-bit integer picture precision (`u8`/`u16`, `8`–`16` bits) and 4:0:0, 4:2:0,
+4:2:2, and 4:4:4 chroma subsampling. Output dimensions must be even, at least
+one `16x16` macroblock (ITU-T H.264 §6.2, SMPTE RDD 36, SMPTE ST 2019-1), and
+at most `65535` pixels per side (ISO/IEC 14496-12 §12.1.3.2).
+Supported input video codecs include AVC (H.264; Matroska presentation
+reordering uses the 16-frame `MaxDpbFrames` ceiling from ITU-T H.264 Annex A
+§A.3.1), HEVC (H.265), AV1, VP9, VP8, ProRes (SMPTE RDD 36), DNxHR (VC-3),
+FFV1, MPEG-2 (streamed frame by frame in both MP4/MOV and Matroska), and DV.
+Supported input audio codecs include PCM (MP4/MOV 16/24-bit signed integer and
+32/64-bit IEEE float; Matroska 8-bit unsigned integer, 16/24/32-bit signed
+little/big-endian integer, and 32/64-bit IEEE float per RFC 9559), AAC-LC,
+AC-3, ALAC, FLAC, Opus, MP2, and MP3. Unsupported Matroska PCM bit depths are
+rejected rather than misdecoded. The reader follows presentation order and the
+source clock, including variable picture durations (falling back to `33` ms /
+30 fps on single-frame Matroska tracks without `DefaultDuration`). The file
+path retains all sound tracks, their channel counts, default selections and
+language codes. Clip chapters use the new time origin. The live feed uses the
+selected program mix.
 
 ```sh
 disc-library --live-highlight-clips process '{"source":"match.mov","output":"clips","sensitivity":0.8,"orientation":"portrait","container":"mp4","video_codec":"h264","rate_control":"crf","quality":20,"audio_codec":"aac","audio_bitrate_kbps":160,"workers":4}'
@@ -73,12 +83,12 @@ disc-library --studio studio.peer live_highlight_clips '{"action":"stop"}'
 | `container` | Output container: `mov` (default), `mp4`, or `mkv`. |
 | `video_codec` | Output video codec: `h264` (default), `hevc`, `av1`, `prores`, `dnxhr`, or `ffv1`. |
 | `rate_control` | Video rate control: `lossless` (default), `crf`, `cqp`, `vbr`, or `cbr`, subject to the selected codec's supported controls above. |
-| `quality` | Quality target (`0`–`51`, default `18.0`) used by H.264/HEVC `crf` and `cqp`, AV1 `cqp`, and ProRes/DNxHR `cqp`. |
+| `quality` | Quality target on the ITU-T H.264 §7.4.2.2 / H.265 §7.4.3.2.2 `0`–`51` QP scale (default `18.0`), mapped linearly to H.264/HEVC `crf`/`cqp` (`0`–`51` / `0`–`510` tenths), AV1 `base_q_idx` (`0`–`255`, AV1 Bitstream Specification §5.9.12), ProRes `qscale` (`1`–`224`, SMPTE RDD 36 §6.4), and DNxHR `qscale` (`1`–`255`, 8-bit encoder scale within SMPTE ST 2019-1). |
 | `video_bitrate_kbps` | Target video bitrate in kbps (default `8000`) for `vbr` and `cbr`. |
 | `max_bitrate_kbps` | Optional peak video bitrate ceiling in kbps (`0` disables the cap); available with H.264 and HEVC rate control. |
 | `keyframe_interval` | Maximum frames between independent keyframes (default `1` for all-intra cuts). |
 | `output_depth` | Output bit depth: `source` (default, preserves input bit depth when the chosen codec supports it), `8`, `10`, or `12`. |
-| `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac`, or `ac3`. |
+| `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth across MOV, MP4, and Matroska including 16-bit, 24-bit, 32-bit float, and 64-bit float, with 32-bit integer sources preserved losslessly in 64-bit float and 8-bit unsigned sources in 16-bit signed), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac`, or `ac3`. Matroska PCM tracks record their exact `BitDepth` (`0x6264`, RFC 9559). |
 | `audio_bitrate_kbps` | Target audio bitrate in kbps (default `192`) for `aac` and `ac3`. |
 
 Actions, paths and feed selection belong to the individual request. Other

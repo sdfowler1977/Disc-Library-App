@@ -688,3 +688,29 @@ fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inp
     );
     assert!(mkv_rpc.contains(r#""state":"complete""#), "{mkv_rpc}");
 }
+
+#[test]
+fn live_highlight_clips_capture_start_registers_feed_before_returning() {
+    let dir = Scratch::new("capture-ready");
+    let server = live_scene(&dir);
+    for cycle in 0..3 {
+        let cap_args = format!(r#"{{"name":"ready-{cycle}"}}"#);
+        server.call("capture_start", &cap_args, true);
+        // Immediately attach highlights with zero delay or polling; the
+        // capture feed port must already be registered when capture_start returns.
+        let attach_args = format!(
+            r#"{{"action":"start","feed":"capture","output":"clips","prefix":"Ready{cycle}","workers":1,"pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":0,"audio_weight":0}}"#
+        );
+        let started = server.call("live_highlight_clips", &attach_args, true);
+        assert!(
+            started.contains(r#""state":"running""#),
+            "cycle {cycle} immediate attach failed: {started}"
+        );
+        let stopped = server.call("live_highlight_clips", r#"{"action":"stop"}"#, true);
+        assert!(
+            stopped.contains(r#""state":"stopped""#),
+            "cycle {cycle} stop failed: {stopped}"
+        );
+        server.call("capture_stop", "{}", true);
+    }
+}

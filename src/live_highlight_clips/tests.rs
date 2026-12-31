@@ -1,4 +1,4 @@
-use super::media::MkvSound;
+use super::media::{MkvSound, stream_mp4_mpeg2_frames};
 use super::*;
 use crate::audio_codecs::flac;
 use crate::media_pipeline::{
@@ -9,6 +9,7 @@ use crate::media_pipeline::{
     mezzanine::{self, Ffv1Encoder, ProResEncoder, ProResProfile},
     mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter},
     mp4::{self, Mp4Writer},
+    mpeg2::{self, Mpeg2ClipSpec, VideoAspect},
     profile::Colour,
     types::MemoryPolicy,
     video_track,
@@ -1098,5 +1099,429 @@ fn reordered_matroska_video_uses_decode_order_and_emits_presentation_order() {
         };
         assert_eq!(&y, expected_y, "display-order picture at {pts} µs");
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn split_mpeg2_access_units(es: &[u8]) -> Vec<Vec<u8>> {
+    // Split an MPEG-2 elementary stream at sequence headers (0xB3) and
+    // standalone picture start codes (0x00) not immediately preceded by a
+    // sequence/GOP header, keeping any trailing sequence end (0xB7) attached.
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    let mut has_header = false;
+    while i + 3 < es.len() {
+        if es[i] == 0 && es[i + 1] == 0 && es[i + 2] == 1 {
+            match es[i + 3] {
+                0xB3 => {
+                    starts.push(i);
+                    has_header = true;
+                    i += 4;
+                    continue;
+                }
+                0x00 => {
+                    if has_header {
+                        has_header = false;
+                    } else {
+                        starts.push(i);
+                    }
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let mut units = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(es.len());
+        units.push(es[start..end].to_vec());
+    }
+    units
+}
+
+#[test]
+fn mp4_mpeg2_streams_with_bounded_elementary_buffer_and_detects_highlights() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mp4-mpeg2-stream");
+    let source = dir.join("program.mp4");
+    let w = 64u16;
+    let h = 48u16;
+    let mut access_units = Vec::new();
+    for (gop_idx, luma) in [(0usize, 0u8), (1, 7), (2, 0)] {
+        let mut es = mpeg2::generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: w,
+            height: h,
+            aspect: VideoAspect::Ratio16x9,
+            frame_count: 12,
+            telecined: false,
+            letterboxed: false,
+            luma_level: luma,
+        });
+        if gop_idx < 2 && es.ends_with(&[0, 0, 1, 0xB7]) {
+            es.truncate(es.len() - 4);
+        }
+        access_units.extend(split_mpeg2_access_units(&es));
+    }
+    assert_eq!(access_units.len(), 36);
+    let total_es_bytes: usize = access_units.iter().map(Vec::len).sum();
+
+    let mut writer = Mp4Writer::create(
+        &source,
+        u32::from(w),
+        u32::from(h),
+        10,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_video_codec(*b"m2v1", [0; 4], Vec::new());
+    writer.set_picture_rate(1000, 100).unwrap();
+    for (idx, unit) in access_units.iter().enumerate() {
+        writer.write_video_sample(unit, idx % 12 == 0).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let tracks = mp4::read_tracks(&source).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "m2v1");
+    assert_eq!(video.sizes.len(), 36);
+
+    let mut file = File::open(&source).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut decoded_luma = Vec::new();
+    let peak_input_bytes =
+        stream_mp4_mpeg2_frames(&mut file, video, false, &cancel, &mut |idx, frame| {
+            assert_eq!(idx, decoded_luma.len());
+            assert_eq!(
+                (frame.width, frame.height),
+                (usize::from(w), usize::from(h))
+            );
+            decoded_luma.push(frame.y[0]);
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(decoded_luma.len(), 36);
+    assert!(
+        peak_input_bytes < total_es_bytes / 4,
+        "MP4 MPEG-2 streaming must keep elementary buffer bounded (peak {peak_input_bytes} vs total {total_es_bytes})"
+    );
+    assert!(
+        decoded_luma[0] < 60 && decoded_luma[12] >= 96 && decoded_luma[24] < 60,
+        "unexpected decoded MPEG-2 luma transitions: {:?}",
+        (decoded_luma[0], decoded_luma[12], decoded_luma[24])
+    );
+
+    let out_dir = dir.join("clips");
+    fs::create_dir_all(&out_dir).unwrap();
+    let report = process(
+        &source,
+        &out_dir,
+        Settings {
+            prefix: "Mpeg2".into(),
+            sensitivity: 0.85,
+            pre_roll_ms: 200,
+            post_roll_ms: 200,
+            merge_gap_ms: 0,
+            audio_weight: 0.0,
+            visual_weight: 1.0,
+            workers: 2,
+            ..Settings::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!report.clips.is_empty());
+    assert!(report.clips[0].path.is_file());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matroska_pcm_input_decodes_8bit_and_32bit_and_rejects_unsupported_depths() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-pcm-depths");
+    let source = dir.join("pcm_depths.mkv");
+    let specs = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "U8".into(),
+            default_track: true,
+            kind: MkvTrackKind::AudioPcm {
+                sample_rate: 8000,
+                channels: 1,
+                bit_depth: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "I32LE".into(),
+            default_track: false,
+            kind: MkvTrackKind::AudioPcm {
+                sample_rate: 8000,
+                channels: 1,
+                bit_depth: 32,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 3,
+            codec_id: "A_PCM/INT/BIG".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "I32BE".into(),
+            default_track: false,
+            kind: MkvTrackKind::AudioPcm {
+                sample_rate: 8000,
+                channels: 1,
+                bit_depth: 32,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&source, "", &specs).unwrap();
+    // 8-bit unsigned PCM: 128 -> 0.0, 192 -> +0.5, 64 -> -0.5, 0 -> -1.0
+    let mut u8_block = vec![128u8; 80];
+    u8_block[0] = 192;
+    u8_block[1] = 64;
+    u8_block[2] = 0;
+    writer
+        .write_block_with_duration(1, 0, Some(10), true, &u8_block)
+        .unwrap();
+
+    // 32-bit signed PCM: includes bit 0 set (beyond f32's 24-bit mantissa)
+    let i32_values = [0x4000_0001_i32, -0x6000_0000_i32, 0, i32::MIN];
+    let mut i32_le = Vec::with_capacity(80 * 4);
+    let mut i32_be = Vec::with_capacity(80 * 4);
+    for idx in 0..80 {
+        let v = i32_values.get(idx).copied().unwrap_or(0);
+        i32_le.extend_from_slice(&v.to_le_bytes());
+        i32_be.extend_from_slice(&v.to_be_bytes());
+    }
+    writer
+        .write_block_with_duration(2, 0, Some(10), true, &i32_le)
+        .unwrap();
+    writer
+        .write_block_with_duration(3, 0, Some(10), true, &i32_be)
+        .unwrap();
+    writer.finish(Some(10)).unwrap();
+
+    let index = mkv::index_mkv_media(&source).unwrap();
+    let mut file = File::open(&source).unwrap();
+
+    let blocks_for = |num: u64| {
+        index
+            .blocks
+            .iter()
+            .filter(|b| b.track_number == num)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let t1 = index.tracks.iter().find(|t| t.track_number == 1).unwrap();
+    assert_eq!(t1.bit_depth, 8);
+    let (mut s1, _) = MkvSound::from_track(t1, blocks_for(1)).unwrap();
+    let out1 = s1.slice(&mut file, 0, 10).unwrap();
+    assert_eq!(out1.len(), 80);
+    assert!((out1[0] - 0.5).abs() < 1e-12);
+    assert!((out1[1] - (-0.5)).abs() < 1e-12);
+    assert!((out1[2] - (-1.0)).abs() < 1e-12);
+    assert!(out1[3].abs() < 1e-12);
+
+    let expected_fine = f64::from(0x4000_0001_i32) / 2_147_483_648.0;
+    for num in [2u64, 3u64] {
+        let track = index.tracks.iter().find(|t| t.track_number == num).unwrap();
+        assert_eq!(track.bit_depth, 32);
+        let (mut sound, fmt) = MkvSound::from_track(track, blocks_for(num)).unwrap();
+        assert_eq!(
+            fmt.spec.codec,
+            mp4::AudioCodec::Pcm {
+                depth: mp4::PcmDepth::Float64
+            }
+        );
+        let out = sound.slice(&mut file, 0, 10).unwrap();
+        assert_eq!(out.len(), 80);
+        assert_eq!(out[0], expected_fine);
+        assert_eq!(out[1], -0.75);
+        assert_eq!(out[2], 0.0);
+        assert_eq!(out[3], -1.0);
+    }
+
+    // Unsupported Matroska PCM bit depths must fail explicitly instead of misdecoding.
+    for (codec_id, bad_depth) in [
+        ("A_PCM/INT/LIT", 12u16),
+        ("A_PCM/INT/BIG", 20u16),
+        ("A_PCM/FLOAT/IEEE", 16u16),
+    ] {
+        let mut bad_track = t1.clone();
+        bad_track.codec_id = codec_id.into();
+        bad_track.bit_depth = bad_depth;
+        let err = MkvSound::from_track(&bad_track, Vec::new())
+            .err()
+            .expect("unsupported Matroska PCM bit depth must error");
+        assert!(err.contains(&bad_depth.to_string()), "{err}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matroska_pcm_output_preserves_selected_24bit_and_source_64bit_float_depth() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-pcm-out-depth");
+    let w = 64usize;
+    let h = 48usize;
+    let cancel = AtomicBool::new(false);
+
+    // Build an MKV source with FFV1 video and 64-bit IEEE float PCM audio carrying
+    // precision beyond f32's 24-bit mantissa.
+    let source = dir.join("source_f64.mkv");
+    let mut ffv1 = Ffv1Encoder::new(w, h, 8).unwrap();
+    let tracks = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_FFV1".into(),
+            codec_private: ffv1.configuration_record().to_vec(),
+            language: *b"und",
+            name: "Video".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 100_000_000,
+                colour: Colour::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_PCM/FLOAT/IEEE".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "Float64".into(),
+            default_track: true,
+            kind: MkvTrackKind::AudioPcm {
+                sample_rate: 8000,
+                channels: 1,
+                bit_depth: 64,
+            },
+        },
+    ];
+    let fine_f64: f64 = 0.5 + (1.0 / (1u64 << 40) as f64);
+    assert_ne!(
+        f64::from(fine_f64 as f32),
+        fine_f64,
+        "test value must exceed f32 mantissa precision"
+    );
+    let mut mkv_w = MkvWriter::create(&source, "Test", &tracks).unwrap();
+    let cb = vec![128u8; (w / 2) * (h / 2)];
+    let cr = vec![128u8; (w / 2) * (h / 2)];
+    for n in 0..8u64 {
+        let y = vec![if n == 4 { 232u8 } else { 24u8 }; w * h];
+        let vpkt = ffv1.encode_yuv420p_8bit(&y, &cb, &cr).unwrap();
+        mkv_w
+            .write_block_with_duration(1, n * 100, Some(100), true, &vpkt)
+            .unwrap();
+        let val = if n == 4 { fine_f64 } else { 0.01 };
+        let mut apkt = Vec::with_capacity(800 * 8);
+        for _ in 0..800 {
+            apkt.extend_from_slice(&val.to_le_bytes());
+        }
+        mkv_w
+            .write_block_with_duration(2, n * 100, Some(100), true, &apkt)
+            .unwrap();
+    }
+    mkv_w.finish(Some(800)).unwrap();
+
+    // 1. audio_codec = "pcm" in MKV must preserve Float64 bit-exact without f32 downgrade.
+    let out_f64 = dir.join("out_f64");
+    fs::create_dir_all(&out_f64).unwrap();
+    let report_f64 = process(
+        &source,
+        &out_f64,
+        Settings {
+            prefix: "KeepF64".into(),
+            pre_roll_ms: 100,
+            post_roll_ms: 100,
+            merge_gap_ms: 0,
+            workers: 1,
+            container: Container::Mkv,
+            video_codec: VideoCodec::Ffv1,
+            audio_codec: AudioFormat::Pcm,
+            ..Settings::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report_f64.clips.len(), 1);
+    let media_f64 = mkv::read_mkv_media(&report_f64.clips[0].path).unwrap();
+    let audio_f64 = media_f64.tracks.iter().find(|t| t.track_type == 2).unwrap();
+    assert_eq!(audio_f64.codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(audio_f64.bit_depth, 64);
+    let mut found_exact_f64 = false;
+    for blk in media_f64
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == audio_f64.track_number)
+    {
+        assert_eq!(blk.data.len() % 8, 0);
+        for chunk in blk.data.chunks_exact(8) {
+            let v = f64::from_le_bytes(chunk.try_into().unwrap());
+            if v.to_bits() == fine_f64.to_bits() {
+                found_exact_f64 = true;
+            }
+        }
+    }
+    assert!(
+        found_exact_f64,
+        "MKV pcm output must preserve Float64 sample bits without f32 down-conversion"
+    );
+
+    // 2. audio_codec = "pcm_24" in MKV must emit A_PCM/INT/LIT with BitDepth = 24 and 3-byte samples.
+    let out_24 = dir.join("out_24");
+    fs::create_dir_all(&out_24).unwrap();
+    let report_24 = process(
+        &source,
+        &out_24,
+        Settings {
+            prefix: "Pcm24".into(),
+            pre_roll_ms: 100,
+            post_roll_ms: 100,
+            merge_gap_ms: 0,
+            workers: 1,
+            container: Container::Mkv,
+            video_codec: VideoCodec::Ffv1,
+            audio_codec: AudioFormat::Pcm24,
+            ..Settings::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report_24.clips.len(), 1);
+    let media_24 = mkv::read_mkv_media(&report_24.clips[0].path).unwrap();
+    let audio_24 = media_24.tracks.iter().find(|t| t.track_type == 2).unwrap();
+    assert_eq!(audio_24.codec_id, "A_PCM/INT/LIT");
+    assert_eq!(audio_24.bit_depth, 24);
+    let expected_i24 =
+        ((fine_f64 * 8_388_608.0).round() as i64).clamp(-8_388_608, 8_388_607) as i32;
+    let mut found_i24 = false;
+    for blk in media_24
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == audio_24.track_number)
+    {
+        assert_eq!(blk.data.len() % 3, 0);
+        for chunk in blk.data.chunks_exact(3) {
+            let v = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8;
+            if v == expected_i24 {
+                found_i24 = true;
+            }
+        }
+    }
+    assert!(
+        found_i24,
+        "MKV pcm_24 output must emit signed 24-bit integer PCM samples"
+    );
+
     fs::remove_dir_all(dir).unwrap();
 }

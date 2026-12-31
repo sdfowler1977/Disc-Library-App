@@ -89,6 +89,8 @@ pub(super) struct Crop {
 
 pub(super) fn crop(settings: &Settings, format: &Format) -> R<Crop> {
     let (width, height) = (format.width, format.height);
+    // ISO/IEC 14496-12 §12.1.3.2 VisualSampleEntry width/height are 16-bit unsigned
+    // integers (0..=65535); YUV 4:2:0 / 4:2:2 requires even picture dimensions.
     if width % 2 != 0 || height % 2 != 0 || width > u16::MAX as usize || height > u16::MAX as usize
     {
         return Err(
@@ -100,11 +102,13 @@ pub(super) fn crop(settings: &Settings, format: &Format) -> R<Crop> {
         Orientation::Landscape if height >= width => (width, (width * 9 / 16) & !1),
         _ => (width, height),
     };
+    // ITU-T H.264 §6.2, SMPTE RDD 36 (ProRes), and SMPTE ST 2019-1 (DNxHR)
+    // require at least one 16x16 macroblock.
     if w < 16 || h < 16 {
         return Err("The requested crop is smaller than an encoder macroblock".into());
     }
     let origin = |focus: f64, size: usize, span: usize| {
-        ((focus * size as f64 - span as f64 * 0.5).round() as usize).min(size - span) & !1
+        ((focus * size as f64 - span as f64 * 0.5).max(0.0).round() as usize).min(size - span) & !1
     };
     Ok(Crop {
         x: origin(settings.focus_x, width, w),
@@ -373,9 +377,17 @@ fn cropped_u16(
     (y_raw, u_out, v_out)
 }
 
+// SMPTE RDD 36 §6.4 slice quantization scale range is 1..=224.
+const PRORES_MAX_QSCALE: u8 = 224;
+// DNxHR encoder stores per-macroblock qscale in u8 (1..=255) within SMPTE ST 2019-1's 11-bit qscale field.
+const DNXHR_MAX_QSCALE: u8 = u8::MAX;
+// ITU-T H.264 Annex A §A.3.1 MaxDpbFrames ceiling across all levels is 16 frames.
+const H264_MAX_DPB_FRAMES: usize = 16;
+
 fn rate_control_mode(settings: &Settings) -> RateControlMode {
     match settings.rate_control {
         RateControl::Lossless => RateControlMode::Lossless,
+        // ITU-T H.264 §7.4.2.2 / H.265 §7.4.3.2.2 8-bit QP range 0..=51 (tenths 0..=510).
         RateControl::Crf => RateControlMode::CrfTenths {
             crf_tenths: (settings.quality * 10.0).round().clamp(0.0, 510.0) as u16,
         },
@@ -390,6 +402,7 @@ fn rate_control_mode(settings: &Settings) -> RateControlMode {
 fn av1_base_q_idx(settings: &Settings) -> R<u8> {
     match settings.rate_control {
         RateControl::Lossless => Ok(0),
+        // AV1 Bitstream Specification §5.9.12 base_q_idx is an 8-bit unsigned integer (0..=255).
         RateControl::Cqp => Ok((settings.quality * 5.0).round().clamp(0.0, 255.0) as u8),
         RateControl::Crf | RateControl::Vbr | RateControl::Cbr => Err(
             "AV1 output currently supports lossless and cqp rate control; its encoder has no crf, vbr or cbr controller".into(),
@@ -400,6 +413,7 @@ fn av1_base_q_idx(settings: &Settings) -> R<u8> {
 fn mezzanine_qscale(settings: &Settings, max_qscale: u8) -> R<u8> {
     match settings.rate_control {
         RateControl::Cqp => {
+            // Maps ITU-T H.264/H.265 0..=51 quality scale linearly onto 1..=max_qscale.
             let mapped = 1.0 + (settings.quality / 51.0) * f64::from(max_qscale.saturating_sub(1));
             Ok((mapped.round() as u8).clamp(1, max_qscale))
         }
@@ -842,11 +856,18 @@ impl Writer {
                         ProResProfile::Hq422
                     };
                     let mut encoder = ProResEncoder::new(width, height, profile)?;
-                    encoder.qscale = mezzanine_qscale(settings, 64)?;
+                    encoder.qscale = mezzanine_qscale(settings, PRORES_MAX_QSCALE)?;
+                    // ITU-T H.273 / SMPTE RDD 36 stores CICP color fields as 8-bit unsigned codes (0..=255).
                     if let Some((prim, transfer, matrix, _)) = format.color {
-                        encoder.color_primaries = prim.min(255) as u8;
-                        encoder.transfer_characteristics = transfer.min(255) as u8;
-                        encoder.matrix_coefficients = matrix.min(255) as u8;
+                        if let Ok(v) = u8::try_from(prim) {
+                            encoder.color_primaries = v;
+                        }
+                        if let Ok(v) = u8::try_from(transfer) {
+                            encoder.transfer_characteristics = v;
+                        }
+                        if let Ok(v) = u8::try_from(matrix) {
+                            encoder.matrix_coefficients = v;
+                        }
                     }
                     let work = (width * height * 8) as u64;
                     (
@@ -871,7 +892,7 @@ impl Writer {
                         DnxhrProfile::Hq
                     };
                     let mut encoder = DnxhrEncoder::new(width, height, profile)?;
-                    encoder.qscale = mezzanine_qscale(settings, 64)?;
+                    encoder.qscale = mezzanine_qscale(settings, DNXHR_MAX_QSCALE)?;
                     let work = (width * height * 8) as u64;
                     (
                         VideoEncoder::Dnxhr {
@@ -922,18 +943,13 @@ impl Writer {
                 | AudioFormat::Pcm16
                 | AudioFormat::Pcm24
                 | AudioFormat::PcmF32 => {
-                    let mut depth = match settings.audio_codec {
+                    let depth = match settings.audio_codec {
                         AudioFormat::Pcm => source_pcm_depth(&sound.spec),
                         AudioFormat::Pcm16 => PcmDepth::Bits16,
                         AudioFormat::Pcm24 => PcmDepth::Bits24,
                         AudioFormat::PcmF32 => PcmDepth::Float32,
                         _ => unreachable!(),
                     };
-                    if settings.container == Container::Mkv
-                        && matches!(depth, PcmDepth::Bits24 | PcmDepth::Float64)
-                    {
-                        depth = PcmDepth::Float32;
-                    }
                     let spec = AudioTrackSpec::pcm(
                         sound.spec.name.clone(),
                         sound.spec.language_iso639_2,
@@ -953,9 +969,10 @@ impl Writer {
                         language: sound.spec.language_iso639_2,
                         name: sound.spec.name.clone(),
                         default_track: sound.enabled,
-                        kind: MkvTrackKind::Audio {
+                        kind: MkvTrackKind::AudioPcm {
                             sample_rate: src_rate,
                             channels: ch,
+                            bit_depth: depth.bits(),
                         },
                     });
                     audio_encoders.push(AudioTrackEncoder::Pcm {
@@ -1378,7 +1395,12 @@ impl Writer {
                     || video_blocks != self.clip.frames
                     || audio.len() != format.audio.len()
                     || audio.iter().enumerate().any(|(i, t)| {
-                        t.channels != self.audio_encoders[i].channels()
+                        let depth_mismatch = match self.audio_encoders[i] {
+                            AudioTrackEncoder::Pcm { depth, .. } => t.bit_depth != depth.bits(),
+                            _ => false,
+                        };
+                        depth_mismatch
+                            || t.channels != self.audio_encoders[i].channels()
                             || t.sample_rate != self.audio_encoders[i].sample_rate()
                             || t.default_track != format.audio[i].enabled
                     })
@@ -1397,18 +1419,23 @@ impl Writer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawPcmFormat {
+    UInt8,
+    Int16 { little_endian: bool },
+    Int24 { little_endian: bool },
+    Int32 { little_endian: bool },
+    Float32 { little_endian: bool },
+    Float64 { little_endian: bool },
+}
+
 enum Decoder {
     Pcm(PcmFormat),
-    RawPcm {
-        depth: PcmDepth,
-        little_endian: bool,
-    },
+    RawPcm(RawPcmFormat),
     Aac(Box<AacLcStreamDecoder>),
     Ac3(Box<Ac3StreamDecoder>),
     Alac(AlacStreamDecoder),
-    Flac {
-        header: Vec<u8>,
-    },
+    Flac { header: Vec<u8> },
     Opus(Box<OpusMultistreamDecoder>),
     Mp2(Box<Mp2Decoder>),
     Mp3,
@@ -1574,24 +1601,32 @@ impl<'a> Sound<'a> {
 
 fn encode_mkv_pcm_f64(depth: PcmDepth, samples: &[f64], out: &mut Vec<u8>) {
     match depth {
-        PcmDepth::Float32 | PcmDepth::Float64 => {
+        PcmDepth::Float64 => {
+            out.reserve(samples.len() * 8);
+            for &s in samples {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        PcmDepth::Float32 => {
             out.reserve(samples.len() * 4);
             for &s in samples {
                 out.extend_from_slice(&(s as f32).to_le_bytes());
             }
         }
         PcmDepth::Bits24 => {
+            // Signed 24-bit two's-complement range [-2^23, 2^23 - 1] preserves exact round-trip.
             out.reserve(samples.len() * 3);
             for &s in samples {
-                let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                let v = ((s * 8_388_608.0).round() as i64).clamp(-8_388_608, 8_388_607) as i32;
                 let b = v.to_le_bytes();
                 out.extend_from_slice(&b[..3]);
             }
         }
         PcmDepth::Bits16 => {
+            // Signed 16-bit two's-complement range [-2^15, 2^15 - 1] preserves exact round-trip.
             out.reserve(samples.len() * 2);
             for &s in samples {
-                let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                let v = ((s * 32_768.0).round() as i64).clamp(-32_768, 32_767) as i16;
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -1599,25 +1634,31 @@ fn encode_mkv_pcm_f64(depth: PcmDepth, samples: &[f64], out: &mut Vec<u8>) {
 }
 
 fn decode_raw_pcm_f64(
-    depth: PcmDepth,
-    little_endian: bool,
+    format: RawPcmFormat,
     bytes: &[u8],
     channels: usize,
     out: &mut Vec<f64>,
 ) -> R<()> {
-    let bps = match depth {
-        PcmDepth::Bits16 => 2usize,
-        PcmDepth::Bits24 => 3,
-        PcmDepth::Float32 => 4,
-        PcmDepth::Float64 => 8,
+    let bps = match format {
+        RawPcmFormat::UInt8 => 1usize,
+        RawPcmFormat::Int16 { .. } => 2,
+        RawPcmFormat::Int24 { .. } => 3,
+        RawPcmFormat::Int32 { .. } | RawPcmFormat::Float32 { .. } => 4,
+        RawPcmFormat::Float64 { .. } => 8,
     };
     let stride = bps.saturating_mul(channels);
     if stride == 0 || bytes.len() % stride != 0 {
         return Err("Unaligned Matroska PCM audio block".into());
     }
     out.reserve(bytes.len() / bps);
-    match depth {
-        PcmDepth::Bits16 => {
+    match format {
+        // RFC 9559 / Matroska Codec Mappings: 8-bit integer PCM is unsigned [0..=255].
+        RawPcmFormat::UInt8 => {
+            for &b in bytes {
+                out.push((f64::from(b) - 128.0) / 128.0);
+            }
+        }
+        RawPcmFormat::Int16 { little_endian } => {
             for c in bytes.chunks_exact(2) {
                 let v = if little_endian {
                     i16::from_le_bytes([c[0], c[1]])
@@ -1627,7 +1668,7 @@ fn decode_raw_pcm_f64(
                 out.push(f64::from(v) / 32_768.0);
             }
         }
-        PcmDepth::Bits24 => {
+        RawPcmFormat::Int24 { little_endian } => {
             for c in bytes.chunks_exact(3) {
                 let raw = if little_endian {
                     i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8
@@ -1637,7 +1678,17 @@ fn decode_raw_pcm_f64(
                 out.push(f64::from(raw) / 8_388_608.0);
             }
         }
-        PcmDepth::Float32 => {
+        RawPcmFormat::Int32 { little_endian } => {
+            for c in bytes.chunks_exact(4) {
+                let v = if little_endian {
+                    i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    i32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                out.push(f64::from(v) / 2_147_483_648.0);
+            }
+        }
+        RawPcmFormat::Float32 { little_endian } => {
             for c in bytes.chunks_exact(4) {
                 let v = if little_endian {
                     f32::from_le_bytes([c[0], c[1], c[2], c[3]])
@@ -1647,7 +1698,7 @@ fn decode_raw_pcm_f64(
                 out.push(f64::from(v));
             }
         }
-        PcmDepth::Float64 => {
+        RawPcmFormat::Float64 { little_endian } => {
             for c in bytes.chunks_exact(8) {
                 let arr: [u8; 8] = c.try_into().unwrap();
                 let v = if little_endian {
@@ -1672,10 +1723,7 @@ fn decode_audio_packet(
     let mut pcm = Vec::new();
     match decoder {
         Decoder::Pcm(format) => format.decode_f64(bytes, channels, out)?,
-        Decoder::RawPcm {
-            depth,
-            little_endian,
-        } => decode_raw_pcm_f64(*depth, *little_endian, bytes, channels, out)?,
+        Decoder::RawPcm(format) => decode_raw_pcm_f64(*format, bytes, channels, out)?,
         Decoder::Aac(d) => {
             d.decode_frame(bytes, &mut pcm)?;
             out.extend(pcm.into_iter().map(f64::from));
@@ -2116,25 +2164,7 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
             Ok(())
         }
         "m2v1" | "mp2v" => {
-            let mut es = Vec::new();
-            for index in 0..video.sizes.len() {
-                es.extend_from_slice(&mp4::read_sample(&mut pictures, video, index)?);
-            }
-            let frames = mpeg2::decode_mpeg2(&es)?;
-            for (index, f) in frames.into_iter().enumerate() {
-                let frame = DecodedYuvFrame::from_8bit_420(
-                    f.width,
-                    f.height,
-                    f.y,
-                    f.cb,
-                    f.cr,
-                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                );
-                if !on_frame(index, frame)? {
-                    break;
-                }
-            }
-            Ok(())
+            stream_mp4_mpeg2_frames(&mut pictures, video, yolo, cancel, &mut on_frame).map(|_| ())
         }
         "dvc " | "dvcp" | "dvpp" | "dvh2" | "dvhp" | "dvhq" => {
             for index in 0..video.sizes.len() {
@@ -2161,6 +2191,94 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         return Err("Incomplete recording picture track".into());
     }
     session.finish(cancel)
+}
+
+/// Stream MPEG-2 samples from an MP4/MOV track one sample and one decoded
+/// picture at a time so memory stays bounded regardless of recording length.
+/// Returns the peak compressed elementary-stream buffer capacity observed.
+pub(super) fn stream_mp4_mpeg2_frames(
+    pictures: &mut File,
+    video: &Mp4Track,
+    yolo: bool,
+    cancel: &AtomicBool,
+    on_frame: &mut impl FnMut(usize, DecodedYuvFrame) -> R<bool>,
+) -> R<usize> {
+    let mut decoder = mpeg2::Mpeg2Reader::new();
+    let mut lease = BudgetLease::empty();
+    let mut emitted = 0usize;
+    let mut peak_input_bytes = 0usize;
+    let mut stop = false;
+    if video.avcc_record.starts_with(&[0, 0, 1]) {
+        decoder.try_push(&video.avcc_record, |bytes| {
+            lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+        })?;
+        peak_input_bytes = peak_input_bytes.max(decoder.input_bytes());
+    }
+    for index in 0..video.sizes.len() {
+        check_cancel(cancel)?;
+        let sample = mp4::read_sample(pictures, video, index)?;
+        decoder.try_push(&sample, |bytes| {
+            lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+        })?;
+        peak_input_bytes = peak_input_bytes.max(decoder.input_bytes());
+        loop {
+            check_cancel(cancel)?;
+            let frames = decoder.next_pictures_admitted(|bytes, _| {
+                lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+            })?;
+            if frames.is_empty() {
+                break;
+            }
+            for f in frames {
+                let frame = DecodedYuvFrame::from_8bit_420(
+                    f.width,
+                    f.height,
+                    f.y,
+                    f.cb,
+                    f.cr,
+                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                );
+                if !on_frame(emitted, frame)? {
+                    stop = true;
+                    break;
+                }
+                emitted += 1;
+            }
+            if stop {
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+    }
+    if !stop {
+        decoder.finish();
+        loop {
+            check_cancel(cancel)?;
+            let frames = decoder.next_pictures_admitted(|bytes, _| {
+                lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+            })?;
+            if frames.is_empty() {
+                break;
+            }
+            for f in frames {
+                let frame = DecodedYuvFrame::from_8bit_420(
+                    f.width,
+                    f.height,
+                    f.y,
+                    f.cb,
+                    f.cr,
+                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                );
+                if !on_frame(emitted, frame)? {
+                    break;
+                }
+                emitted += 1;
+            }
+        }
+    }
+    Ok(peak_input_bytes)
 }
 
 pub(super) struct MkvAudioChunk {
@@ -2191,48 +2309,47 @@ impl MkvSound {
             return Err("Invalid Matroska audio clock or channels".into());
         }
         let (decoder, depth) = match track.codec_id.as_str() {
-            "A_PCM/INT/LIT" => {
-                let d = if track.bit_depth == 24 {
-                    PcmDepth::Bits24
-                } else {
-                    PcmDepth::Bits16
-                };
-                (
-                    Decoder::RawPcm {
-                        depth: d,
+            "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => {
+                let little_endian = track.codec_id == "A_PCM/INT/LIT";
+                match track.bit_depth {
+                    8 => (Decoder::RawPcm(RawPcmFormat::UInt8), PcmDepth::Bits16),
+                    0 | 16 => (
+                        Decoder::RawPcm(RawPcmFormat::Int16 { little_endian }),
+                        PcmDepth::Bits16,
+                    ),
+                    24 => (
+                        Decoder::RawPcm(RawPcmFormat::Int24 { little_endian }),
+                        PcmDepth::Bits24,
+                    ),
+                    32 => (
+                        Decoder::RawPcm(RawPcmFormat::Int32 { little_endian }),
+                        // Preserve all 32 signed integer bits without f32 24-bit truncation.
+                        PcmDepth::Float64,
+                    ),
+                    other => {
+                        return Err(format!(
+                            "Unsupported Matroska integer PCM bit depth {other}"
+                        ));
+                    }
+                }
+            }
+            "A_PCM/FLOAT/IEEE" => match track.bit_depth {
+                0 | 32 => (
+                    Decoder::RawPcm(RawPcmFormat::Float32 {
                         little_endian: true,
-                    },
-                    d,
-                )
-            }
-            "A_PCM/INT/BIG" => {
-                let d = if track.bit_depth == 24 {
-                    PcmDepth::Bits24
-                } else {
-                    PcmDepth::Bits16
-                };
-                (
-                    Decoder::RawPcm {
-                        depth: d,
-                        little_endian: false,
-                    },
-                    d,
-                )
-            }
-            "A_PCM/FLOAT/IEEE" => {
-                let d = if track.bit_depth == 64 {
-                    PcmDepth::Float64
-                } else {
-                    PcmDepth::Float32
-                };
-                (
-                    Decoder::RawPcm {
-                        depth: d,
+                    }),
+                    PcmDepth::Float32,
+                ),
+                64 => (
+                    Decoder::RawPcm(RawPcmFormat::Float64 {
                         little_endian: true,
-                    },
-                    d,
-                )
-            }
+                    }),
+                    PcmDepth::Float64,
+                ),
+                other => {
+                    return Err(format!("Unsupported Matroska float PCM bit depth {other}"));
+                }
+            },
             id if id == "A_AAC" || id.starts_with("A_AAC/") => (
                 Decoder::Aac(Box::new(AacLcStreamDecoder::new(ch, rate)?)),
                 PcmDepth::Float32,
@@ -2315,6 +2432,9 @@ impl MkvSound {
                     &mut samples,
                 )?;
                 if !samples.is_empty() {
+                    if samples.len() % ch != 0 || samples.iter().any(|s| !s.is_finite()) {
+                        return Err("Invalid audio packet in recording".into());
+                    }
                     let sample_count = samples.len() / ch;
                     let chunk_start = block_start.saturating_add(frame_offset);
                     if chunk_start.saturating_add(sample_count as u64) > from {
@@ -2498,6 +2618,7 @@ fn decode_mkv_video(
     video: &mkv::MkvDemuxTrack,
     blocks: &[mkv::MkvBlockSpan],
     default_delta_ms: u64,
+    yolo: bool,
     cancel: &AtomicBool,
     mut on_frame: impl FnMut(u64, Option<u64>, DecodedYuvFrame) -> R<()>,
 ) -> R<u64> {
@@ -2510,8 +2631,7 @@ fn decode_mkv_video(
     match video.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => {
             let mut decoder = BaselineH264Decoder::from_avcc(&video.codec_private)?;
-            const REORDER_WINDOW: usize = 32;
-            let mut pending = Vec::with_capacity(REORDER_WINDOW + 1);
+            let mut pending = Vec::with_capacity(H264_MAX_DPB_FRAMES + 1);
             let mut sequence = 0u64;
             for block in blocks {
                 check_cancel(cancel)?;
@@ -2527,7 +2647,7 @@ fn decode_mkv_video(
                     sequence = sequence
                         .checked_add(1)
                         .ok_or("Matroska picture sequence exceeds addressable timestamps")?;
-                    if pending.len() > REORDER_WINDOW {
+                    if pending.len() > H264_MAX_DPB_FRAMES {
                         emit_lowest_mkv_frame(&mut pending, &mut on_frame)?;
                         decoded = decoded.saturating_add(1);
                     }
@@ -2668,6 +2788,7 @@ fn decode_mkv_video(
         }
         "V_MPEG2" | "V_MPEG1" => {
             let mut decoder = mpeg2::Mpeg2Reader::new();
+            let mut lease = BudgetLease::empty();
             for block in blocks {
                 check_cancel(cancel)?;
                 mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
@@ -2678,27 +2799,41 @@ fn decode_mkv_video(
                     let (pts_ms, duration) =
                         mkv_frame_timing(block, index, count, default_delta_ms);
                     remember_mkv_pts(&mut pending_pts, &mut sequence, pts_ms, duration)?;
-                    decoder.push(packet);
-                    for frame in decoder.next_pictures()? {
-                        deliver_ordered_mkv_frame(
-                            &mut pending_pts,
-                            &mut decoded,
-                            &mut on_frame,
-                            DecodedYuvFrame::from_8bit_420(
-                                frame.width,
-                                frame.height,
-                                frame.y,
-                                frame.cb,
-                                frame.cr,
-                                crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                            ),
-                        )?;
+                    decoder.try_push(packet, |bytes| {
+                        lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+                    })?;
+                    loop {
+                        check_cancel(cancel)?;
+                        let frames = decoder.next_pictures_admitted(|bytes, _| {
+                            lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+                        })?;
+                        if frames.is_empty() {
+                            break;
+                        }
+                        for frame in frames {
+                            deliver_ordered_mkv_frame(
+                                &mut pending_pts,
+                                &mut decoded,
+                                &mut on_frame,
+                                DecodedYuvFrame::from_8bit_420(
+                                    frame.width,
+                                    frame.height,
+                                    frame.y,
+                                    frame.cb,
+                                    frame.cr,
+                                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                                ),
+                            )?;
+                        }
                     }
                 }
             }
             decoder.finish();
             loop {
-                let frames = decoder.next_pictures()?;
+                check_cancel(cancel)?;
+                let frames = decoder.next_pictures_admitted(|bytes, _| {
+                    lease.resize("live_highlight_clips:mpeg2", bytes as u64, yolo)
+                })?;
                 if frames.is_empty() {
                     break;
                 }
@@ -2768,6 +2903,8 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         .map(|block| block.pts_ms)
         .collect::<Vec<_>>();
     ordered_pts.sort_unstable();
+    // 30 fps fallback (1000 / 30 = 33 ms at Matroska 1 ms timescale) when
+    // DefaultDuration and inter-frame spacing are both absent.
     let inferred_delta = ordered_pts
         .windows(2)
         .map(|pair| pair[1].saturating_sub(pair[0]))
@@ -2778,6 +2915,8 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
     } else {
         inferred_delta
     };
+    let delta_u32 = u32::try_from(default_delta_ms)
+        .map_err(|_| "Matroska picture duration exceeds ISO/IEC 14496-12 32-bit sample_delta")?;
 
     let mut mkv_sounds = Vec::with_capacity(audio_tracks.len());
     let mut audio_formats = Vec::with_capacity(audio_tracks.len());
@@ -2793,6 +2932,7 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
             last.end_ms = index.duration_ms;
         }
     }
+    let yolo = settings.yolo;
     let schedule = settings.schedule()?;
     let mut session: Option<Session> = None;
     let mut pending_audio = Some(audio_formats);
@@ -2811,7 +2951,7 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 bit_depth,
                 chroma,
                 scale: 1000,
-                delta: default_delta_ms.min(u64::from(u32::MAX)) as u32,
+                delta: delta_u32,
                 audio: pending_audio.take().unwrap_or_default(),
                 color: Some((1, 1, 1, false)),
                 icc: None,
@@ -2894,6 +3034,7 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
             &video,
             &video_blocks,
             default_delta_ms,
+            yolo,
             cancel,
             &mut queue_frame,
         )

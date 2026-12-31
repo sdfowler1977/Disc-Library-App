@@ -201,6 +201,12 @@ pub enum MkvTrackKind {
         sample_rate: u32,
         channels: u16,
     },
+    /// Audio track with explicit Matroska `BitDepth` (`0x6264`, RFC 9559).
+    AudioPcm {
+        sample_rate: u32,
+        channels: u16,
+        bit_depth: u16,
+    },
     Subtitle,
 }
 
@@ -424,7 +430,7 @@ impl MkvWriter {
             entry.extend_from_slice(&elem_uint(0x73C5, tr.track_number)); // TrackUID
             let track_type = match tr.kind {
                 MkvTrackKind::Video { .. } => 1u64,
-                MkvTrackKind::Audio { .. } => 2u64,
+                MkvTrackKind::Audio { .. } | MkvTrackKind::AudioPcm { .. } => 2u64,
                 MkvTrackKind::Subtitle => 17u64,
             };
             entry.extend_from_slice(&elem_uint(0x83, track_type)); // TrackType
@@ -494,6 +500,19 @@ impl MkvWriter {
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
                     if tr.codec_id == "A_PCM/FLOAT/IEEE" {
                         abody.extend_from_slice(&elem_uint(0x6264, 32));
+                    }
+                    entry.extend_from_slice(&elem_bytes(0xE1, &abody));
+                }
+                MkvTrackKind::AudioPcm {
+                    sample_rate,
+                    channels,
+                    bit_depth,
+                } => {
+                    let mut abody = Vec::new();
+                    abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
+                    abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
+                    if *bit_depth > 0 {
+                        abody.extend_from_slice(&elem_uint(0x6264, u64::from(*bit_depth)));
                     }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
                 }

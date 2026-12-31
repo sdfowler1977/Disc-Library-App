@@ -1714,6 +1714,24 @@ pub fn start_outputs(
     // immediately. The worker owns cleanup even if initialization fails.
     let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
     let perf = crate::capture_performance::PerformanceSession::from_registry(&registry, budget_ms);
+    let recording_highlights = if output != Output::Stream {
+        // Register the capture highlight feed port before returning from
+        // capture_start so immediate live attachment never races worker init.
+        let (hl_rate, hl_channels) = if !inputs.is_empty() {
+            (48_000u32, 2u16)
+        } else {
+            let dsp = AudioMixDspConfig::try_from_registry(Some(&registry))?;
+            (dsp.sample_rate, dsp.channel_count as u16)
+        };
+        Some(HighlightProgram::new(
+            HighlightFeed::Capture,
+            settings.studio.fps,
+            hl_rate,
+            hl_channels,
+        ))
+    } else {
+        None
+    };
     let worker = thread::spawn(move || {
         run(
             &settings,
@@ -1729,6 +1747,7 @@ pub fn start_outputs(
             registry,
             inputs,
             perf,
+            recording_highlights,
         )
     });
     // Guided live launches start asynchronously ("state": "starting") so
@@ -1834,6 +1853,7 @@ fn run(
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
     mut perf: Option<crate::capture_performance::PerformanceSession>,
+    recording_highlights: Option<HighlightProgram>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -2667,13 +2687,14 @@ fn run(
     });
 
     let fps = settings.studio.fps;
-    let highlight_feed = |feed| HighlightProgram::new(
-        feed, fps, audio_dsp.sample_rate, audio_dsp.channel_count as u16,
-    );
-    let recording_highlights = (role != Output::Stream)
-        .then(|| highlight_feed(HighlightFeed::Capture));
-    let stream_highlights = (live_dests != 0)
-        .then(|| highlight_feed(HighlightFeed::Stream));
+    let stream_highlights = (live_dests != 0).then(|| {
+        HighlightProgram::new(
+            HighlightFeed::Stream,
+            fps,
+            audio_dsp.sample_rate,
+            audio_dsp.channel_count as u16,
+        )
+    });
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
