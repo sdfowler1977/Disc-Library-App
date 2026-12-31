@@ -589,9 +589,9 @@ impl Region {
                 self.height
             ));
         }
-        if !self.rotation.is_finite() || !(-360.0..=360.0).contains(&self.rotation) {
+        if !self.rotation.is_finite() {
             return Err(format!(
-                "region {index} rotation carries {}, which is outside the degrees of -360 to 360",
+                "region {index} rotation carries {}, which must be a finite number of degrees",
                 self.rotation
             ));
         }
@@ -834,9 +834,9 @@ impl Keyframe {
             }
         }
         if let Some(rotation) = self.rotation {
-            if !rotation.is_finite() || !(-360.0..=360.0).contains(&rotation) {
+            if !rotation.is_finite() {
                 return Err(format!(
-                    "region {region_index} keyframe {key_index} rotation carries {rotation}, which is outside the degrees of -360 to 360"
+                    "region {region_index} keyframe {key_index} rotation carries {rotation}, which must be a finite number of degrees"
                 ));
             }
         }
@@ -4578,6 +4578,95 @@ mod tests {
         assert_eq!(straight_report.masked_pixels, 26 * 26);
         assert_ne!(turned_report.masked_pixels, straight_report.masked_pixels);
         assert_eq!(red(&turned_out, width, 32, 32), 0);
+    }
+
+    #[test]
+    fn a_region_may_turn_more_than_once_round() {
+        // Two full turns leave a region where it began, so the mask stands
+        // on the same pixels as an unturned one.
+        let straight = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill"}]}"#,
+        )
+        .expect("settings");
+        let twice_round = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.4,"height":0.4,"rotation":720.0,"effect":"fill"}]}"#,
+        )
+        .expect("two full turns are accepted");
+        assert!(
+            (twice_round.regions[0].placed(0, 64, 64).rotation - 4.0 * std::f64::consts::PI).abs()
+                < 0.0001
+        );
+        let (width, height) = (64usize, 64usize);
+        let picture = flat_picture(width, height, 40);
+        let (straight_out, straight_report) =
+            apply_frame(&picture, width, height, &straight, 0, 30.0, 0).expect("mask");
+        let (turned_out, turned_report) =
+            apply_frame(&picture, width, height, &twice_round, 0, 30.0, 0).expect("mask");
+        assert!(straight_report.masked_pixels > 0);
+        assert_eq!(turned_report.masked_pixels, straight_report.masked_pixels);
+        assert_eq!(turned_out, straight_out);
+    }
+
+    #[test]
+    fn a_keyframe_may_turn_more_than_once_round() {
+        let settings = settings_of(
+            r#"{"regions":[{"x":0.5,"y":0.5,"width":0.6,"height":0.2,"effect":"fill","keyframes":[{"frame":0,"rotation":0.0},{"frame":10,"rotation":720.0}]}]}"#,
+        )
+        .expect("two full turns are accepted");
+        let region = &settings.regions[0];
+        // The turn runs the whole way on, so the half-way frame stands a
+        // full turn on from where the path began.
+        assert!(region.placed(0, 64, 64).rotation.abs() < 0.0001);
+        assert!((region.placed(5, 64, 64).rotation - std::f64::consts::TAU).abs() < 0.0001);
+        assert!((region.placed(10, 64, 64).rotation - 4.0 * std::f64::consts::PI).abs() < 0.0001);
+        let (width, height) = (64usize, 64usize);
+        let picture = flat_picture(width, height, 40);
+        let (first_out, first_report) =
+            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (half_out, half_report) =
+            apply_frame(&picture, width, height, &settings, 5, 30.0, 0).expect("mask");
+        let (turned_out, turned_report) =
+            apply_frame(&picture, width, height, &settings, 2, 30.0, 0).expect("mask");
+        assert_eq!(half_report.masked_pixels, first_report.masked_pixels);
+        assert_eq!(half_out, first_out);
+        assert_ne!(turned_report.masked_pixels, first_report.masked_pixels);
+        assert_ne!(turned_out, first_out);
+    }
+
+    #[test]
+    fn a_rotation_that_is_not_finite_is_refused() {
+        let mut region = Region::default();
+        region.rotation = f64::NAN;
+        let error = region
+            .validate(0)
+            .expect_err("a rotation that is not a number is refused");
+        assert!(
+            error.contains(
+                "region 0 rotation carries NaN, which must be a finite number of degrees"
+            ),
+            "{error}"
+        );
+        region.rotation = f64::INFINITY;
+        let error = region
+            .validate(0)
+            .expect_err("an endless rotation is refused");
+        assert!(
+            error.contains(
+                "region 0 rotation carries inf, which must be a finite number of degrees"
+            ),
+            "{error}"
+        );
+        let mut keyframe = Keyframe::default();
+        keyframe.rotation = Some(f64::NAN);
+        let error = keyframe
+            .validate(0, 0)
+            .expect_err("a keyframe rotation that is not a number is refused");
+        assert!(
+            error.contains(
+                "region 0 keyframe 0 rotation carries NaN, which must be a finite number of degrees"
+            ),
+            "{error}"
+        );
     }
 
     #[test]

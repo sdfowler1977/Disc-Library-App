@@ -344,7 +344,7 @@ fn properties_privacy_pixelation(_name: &str, props: &mut Value) {
         "y":{"type":"number","minimum":0,"maximum":1},
         "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
         "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
-        "rotation":{"type":"number","minimum":-360,"maximum":360},
+        "rotation":{"type":"number"},
         "feather":{"type":"number","minimum":0},
         "block_size":{"type":"integer","minimum":1},
         "blur_radius":{"type":"number","minimum":0},
@@ -357,7 +357,7 @@ fn properties_privacy_pixelation(_name: &str, props: &mut Value) {
         "y":{"type":"number","minimum":0,"maximum":1},
         "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
         "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
-        "rotation":{"type":"number","minimum":-360,"maximum":360},
+        "rotation":{"type":"number"},
         "feather":{"type":"number","minimum":0},
         "effect":{"type":"string","enum":["pixelate","blur","fill"]},
         "block_size":{"type":"integer","minimum":1},
@@ -1477,5 +1477,49 @@ mod tests {
             .is_err(),
             "contract must refuse negative max_cached_frames"
         );
+    }
+
+    #[test]
+    fn privacy_pixelation_contract_exposes_rotation_without_an_artificial_cap() {
+        let entry = direct("privacy_pixelation", "", "{}");
+        let regions = &entry["inputSchema"]["properties"]["regions"]["items"]["properties"];
+        for (label, rotation) in [
+            ("region", &regions["rotation"]),
+            (
+                "keyframe",
+                &regions["keyframes"]["items"]["properties"]["rotation"],
+            ),
+        ] {
+            assert!(
+                rotation.get("minimum").is_none(),
+                "privacy_pixelation.{label} rotation must not carry a lower bound: {rotation}"
+            );
+            assert!(
+                rotation.get("maximum").is_none(),
+                "privacy_pixelation.{label} rotation must not carry an upper bound: {rotation}"
+            );
+        }
+        check(
+            "privacy_pixelation",
+            &json!({
+                "source": "in.mp4",
+                "output": "out.mp4",
+                "regions": [{
+                    "shape": "rectangle",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 0.4,
+                    "height": 0.4,
+                    "rotation": 720.0,
+                    "effect": "fill",
+                    "keyframes": [
+                        {"frame": 0, "rotation": 0.0},
+                        {"frame": 10, "rotation": 1080.0}
+                    ]
+                }]
+            }),
+            false,
+        )
+        .expect("contract accepts a region and its keyframes turning more than once round");
     }
 }

@@ -1318,6 +1318,83 @@ fn a_keyframe_moves_the_mask_across_the_recording() {
     );
 }
 
+/// A region and its keyframes may turn more than once round.
+#[test]
+fn a_region_may_turn_more_than_once_round_over_the_cli() {
+    let home = ScratchDir::new("multi-turn");
+    let source = write_recording(&home);
+
+    // Two full turns on the region alone. A whole number of turns leaves
+    // the region where it began, so the mask stands over the same part of
+    // the picture it stands over with no turn at all.
+    let turned = home.join("turned.mp4");
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": turned,
+            "regions": [{
+                "shape": "rectangle", "x": 0.5, "y": 0.5,
+                "width": 0.2, "height": 0.6,
+                "rotation": 720.0,
+                "effect": "fill", "color": "#ff0000"
+            }],
+        }),
+    );
+    assert_eq!(receipt["privacy"]["active_regions"], json!(1));
+    let frames = decode_frames(&turned, VIDEO_FRAMES);
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(
+            luma_at(frame, 32, 12) > 50,
+            "the mask did not stand over the picture on frame {index}: {}",
+            luma_at(frame, 32, 12)
+        );
+        assert!(
+            luma_at(frame, 32, 5) < 50,
+            "the mask stood above the region on frame {index}: {}",
+            luma_at(frame, 32, 5)
+        );
+    }
+
+    // Three full turns on the keyframes. Half way through the turn the
+    // region stands on its side, and the last frame has come three whole
+    // turns back to where it began.
+    let spun = home.join("spun.mp4");
+    let receipt = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": spun,
+            "regions": [{
+                "shape": "rectangle", "x": 0.5, "y": 0.5,
+                "width": 0.2, "height": 0.6,
+                "keyframes": [
+                    {"frame": 0, "rotation": 0.0},
+                    {"frame": 9, "rotation": 1080.0}
+                ],
+                "effect": "fill", "color": "#ff0000"
+            }],
+        }),
+    );
+    assert_eq!(receipt["regions"][0]["keyframes"], json!(2));
+    let frames = decode_frames(&spun, VIDEO_FRAMES);
+    assert!(
+        luma_at(&frames[0], 32, 12) > 50,
+        "the mask did not start over the picture: {}",
+        luma_at(&frames[0], 32, 12)
+    );
+    assert!(
+        luma_at(&frames[4], 32, 12) < 50,
+        "the mask did not turn onto its side: {}",
+        luma_at(&frames[4], 32, 12)
+    );
+    assert!(
+        luma_at(&frames[9], 32, 12) > 50,
+        "the mask did not come back after three turns: {}",
+        luma_at(&frames[9], 32, 12)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The served surface.
 // ---------------------------------------------------------------------------
