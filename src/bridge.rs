@@ -12444,6 +12444,65 @@ fn operation_tool_jpeg2000(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_processing_extensions(entry: &mut V) {
+                // Every field the operation accepts is declared, so a served
+                // request carrying a misspelled or unsupported key is refused
+                // instead of quietly running with defaults.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::processing_extensions::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "manifest": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Path to a manifest describing a built-in or a library extension"
+                    },
+                    "id": {"type": "string", "minLength": 1},
+                    "ids": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string", "minLength": 1}}
+                        ],
+                        "description": "Comma-separated or listed identifiers, in run order"
+                    },
+                    "parameters": {
+                        "anyOf": [
+                            {"type": "object", "additionalProperties": {"type": "number"}},
+                            {"type": "string", "minLength": 1}
+                        ],
+                        "description": "Runtime settings saved under the extension, as an object or JSON text"
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "audio": {"type": "string", "minLength": 1},
+                    "audio_output": {"type": "string", "minLength": 1},
+                    "width": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "height": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "frames": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "frame_rate": {"type": "number", "exclusiveMinimum": 0},
+                    "pattern": {"type": "string", "enum": ["bars", "gradient", "checker", "ramp", "solid"]},
+                    "intensity": {"type": "number", "minimum": 0, "maximum": 1},
+                    "workers": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Isolated worker processes; zero uses every available core"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Budget one worker gets before the extension is bypassed"
+                    },
+                    "overwrite": {"type": "boolean"}
+                });
+
+}
+
+#[inline(never)]
 fn operation_tool_capture_performance(entry: &mut V) {
 // The capture performance tool is strict on the wire: the
                 // engine refuses a field or an action this schema does not
@@ -12579,6 +12638,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
     ("jpeg2000", operation_tool_jpeg2000),
+    ("processing_extensions", operation_tool_processing_extensions),
 ];
 
 pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {

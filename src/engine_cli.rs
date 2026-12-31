@@ -7952,6 +7952,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "combing_detection"
             | "target_quality_encoding"
             | "generation_loss_detection"
+            | "processing_extensions"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -9164,6 +9165,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::generation_loss_operation::operation(&x, cancel, &Default::default())
         }
+        "processing_extensions" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::processing_extensions::operation(&x, cancel)
+        }
         "audio_stereo_widening" => {
             let x = operation_input(name, input, false)?;
             crate::stereo_media::operation(&x, cancel)
@@ -9905,6 +9911,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "scene_cut"
                 | "target_quality_encoding"
                 | "generation_loss_detection"
+                | "processing_extensions"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
@@ -10196,6 +10203,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "generation_loss_detection" => Some("generation_loss_detection."),
+        "processing_extensions" => Some("processing_extensions."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -11216,6 +11224,10 @@ fn run_operation_inner(
         "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "generation_loss_detection" => crate::generation_loss_operation::operation(&x, &Default::default(), &Default::default()),
+        "processing_extensions" => {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            crate::processing_extensions::operation(&x, &cancel)
+        }
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

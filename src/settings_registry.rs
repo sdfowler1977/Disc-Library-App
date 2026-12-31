@@ -7105,6 +7105,14 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
     r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
+/// The defaults a processing-extensions run carries when the caller names
+/// none of them: every core, a thirty-second worker budget, a 25 frames per
+/// second clock and a 16-frame generated test pattern.
+pub const PROCESSING_EXTENSIONS_DEFAULTS_JSON: &str = concat!(
+    r#"{"action":"list","workers":0,"timeout_ms":30000,"frame_rate":25.0,"width":640,"#,
+    r#""height":360,"frames":16,"pattern":"bars","overwrite":false}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "combing_detection",
@@ -7570,6 +7578,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "generation_loss_detection",
         "Generation loss detection (analyze). Inspect video GOPs, quantization and decoded artifacts per shot. Optional output is a JSON report. Frame positions start at zero and frame_count=0 runs to the end.",
         r#"{"frame_start":0,"frame_count":0,"sensitivity":50.0,"cut_threshold":30.0,"min_repetitions":3,"workers":0,"yolo":false}"#,
+    ),
+    (
+        "processing_extensions",
+        "User-installable processing extensions (list, install, remove, enable, disable, order, save, process). A frame source, video filter or audio filter a user installs, described by the product's own C interface and run in its own worker process, so a faulty extension is bypassed instead of ending the run. Process writes a DISCRGBA picture sequence and a WAVE block; workers=0 uses every available core.",
+        PROCESSING_EXTENSIONS_DEFAULTS_JSON,
     ),
     (
         "target_quality_encoding",
@@ -13552,6 +13565,169 @@ static STUDIO_TYPED_29: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
         ),
     ];
 
+static PROCESSING_EXTENSION_ACTIONS: &[&str] = &[
+    "list",
+    "install",
+    "remove",
+    "enable",
+    "disable",
+    "order",
+    "save",
+    "process",
+];
+
+static PROCESSING_EXTENSION_PATTERNS: &[&str] = &["bars", "gradient", "checker", "ramp", "solid"];
+
+static STUDIO_TYPED_30: &[(&str, &str, ValueType, Unit, DefaultSpec, Rule)] = &[
+        (
+            "processing_extensions.action",
+            "Processing extension action",
+            ValueType::Text,
+            Unit::Choice,
+            DefaultSpec::Text("list"),
+            Rule::Choice(&PROCESSING_EXTENSION_ACTIONS),
+        ),
+        (
+            "processing_extensions.manifest",
+            "Extension manifest to install",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.id",
+            "Extension identifier",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.ids",
+            "Extension identifiers, in run order",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.parameters",
+            "Runtime settings to save as JSON",
+            ValueType::Text,
+            Unit::None,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.source",
+            "Picture sequence the extensions read",
+            ValueType::Text,
+            Unit::Folder,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.output",
+            "Processed picture sequence to write",
+            ValueType::Text,
+            Unit::Folder,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.audio",
+            "Sound the extensions process",
+            ValueType::Text,
+            Unit::Folder,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.audio_output",
+            "Processed sound to write",
+            ValueType::Text,
+            Unit::Folder,
+            DefaultSpec::Text(""),
+            Rule::Text,
+        ),
+        (
+            "processing_extensions.width",
+            "Generated or read picture width (zero keeps the source size)",
+            ValueType::Int,
+            Unit::Pixels,
+            DefaultSpec::Int(640),
+            Rule::NonNegative,
+        ),
+        (
+            "processing_extensions.height",
+            "Generated or read picture height (zero keeps the source size)",
+            ValueType::Int,
+            Unit::Pixels,
+            DefaultSpec::Int(360),
+            Rule::NonNegative,
+        ),
+        (
+            "processing_extensions.frames",
+            "Generated pictures to produce",
+            ValueType::Int,
+            Unit::Count,
+            DefaultSpec::Int(16),
+            Rule::NonNegative,
+        ),
+        (
+            "processing_extensions.frame_rate",
+            "Clock a generated picture sequence runs on",
+            ValueType::Float,
+            Unit::FramesPerSecond,
+            DefaultSpec::Float(25.0),
+            Rule::BoundedFloat {
+                min: 1.0,
+                max: 480.0,
+            },
+        ),
+        (
+            "processing_extensions.pattern",
+            "Pattern the shipped frame source generates",
+            ValueType::Text,
+            Unit::Choice,
+            DefaultSpec::Text("bars"),
+            Rule::Choice(&PROCESSING_EXTENSION_PATTERNS),
+        ),
+        (
+            "processing_extensions.intensity",
+            "How far the generated pattern swings away from mid grey",
+            ValueType::Float,
+            Unit::Ratio,
+            DefaultSpec::Float(1.0),
+            Rule::Fraction,
+        ),
+        (
+            "processing_extensions.workers",
+            "Isolated worker processes (zero for every available core)",
+            ValueType::Int,
+            Unit::Count,
+            DefaultSpec::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "processing_extensions.timeout_ms",
+            "Budget one worker gets before the extension is bypassed",
+            ValueType::Int,
+            Unit::Milliseconds,
+            DefaultSpec::Int(30_000),
+            Rule::Positive,
+        ),
+        (
+            "processing_extensions.overwrite",
+            "Replace an existing destination",
+            ValueType::Bool,
+            Unit::None,
+            DefaultSpec::Bool(false),
+            Rule::Boolean,
+        ),
+    ];
+
 #[inline(never)]
 fn studio_loop_30(entries: &mut Vec<SettingDescriptor>) {
 for (key, label) in VIDEO_CAPTURE_CONTROL_SETTINGS {
@@ -15280,6 +15456,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     extend_typed_specs(entries, STUDIO_TYPED_27, 1);
     studio_loop_28(entries);
     extend_typed_specs(entries, STUDIO_TYPED_29, 1);
+    extend_typed_specs(entries, STUDIO_TYPED_30, 1);
     studio_loop_30(entries);
     extend_specs(entries, STUDIO_SPECS_17);
     studio_loop_31(entries);
@@ -15465,6 +15642,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("animated_gif.")
         || key == "hdr_metadata"
         || key.starts_with("hdr_metadata.")
+        || key == "processing_extensions"
+        || key.starts_with("processing_extensions.")
     {
         "nle_color"
     } else if key == "autopilot"

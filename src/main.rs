@@ -149,6 +149,7 @@ mod net;
 mod network_delivery;
 mod output_projector;
 mod photo_slideshow;
+mod processing_extensions;
 mod audio_visualization;
 mod radio_subscriptions;
 mod projector_feed;
@@ -242,6 +243,11 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    if a.get(1).is_some_and(|s| s == processing_extensions::worker::WORKER_FLAG) {
+        // One extension runs in this process so a faulty extension cannot
+        // take recording or preview down with it.
+        std::process::exit(processing_extensions::worker::run_worker());
+    }
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode") {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),
