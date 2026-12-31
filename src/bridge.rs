@@ -10568,12 +10568,16 @@ fn operation_tool_caption_burn_in(entry: &mut V) {
                     props.insert(bool_key.into(), json!({"type": "boolean"}));
                 }
                 entry["inputSchema"]["properties"] = V::Object(props);
+}
 
+#[inline(never)]
+fn operation_tool_replay_gain_tagging(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = crate::replay_gain_tagging::properties();
 }
 
 #[inline(never)]
 fn operation_tool_loudness_normalizer(entry: &mut V) {
-
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -11512,12 +11516,12 @@ fn operation_tool_render_delay(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_source_scroll(entry: &mut V) {
-                // The source scroll tool is strict on the wire the same way:
-                // the shipped DZV3 widget injects its typed field properties
-                // into this schema and the engine refuses fields and actions
-                // it does not declare.
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+    // The source scroll tool is strict on the wire the same way:
+    // the shipped DZV3 widget injects its typed field properties
+    // into this schema and the engine refuses fields and actions
+    // it does not declare.
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
 }
 
 
@@ -12593,6 +12597,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("color_scopes", operation_tool_color_scopes),
     ("motion_tracking_masks", operation_tool_motion_tracking_masks),
     ("caption_burn_in", operation_tool_caption_burn_in),
+    ("replay_gain_tagging", operation_tool_replay_gain_tagging),
     ("loudness_normalizer", operation_tool_loudness_normalizer),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
@@ -12758,6 +12763,11 @@ impl App for Desktop {
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));
+        }
+        if k == "replay_gain_tagging" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::replay_gain_tagging::operation(&merged, cancel);
         }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;

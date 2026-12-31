@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6246e1c0ee873c881d53af6d651e52a04ae57b9ab8cc0275ae72aa0cbfd3078f",
+  "content_digest": "sha256:63991117e605ed025954ba6406aa92fc8365d044a356c36ed62778e9067a436a",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1801,6 +1801,26 @@
         "resource_mode:choice:auto|standard|performance|yolo",
         "preferred_languages:text",
         "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
+      ]
+    },
+    "replay_gain_tagging": {
+      "label": "ReplayGain",
+      "actions": ["analyze", "write", "read", "remove", "playback"],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "in_place:bool",
+        "output:path",
+        "output_directory:path",
+        "overwrite:bool",
+        "target_lufs:float",
+        "peak_mode:choice:sample|true_peak",
+        "playback_mode:choice:track|album|off",
+        "preamp_db:float",
+        "prevent_clipping:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
     "loudness_normalizer": {
