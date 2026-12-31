@@ -2372,6 +2372,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "oil_paint_effect" => {
+            crate::oil_paint::validate_request_object(fields)?;
+        }
         "kaleidoscope" => {
             crate::kaleidoscope::validate_request_object(fields)?;
         }
@@ -9204,6 +9207,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "oil_paint_effect" {
+        crate::oil_paint::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "kaleidoscope" {
         crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -10197,6 +10203,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "oil_paint_effect"
             | "kaleidoscope"
             | "tilt_shift"
             | "motion_blur"
@@ -11831,7 +11838,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "motion_blur" | "oil_paint_effect" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "emboss_effect" => emboss_effect::operation(&x),

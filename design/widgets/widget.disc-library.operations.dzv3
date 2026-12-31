@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:63700549e5ce2c10d552ff11150070b038e312c97c43ef930fd8948a712afc0e",
+  "content_digest": "sha256:7f2af2ec9a26efb2cea2a0215ee7a541a6a78211689268775c7bd6d4517f0b85",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -325,6 +325,35 @@
         "time_range_end:float",
         "keyframes:list:time.float|angle.float|strength.float|depth.float|contrast.float|blend.float|grayscale.bool",
         "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "oil_paint_effect": {
+      "label": "Oil paint",
+      "fields": [
+        "source:path",
+        "output:path",
+        "brush_size:uint",
+        "stroke_length:uint",
+        "brush_layers:uint",
+        "palette_colors:uint",
+        "palette_strength:float",
+        "paint_relief:float",
+        "light_angle:float",
+        "detail:float",
+        "canvas_texture:float",
+        "canvas_grain:uint",
+        "blend:float",
+        "directions:uint",
+        "anisotropy:float",
+        "temporal_smoothing:float",
+        "spacing:float",
+        "seed:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "accelerator_min_edge:uint",
+        "jpeg_quality:uint",
+        "jpeg_subsampling:choice:444|422|420",
         "bitrate_kbps:uint"
       ]
     },

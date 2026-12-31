@@ -8293,11 +8293,115 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     if let Some(bit_depth) = response["bit_depth"].as_u64() {
         push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
     }
+    if let (Some(quality), Some(subsampling)) = (
+        response["jpeg_quality"].as_u64(),
+        response["jpeg_subsampling"].as_str(),
+    ) {
+        push_wrapped(
+            &mut lines,
+            format!("JPEG  ·  quality {quality}  ·  {subsampling}"),
+        );
+    }
     if let Some(output) = response["output"].as_str() {
         push_wrapped(&mut lines, format!("Output: {output}"));
     }
     lines
 }
+
+/// The lines an oil painting receipt is read as.
+fn format_oil_paint_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("oil_paint") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let brush_size = report["brush_size"].as_u64().unwrap_or(0);
+    let stroke_length = report["stroke_length"].as_u64().unwrap_or(0);
+    let layers = report["layers_executed"]
+        .as_u64()
+        .or_else(|| report["brush_layers"].as_u64())
+        .unwrap_or(1);
+    let detail = report["detail"].as_f64().unwrap_or(0.0);
+    let blend = report["blend"].as_f64().unwrap_or(0.0);
+    let directions = report["directions"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Oil paint  ·  {brush_size} px brush  ·  {stroke_length} px strokes  ·  {layers} layers"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Detail  ·  {detail:.2}  ·  blend {blend:.2}  ·  {directions} directions"),
+    );
+    if report.get("palette_colors_extracted").is_some() || report.get("paint_relief").is_some() {
+        let swatches = report["palette_colors_extracted"].as_u64().unwrap_or(0);
+        let pal_strength = report["palette_strength"].as_f64().unwrap_or(0.0);
+        let relief = report["paint_relief"].as_f64().unwrap_or(0.0);
+        let light = report["light_angle"].as_f64().unwrap_or(45.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Palette  ·  {swatches} swatches ({:.0}%)  ·  relief {relief:.2} @ {light:.0} deg",
+                pal_strength * 100.0
+            ),
+        );
+    }
+    let strokes = report["strokes"].as_u64().unwrap_or(0);
+    let painted = report["painted_pixels"].as_u64().unwrap_or(0);
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let coverage = report["coverage"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Brush marks  ·  {strokes}  ·  {painted} of {pixels} pixels painted  ·  {:.1}%",
+            coverage * 100.0
+        ),
+    );
+    let requested_workers = report["requested_workers"]
+        .as_u64()
+        .or_else(|| report["workers"].as_u64())
+        .unwrap_or(0);
+    let measured_workers = report
+        .pointer("/execution/workers")
+        .and_then(OperationValue::as_u64)
+        .or_else(|| report["measured_workers"].as_u64());
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    if let Some(measured) = measured_workers {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Workers  ·  {measured} measured  ·  {requested_workers} requested  ·  {elapsed} ms"
+            ),
+        );
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!("Workers  ·  {requested_workers} requested  ·  {elapsed} ms"),
+        );
+    }
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 
 /// Format a kaleidoscope operation receipt as readable summary lines.
 fn format_kaleidoscope_lines(response: &OperationValue) -> Vec<String> {
@@ -13392,6 +13496,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "oil_paint_effect" {
+            let lines = format_oil_paint_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Paint"));
+            }
+        }
         if kind == "kaleidoscope" {
             let lines = format_kaleidoscope_lines(resp);
             if !lines.is_empty() {
@@ -13833,6 +13943,7 @@ fn operation_result_lines(
                 | "premiere_ingest"
                 | "playback_loops"
                 | "halftone_print"
+                | "oil_paint_effect"
                 | "kaleidoscope"
                 | "tilt_shift"
                 | "motion_blur"
@@ -16105,6 +16216,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_phaser" {
             self.remap_defaults[key].as_str().unwrap_or("auto")
+        } else if raw.is_empty() && self.kind == "oil_paint_effect" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else {
@@ -18994,6 +19107,9 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::combing_panel_defaults()?
+            } else if value == "oil_paint_effect" {
+                self.operation.workers.clear();
+                crate::engine_cli::operation_input(value, "{}", true)?
             } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
@@ -21504,6 +21620,15 @@ impl App {
                     "Automatic (0)".into()
                 }
                 _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "oil_paint_effect" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "workers" if default == 0 => "All available cores".into(),
+                _ if default.is_number() || default.as_str().is_some_and(|value| !value.is_empty()) => {
+                    format!("Default   {default}")
+                }
+                _ => "Click to enter".into(),
             }
         } else if self.operation.kind == "combing_detection" {
             let default = &self.operation.remap_defaults[key];
@@ -31922,6 +32047,162 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn oil_paint_effect_builds_typed_payload_with_accelerator_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("oil-paint-controls");
+        let defaults = crate::engine_cli::operation_input("oil_paint_effect", "{}", true).unwrap();
+        assert_eq!(defaults["jpeg_quality"], 92);
+        assert_eq!(defaults["jpeg_subsampling"], "444");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:oil_paint_effect").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:2"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:jpeg_quality"));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:jpeg_subsampling:422"));
+        app.action("op:choice:accelerator:simd").unwrap();
+        app.action("op:field:jpeg_quality").unwrap();
+        app.input("73");
+        app.action("op:choice:jpeg_subsampling:422").unwrap();
+        app.action("op:field:accelerator_min_edge").unwrap();
+        app.input("32");
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:brush_layers").unwrap();
+        app.input("4");
+        app.action("op:field:palette_colors").unwrap();
+        app.input("20");
+        app.action("op:field:palette_strength").unwrap();
+        app.input("0.5");
+        app.action("op:field:paint_relief").unwrap();
+        app.input("0.6");
+        app.action("op:field:light_angle").unwrap();
+        app.input("120");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["accelerator"], "simd");
+        assert_eq!(payload["jpeg_quality"], 73);
+        assert_eq!(payload["jpeg_subsampling"], "422");
+        assert_eq!(payload["accelerator_min_edge"], 32);
+        assert_eq!(payload["brush_layers"], 4);
+        assert_eq!(payload["palette_colors"], 20);
+        assert_eq!(payload["palette_strength"], 0.5);
+        assert_eq!(payload["paint_relief"], 0.6);
+        assert_eq!(payload["light_angle"], 120.0);
+
+        let lines = format_oil_paint_lines(&serde_json::json!({
+            "output": "/tmp/painted.ppm",
+            "oil_paint": {
+                "brush_size": 8,
+                "stroke_length": 24,
+                "layers_executed": 3,
+                "palette_colors_extracted": 12,
+                "palette_strength": 0.4,
+                "paint_relief": 0.5,
+                "light_angle": 45.0,
+                "detail": 0.35,
+                "blend": 0.85,
+                "directions": 24,
+                "strokes": 16,
+                "painted_pixels": 768,
+                "pixels": 768,
+                "coverage": 1.0,
+                "workers": 2,
+                "elapsed_ms": 5,
+                "execution": {
+                    "workers": 2,
+                    "selected": "cpu_avx2",
+                    "device_class": "cpu_vector",
+                    "precision": "rgba8_f64",
+                    "fallback": null
+                }
+            }
+        }));
+        assert!(
+            lines.iter().any(|l| l.contains("3 layers")),
+            "oil paint GUI summary must display multi-scale layer count: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("12 swatches") && l.contains("relief 0.50")),
+            "oil paint GUI summary must display palette and relief readout: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("cpu_avx2") && l.contains("cpu_vector")),
+            "oil paint GUI summary must display vector execution backend: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("2 measured") && l.contains("2 requested")),
+            "oil paint GUI summary must separate measured and requested workers: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn oil_paint_effect_displays_measured_and_requested_workers_separately() {
+        let mut rgba = vec![120u8; 4 * 4 * 4];
+        let mut settings = crate::oil_paint::Settings::default();
+        settings.workers = 8;
+        settings.accelerator = crate::oil_paint::AcceleratorMode::Cpu;
+        let policy = crate::memory_budget::shared_system_policy();
+        let report =
+            crate::oil_paint::paint_bytes(&mut rgba, 4, 4, &settings, None, &policy).unwrap();
+        let measured = report.execution.workers;
+        assert!(
+            (1..=4).contains(&measured),
+            "4x4 picture must measure at most 4 workers, got {measured}"
+        );
+        assert_eq!(report.workers, 8);
+
+        let lines = format_oil_paint_lines(&serde_json::json!({
+            "output": "/tmp/painted-4x4.ppm",
+            "oil_paint": report.to_json(&settings),
+        }));
+        let worker_line = lines
+            .iter()
+            .find(|line| line.starts_with("Workers"))
+            .expect("oil paint GUI summary must include a Workers line");
+        assert!(
+            worker_line.contains(&format!("{measured} measured"))
+                && worker_line.contains("8 requested"),
+            "oil paint GUI must show measured ({measured}) and requested (8) workers separately: {worker_line:?}"
+        );
+        assert!(
+            !worker_line.contains("Workers  ·  8  ·"),
+            "oil paint GUI must not present requested workers as measured: {worker_line:?}"
+        );
+
+        let without_measured = format_oil_paint_lines(&serde_json::json!({
+            "oil_paint": {
+                "brush_size": 8,
+                "stroke_length": 24,
+                "detail": 0.35,
+                "blend": 0.85,
+                "directions": 24,
+                "strokes": 4,
+                "painted_pixels": 16,
+                "pixels": 16,
+                "coverage": 1.0,
+                "workers": 8,
+                "elapsed_ms": 1,
+            }
+        }));
+        let fallback_line = without_measured
+            .iter()
+            .find(|line| line.starts_with("Workers"))
+            .expect("oil paint GUI summary must include a Workers line without execution");
+        assert!(
+            fallback_line.contains("8 requested") && !fallback_line.contains("8 measured"),
+            "without execution.workers, GUI must still label top-level workers as requested: {fallback_line:?}"
+        );
     }
 
     #[test]

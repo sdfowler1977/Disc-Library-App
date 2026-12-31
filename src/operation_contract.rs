@@ -379,6 +379,52 @@ fn properties_emboss_effect(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_oil_paint_effect(_name: &str, props: &mut Value) {
+    // Every published bound and its exact reference value (the same table is
+    // kept in `docs/oil-paint-effect.md`):
+    // - brush_size / stroke_length / directions / canvas_grain minimum 1: one
+    //   pixel or angular partition is the discrete grid floor.
+    // - brush_layers minimum 1: a painting carries at least one brush layer.
+    // - palette_colors minimum 2: a multi-colour palette needs at least two
+    //   distinct swatches.
+    // - share controls (palette_strength, paint_relief, detail,
+    //   canvas_texture, blend, anisotropy, temporal_smoothing) minimum 0
+    //   maximum 1: the unit interval [0, 1] (0 = none, 1 = full).
+    // - spacing minimum 0.25 with no maximum: exact reference 0.25 (half of
+    //   the 0.5 smallest demonstrated grid-spacing factor; see Research
+    //   references in `docs/oil-paint-effect.md`), with the 1-pixel lattice
+    //   floor bounding the densest packing.
+    // - jpeg_quality minimum 1 maximum 100: ITU-T T.81 JPEG quality scale.
+    // - seed / workers / accelerator_min_edge / bitrate_kbps minimum 0: the
+    //   natural non-negative integer floor (workers 0 selects automatic
+    //   capacity; accelerator_min_edge 0 disables any small-image cutoff).
+    props["brush_size"] = json!({"type":"integer","minimum":1});
+    props["stroke_length"] = json!({"type":"integer","minimum":1});
+    props["brush_layers"] = json!({"type":"integer","minimum":1});
+    props["palette_colors"] = json!({"type":"integer","minimum":2});
+    props["palette_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["paint_relief"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["light_angle"] = json!({"type":"number"});
+    props["detail"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["canvas_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["canvas_grain"] = json!({"type":"integer","minimum":1});
+    props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["directions"] = json!({"type":"integer","minimum":1});
+    props["anisotropy"] = json!({"type":"number","minimum":0,"maximum":1});
+    props["temporal_smoothing"] = json!({"type":"number","minimum":0,"maximum":1});
+    // Exact reference: 0.25 (half of the 0.5 smallest demonstrated grid-
+    // spacing factor; see Research references in `docs/oil-paint-effect.md`).
+    props["spacing"] = json!({"type":"number","minimum":0.25});
+    props["seed"] = json!({"type":"integer","minimum":0});
+    props["workers"] = json!({"type":"integer","minimum":0});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+    props["accelerator_min_edge"] = json!({"type":"integer","minimum":0});
+    props["jpeg_quality"] = json!({"type":"integer","minimum":1,"maximum":100,"default":92});
+    props["jpeg_subsampling"] = json!({"type":"string","enum":["444","422","420"],"default":"444"});
+}
+
+#[inline(never)]
 fn properties_kaleidoscope(_name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     props["segments"] = json!({"type":"integer","minimum":1});
@@ -947,6 +993,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("jpeg_xl_sequence_export", properties_jpeg_xl_sequence_export),
     ("halftone_print", properties_halftone_print),
     ("emboss_effect", properties_emboss_effect),
+    ("oil_paint_effect", properties_oil_paint_effect),
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
     ("motion_blur", properties_motion_blur),
@@ -1459,6 +1506,141 @@ mod tests {
     }
 
     #[test]
+    fn oil_paint_effect_contract_has_no_artificial_64_cap_on_workers_or_brush_size() {
+        let entry = direct("oil_paint_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "oil_paint_effect.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        assert!(
+            props["brush_size"].get("maximum").is_none(),
+            "oil_paint_effect.brush_size must not carry an artificial maximum: {}",
+            props["brush_size"]
+        );
+        assert!(
+            props["stroke_length"].get("maximum").is_none(),
+            "oil_paint_effect.stroke_length must not carry an artificial maximum: {}",
+            props["stroke_length"]
+        );
+        assert!(
+            props["accelerator_min_edge"].get("maximum").is_none(),
+            "oil_paint_effect.accelerator_min_edge must not carry an artificial maximum: {}",
+            props["accelerator_min_edge"]
+        );
+        assert!(
+            props["brush_layers"].get("maximum").is_none(),
+            "oil_paint_effect.brush_layers must not carry an artificial maximum: {}",
+            props["brush_layers"]
+        );
+        assert!(
+            props["palette_colors"].get("maximum").is_none(),
+            "oil_paint_effect.palette_colors must not carry an artificial maximum: {}",
+            props["palette_colors"]
+        );
+        assert!(
+            props["spacing"].get("maximum").is_none(),
+            "oil_paint_effect.spacing must not carry an artificial maximum: {}",
+            props["spacing"]
+        );
+        assert_eq!(
+            props["spacing"]["minimum"], 0.25,
+            "oil_paint_effect.spacing must keep the 0.25 floor"
+        );
+        check(
+            "oil_paint_effect",
+            &json!({
+                "source": "in.tiff",
+                "output": "out.webp",
+                "brush_size": 96,
+                "stroke_length": 128,
+                "brush_layers": 8,
+                "palette_colors": 256,
+                "palette_strength": 0.65,
+                "paint_relief": 0.7,
+                "light_angle": 135.0,
+                "spacing": 8.0,
+                "workers": 96,
+                "accelerator_min_edge": 256,
+            }),
+            false,
+        )
+        .expect(
+            "contract accepts brush_size > 64, stroke_length > 64, spacing 8.0 above the \
+             former 4.0 ceiling, multi-scale/palette/relief controls, workers > 64 and \
+             accelerator_min_edge > 64",
+        );
+        check(
+            "oil_paint_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "accelerator_min_edge": 0,
+            }),
+            false,
+        )
+        .expect("contract accepts accelerator_min_edge == 0 to disable the small-image cutoff");
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "brush_size": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse brush_size == 0"
+        );
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "detail": 1.5}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse a detail share above one"
+        );
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "spacing": 0.1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse spacing below the 0.25 floor"
+        );
+    }
+
+
+    #[test]
+    fn oil_paint_effect_jpeg_output_controls_are_contract_bound() {
+        let entry = direct("oil_paint_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert_eq!(props["jpeg_quality"]["minimum"], 1);
+        assert_eq!(props["jpeg_quality"]["maximum"], 100);
+        assert_eq!(props["jpeg_quality"]["default"], 92);
+        assert_eq!(props["jpeg_subsampling"]["enum"], json!(["444", "422", "420"]));
+        assert_eq!(props["jpeg_subsampling"]["default"], "444");
+        check(
+            "oil_paint_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.jpg",
+                "jpeg_quality": 73,
+                "jpeg_subsampling": "422"
+            }),
+            false,
+        )
+        .expect("the request contract accepts supported JPEG encoder settings");
+        for request in [
+            json!({"source":"in.ppm","output":"out.jpg","jpeg_quality":0}),
+            json!({"source":"in.ppm","output":"out.jpg","jpeg_quality":101}),
+            json!({"source":"in.ppm","output":"out.jpg","jpeg_subsampling":"440"}),
+        ] {
+            assert!(check("oil_paint_effect", &request, false).is_err());
+        }
+    }
+
+    #[test]
     fn kaleidoscope_contract_has_no_artificial_caps_and_validates_keyframes() {
         let entry = direct("kaleidoscope", "", "{}");
         let props = &entry["inputSchema"]["properties"];
@@ -1659,5 +1841,32 @@ mod tests {
             .is_err(),
             "contract must refuse negative max_cached_frames"
         );
+    }
+
+    #[test]
+    fn no_item_declares_the_same_attribute_twice() {
+        // A repeated attribute says nothing the first one did not say, and
+        // the compiler warns that it will become a hard error.
+        let source = include_str!("operation_contract.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap();
+        let mut block: Vec<&str> = Vec::new();
+        for (number, line) in product.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('#') && line.ends_with(']') {
+                block.push(line);
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            for (index, attribute) in block.iter().enumerate() {
+                assert!(
+                    !block[index + 1..].contains(attribute),
+                    "line {} repeats the attribute {attribute}",
+                    number + 1
+                );
+            }
+            block.clear();
+        }
     }
 }
