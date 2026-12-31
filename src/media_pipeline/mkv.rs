@@ -4052,7 +4052,7 @@ pub fn encode_mkv_bytes_with_subtitles(
         let mut te = Vec::new();
         te.extend_from_slice(&elem_uint(0xD7, num)); // TrackNumber
         te.extend_from_slice(&elem_uint(0x73C5, num)); // TrackUID
-        te.extend_from_slice(&elem_uint(0x83, 17)); // TrackType = subtitle
+        te.extend_from_slice(&elem_uint(0x83, 17)); // RFC 9559 §5.1.4.1.33.5 TrackType = 0x11 (subtitle)
         te.extend_from_slice(&elem_uint(0xB9, 1)); // FlagEnabled
         te.extend_from_slice(&elem_uint(0x88, u64::from(s.default_track))); // FlagDefault
         te.extend_from_slice(&elem_uint(0x9C, 0)); // FlagLacing = 0

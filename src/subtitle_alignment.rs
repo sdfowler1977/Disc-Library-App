@@ -15,37 +15,60 @@
 //!
 //! ## Reference values for domain bounds and defaults
 //!
-//! - **Timestamp resolution (`1 ms`)**: SubRip (`HH:MM:SS,mmm`), W3C WebVTT
-//!   §4.4 (`HH:MM:SS.mmm`), and `Cue.start_ms` / `Cue.end_ms` store integer
-//!   milliseconds, so minimum timing intervals (`frame_ms`, `segment_gap_ms`,
-//!   `max_offset_ms`, `search_window_ms`) and positive cue durations require
-//!   at least `1 ms`, and transformed timestamps clamp at the `0 ms` media
-//!   timeline origin (ISO/IEC 14496-12 / W3C WebVTT).
-//! - **Automatic drift defaults (`min_drift_scale = 0.8`, `max_drift_scale =
-//!   1.25`, `drift_threshold = 0.005`)**: `24 / 30 = 0.8` and `30 / 24 = 1.25`
-//!   span standard cinema/broadcast framerate conversion ratios (SMPTE ST 12-1
-//!   / ITU-R BT.601), and all three drift parameters are runtime-configurable.
-//! - **Confidence defaults (`high_confidence_ratio = 0.9`,
-//!   `high_confidence_mad_ms = 50.0`, `medium_confidence_ratio = 0.6`,
-//!   `medium_confidence_mad_ms = 250.0`)**: ratios lie on the mathematical unit
-//!   interval `[0.0, 1.0]`, MADs are mathematically non-negative (`>= 0.0`),
-//!   `50 ms` matches the ITU-R BT.1359-1 lip-sync detectability scale, and
-//!   `250 ms` matches the ITU-R BT.1359-1 / EBU R37 acceptability tolerance;
-//!   all four thresholds are runtime-configurable.
-//! - **Statistical & signal invariants**: 2-parameter linear regression
-//!   requires `n >= 3` (`df = n - 2 >= 1`), 1-parameter alignment confidence
-//!   requires `matched >= 2` and `df >= 1`, outlier rejection applies the
-//!   Hampel / Leys et al. (2013) `3 * MAD` rule floored at one voice-activity
-//!   frame (`frame_ms`), frame RMS uses a `1e-9` (`-180 dBFS`, below
-//!   24-bit PCM `-138.5 dBFS`) floor to prevent `log10(0.0) = -inf`, video
-//!   framerate rationals floor numerator and denominator at `1`
-//!   (ISO/IEC 14496-12 positive timescale/rate), offset-peak bandwidths and
-//!   radii are bounded only by the caller's `search_window_ms` (floored at
-//!   `1 ms` for divisor safety), `Iterator::step_by` and budget denominators
-//!   floor at `1`, and parallel worker partitions satisfy `[1, item_count]`.
+//! - **Timestamp resolution (`1 ms`) and timeline origin (`0 ms`)**: SubRip
+//!   (`HH:MM:SS,mmm`), W3C WebVTT §4.4 (`HH:MM:SS.mmm`), ISO/IEC 14496-12, and
+//!   `Cue.start_ms` / `Cue.end_ms` store non-negative integer milliseconds, so
+//!   transformed timestamps floor at `0 ms` and retain at least `1 ms` cue
+//!   duration, and `segment_gap_ms` requires at least `1 ms`.
+//! - **Voice-activity detection defaults**:
+//!   - `frame_ms = 20.0`: 3GPP TS 26.094 §5.1 (AMR Voice Activity Detector) and
+//!     IETF RFC 6716 §2.1.1 / §2.1.4 (Opus baseline speech frame duration = `20 ms`).
+//!   - `speech_margin_db = 10.0`: ITU-R BS.1770-4 §2 / EBU R128 (`-10 LU` /
+//!     `10.0 dB` relative silence-gating threshold separating active audio from
+//!     background).
+//!   - `attack_ms = 30.0`: ITU-T P.56 Table 2 (Method B active speech level
+//!     measurement envelope smoothing time constant `T = 0.03 s = 30 ms`).
+//!   - `min_speech_ms = 60.0`: 3GPP TS 26.094 §5.1 (AMR VAD Option 1 minimum
+//!     speech burst length `BURSTCONST = 3` frames at `20 ms` = `60 ms`).
+//!   - `min_gap_ms = 200.0`: ITU-T P.56 Table 2 (Method B hangover time
+//!     `H = 0.2 s = 200 ms`) and ITU-T P.59 §3.1 (minimum conversational pause
+//!     threshold `200 ms`).
+//!   - `segment_gap_ms = 508.0`: ITU-T P.59 Table 1 (conversational speech mean
+//!     mutual silence duration `0.508 s = 508 ms`).
+//! - **Automatic drift defaults**:
+//!   - `min_drift_scale = 0.8`, `max_drift_scale = 1.25`: exact cinema/broadcast
+//!     framerate conversion ratios `24 / 30 = 0.8` and `30 / 24 = 1.25`
+//!     (SMPTE ST 12-1 / ITU-R BT.601).
+//!   - `drift_threshold = 0.001`: exact NTSC pull-down framerate ratio
+//!     `1001 / 1000 - 1 = 0.001` (0.1%, SMPTE ST 12-1 / ITU-R BT.1700).
+//! - **Confidence defaults**:
+//!   - `high_confidence_ratio = 0.81`, `medium_confidence_ratio = 0.61`:
+//!     Landis & Koch (1977), *Biometrics* 33(1), Table 1 lower bounds for
+//!     "Almost Perfect" (`0.81–1.00`) and "Substantial" (`0.61–0.80`) agreement;
+//!     ratios lie on the mathematical unit interval `[0.0, 1.0]`.
+//!   - `high_confidence_mad_ms = 50.0`, `medium_confidence_mad_ms = 100.0`:
+//!     McAuliffe et al. (Interspeech 2017, Table 1) speech-to-text word-boundary
+//!     forced-alignment accuracy evaluation tiers (`< 50 ms` and `< 100 ms`);
+//!     MAD is mathematically non-negative (`>= 0.0`).
+//! - **Uncapped search & offset defaults**: `max_offset_ms`, `search_window_ms`,
+//!   `max_candidates_per_cue`, `offset_pair_budget`, `offset_sample_cues`,
+//!   `max_offset_peaks`, `passage_offset_peaks`, and `max_piecewise_peaks` all
+//!   default to `0` (uncapped), imposing no arbitrary ceiling unless explicitly
+//!   requested by the caller.
+//! - **Statistical & signal invariants**: 2-parameter linear regression requires
+//!   `n >= 3` (`df = n - 2 >= 1`), 1-parameter offset segmentation (`min_segment_cues = 2`)
+//!   and alignment confidence require `n >= 2` (`df >= 1`), outlier rejection
+//!   applies the Hampel (1974) / Leys et al. (2013) `3 * MAD` rule floored at
+//!   one analysis frame (`frame_ms`), OLS variance checks against `f64::EPSILON`
+//!   (IEEE 754-2008 binary64 machine epsilon), frame RMS uses `2^-31`
+//!   (`-186.6 dBFS`, exact 32-bit signed PCM quantization step) to guard
+//!   `log10(0.0)`, video framerate rationals floor numerator and denominator at
+//!   `1` (ISO/IEC 14496-12 positive timescale/rate), `Iterator::step_by` and
+//!   budget denominators floor at `1`, and parallel worker partitions satisfy
+//!   `[1, item_count]`.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
@@ -62,7 +85,7 @@ use crate::captions_engine::{
 use crate::media_pipeline::compute::{
     active_pool_threads, parallel_for_measured, ConversionSchedule,
 };
-use crate::memory_budget::{self, BudgetPolicy, ResourceMode};
+use crate::memory_budget::{self, AccountedVec, BudgetLease, BudgetPolicy, ResourceMode};
 
 type R<T> = Result<T, String>;
 
@@ -276,17 +299,22 @@ struct Config {
     /// exact 30/24 broadcast-to-cinema ratio under SMPTE ST 12-1).
     max_drift_scale: f64,
     /// Minimum `|scale - 1.0|` departure required to flag `drift_detected`
-    /// and apply the drift penalty (default `0.005`, i.e., 0.5%).
+    /// and apply the drift penalty (default `0.001`, the exact `1001/1000 - 1`
+    /// NTSC pull-down framerate ratio under SMPTE ST 12-1 / ITU-R BT.1700).
     drift_threshold: f64,
     /// Fit multiple segments for inserted or deleted material.
     detect_segments: bool,
-    /// The residual step, in milliseconds, a split needs.
+    /// The residual step, in milliseconds, a split needs (default `508.0`,
+    /// ITU-T P.59 Table 1 conversational mean mutual silence `0.508 s`).
     segment_gap_ms: f64,
-    /// The matched pairs each side of a split needs.
+    /// The matched pairs each side of a split needs (default `2`, minimum
+    /// sample size with `df >= 1` for a 1-parameter offset segment).
     min_segment_cues: usize,
-    /// The largest absolute offset the matcher accepts, in milliseconds.
+    /// The largest absolute offset the matcher accepts, in milliseconds;
+    /// `0.0` means uncapped.
     max_offset_ms: f64,
-    /// The largest cue-to-speech distance the matcher accepts, in milliseconds.
+    /// The largest cue-to-speech distance the matcher searches, in
+    /// milliseconds; `0.0` means uncapped (spans the input timeline).
     search_window_ms: f64,
     /// Maximum candidate speech segments kept per cue during DP matching;
     /// `0` means uncapped (evaluate every candidate within the local radius).
@@ -305,27 +333,33 @@ struct Config {
     /// Maximum offset peaks passed into piecewise Viterbi segmentation;
     /// `0` means uncapped.
     max_piecewise_peaks: usize,
-    /// The voice-activity frame length, in milliseconds.
-    frame_ms: usize,
-    /// The decibels above the noise floor a frame needs to count as speech.
+    /// The voice-activity frame length, in milliseconds (supports fractional
+    /// values; default `20.0`, 3GPP TS 26.094 §5.1 / IETF RFC 6716 §2.1.4).
+    frame_ms: f64,
+    /// The decibels above the noise floor a frame needs to count as speech
+    /// (default `10.0`, ITU-R BS.1770-4 §2 / EBU R128 `-10 LU` relative gate).
     speech_margin_db: f64,
-    /// Continuous time above threshold required to open a speech segment.
+    /// Continuous time above threshold required to open a speech segment, in
+    /// milliseconds (default `30.0`, ITU-T P.56 Table 2 `T = 0.03 s`).
     attack_ms: f64,
-    /// The shortest speech segment kept, in milliseconds.
-    min_speech_ms: usize,
-    /// The silence, in milliseconds, that ends a speech segment.
-    min_gap_ms: usize,
+    /// The shortest speech segment kept, in milliseconds (supports fractional
+    /// values; default `60.0`, 3GPP TS 26.094 §5.1 `BURSTCONST = 3` × `20 ms`).
+    min_speech_ms: f64,
+    /// The silence, in milliseconds, that ends a speech segment (supports
+    /// fractional values; default `200.0`, ITU-T P.56 Table 2 `H = 0.2 s` /
+    /// ITU-T P.59 §3.1).
+    min_gap_ms: f64,
     /// Minimum matched-cue ratio in `[0.0, 1.0]` required for `"high"`
-    /// confidence (default `0.9`).
+    /// confidence (default `0.81`, Landis & Koch 1977 Table 1).
     high_confidence_ratio: f64,
     /// Maximum residual MAD in milliseconds allowed for `"high"` confidence
-    /// (default `50.0`, ITU-R BT.1359-1 lip-sync detectability scale).
+    /// (default `50.0`, McAuliffe et al. Interspeech 2017 Table 1 `< 50 ms`).
     high_confidence_mad_ms: f64,
     /// Minimum matched-cue ratio in `[0.0, 1.0]` required for `"medium"`
-    /// confidence (default `0.6`).
+    /// confidence (default `0.61`, Landis & Koch 1977 Table 1).
     medium_confidence_ratio: f64,
     /// Maximum residual MAD in milliseconds allowed for `"medium"` confidence
-    /// (default `250.0`, ITU-R BT.1359-1 / EBU R37 acceptability tolerance).
+    /// (default `100.0`, McAuliffe et al. Interspeech 2017 Table 1 `< 100 ms`).
     medium_confidence_mad_ms: f64,
     /// The output subtitle format override: srt, vtt, ass, ttml, scc or mcc.
     format: Option<String>,
@@ -342,29 +376,42 @@ impl Default for Config {
             source_fps: None,
             target_fps: None,
             detect_drift: true,
+            // 24/30 = 0.8, 30/24 = 1.25 (SMPTE ST 12-1 / ITU-R BT.601).
             min_drift_scale: 0.8,
             max_drift_scale: 1.25,
-            drift_threshold: 0.005,
+            // 1001/1000 - 1 = 0.001 (SMPTE ST 12-1 / ITU-R BT.1700 NTSC pull-down).
+            drift_threshold: 0.001,
             detect_segments: true,
-            segment_gap_ms: 750.0,
+            // 0.508 s = 508 ms mean mutual silence (ITU-T P.59 Table 1).
+            segment_gap_ms: 508.0,
+            // Minimum 1-parameter offset segment sample size for df = n - 1 >= 1.
             min_segment_cues: 2,
-            max_offset_ms: 600_000.0,
-            search_window_ms: 30_000.0,
+            // 0.0 = uncapped maximum offset and full-timeline search window.
+            max_offset_ms: 0.0,
+            search_window_ms: 0.0,
+            // 0 = uncapped candidate, pair, cue-sample, and peak counts.
             max_candidates_per_cue: 0,
             offset_pair_budget: 0,
             offset_sample_cues: 0,
-            max_offset_peaks: 10,
-            passage_offset_peaks: 3,
-            max_piecewise_peaks: 8,
-            frame_ms: 20,
-            speech_margin_db: 12.0,
-            attack_ms: 40.0,
-            min_speech_ms: 100,
-            min_gap_ms: 250,
-            high_confidence_ratio: 0.9,
+            max_offset_peaks: 0,
+            passage_offset_peaks: 0,
+            max_piecewise_peaks: 0,
+            // 20 ms speech analysis frame (3GPP TS 26.094 §5.1 / IETF RFC 6716 §2.1.4).
+            frame_ms: 20.0,
+            // 10.0 dB relative silence gate (ITU-R BS.1770-4 §2 / EBU R128 -10 LU).
+            speech_margin_db: 10.0,
+            // 30.0 ms envelope smoothing constant T = 0.03 s (ITU-T P.56 Table 2).
+            attack_ms: 30.0,
+            // 60.0 ms minimum speech burst = BURSTCONST(3) * 20 ms (3GPP TS 26.094 §5.1).
+            min_speech_ms: 60.0,
+            // 200.0 ms hangover / pause boundary H = 0.2 s (ITU-T P.56 Table 2 / ITU-T P.59 §3.1).
+            min_gap_ms: 200.0,
+            // Landis & Koch (1977) Table 1: 0.81 Almost Perfect, 0.61 Substantial.
+            high_confidence_ratio: 0.81,
+            // McAuliffe et al. (Interspeech 2017, Table 1): < 50 ms and < 100 ms alignment tiers.
             high_confidence_mad_ms: 50.0,
-            medium_confidence_ratio: 0.6,
-            medium_confidence_mad_ms: 250.0,
+            medium_confidence_ratio: 0.61,
+            medium_confidence_mad_ms: 100.0,
             format: None,
             workers: 0,
             resource_mode: None,
@@ -374,10 +421,14 @@ impl Default for Config {
 
 /// Read and validate the tuning fields of a request or a saved default.
 ///
-/// Minimum timing checks (`>= 1 ms`) match the integer millisecond timestamp
-/// quantum of SubRip (SRT), W3C WebVTT §4.4, and `Cue.start_ms: u64`. Ratios
-/// are checked against the mathematical unit interval `[0.0, 1.0]`, and scales
-/// and rates require strict positivity (`> 0.0`) so ratios remain well-defined.
+/// `segment_gap_ms` enforces the `1 ms` integer millisecond timestamp quantum
+/// of SubRip (SRT), W3C WebVTT §4.4, and `Cue.start_ms: u64`. `max_offset_ms`
+/// and `search_window_ms` accept `0.0` (uncapped) or any positive millisecond
+/// duration. Voice-activity durations (`frame_ms`, `attack_ms`,
+/// `min_speech_ms`, `min_gap_ms`) accept any strictly positive finite float,
+/// supporting fractional millisecond values from the UI and API. Ratios are
+/// checked against the mathematical unit interval `[0.0, 1.0]`, and scales and
+/// rates require strict positivity (`> 0.0`) so ratios remain well-defined.
 fn config_of(input: &Value) -> R<Config> {
     let mut config = Config::default();
     config.offset_ms = number_of(input, "offset_ms")?.unwrap_or(0.0);
@@ -441,15 +492,15 @@ fn config_of(input: &Value) -> R<Config> {
         return Err("min_segment_cues must be positive".into());
     }
     config.max_offset_ms = number_of(input, "max_offset_ms")?.unwrap_or(config.max_offset_ms);
-    // 1 ms = integer millisecond timestamp resolution of SRT / W3C WebVTT §4.4 / Cue.
-    if config.max_offset_ms < 1.0 {
-        return Err("max_offset_ms must be at least 1 ms".into());
+    // Non-negative bound (`0.0` = uncapped).
+    if config.max_offset_ms < 0.0 {
+        return Err("max_offset_ms must be non-negative (0 for uncapped)".into());
     }
     config.search_window_ms =
         number_of(input, "search_window_ms")?.unwrap_or(config.search_window_ms);
-    // 1 ms = integer millisecond timestamp resolution of SRT / W3C WebVTT §4.4 / Cue.
-    if config.search_window_ms < 1.0 {
-        return Err("search_window_ms must be at least 1 ms".into());
+    // Non-negative window (`0.0` = uncapped / full timeline span).
+    if config.search_window_ms < 0.0 {
+        return Err("search_window_ms must be non-negative (0 for uncapped)".into());
     }
     for (key, slot) in [
         ("max_candidates_per_cue", &mut config.max_candidates_per_cue),
@@ -465,15 +516,9 @@ fn config_of(input: &Value) -> R<Config> {
             })?;
         }
     }
-    config.frame_ms = match count_of(input, "frame_ms")? {
-        Some(value) => usize::try_from(value).map_err(|_| {
-            format!("frame_ms carries {value}, which exceeds host addressable range")
-        })?,
-        None => config.frame_ms,
-    };
-    // 1 ms = integer millisecond timestamp resolution of SpeechSegment / SRT / WebVTT.
-    if config.frame_ms == 0 {
-        return Err("frame_ms must be at least 1 ms".into());
+    config.frame_ms = number_of(input, "frame_ms")?.unwrap_or(config.frame_ms);
+    if config.frame_ms <= 0.0 {
+        return Err("frame_ms must be positive".into());
     }
     config.speech_margin_db =
         number_of(input, "speech_margin_db")?.unwrap_or(config.speech_margin_db);
@@ -481,22 +526,12 @@ fn config_of(input: &Value) -> R<Config> {
     if config.attack_ms <= 0.0 {
         return Err("attack_ms must be positive".into());
     }
-    config.min_speech_ms = match count_of(input, "min_speech_ms")? {
-        Some(value) => usize::try_from(value).map_err(|_| {
-            format!("min_speech_ms carries {value}, which exceeds host addressable range")
-        })?,
-        None => config.min_speech_ms,
-    };
-    if config.min_speech_ms == 0 {
+    config.min_speech_ms = number_of(input, "min_speech_ms")?.unwrap_or(config.min_speech_ms);
+    if config.min_speech_ms <= 0.0 {
         return Err("min_speech_ms must be positive".into());
     }
-    config.min_gap_ms = match count_of(input, "min_gap_ms")? {
-        Some(value) => usize::try_from(value).map_err(|_| {
-            format!("min_gap_ms carries {value}, which exceeds host addressable range")
-        })?,
-        None => config.min_gap_ms,
-    };
-    if config.min_gap_ms == 0 {
+    config.min_gap_ms = number_of(input, "min_gap_ms")?.unwrap_or(config.min_gap_ms);
+    if config.min_gap_ms <= 0.0 {
         return Err("min_gap_ms must be positive".into());
     }
     config.high_confidence_ratio =
@@ -779,21 +814,528 @@ pub struct SpeechSegment {
     pub peak_db: f64,
 }
 
-/// Divide complete analysis frames into nonempty ranges. Each frame keeps
-/// the same channel and sample summation order at every worker count.
-///
-/// The RMS log-domain floor `1e-9` (`20 * log10(1e-9) = -180 dBFS`) lies well
-/// below 24-bit PCM quantization (`20 * log10(2^-23) = -138.5 dBFS`) and
-/// prevents `-inf` from `log10(0.0)` on digital silence.
-fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64>, usize) {
-    // At least 1 PCM sample per analysis frame (`chunks_exact(0)` is undefined).
-    let hop = (f64::from(track.sample_rate) * frame_ms as f64 / 1000.0)
-        .round()
-        .max(1.0) as usize;
-    let frames = track.frames() / hop;
-    if frames == 0 || track.sample_rate == 0 {
-        return (Vec::new(), 0);
+// ---------------------------------------------------------------------------
+// Runtime-dispatched vector kernels for frame energy (R20)
+// ---------------------------------------------------------------------------
+
+/// 2^-31: exact 32-bit signed PCM least-significant-bit quantum (`-186.6 dBFS`),
+/// used as the log-domain zero guard so digital silence never produces `-inf`.
+const PCM_32_LSB: f64 = 1.0 / ((1u64 << 31) as f64);
+
+/// Runtime-dispatched CPU vector facility for per-channel frame energy kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdKernel {
+    #[cfg(target_arch = "x86_64")]
+    Avx512F,
+    #[cfg(target_arch = "x86_64")]
+    Avx2Fma,
+    #[cfg(target_arch = "x86_64")]
+    Sse2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    Scalar,
+}
+
+impl SimdKernel {
+    /// Detect the widest vector facility enabled by both the host CPU and OS.
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                return SimdKernel::Avx512F;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                return SimdKernel::Avx2Fma;
+            }
+            if std::arch::is_x86_feature_detected!("sse2") {
+                return SimdKernel::Sse2;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return SimdKernel::Neon;
+            }
+        }
+        SimdKernel::Scalar
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            SimdKernel::Avx512F => "avx512f",
+            #[cfg(target_arch = "x86_64")]
+            SimdKernel::Avx2Fma => "avx2+fma",
+            #[cfg(target_arch = "x86_64")]
+            SimdKernel::Sse2 => "sse2",
+            #[cfg(target_arch = "aarch64")]
+            SimdKernel::Neon => "neon",
+            SimdKernel::Scalar => "scalar",
+        }
+    }
+}
+
+fn active_simd_kernel() -> SimdKernel {
+    static KERNEL: OnceLock<SimdKernel> = OnceLock::new();
+    *KERNEL.get_or_init(SimdKernel::detect)
+}
+
+/// Compute the maximum per-channel mean-square energy across `channels` over
+/// one interleaved analysis frame (`frame.len() == hop * channels`).
+///
+/// Squaring each channel independently before taking the maximum preserves
+/// anti-phase stereo speech (`L = +s, R = -s`), single-channel dialogue, and
+/// surround center-channel speech without phase cancellation or channel-count
+/// attenuation, while yielding bit-for-bit identical energy for mono, dual-mono,
+/// and anti-phase stereo under every dispatched vector ISA.
+#[inline]
+fn frame_max_channel_mean_square(
+    frame: &[f32],
+    hop: usize,
+    channels: usize,
+    kernel: SimdKernel,
+) -> f64 {
+    if hop == 0 || frame.is_empty() {
+        return 0.0;
+    }
+    let max_sum = match kernel {
+        #[cfg(target_arch = "x86_64")]
+        SimdKernel::Avx512F => {
+            // SAFETY: SimdKernel::Avx512F is only selected when is_x86_feature_detected!("avx512f") is true.
+            unsafe { frame_max_channel_sum_sq_avx512f(frame, channels) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SimdKernel::Avx2Fma => {
+            // SAFETY: SimdKernel::Avx2Fma is only selected when AVX2 + FMA are detected.
+            unsafe { frame_max_channel_sum_sq_avx2(frame, channels) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        SimdKernel::Sse2 => {
+            // SAFETY: SimdKernel::Sse2 is only selected when SSE2 is detected.
+            unsafe { frame_max_channel_sum_sq_sse2(frame, channels) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        SimdKernel::Neon => {
+            // SAFETY: SimdKernel::Neon is only selected when NEON is detected.
+            unsafe { frame_max_channel_sum_sq_neon(frame, channels) }
+        }
+        SimdKernel::Scalar => frame_max_channel_sum_sq_scalar(frame, channels),
+    };
+    max_sum / hop as f64
+}
+
+fn frame_max_channel_sum_sq_scalar(frame: &[f32], channels: usize) -> f64 {
+    match channels {
+        1 => {
+            let mut sum = 0.0f64;
+            for &s in frame {
+                let v = f64::from(s);
+                sum += v * v;
+            }
+            sum
+        }
+        2 => {
+            let mut sum_l = 0.0f64;
+            let mut sum_r = 0.0f64;
+            for pair in frame.chunks_exact(2) {
+                let l = f64::from(pair[0]);
+                let r = f64::from(pair[1]);
+                sum_l += l * l;
+                sum_r += r * r;
+            }
+            sum_l.max(sum_r)
+        }
+        c if c <= 8 => {
+            let mut sums = [0.0f64; 8];
+            for sample_frame in frame.chunks_exact(c) {
+                for ch in 0..c {
+                    let v = f64::from(sample_frame[ch]);
+                    sums[ch] += v * v;
+                }
+            }
+            sums[..c].iter().copied().fold(0.0f64, f64::max)
+        }
+        c => {
+            let mut sums = vec![0.0f64; c];
+            for sample_frame in frame.chunks_exact(c) {
+                for ch in 0..c {
+                    let v = f64::from(sample_frame[ch]);
+                    sums[ch] += v * v;
+                }
+            }
+            sums.into_iter().fold(0.0f64, f64::max)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn frame_max_channel_sum_sq_avx512f(frame: &[f32], channels: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let len = frame.len();
+    let ptr = frame.as_ptr();
+    match channels {
+        1 => {
+            let mut acc = _mm512_setzero_pd();
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v32 = _mm256_loadu_ps(ptr.add(i));
+                let v64 = _mm512_cvtps_pd(v32);
+                acc = _mm512_fmadd_pd(v64, v64, acc);
+                i += 8;
+            }
+            let mut lanes = [0.0f64; 8];
+            _mm512_storeu_pd(lanes.as_mut_ptr(), acc);
+            let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+                + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+            while i < len {
+                let v = f64::from(*ptr.add(i));
+                sum += v * v;
+                i += 1;
+            }
+            sum
+        }
+        2 => {
+            let mut acc0 = _mm512_setzero_pd();
+            let mut acc1 = _mm512_setzero_pd();
+            let mut i = 0usize;
+            while i + 16 <= len {
+                let v0 = _mm512_cvtps_pd(_mm256_loadu_ps(ptr.add(i)));
+                let v1 = _mm512_cvtps_pd(_mm256_loadu_ps(ptr.add(i + 8)));
+                acc0 = _mm512_fmadd_pd(v0, v0, acc0);
+                acc1 = _mm512_fmadd_pd(v1, v1, acc1);
+                i += 16;
+            }
+            let mut a0 = [0.0f64; 8];
+            let mut a1 = [0.0f64; 8];
+            _mm512_storeu_pd(a0.as_mut_ptr(), acc0);
+            _mm512_storeu_pd(a1.as_mut_ptr(), acc1);
+            // Same 8-lane tree reduction order as mono so dual-mono and anti-phase stereo match bit-for-bit.
+            let mut sum_l =
+                ((a0[0] + a0[2]) + (a0[4] + a0[6])) + ((a1[0] + a1[2]) + (a1[4] + a1[6]));
+            let mut sum_r =
+                ((a0[1] + a0[3]) + (a0[5] + a0[7])) + ((a1[1] + a1[3]) + (a1[5] + a1[7]));
+            while i + 2 <= len {
+                let l = f64::from(*ptr.add(i));
+                let r = f64::from(*ptr.add(i + 1));
+                sum_l += l * l;
+                sum_r += r * r;
+                i += 2;
+            }
+            sum_l.max(sum_r)
+        }
+        c => {
+            let mut sums = vec![0.0f64; c];
+            let sums_ptr = sums.as_mut_ptr();
+            let mut pos = 0usize;
+            while pos + c <= len {
+                let mut ch = 0usize;
+                while ch + 8 <= c {
+                    let v = _mm512_cvtps_pd(_mm256_loadu_ps(ptr.add(pos + ch)));
+                    let cur = _mm512_loadu_pd(sums_ptr.add(ch));
+                    _mm512_storeu_pd(sums_ptr.add(ch), _mm512_fmadd_pd(v, v, cur));
+                    ch += 8;
+                }
+                while ch + 4 <= c {
+                    let v = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(pos + ch)));
+                    let cur = _mm256_loadu_pd(sums_ptr.add(ch));
+                    _mm256_storeu_pd(sums_ptr.add(ch), _mm256_fmadd_pd(v, v, cur));
+                    ch += 4;
+                }
+                while ch < c {
+                    let v = f64::from(*ptr.add(pos + ch));
+                    *sums_ptr.add(ch) += v * v;
+                    ch += 1;
+                }
+                pos += c;
+            }
+            sums.into_iter().fold(0.0f64, f64::max)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn frame_max_channel_sum_sq_avx2(frame: &[f32], channels: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let len = frame.len();
+    let ptr = frame.as_ptr();
+    match channels {
+        1 => {
+            let mut acc = _mm256_setzero_pd();
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v32 = _mm_loadu_ps(ptr.add(i));
+                let v64 = _mm256_cvtps_pd(v32);
+                acc = _mm256_fmadd_pd(v64, v64, acc);
+                i += 4;
+            }
+            let mut lanes = [0.0f64; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+            let mut sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            while i < len {
+                let v = f64::from(*ptr.add(i));
+                sum += v * v;
+                i += 1;
+            }
+            sum
+        }
+        2 => {
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v0 = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i)));
+                let v1 = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i + 4)));
+                acc0 = _mm256_fmadd_pd(v0, v0, acc0);
+                acc1 = _mm256_fmadd_pd(v1, v1, acc1);
+                i += 8;
+            }
+            let mut a0 = [0.0f64; 4];
+            let mut a1 = [0.0f64; 4];
+            _mm256_storeu_pd(a0.as_mut_ptr(), acc0);
+            _mm256_storeu_pd(a1.as_mut_ptr(), acc1);
+            // Same 4-lane tree reduction order as mono so dual-mono and anti-phase stereo match bit-for-bit.
+            let mut sum_l = (a0[0] + a0[2]) + (a1[0] + a1[2]);
+            let mut sum_r = (a0[1] + a0[3]) + (a1[1] + a1[3]);
+            while i + 2 <= len {
+                let l = f64::from(*ptr.add(i));
+                let r = f64::from(*ptr.add(i + 1));
+                sum_l += l * l;
+                sum_r += r * r;
+                i += 2;
+            }
+            sum_l.max(sum_r)
+        }
+        c => {
+            let mut stack_sums = [0.0f64; 8];
+            let mut heap_sums = Vec::new();
+            let sums: &mut [f64] = if c <= 8 {
+                &mut stack_sums[..c]
+            } else {
+                heap_sums.resize(c, 0.0);
+                &mut heap_sums[..]
+            };
+            let sums_ptr = sums.as_mut_ptr();
+            let mut pos = 0usize;
+            while pos + c <= len {
+                let mut ch = 0usize;
+                while ch + 4 <= c {
+                    let v = _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(pos + ch)));
+                    let cur = _mm256_loadu_pd(sums_ptr.add(ch));
+                    _mm256_storeu_pd(sums_ptr.add(ch), _mm256_fmadd_pd(v, v, cur));
+                    ch += 4;
+                }
+                while ch + 2 <= c {
+                    let bits = std::ptr::read_unaligned(ptr.add(pos + ch) as *const u64);
+                    let v = _mm_cvtps_pd(_mm_castsi128_ps(_mm_cvtsi64_si128(bits as i64)));
+                    let cur = _mm_loadu_pd(sums_ptr.add(ch));
+                    _mm_storeu_pd(sums_ptr.add(ch), _mm_fmadd_pd(v, v, cur));
+                    ch += 2;
+                }
+                while ch < c {
+                    let v = f64::from(*ptr.add(pos + ch));
+                    *sums_ptr.add(ch) += v * v;
+                    ch += 1;
+                }
+                pos += c;
+            }
+            sums.iter().copied().fold(0.0f64, f64::max)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn frame_max_channel_sum_sq_sse2(frame: &[f32], channels: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let len = frame.len();
+    let ptr = frame.as_ptr();
+    let load2 = |p: *const f32| -> __m128d {
+        let bits = std::ptr::read_unaligned(p as *const u64);
+        _mm_cvtps_pd(_mm_castsi128_ps(_mm_cvtsi64_si128(bits as i64)))
+    };
+    match channels {
+        1 => {
+            let mut acc = _mm_setzero_pd();
+            let mut i = 0usize;
+            while i + 2 <= len {
+                let v = load2(ptr.add(i));
+                acc = _mm_add_pd(acc, _mm_mul_pd(v, v));
+                i += 2;
+            }
+            let mut lanes = [0.0f64; 2];
+            _mm_storeu_pd(lanes.as_mut_ptr(), acc);
+            let mut sum = lanes[0] + lanes[1];
+            while i < len {
+                let v = f64::from(*ptr.add(i));
+                sum += v * v;
+                i += 1;
+            }
+            sum
+        }
+        2 => {
+            let mut acc0 = _mm_setzero_pd();
+            let mut acc1 = _mm_setzero_pd();
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v0 = load2(ptr.add(i));
+                let v1 = load2(ptr.add(i + 2));
+                acc0 = _mm_add_pd(acc0, _mm_mul_pd(v0, v0));
+                acc1 = _mm_add_pd(acc1, _mm_mul_pd(v1, v1));
+                i += 4;
+            }
+            let mut a0 = [0.0f64; 2];
+            let mut a1 = [0.0f64; 2];
+            _mm_storeu_pd(a0.as_mut_ptr(), acc0);
+            _mm_storeu_pd(a1.as_mut_ptr(), acc1);
+            let mut sum_l = a0[0] + a1[0];
+            let mut sum_r = a0[1] + a1[1];
+            while i + 2 <= len {
+                let l = f64::from(*ptr.add(i));
+                let r = f64::from(*ptr.add(i + 1));
+                sum_l += l * l;
+                sum_r += r * r;
+                i += 2;
+            }
+            sum_l.max(sum_r)
+        }
+        c => {
+            let mut stack_sums = [0.0f64; 8];
+            let mut heap_sums = Vec::new();
+            let sums: &mut [f64] = if c <= 8 {
+                &mut stack_sums[..c]
+            } else {
+                heap_sums.resize(c, 0.0);
+                &mut heap_sums[..]
+            };
+            let sums_ptr = sums.as_mut_ptr();
+            let mut pos = 0usize;
+            while pos + c <= len {
+                let mut ch = 0usize;
+                while ch + 2 <= c {
+                    let v = load2(ptr.add(pos + ch));
+                    let cur = _mm_loadu_pd(sums_ptr.add(ch));
+                    _mm_storeu_pd(sums_ptr.add(ch), _mm_add_pd(cur, _mm_mul_pd(v, v)));
+                    ch += 2;
+                }
+                while ch < c {
+                    let v = f64::from(*ptr.add(pos + ch));
+                    *sums_ptr.add(ch) += v * v;
+                    ch += 1;
+                }
+                pos += c;
+            }
+            sums.iter().copied().fold(0.0f64, f64::max)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn frame_max_channel_sum_sq_neon(frame: &[f32], channels: usize) -> f64 {
+    use std::arch::aarch64::*;
+    let len = frame.len();
+    let ptr = frame.as_ptr();
+    match channels {
+        1 => {
+            let mut acc = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 2 <= len {
+                let v = vcvt_f64_f32(vld1_f32(ptr.add(i)));
+                acc = vfmaq_f64(acc, v, v);
+                i += 2;
+            }
+            let mut sum = vgetq_lane_f64(acc, 0) + vgetq_lane_f64(acc, 1);
+            while i < len {
+                let v = f64::from(*ptr.add(i));
+                sum += v * v;
+                i += 1;
+            }
+            sum
+        }
+        2 => {
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v0 = vcvt_f64_f32(vld1_f32(ptr.add(i)));
+                let v1 = vcvt_f64_f32(vld1_f32(ptr.add(i + 2)));
+                acc0 = vfmaq_f64(acc0, v0, v0);
+                acc1 = vfmaq_f64(acc1, v1, v1);
+                i += 4;
+            }
+            let mut sum_l = vgetq_lane_f64(acc0, 0) + vgetq_lane_f64(acc1, 0);
+            let mut sum_r = vgetq_lane_f64(acc0, 1) + vgetq_lane_f64(acc1, 1);
+            while i + 2 <= len {
+                let l = f64::from(*ptr.add(i));
+                let r = f64::from(*ptr.add(i + 1));
+                sum_l += l * l;
+                sum_r += r * r;
+                i += 2;
+            }
+            sum_l.max(sum_r)
+        }
+        c => {
+            let mut stack_sums = [0.0f64; 8];
+            let mut heap_sums = Vec::new();
+            let sums: &mut [f64] = if c <= 8 {
+                &mut stack_sums[..c]
+            } else {
+                heap_sums.resize(c, 0.0);
+                &mut heap_sums[..]
+            };
+            let sums_ptr = sums.as_mut_ptr();
+            let mut pos = 0usize;
+            while pos + c <= len {
+                let mut ch = 0usize;
+                while ch + 2 <= c {
+                    let v = vcvt_f64_f32(vld1_f32(ptr.add(pos + ch)));
+                    let cur = vld1q_f64(sums_ptr.add(ch));
+                    vst1q_f64(sums_ptr.add(ch), vfmaq_f64(cur, v, v));
+                    ch += 2;
+                }
+                while ch < c {
+                    let v = f64::from(*ptr.add(pos + ch));
+                    *sums_ptr.add(ch) += v * v;
+                    ch += 1;
+                }
+                pos += c;
+            }
+            sums.iter().copied().fold(0.0f64, f64::max)
+        }
+    }
+}
+
+/// Divide complete analysis frames into nonempty ranges. Each frame keeps
+/// the same channel and sample summation order at every worker count and
+/// computes per-channel maximum RMS via the runtime-dispatched vector kernel.
+///
+/// Returns `(frame_levels_db, workers_used, actual_frame_ms)` where
+/// `actual_frame_ms = hop * 1000.0 / sample_rate` eliminates cumulative
+/// rounding drift for fractional `frame_ms` values.
+fn frame_levels_with_kernel(
+    track: &Soundtrack,
+    frame_ms: f64,
+    workers: usize,
+    kernel: SimdKernel,
+) -> (Vec<f64>, usize, f64) {
+    if track.sample_rate == 0 || !frame_ms.is_finite() || frame_ms <= 0.0 {
+        return (Vec::new(), 0, 0.0);
+    }
+    let hop_f = (f64::from(track.sample_rate) * frame_ms / 1000.0).round();
+    if !hop_f.is_finite() || hop_f > track.frames() as f64 {
+        return (Vec::new(), 0, 0.0);
+    }
+    // At least 1 PCM sample per analysis frame (`chunks_exact(0)` is undefined).
+    let hop = hop_f.max(1.0) as usize;
+    let frames = track.frames() / hop;
+    if frames == 0 {
+        return (Vec::new(), 0, 0.0);
+    }
+    let actual_frame_ms = (hop as f64) * 1000.0 / f64::from(track.sample_rate);
     // A full frame fits, so even large requested durations cannot overflow
     // the interleaved sample stride. Minimum channel count is 1 (mono).
     let channels = track.channels.max(1);
@@ -809,18 +1351,10 @@ fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64
         track.samples[start * stride..end * stride]
             .chunks_exact(stride)
             .map(|frame| {
-                let mut sum = 0.0;
-                for samples in frame.chunks_exact(channels) {
-                    let mono = if channels == 1 {
-                        samples[0]
-                    } else {
-                        samples.iter().sum::<f32>() / channels as f32
-                    };
-                    sum += f64::from(mono) * f64::from(mono);
-                }
-                let rms = (sum / hop as f64).sqrt();
-                // 20 * log10(1e-9) = -180 dBFS log-domain zero guard (below 24-bit PCM -138.5 dBFS).
-                20.0 * rms.max(1.0e-9).log10()
+                let mean_sq = frame_max_channel_mean_square(frame, hop, channels, kernel);
+                let rms = mean_sq.sqrt();
+                // 2^-31 (-186.6 dBFS, exact 32-bit signed PCM quantum) log-domain zero guard.
+                20.0 * rms.max(PCM_32_LSB).log10()
             })
             .collect::<Vec<_>>()
     });
@@ -830,6 +1364,13 @@ fn frame_levels(track: &Soundtrack, frame_ms: usize, workers: usize) -> (Vec<f64
     for part in parts {
         levels.extend(part);
     }
+    (levels, used, actual_frame_ms)
+}
+
+#[cfg(test)]
+fn frame_levels(track: &Soundtrack, frame_ms: f64, workers: usize) -> (Vec<f64>, usize) {
+    let (levels, used, _) =
+        frame_levels_with_kernel(track, frame_ms, workers, active_simd_kernel());
     (levels, used)
 }
 
@@ -841,17 +1382,18 @@ fn detect_speech(
     config: &Config,
     workers: usize,
 ) -> (Vec<SpeechSegment>, usize) {
-    let (frame_db, used) = frame_levels(track, config.frame_ms, workers);
-    if frame_db.is_empty() {
+    let (frame_db, used, actual_frame_ms) =
+        frame_levels_with_kernel(track, config.frame_ms, workers, active_simd_kernel());
+    if frame_db.is_empty() || actual_frame_ms <= 0.0 {
         return (Vec::new(), used);
     }
     let mut sorted = frame_db.clone();
     let percentile = (sorted.len() - 1) / 5;
     let floor = *sorted.select_nth_unstable_by(percentile, f64::total_cmp).1;
     let threshold = floor + config.speech_margin_db;
-    // Discrete onset requires at least 1 frame above threshold.
-    let attack_frames = (config.attack_ms / config.frame_ms as f64).ceil().max(1.0) as usize;
-    let gap_frames = config.min_gap_ms.div_ceil(config.frame_ms);
+    // Discrete onset and gap thresholds require at least 1 analysis frame.
+    let attack_frames = (config.attack_ms / actual_frame_ms).ceil().max(1.0) as usize;
+    let gap_frames = (config.min_gap_ms / actual_frame_ms).ceil().max(1.0) as usize;
     let mut segments: Vec<SpeechSegment> = Vec::new();
     let mut seg_start: Option<usize> = None;
     let mut seg_end: Option<usize> = None;
@@ -876,7 +1418,9 @@ fn detect_speech(
             if seg_start.is_some() {
                 below_run += 1;
                 if below_run >= gap_frames {
-                    if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, config) {
+                    if let Some(segment) =
+                        close_segment(&frame_db, seg_start, seg_end, actual_frame_ms, config)
+                    {
                         segments.push(segment);
                     }
                     seg_start = None;
@@ -886,7 +1430,7 @@ fn detect_speech(
             }
         }
     }
-    if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, config) {
+    if let Some(segment) = close_segment(&frame_db, seg_start, seg_end, actual_frame_ms, config) {
         segments.push(segment);
     }
     (segments, used)
@@ -898,14 +1442,18 @@ fn close_segment(
     frame_db: &[f64],
     seg_start: Option<usize>,
     seg_end: Option<usize>,
+    actual_frame_ms: f64,
     config: &Config,
 ) -> Option<SpeechSegment> {
     let (first, last) = (seg_start?, seg_end?);
-    let start_ms = (first * config.frame_ms) as u64;
-    let end_ms = ((last + 1) * config.frame_ms) as u64;
-    if end_ms.saturating_sub(start_ms) < config.min_speech_ms as u64 {
+    let exact_duration_ms = ((last + 1 - first) as f64) * actual_frame_ms;
+    // IEEE 754 binary64 rounding tolerance so exact multiples (e.g., 3 * 20.0 == 60.0) are kept.
+    let ulp_guard = config.min_speech_ms * f64::EPSILON * 4.0;
+    if exact_duration_ms + ulp_guard < config.min_speech_ms {
         return None;
     }
+    let start_ms = ((first as f64) * actual_frame_ms).round() as u64;
+    let end_ms = (((last + 1) as f64) * actual_frame_ms).round() as u64;
     let peak_db = frame_db[first..=last]
         .iter()
         .cloned()
@@ -988,12 +1536,13 @@ fn median_absolute_deviation(values: &[f64]) -> f64 {
 
 /// A robust least-squares fit of speech onset on cue start: one ordinary
 /// least-squares pass, then one refit over the pairs whose residual stays
-/// inside three median absolute deviations (Hampel / Leys et al. 2013 `3 * MAD`
-/// rule, floored at one voice-activity frame quantization step `frame_ms`).
+/// inside three median absolute deviations (Hampel 1974 / Leys et al. 2013
+/// `3 * MAD` rule, floored at one voice-activity frame quantization step
+/// `frame_ms`).
 ///
 /// Ordinary least squares on `y = scale * x + offset` estimates 2 parameters,
 /// so at least 3 pairs (`df = n - 2 >= 1`) are required to assess residuals.
-fn robust_linear_fit(pairs: &[Pair], frame_ms: usize) -> Option<(f64, f64)> {
+fn robust_linear_fit(pairs: &[Pair], frame_ms: f64) -> Option<(f64, f64)> {
     // 2-parameter linear regression requires n >= 3 for df = n - 2 >= 1.
     if pairs.len() < 3 {
         return None;
@@ -1009,8 +1558,8 @@ fn robust_linear_fit(pairs: &[Pair], frame_ms: usize) -> Option<(f64, f64)> {
             covariance += dx * (pair.seg_ms - mean_y);
             variance += dx * dx;
         }
-        // Degeneracy guard against zero-variance denominator in `covariance / variance`.
-        if variance <= 1.0e-9 {
+        // IEEE 754-2008 binary64 machine epsilon degeneracy guard on `covariance / variance`.
+        if variance <= f64::EPSILON {
             return None;
         }
         let scale = covariance / variance;
@@ -1024,7 +1573,7 @@ fn robust_linear_fit(pairs: &[Pair], frame_ms: usize) -> Option<(f64, f64)> {
     let center = median(&residuals);
     let mad = median_absolute_deviation(&residuals);
     // Hampel 3-MAD rule floored at 1 analysis frame (`frame_ms`), the onset quantization step.
-    let cutoff = (3.0 * mad).max(frame_ms as f64);
+    let cutoff = (3.0 * mad).max(frame_ms);
     let inliers: Vec<Pair> = pairs
         .iter()
         .zip(residuals.iter())
@@ -1139,14 +1688,27 @@ fn match_around_targets(
     local_radius: f64,
     max_candidates_per_cue: usize,
     target_for: impl Fn(usize) -> f64,
-) -> Vec<Option<usize>> {
+) -> R<Vec<Option<usize>>> {
     if cues.is_empty() || segments.is_empty() {
-        return vec![None; cues.len()];
+        return Ok(vec![None; cues.len()]);
     }
+    let yolo = memory_budget::effective_config().mode.is_yolo();
     // 1 ms minimum radius matches integer millisecond cue resolution and prevents division by zero.
     let radius = local_radius.max(1.0);
+    let _bit_lease = BudgetLease::reserve(
+        "subtitle-alignment-dp-bit",
+        ((segments.len() + 1) as u64)
+            .saturating_mul(std::mem::size_of::<(f64, Option<usize>)>() as u64),
+        yolo,
+    )?;
     let mut bit = PrefixMax::new(segments.len());
-    let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(cues.len() * 2);
+    let mut nodes: AccountedVec<(usize, usize, Option<usize>)> =
+        AccountedVec::try_with_exact_capacity(
+            cues.len().saturating_mul(2),
+            "subtitle-alignment-dp-nodes",
+            "alignment DP backpointer nodes",
+            yolo,
+        )?;
     let mut best_end: (f64, Option<usize>) = (0.0, None);
     let mut cue_cands: Vec<(usize, f64)> = Vec::new();
     let mut pending_updates: Vec<(usize, f64, usize)> = Vec::new();
@@ -1182,7 +1744,7 @@ fn match_around_targets(
             let (prev_score, prev_node) = bit.query(seg_idx);
             let total = prev_score + weight;
             let node_id = nodes.len();
-            nodes.push((cue_idx, seg_idx, prev_node));
+            nodes.push((cue_idx, seg_idx, prev_node))?;
             pending_updates.push((seg_idx, total, node_id));
             if total > best_end.0 {
                 best_end = (total, Some(node_id));
@@ -1196,33 +1758,93 @@ fn match_around_targets(
     let mut matches = vec![None; cues.len()];
     let mut cursor = best_end.1;
     while let Some(node_id) = cursor {
-        let (cue_idx, seg_idx, prev) = nodes[node_id];
+        let (cue_idx, seg_idx, prev) = nodes.as_slice()[node_id];
         matches[cue_idx] = Some(seg_idx);
         cursor = prev;
     }
-    matches
+    Ok(matches)
+}
+
+/// Order-preserving IEEE-754 binary64 to `u64` key encoding for finite floats.
+#[inline]
+fn f64_to_ord_u64(v: f64) -> u64 {
+    let canonical = if v == 0.0 { 0.0 } else { v };
+    let bits = canonical.to_bits();
+    if (bits >> 63) != 0 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    }
+}
+
+/// Inverse of [`f64_to_ord_u64`].
+#[inline]
+fn ord_u64_to_f64(ord: u64) -> f64 {
+    let bits = if (ord >> 63) != 0 {
+        ord & !(1u64 << 63)
+    } else {
+        !ord
+    };
+    f64::from_bits(bits)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CueDeltaStream {
+    raw: f64,
+    scaled: f64,
+    lo: usize,
+    hi: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowCandidate {
+    distinct: usize,
+    span: f64,
+    left_delta: f64,
+    right_delta: f64,
+}
+
+impl WindowCandidate {
+    #[inline]
+    fn cmp_rank(&self, other: &Self) -> Ordering {
+        other
+            .distinct
+            .cmp(&self.distinct)
+            .then_with(|| self.span.total_cmp(&other.span))
+            .then_with(|| {
+                let ca = (self.left_delta + self.right_delta).abs();
+                let cb = (other.left_delta + other.right_delta).abs();
+                ca.total_cmp(&cb)
+            })
+    }
 }
 
 /// Discover the strongest global offset consensus peaks across `(cues, segments)`
-/// under a fixed `prior_scale`, using two-scale sliding-window distinct-cue
-/// density with per-cue kernel refinement.
+/// under a fixed `prior_scale`, streaming sorted `(cue, segment)` deltas via a
+/// k-way merge min-heap without materializing an `O(cues * segments)` candidate
+/// table or windows vector.
 ///
-/// Setting `offset_pair_budget`, `offset_sample_cues`, or `max_peaks` to `0`
-/// leaves that dimension uncapped.
+/// Working storage scales linearly with the sampled cue count (`O(M)`) plus
+/// bin-coalesced peak candidates reused across bandwidth passes, admitted
+/// against the active R16 [`memory_budget`] policy without dropping results or
+/// introducing artificial pair caps. Setting `offset_pair_budget`,
+/// `offset_sample_cues`, or `max_peaks` to `0` leaves that dimension uncapped.
 fn find_offset_peaks(
     cues: &[Cue],
     cue_indices: &[usize],
     segments: &[SpeechSegment],
     prior_scale: f64,
     window_ms: f64,
-    frame_ms: usize,
+    frame_ms: f64,
+    min_gap_ms: f64,
     offset_pair_budget: usize,
     offset_sample_cues: usize,
     max_peaks: usize,
-) -> Vec<f64> {
+) -> R<Vec<f64>> {
     if cue_indices.is_empty() || segments.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let yolo = memory_budget::effective_config().mode.is_yolo();
     let mut target_cues = cue_indices.len();
     if offset_pair_budget > 0 && cue_indices.len() > 1 {
         // `Iterator::step_by(0)` panics in Rust std, so stride is floored at 1.
@@ -1254,27 +1876,46 @@ fn find_offset_peaks(
             .collect()
     };
 
-    let mut deltas: Vec<(f64, u32, f32)> = Vec::new();
-    for (slot, &cue_idx) in sampled.iter().enumerate() {
-        let cue = &cues[cue_idx];
-        let raw = cue.start_ms as f64;
+    // Reserve linear O(M) streaming state against the active R16 budget policy:
+    // per-cue stream descriptors, k-way merge heap, active sliding-window set,
+    // last-seen delta table, and reusable peak refinement scratch buffer.
+    let m = sampled.len();
+    let streaming_bytes = (m as u64)
+        .checked_mul(
+            (std::mem::size_of::<CueDeltaStream>()
+                + std::mem::size_of::<Reverse<(u64, u32, usize)>>()
+                + std::mem::size_of::<f64>() * 2
+                + std::mem::size_of::<(u64, u32)>() * 2) as u64,
+        )
+        .ok_or_else(|| "Offset peak streaming state overflows memory accounting".to_string())?;
+    let _stream_lease =
+        BudgetLease::reserve("subtitle-alignment-offset-stream", streaming_bytes, yolo)?;
+
+    let mut streams: Vec<CueDeltaStream> = Vec::with_capacity(m);
+    let mut has_any_delta = false;
+    for &cue_idx in &sampled {
+        let raw = cues[cue_idx].start_ms as f64;
         let scaled = prior_scale * raw;
         let lo = segments.partition_point(|seg| (seg.start_ms as f64) < raw - window_ms);
         let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= raw + window_ms);
-        for seg in &segments[lo..hi] {
-            let delta = (seg.start_ms as f64) - scaled;
-            deltas.push((delta, slot as u32, duration_similarity(cue, seg) as f32));
+        if lo < hi {
+            has_any_delta = true;
         }
+        streams.push(CueDeltaStream {
+            raw,
+            scaled,
+            lo,
+            hi,
+        });
     }
-    if deltas.is_empty() {
-        return Vec::new();
+    if !has_any_delta {
+        return Ok(Vec::new());
     }
-    deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Scale peak bandwidths directly with `frame_ms`, bounded only by the
-    // configured `search_window_ms` (which is validated >= 1 ms).
-    let tight_tol = (frame_ms as f64 * 3.0).min(window_ms);
-    let wide_tol = (frame_ms as f64 * 11.0).min(window_ms);
+    // Tight bandwidth = 3 analysis frames (3GPP TS 26.094 §5.1 BURSTCONST / 3-step quantization band);
+    // wide bandwidth = min_gap_ms (ITU-T P.56 Table 2 / P.59 pause-bridge horizon); both bounded by window_ms.
+    let tight_tol = (frame_ms * 3.0).min(window_ms);
+    let wide_tol = min_gap_ms.max(tight_tol).min(window_ms);
     // Deduplicate when both tolerances collapse within 1 ms (SRT/WebVTT timestamp quantum).
     let tolerances: &[f64] = if (wide_tol - tight_tol).abs() < 1.0 {
         &[wide_tol]
@@ -1283,79 +1924,159 @@ fn find_offset_peaks(
     };
 
     let mut scored_peaks: Vec<(f64, f64)> = Vec::new();
-    let mut counts = vec![0u32; sampled.len()];
+    let mut heap: BinaryHeap<Reverse<(u64, u32, usize)>> = BinaryHeap::with_capacity(m);
+    let mut last_delta: Vec<f64> = vec![f64::NEG_INFINITY; m];
+    let mut active: BTreeSet<(u64, u32)> = BTreeSet::new();
+    let mut windows: AccountedVec<WindowCandidate> =
+        AccountedVec::new("subtitle-alignment-offset-windows", yolo);
+    let mut refined_vals: Vec<f64> = Vec::with_capacity(m);
+    let mut accepted_centers: Vec<f64> = Vec::new();
 
     for &tol in tolerances {
-        counts.fill(0);
-        let mut distinct = 0usize;
-        let mut left = 0usize;
-        let mut windows: Vec<(usize, f64, usize, usize)> = Vec::with_capacity(deltas.len());
-        for right in 0..deltas.len() {
-            let r_slot = deltas[right].1 as usize;
-            if counts[r_slot] == 0 {
-                distinct += 1;
+        heap.clear();
+        last_delta.fill(f64::NEG_INFINITY);
+        active.clear();
+        windows.resize_filled(0, WindowCandidate::default(), "offset peak windows")?;
+        accepted_centers.clear();
+
+        for (slot, stream) in streams.iter().enumerate() {
+            if stream.lo < stream.hi {
+                let first_delta = (segments[stream.lo].start_ms as f64) - stream.scaled;
+                heap.push(Reverse((
+                    f64_to_ord_u64(first_delta),
+                    slot as u32,
+                    stream.lo,
+                )));
             }
-            counts[r_slot] += 1;
-            while deltas[right].0 - deltas[left].0 > 2.0 * tol {
-                let l_slot = deltas[left].1 as usize;
-                counts[l_slot] -= 1;
-                if counts[l_slot] == 0 {
-                    distinct -= 1;
-                }
-                left += 1;
-            }
-            while left < right && counts[deltas[left].1 as usize] > 1 {
-                let l_slot = deltas[left].1 as usize;
-                counts[l_slot] -= 1;
-                left += 1;
-            }
-            let span = deltas[right].0 - deltas[left].0;
-            windows.push((distinct, span, left, right));
         }
 
-        windows.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.total_cmp(&b.1))
-                .then_with(|| {
-                    let ca = (deltas[a.2].0 + deltas[a.3].0).abs();
-                    let cb = (deltas[b.2].0 + deltas[b.3].0).abs();
-                    ca.total_cmp(&cb)
-                })
-        });
+        // Because both left_delta and right_delta are monotonically non-decreasing
+        // across the sorted stream, mid = 0.5 * (left_delta + right_delta) is
+        // monotonically non-decreasing. Coalesce consecutive windows within a bin
+        // of width tol * 0.25 (half the NMS suppression radius tol * 0.5) so storage
+        // never scales with O(cues * segments) while preserving every distinct peak.
+        // IEEE 754-2008 binary64 machine epsilon guards division when tol approaches zero.
+        let bin_w = (tol * 0.25).max(f64::EPSILON);
+        let mut cur_bin: Option<(i64, WindowCandidate)> = None;
+        let mut max_distinct = 0usize;
 
-        let mut accepted_centers: Vec<f64> = Vec::new();
-        let mut best_per_cue: Vec<(f64, f64)> = vec![(0.0, 0.0); sampled.len()];
-        let mut touched: Vec<usize> = Vec::new();
-        for &(_d, _span, l, r) in &windows {
-            let mid = 0.5 * (deltas[l].0 + deltas[r].0);
+        while let Some(Reverse((ord_delta, slot_u32, seg_idx))) = heap.pop() {
+            let slot = slot_u32 as usize;
+            let next_seg = seg_idx + 1;
+            if next_seg < streams[slot].hi {
+                let next_delta = (segments[next_seg].start_ms as f64) - streams[slot].scaled;
+                heap.push(Reverse((f64_to_ord_u64(next_delta), slot_u32, next_seg)));
+            }
+
+            let delta = ord_u64_to_f64(ord_delta);
+            let prev = last_delta[slot];
+            if prev.is_finite() {
+                active.remove(&(f64_to_ord_u64(prev), slot_u32));
+            }
+            last_delta[slot] = delta;
+            active.insert((ord_delta, slot_u32));
+
+            let expiry = delta - 2.0 * tol;
+            while let Some(&(first_ord, first_slot)) = active.first() {
+                if ord_u64_to_f64(first_ord) < expiry {
+                    active.pop_first();
+                    last_delta[first_slot as usize] = f64::NEG_INFINITY;
+                } else {
+                    break;
+                }
+            }
+
+            let left_delta = active
+                .first()
+                .map(|&(ord, _)| ord_u64_to_f64(ord))
+                .unwrap_or(delta);
+            let distinct = active.len();
+            if distinct > max_distinct {
+                max_distinct = distinct;
+            }
+            let cand = WindowCandidate {
+                distinct,
+                span: delta - left_delta,
+                left_delta,
+                right_delta: delta,
+            };
+            let mid = 0.5 * (left_delta + delta);
+            let bin = (mid / bin_w).floor() as i64;
+            match &mut cur_bin {
+                Some((cur_id, best)) if *cur_id == bin => {
+                    if cand.cmp_rank(best) == Ordering::Less {
+                        *best = cand;
+                    }
+                }
+                Some((cur_id, best)) => {
+                    windows.push(*best)?;
+                    *cur_id = bin;
+                    *best = cand;
+                }
+                None => {
+                    cur_bin = Some((bin, cand));
+                }
+            }
+        }
+        if let Some((_, best)) = cur_bin {
+            windows.push(best)?;
+        }
+
+        // Multi-cue consensus requires at least 2 agreeing cues whenever any exists.
+        let min_distinct = if m >= 2 && max_distinct >= 2 { 2 } else { 1 };
+        windows.as_mut_slice().sort_by(WindowCandidate::cmp_rank);
+        // 1 ms floor matches SRT/WebVTT integer millisecond quantum and guards against division by zero.
+        let tol_denom = tol.max(1.0);
+
+        for &win in windows.as_slice() {
+            if win.distinct < min_distinct {
+                break;
+            }
+            let mid = 0.5 * (win.left_delta + win.right_delta);
             if accepted_centers
                 .iter()
                 .any(|&c| (c - mid).abs() < tol * 0.5)
             {
                 continue;
             }
-            let eval_lo = deltas.partition_point(|entry| entry.0 < mid - tol);
-            let eval_hi = deltas.partition_point(|entry| entry.0 <= mid + tol);
-            touched.clear();
-            for &(delta, slot_u32, dur_sim) in &deltas[eval_lo..eval_hi] {
-                let slot = slot_u32 as usize;
-                let dist = (delta - mid).abs();
-                // 1 ms floor matches SRT/WebVTT integer millisecond quantum and guards against division by zero.
-                let w = (1.0 - 0.75 * (dist / tol.max(1.0))) * (1.0 + 0.15 * f64::from(dur_sim));
-                if best_per_cue[slot].0 == 0.0 {
-                    touched.push(slot);
+            let mut score = 0.0;
+            refined_vals.clear();
+            for (slot, &cue_idx) in sampled.iter().enumerate() {
+                let stream = &streams[slot];
+                if stream.lo >= stream.hi {
+                    continue;
                 }
-                if w > best_per_cue[slot].0 {
-                    best_per_cue[slot] = (w, delta);
+                let eval_lo_t = (stream.raw - window_ms).max(stream.scaled + mid - tol);
+                let eval_hi_t = (stream.raw + window_ms).min(stream.scaled + mid + tol);
+                if eval_lo_t > eval_hi_t {
+                    continue;
+                }
+                let sub = &segments[stream.lo..stream.hi];
+                let lo = sub.partition_point(|seg| (seg.start_ms as f64) < eval_lo_t);
+                let hi = sub.partition_point(|seg| (seg.start_ms as f64) <= eval_hi_t);
+                if lo >= hi {
+                    continue;
+                }
+                let cue = &cues[cue_idx];
+                let mut best_w = 0.0f64;
+                let mut best_delta = 0.0f64;
+                for seg in &sub[lo..hi] {
+                    let delta = (seg.start_ms as f64) - stream.scaled;
+                    let dist = (delta - mid).abs();
+                    let dur_sim = duration_similarity(cue, seg);
+                    let w = (1.0 - 0.75 * (dist / tol_denom)) * (1.0 + 0.15 * dur_sim);
+                    if w > best_w {
+                        best_w = w;
+                        best_delta = delta;
+                    }
+                }
+                if best_w > 0.0 {
+                    score += best_w;
+                    refined_vals.push(best_delta);
                 }
             }
-            let mut score = 0.0;
-            let mut refined_vals: Vec<f64> = Vec::with_capacity(touched.len());
-            for &slot in &touched {
-                let (w, delta) = best_per_cue[slot];
-                score += w;
-                refined_vals.push(delta);
-                best_per_cue[slot] = (0.0, 0.0);
+            if refined_vals.is_empty() {
+                continue;
             }
             let refined = median(&refined_vals);
             accepted_centers.push(refined);
@@ -1383,7 +2104,7 @@ fn find_offset_peaks(
             }
         }
     }
-    peaks
+    Ok(peaks)
 }
 
 fn best_local_emission(
@@ -1415,8 +2136,9 @@ fn best_local_emission(
 }
 
 /// Choose a piecewise-constant sequence of offset peaks across cues using
-/// Viterbi dynamic programming, then solve the exact monotonic assignment
-/// around the chosen per-cue targets.
+/// linear-time `O(cues * peaks)` Viterbi dynamic programming (exploiting the
+/// uniform inter-state switch penalty), then solve the exact monotonic
+/// assignment around the chosen per-cue targets.
 fn match_piecewise_peaks(
     cues: &[Cue],
     segments: &[SpeechSegment],
@@ -1424,48 +2146,68 @@ fn match_piecewise_peaks(
     prior_scale: f64,
     window_ms: f64,
     local_radius: f64,
-    frame_ms: usize,
+    sigma_ms: f64,
     min_segment_cues: usize,
     max_candidates_per_cue: usize,
-) -> Vec<Option<usize>> {
+) -> R<Vec<Option<usize>>> {
     let k = peaks.len();
     if cues.is_empty() || segments.is_empty() || k < 2 {
-        return vec![None; cues.len()];
+        return Ok(vec![None; cues.len()]);
     }
-    // 1 ms minimum radius matches integer millisecond cue resolution and prevents division by zero.
+    let yolo = memory_budget::effective_config().mode.is_yolo();
+    // 1 ms minimum radius/sigma matches SRT / W3C WebVTT §4.4 integer millisecond quantum and guards division.
     let radius = local_radius.max(1.0);
-    let sigma = frame_ms as f64 * 6.0;
+    let sigma = sigma_ms.max(1.0);
     let switch_penalty = min_segment_cues as f64 * 0.75;
+    let total_cells = cues
+        .len()
+        .checked_mul(k)
+        .ok_or_else(|| "Piecewise Viterbi table overflows address space".to_string())?;
+    let mut back: AccountedVec<u32> = AccountedVec::try_with_exact_capacity(
+        total_cells,
+        "subtitle-alignment-viterbi-back",
+        "piecewise alignment Viterbi table",
+        yolo,
+    )?;
+    back.resize_filled(total_cells, 0, "piecewise alignment Viterbi table")?;
     let mut prev_dp = vec![0.0f64; k];
-    let mut back = vec![vec![0usize; k]; cues.len()];
+    let mut next_dp = vec![f64::NEG_INFINITY; k];
 
     for (cue_idx, cue) in cues.iter().enumerate() {
         let raw = cue.start_ms as f64;
         let scaled = prior_scale * raw;
-        let mut next_dp = vec![f64::NEG_INFINITY; k];
-        for p in 0..k {
-            let target = scaled + peaks[p];
-            let emission =
-                best_local_emission(cue, segments, raw, target, window_ms, radius, sigma);
-            if cue_idx == 0 {
-                next_dp[p] = emission;
-                back[0][p] = p;
-            } else {
-                let mut best_val = f64::NEG_INFINITY;
-                let mut best_prev = p;
-                for prev_p in 0..k {
-                    let cand =
-                        prev_dp[prev_p] + emission - if prev_p == p { 0.0 } else { switch_penalty };
-                    if cand > best_val {
-                        best_val = cand;
-                        best_prev = prev_p;
-                    }
+        let row = &mut back.as_mut_slice()[cue_idx * k..(cue_idx + 1) * k];
+        if cue_idx == 0 {
+            for p in 0..k {
+                let target = scaled + peaks[p];
+                next_dp[p] =
+                    best_local_emission(cue, segments, raw, target, window_ms, radius, sigma);
+                row[p] = p as u32;
+            }
+        } else {
+            let mut global_best_val = f64::NEG_INFINITY;
+            let mut global_best_idx = 0usize;
+            for (p, &val) in prev_dp.iter().enumerate() {
+                if val > global_best_val {
+                    global_best_val = val;
+                    global_best_idx = p;
                 }
-                next_dp[p] = best_val;
-                back[cue_idx][p] = best_prev;
+            }
+            let switch_score = global_best_val - switch_penalty;
+            for p in 0..k {
+                let target = scaled + peaks[p];
+                let emission =
+                    best_local_emission(cue, segments, raw, target, window_ms, radius, sigma);
+                if switch_score > prev_dp[p] {
+                    next_dp[p] = switch_score + emission;
+                    row[p] = global_best_idx as u32;
+                } else {
+                    next_dp[p] = prev_dp[p] + emission;
+                    row[p] = p as u32;
+                }
             }
         }
-        prev_dp = next_dp;
+        std::mem::swap(&mut prev_dp, &mut next_dp);
     }
 
     let mut state = prev_dp
@@ -1475,10 +2217,12 @@ fn match_piecewise_peaks(
         .map(|(idx, _)| idx)
         .unwrap_or(0);
     let mut chosen = vec![0usize; cues.len()];
+    let back_slice = back.as_slice();
     for cue_idx in (0..cues.len()).rev() {
         chosen[cue_idx] = state;
-        state = back[cue_idx][state];
+        state = back_slice[cue_idx * k + state] as usize;
     }
+    drop(back);
     match_around_targets(
         cues,
         segments,
@@ -1514,6 +2258,7 @@ fn score_candidate_matching(
     matches: &[Option<usize>],
     cues: &[Cue],
     segments: &[SpeechSegment],
+    effective_window_ms: f64,
     config: &Config,
 ) -> Option<(bool, f64)> {
     let pairs = pairs_from_matches(cues, segments, matches);
@@ -1524,13 +2269,18 @@ fn score_candidate_matching(
         .iter()
         .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
         .fold(0.0f64, f64::max);
-    let within_max_offset = widest <= config.max_offset_ms;
+    let within_max_offset = config.max_offset_ms == 0.0 || widest <= config.max_offset_ms;
 
     let mut eval_config = config.clone();
     eval_config.offset_ms = 0.0;
     let fit = fit_alignment(&pairs, &eval_config).ok()?;
 
-    let sigma = config.frame_ms as f64 * 6.0;
+    // Accuracy decay scale matches configured medium alignment tolerance, floored at 1 frame and
+    // 1 ms (SRT / W3C WebVTT §4.4 integer millisecond timestamp quantum) for divisor safety.
+    let sigma = config
+        .medium_confidence_mad_ms
+        .max(config.frame_ms)
+        .max(1.0);
     let mut accuracy = 0.0;
     for (pair, seg_idx) in pairs.iter().zip(pair_segments(&fit.segments)) {
         let fit_seg = &fit.segments[seg_idx];
@@ -1564,9 +2314,8 @@ fn score_candidate_matching(
         .iter()
         .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
         .collect();
-    // 1 ms floor matches SRT/WebVTT integer millisecond quantum (validated >= 1 ms in config_of)
-    // and guards against division by zero.
-    let offset_tiebreak = 1.0e-4 * (median(&abs_deltas) / config.search_window_ms.max(1.0));
+    // 1 ms floor matches SRT/WebVTT integer millisecond quantum and guards against division by zero.
+    let offset_tiebreak = 1.0e-4 * (median(&abs_deltas) / effective_window_ms.max(1.0));
     let total = accuracy - seg_penalty - drift_penalty - offset_tiebreak;
     Some((within_max_offset, total))
 }
@@ -1579,11 +2328,35 @@ fn match_cues_with_config(
     cues: &[Cue],
     segments: &[SpeechSegment],
     config: &Config,
-) -> Vec<Option<usize>> {
+) -> R<Vec<Option<usize>>> {
     if cues.is_empty() || segments.is_empty() {
-        return vec![None; cues.len()];
+        return Ok(vec![None; cues.len()]);
     }
-    let window_ms = config.search_window_ms;
+    let window_ms = if config.search_window_ms > 0.0 {
+        config.search_window_ms
+    } else {
+        let min_cue = cues
+            .iter()
+            .map(|c| c.start_ms as f64)
+            .fold(f64::INFINITY, f64::min);
+        let max_cue = cues
+            .iter()
+            .map(|c| c.start_ms as f64)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_seg = segments
+            .iter()
+            .map(|s| s.start_ms as f64)
+            .fold(f64::INFINITY, f64::min);
+        let max_seg = segments
+            .iter()
+            .map(|s| s.start_ms as f64)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // 1 ms floor matches SRT/WebVTT integer millisecond quantum.
+        (max_seg - min_cue)
+            .abs()
+            .max((max_cue - min_seg).abs())
+            .max(1.0)
+    };
     let prior_scale = match (config.source_fps, config.target_fps) {
         (Some(source), Some(target)) => source / target,
         _ => 1.0,
@@ -1603,7 +2376,7 @@ fn match_cues_with_config(
                     .total_cmp(&duration_similarity(cue, &segments[a]))
             })
         });
-        return vec![best];
+        return Ok(vec![best]);
     }
 
     let all_indices: Vec<usize> = (0..cues.len()).collect();
@@ -1614,13 +2387,20 @@ fn match_cues_with_config(
         prior_scale,
         window_ms,
         config.frame_ms,
+        config.min_gap_ms,
         config.offset_pair_budget,
         config.offset_sample_cues,
         config.max_offset_peaks,
-    );
-    // Search radii are bounded only by the caller's configured `search_window_ms`.
-    let tight_radius = (config.frame_ms as f64 * 12.0).min(window_ms);
+    )?;
+    // Search radii derive from the configured pause horizon (`min_gap_ms`) and
+    // segment split threshold (`segment_gap_ms`), bounded only by `window_ms`.
+    let tight_radius = config.min_gap_ms.min(window_ms);
     let med_radius = config.segment_gap_ms.min(window_ms);
+    // 1 ms floor matches SRT / W3C WebVTT §4.4 integer millisecond timestamp quantum.
+    let sigma_ms = config
+        .medium_confidence_mad_ms
+        .max(config.frame_ms)
+        .max(1.0);
 
     let mut priors: Vec<(f64, f64)> = peaks.iter().map(|&offset| (prior_scale, offset)).collect();
     if peaks
@@ -1645,10 +2425,11 @@ fn match_cues_with_config(
             prior_scale,
             window_ms,
             config.frame_ms,
+            config.min_gap_ms,
             config.offset_pair_budget,
             config.offset_sample_cues,
             config.passage_offset_peaks,
-        );
+        )?;
         let late_peaks = find_offset_peaks(
             cues,
             &late_idx,
@@ -1656,11 +2437,12 @@ fn match_cues_with_config(
             prior_scale,
             window_ms,
             config.frame_ms,
+            config.min_gap_ms,
             config.offset_pair_budget,
             config.offset_sample_cues,
             config.passage_offset_peaks,
-        );
-        let peak_merge_gap = config.frame_ms as f64 * 6.0;
+        )?;
+        let peak_merge_gap = sigma_ms;
         for &p in early_peaks.iter().chain(late_peaks.iter()) {
             if multi_peaks
                 .iter()
@@ -1684,7 +2466,13 @@ fn match_cues_with_config(
                             && (scale - 1.0).abs() > config.drift_threshold * 0.5
                         {
                             let offset = de - (scale - 1.0) * t_early;
-                            priors.push((scale, offset));
+                            let duplicate = priors.iter().any(|&(ps, po)| {
+                                (ps - scale).abs() <= config.drift_threshold * 0.5
+                                    && (po - offset).abs() <= config.frame_ms
+                            });
+                            if !duplicate {
+                                priors.push((scale, offset));
+                            }
                         }
                     }
                 }
@@ -1708,7 +2496,7 @@ fn match_cues_with_config(
             med_radius,
             config.max_candidates_per_cue,
             |i| scale * cues[i].start_ms as f64 + offset,
-        );
+        )?;
         // One-step ICP refit around the candidate prior, bounded by the
         // configured drift scale range unless explicit FPS fixes the scale.
         let pairs = pairs_from_matches(cues, segments, &med_match);
@@ -1727,7 +2515,7 @@ fn match_cues_with_config(
                     med_radius,
                     config.max_candidates_per_cue,
                     |i| ref_scale * cues[i].start_ms as f64 + ref_offset,
-                );
+                )?;
                 push_unique(refined);
             }
         }
@@ -1740,7 +2528,7 @@ fn match_cues_with_config(
                 tight_radius,
                 config.max_candidates_per_cue,
                 |i| scale * cues[i].start_ms as f64 + offset,
-            );
+            )?;
             push_unique(tight_match);
         }
     }
@@ -1759,10 +2547,10 @@ fn match_cues_with_config(
             prior_scale,
             window_ms,
             med_radius,
-            config.frame_ms,
+            sigma_ms,
             config.min_segment_cues,
             config.max_candidates_per_cue,
-        );
+        )?;
         push_unique(piecewise);
     }
 
@@ -1781,7 +2569,7 @@ fn match_cues_with_config(
             window_ms,
             config.max_candidates_per_cue,
             |i| prior_scale * cues[i].start_ms as f64 + p,
-        );
+        )?;
         if fallback.iter().any(Option::is_some) {
             candidates.push(fallback);
         }
@@ -1790,7 +2578,7 @@ fn match_cues_with_config(
     let mut best_match: Option<Vec<Option<usize>>> = None;
     let mut best_key: Option<(bool, f64)> = None;
     for candidate in candidates {
-        if let Some(key) = score_candidate_matching(&candidate, cues, segments, config) {
+        if let Some(key) = score_candidate_matching(&candidate, cues, segments, window_ms, config) {
             let better = match best_key {
                 None => true,
                 Some((prev_ok, prev_score)) => {
@@ -1803,7 +2591,7 @@ fn match_cues_with_config(
             }
         }
     }
-    best_match.unwrap_or_else(|| vec![None; cues.len()])
+    Ok(best_match.unwrap_or_else(|| vec![None; cues.len()]))
 }
 
 /// Match cue starts to detected speech onsets in order.
@@ -1814,7 +2602,7 @@ fn match_cues(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<O
         max_offset_ms: window_ms,
         ..Config::default()
     };
-    match_cues_with_config(cues, segments, &config)
+    match_cues_with_config(cues, segments, &config).expect("unit cue matching stays within budget")
 }
 
 /// Fit the alignment of the matched pairs: a constant offset, an optional
@@ -2147,7 +2935,7 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         ));
     }
 
-    let matches = match_cues_with_config(&cues, &speech, &request.config);
+    let matches = match_cues_with_config(&cues, &speech, &request.config)?;
     let pairs: Vec<Pair> = matches
         .iter()
         .enumerate()
@@ -2160,17 +2948,21 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         })
         .collect();
     if pairs.is_empty() {
-        return Err(format!(
-            "No subtitle cue matched a detected speech segment within {} ms",
-            request.config.search_window_ms
-        ));
+        return Err(if request.config.search_window_ms > 0.0 {
+            format!(
+                "No subtitle cue matched a detected speech segment within {} ms",
+                request.config.search_window_ms
+            )
+        } else {
+            "No subtitle cue matched a detected speech segment".to_string()
+        });
     }
-    // The matcher never accepts an offset wider than the bound.
+    // Enforce the maximum offset bound when configured (> 0.0).
     let widest = pairs
         .iter()
         .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
         .fold(0.0f64, f64::max);
-    if widest > request.config.max_offset_ms {
+    if request.config.max_offset_ms > 0.0 && widest > request.config.max_offset_ms {
         return Err(format!(
             "The subtitle timing departs from the speech by {:.0} ms, beyond the {} ms bound",
             widest, request.config.max_offset_ms
@@ -2935,6 +3727,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "processed": documents.len(),
         "resource_mode": policy.mode.key(),
         "workers": workers,
+        "vector_kernel": active_simd_kernel().label(),
         "files": documents,
     });
     if let Some(path) = &request.report {
@@ -3082,17 +3875,27 @@ mod tests {
         assert!(config.detect_drift);
         assert_eq!(config.min_drift_scale, 0.8);
         assert_eq!(config.max_drift_scale, 1.25);
-        assert_eq!(config.drift_threshold, 0.005);
+        assert_eq!(config.drift_threshold, 0.001);
         assert!(config.detect_segments);
-        assert_eq!(config.segment_gap_ms, 750.0);
+        assert_eq!(config.segment_gap_ms, 508.0);
         assert_eq!(config.min_segment_cues, 2);
-        assert_eq!(config.frame_ms, 20);
-        assert_eq!(config.speech_margin_db, 12.0);
-        assert_eq!(config.attack_ms, 40.0);
-        assert_eq!(config.high_confidence_ratio, 0.9);
+        assert_eq!(config.max_offset_ms, 0.0);
+        assert_eq!(config.search_window_ms, 0.0);
+        assert_eq!(config.max_candidates_per_cue, 0);
+        assert_eq!(config.offset_pair_budget, 0);
+        assert_eq!(config.offset_sample_cues, 0);
+        assert_eq!(config.max_offset_peaks, 0);
+        assert_eq!(config.passage_offset_peaks, 0);
+        assert_eq!(config.max_piecewise_peaks, 0);
+        assert_eq!(config.frame_ms, 20.0);
+        assert_eq!(config.speech_margin_db, 10.0);
+        assert_eq!(config.attack_ms, 30.0);
+        assert_eq!(config.min_speech_ms, 60.0);
+        assert_eq!(config.min_gap_ms, 200.0);
+        assert_eq!(config.high_confidence_ratio, 0.81);
         assert_eq!(config.high_confidence_mad_ms, 50.0);
-        assert_eq!(config.medium_confidence_ratio, 0.6);
-        assert_eq!(config.medium_confidence_mad_ms, 250.0);
+        assert_eq!(config.medium_confidence_ratio, 0.61);
+        assert_eq!(config.medium_confidence_mad_ms, 100.0);
         assert!(config.format.is_none());
     }
 
@@ -3121,14 +3924,16 @@ mod tests {
         assert!(config_of(&json!({ "min_gap_ms": 0 })).is_err());
         assert!(config_of(&json!({ "min_gap_ms": -1 })).is_err());
         assert!(config_of(&json!({ "min_speech_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "min_speech_ms": -0.5 })).is_err());
         assert!(config_of(&json!({ "min_segment_cues": 0 })).is_err());
         assert!(config_of(&json!({ "min_segment_cues": 1e30 })).is_err());
-        assert!(config_of(&json!({ "max_offset_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "max_offset_ms": -1 })).is_err());
         assert!(config_of(&json!({ "search_window_ms": -1 })).is_err());
         assert!(config_of(&json!({ "attack_ms": 0 })).is_err());
         assert!(config_of(&json!({ "attack_ms": -0.1 })).is_err());
         assert!(config_of(&json!({ "attack_ms": "short" })).is_err());
         assert!(config_of(&json!({ "frame_ms": 0 })).is_err());
+        assert!(config_of(&json!({ "frame_ms": -0.5 })).is_err());
         assert!(config_of(&json!({ "segment_gap_ms": 0.5 })).is_err());
         assert!(config_of(&json!({ "speech_margin_db": "loud" })).is_err());
         assert!(config_of(&json!({ "source_fps": 0.0 })).is_err());
@@ -3155,11 +3960,15 @@ mod tests {
         assert!(config_of(&json!({ "offset_ms": "later" })).is_err());
         assert!(config_of(&json!({ "detect_drift": "yes" })).is_err());
 
-        // Non-arbitrary bounds: sub-1 fps, high-speed fps, 1 ms frames, and wide dB margins validate.
+        // Non-arbitrary bounds: sub-1 fps, high-speed fps, fractional frames/durations, and uncapped zero bounds validate.
         let wide = config_of(&json!({
             "source_fps": 0.5,
             "target_fps": 2_000.0,
-            "frame_ms": 1,
+            "frame_ms": 0.5,
+            "min_speech_ms": 62.5,
+            "min_gap_ms": 200.5,
+            "max_offset_ms": 0,
+            "search_window_ms": 0,
             "speech_margin_db": 80.0,
             "min_drift_scale": 0.25,
             "max_drift_scale": 4.0,
@@ -3167,10 +3976,14 @@ mod tests {
             "high_confidence_mad_ms": 500.0,
             "medium_confidence_mad_ms": 2_000.0,
         }))
-        .expect("wide physical parameters validate without arbitrary clamps");
+        .expect("wide physical and fractional parameters validate without arbitrary clamps");
         assert_eq!(wide.source_fps, Some(0.5));
         assert_eq!(wide.target_fps, Some(2_000.0));
-        assert_eq!(wide.frame_ms, 1);
+        assert_eq!(wide.frame_ms, 0.5);
+        assert_eq!(wide.min_speech_ms, 62.5);
+        assert_eq!(wide.min_gap_ms, 200.5);
+        assert_eq!(wide.max_offset_ms, 0.0);
+        assert_eq!(wide.search_window_ms, 0.0);
         assert_eq!(wide.speech_margin_db, 80.0);
         assert_eq!(wide.min_drift_scale, 0.25);
         assert_eq!(wide.max_drift_scale, 4.0);
@@ -3222,7 +4035,7 @@ mod tests {
                 )
             })
             .collect();
-        let (scale, offset) = robust_linear_fit(&pairs, 20).expect("the fit converges");
+        let (scale, offset) = robust_linear_fit(&pairs, 20.0).expect("the fit converges");
         assert!((scale - 1.001).abs() < 1.0e-6, "scale {scale}");
         assert!((offset - 100.0).abs() < 1.0e-6, "offset {offset}");
     }
@@ -3232,11 +4045,11 @@ mod tests {
         let pairs: Vec<Pair> = (0..6)
             .map(|index| pair(index, index as f64 * 1_000.0, index as f64 * 1_000.0))
             .collect();
-        assert!(robust_linear_fit(&pairs[..2], 20).is_none());
+        assert!(robust_linear_fit(&pairs[..2], 20.0).is_none());
         let flat: Vec<Pair> = (0..4)
             .map(|index| pair(index, 5_000.0, 5_000.0 + index as f64))
             .collect();
-        assert!(robust_linear_fit(&flat, 20).is_none());
+        assert!(robust_linear_fit(&flat, 20.0).is_none());
     }
 
     #[test]
@@ -3251,7 +4064,7 @@ mod tests {
             })
             .collect();
         pairs[3].seg_ms += 5_000.0;
-        let (scale, offset) = robust_linear_fit(&pairs, 20).expect("the fit survives");
+        let (scale, offset) = robust_linear_fit(&pairs, 20.0).expect("the fit survives");
         assert!((scale - 1.001).abs() < 1.0e-6, "scale {scale}");
         assert!((offset - 100.0).abs() < 1.0e-6, "offset {offset}");
     }
@@ -3431,7 +4244,9 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(confidence(10, 10, 10.0, 8, &defaults), "high");
         assert_eq!(confidence(2, 2, 0.0, 1, &defaults), "high");
-        assert_eq!(confidence(6, 10, 100.0, 4, &defaults), "medium");
+        assert_eq!(confidence(7, 10, 100.0, 5, &defaults), "medium");
+        assert_eq!(confidence(61, 100, 100.0, 59, &defaults), "medium");
+        assert_eq!(confidence(60, 100, 100.0, 58, &defaults), "low");
         assert_eq!(confidence(3, 10, 1_000.0, 1, &defaults), "low");
         assert_eq!(confidence(1, 1, 0.0, 0, &defaults), "low");
         assert_eq!(confidence(1, 1, 0.0, 1, &defaults), "low");
@@ -3556,7 +4371,8 @@ mod tests {
             "detect_segments": false,
         }))
         .expect("wide drift config validates");
-        let wide_matches = match_cues_with_config(&cues, &segments, &wide_cfg);
+        let wide_matches =
+            match_cues_with_config(&cues, &segments, &wide_cfg).expect("wide drift matches");
         let wide_pairs = pairs_from_matches(&cues, &segments, &wide_matches);
         assert_eq!(wide_pairs.len(), cues.len());
         let wide_fit = fit_alignment(&wide_pairs, &wide_cfg).expect("wide drift fit succeeds");
@@ -3583,24 +4399,25 @@ mod tests {
         assert_eq!(narrow_fit.scale, 1.0);
         assert!(!narrow_fit.drift_detected);
 
-        // drift_threshold controls whether a small NTSC 1001/1000 (0.1%) drift is flagged.
-        let ntsc_pairs: Vec<Pair> = (0..8)
+        // drift_threshold defaults to 0.001 (NTSC 1001/1000 - 1), so 0.05% is below default
+        // while raising or lowering drift_threshold reclassifies 0.05% and 0.1% cleanly.
+        let small_pairs: Vec<Pair> = (0..8)
             .map(|i| {
                 let x = (i as f64 + 1.0) * 10_000.0;
-                pair(i, x, x * 1.001 + 50.0)
+                pair(i, x, x * 1.0005 + 50.0)
             })
             .collect();
-        let default_fit = fit_alignment(&ntsc_pairs, &Config::default()).expect("default fit");
-        assert!((default_fit.scale - 1.001).abs() < 1e-6);
+        let default_fit = fit_alignment(&small_pairs, &Config::default()).expect("default fit");
+        assert!((default_fit.scale - 1.0005).abs() < 1e-6);
         assert!(
             !default_fit.drift_detected,
-            "0.1% drift is below default 0.5% drift_threshold"
+            "0.05% drift is below default 0.1% NTSC drift_threshold"
         );
-        let sensitive_cfg = config_of(&json!({ "drift_threshold": 0.0005 })).unwrap();
-        let sensitive_fit = fit_alignment(&ntsc_pairs, &sensitive_cfg).expect("sensitive fit");
+        let sensitive_cfg = config_of(&json!({ "drift_threshold": 0.0002 })).unwrap();
+        let sensitive_fit = fit_alignment(&small_pairs, &sensitive_cfg).expect("sensitive fit");
         assert!(
             sensitive_fit.drift_detected,
-            "0.1% drift exceeds configured 0.05% drift_threshold"
+            "0.05% drift exceeds configured 0.02% drift_threshold"
         );
     }
 
@@ -3713,7 +4530,7 @@ mod tests {
         let (speech, participants) = detect_speech(&stereo, &config, 7);
         assert_eq!(participants, used);
         assert_eq!(speech, detect_speech(&mono, &config, 1).0);
-        assert_eq!(frame_levels(&mono, usize::MAX, 7), (Vec::new(), 0));
+        assert_eq!(frame_levels(&mono, f64::MAX, 7), (Vec::new(), 0));
     }
 
     #[test]
@@ -3817,7 +4634,7 @@ mod tests {
     #[test]
     fn the_saved_defaults_pass_the_engine() {
         let saved = serde_json::from_str::<Map<String, Value>>(
-            r#"{"offset_ms":0,"detect_drift":true,"detect_segments":true,"segment_gap_ms":750,"min_segment_cues":2,"max_offset_ms":600000,"search_window_ms":30000,"frame_ms":20,"speech_margin_db":12,"min_speech_ms":100,"min_gap_ms":250,"format":"auto","name_template":"{name}"}"#,
+            r#"{"offset_ms":0,"detect_drift":true,"min_drift_scale":0.8,"max_drift_scale":1.25,"drift_threshold":0.001,"detect_segments":true,"segment_gap_ms":508,"min_segment_cues":2,"max_offset_ms":0,"search_window_ms":0,"max_candidates_per_cue":0,"offset_pair_budget":0,"offset_sample_cues":0,"max_offset_peaks":0,"passage_offset_peaks":0,"max_piecewise_peaks":0,"frame_ms":20,"speech_margin_db":10,"attack_ms":30,"min_speech_ms":60,"min_gap_ms":200,"high_confidence_ratio":0.81,"high_confidence_mad_ms":50,"medium_confidence_ratio":0.61,"medium_confidence_mad_ms":100,"format":"auto","name_template":"{name}"}"#,
         )
         .expect("the registry default parses");
         validate_defaults(&saved).expect("the registry default validates");
@@ -4190,9 +5007,11 @@ mod tests {
             .collect();
         // Force a constant target at 1_000 ms so segments 0..16 are closest to target while
         // segments 16..22 are farther from target and were previously discarded when capped at 16.
-        let uncapped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 0, |_| 1_000.0);
+        let uncapped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 0, |_| 1_000.0)
+            .expect("uncapped DP succeeds");
         let uncapped_matched = uncapped.iter().filter(|m| m.is_some()).count();
-        let capped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 16, |_| 1_000.0);
+        let capped = match_around_targets(&cues, &segments, 5_000.0, 2_000.0, 16, |_| 1_000.0)
+            .expect("capped DP succeeds");
         let capped_matched = capped.iter().filter(|m| m.is_some()).count();
         assert_eq!(uncapped_matched, 22, "uncapped DP matches all 22 segments");
         assert_eq!(
@@ -4213,11 +5032,14 @@ mod tests {
             }
         }
         let all_idx: Vec<usize> = (0..peak_cues.len()).collect();
-        let uncapped_peaks =
-            find_offset_peaks(&peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 0);
+        let uncapped_peaks = find_offset_peaks(
+            &peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20.0, 200.0, 0, 0, 0,
+        )
+        .expect("uncapped peak search succeeds");
         let capped_peaks = find_offset_peaks(
-            &peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20, 0, 0, 10,
-        );
+            &peak_cues, &all_idx, &peak_segs, 1.0, 30_000.0, 20.0, 200.0, 0, 0, 10,
+        )
+        .expect("capped peak search succeeds");
         assert!(
             uncapped_peaks.len() >= 14,
             "uncapped peak search discovers all 14 clusters, got {}",
@@ -4246,7 +5068,8 @@ mod tests {
             max_candidates_per_cue: 0,
             ..Config::default()
         };
-        let pw_matches = match_cues_with_config(&pw_cues, &pw_segs, &pw_cfg);
+        let pw_matches = match_cues_with_config(&pw_cues, &pw_segs, &pw_cfg)
+            .expect("10-passage matching succeeds");
         let pw_pairs = pairs_from_matches(&pw_cues, &pw_segs, &pw_matches);
         assert_eq!(pw_pairs.len(), 30);
         let pw_fit = fit_alignment(&pw_pairs, &pw_cfg).expect("10-passage fit succeeds");
@@ -4406,7 +5229,8 @@ mod tests {
         );
 
         let config = Config::default();
-        let matches = match_cues_with_config(&cues, &segments, &config);
+        let matches =
+            match_cues_with_config(&cues, &segments, &config).expect("dense matching succeeds");
         assert_eq!(matches, (5..14).map(Some).collect::<Vec<_>>());
         let pairs = pairs_from_matches(&cues, &segments, &matches);
         let fit = fit_alignment(&pairs, &config).expect("fit succeeds");
@@ -4451,7 +5275,8 @@ mod tests {
             .collect();
 
         let config = Config::default();
-        let matches = match_cues_with_config(&cues, &segments, &config);
+        let matches = match_cues_with_config(&cues, &segments, &config)
+            .expect("dense drift matching succeeds");
         let pairs = pairs_from_matches(&cues, &segments, &matches);
         assert_eq!(
             pairs.len(),
@@ -4503,7 +5328,8 @@ mod tests {
             .collect();
 
         let config = Config::default();
-        let matches = match_cues_with_config(&cues, &segments, &config);
+        let matches = match_cues_with_config(&cues, &segments, &config)
+            .expect("piecewise break matching succeeds");
         let pairs = pairs_from_matches(&cues, &segments, &matches);
         assert_eq!(
             pairs.len(),
@@ -4974,5 +5800,295 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "50,000-cue assignment took {elapsed:?} (expected linear time)"
         );
+    }
+
+    #[test]
+    fn anti_phase_stereo_single_channel_and_surround_dialogue_preserve_speech_energy() {
+        let samples = burst_audio();
+        let inverted: Vec<f32> = samples.iter().map(|&s| -s).collect();
+        let silent = vec![0.0f32; samples.len()];
+
+        let mono = Soundtrack::new(48_000, 1, samples.clone());
+        let anti_phase_stereo = Soundtrack::from_channels(48_000, vec![samples.clone(), inverted]);
+        let left_only_stereo =
+            Soundtrack::from_channels(48_000, vec![samples.clone(), silent.clone()]);
+        let surround_51_center = Soundtrack::from_channels(
+            48_000,
+            vec![
+                silent.clone(),
+                silent.clone(),
+                samples.clone(),
+                silent.clone(),
+                silent.clone(),
+                silent,
+            ],
+        );
+
+        let config = Config::default();
+        let (mono_levels, _) = frame_levels(&mono, config.frame_ms, 1);
+        let (anti_levels, _) = frame_levels(&anti_phase_stereo, config.frame_ms, 2);
+        let (left_levels, _) = frame_levels(&left_only_stereo, config.frame_ms, 2);
+        let (center_levels, _) = frame_levels(&surround_51_center, config.frame_ms, 2);
+
+        assert_eq!(
+            mono_levels, anti_levels,
+            "anti-phase stereo must produce bit-for-bit identical frame levels to mono"
+        );
+        assert_eq!(
+            mono_levels, left_levels,
+            "single-channel stereo must preserve full speech energy without -3 dB loss"
+        );
+        for (a, b) in mono_levels.iter().zip(center_levels.iter()) {
+            assert!(
+                (a - b).abs() < 1.0e-12,
+                "5.1 center-only dialogue must match mono without channel dilution: {a} vs {b}"
+            );
+        }
+
+        let (mono_speech, _) = detect_speech(&mono, &config, 2);
+        let (anti_speech, _) = detect_speech(&anti_phase_stereo, &config, 2);
+        let (center_speech, _) = detect_speech(&surround_51_center, &config, 2);
+        assert_eq!(mono_speech.len(), 2);
+        assert_eq!(anti_speech, mono_speech);
+        assert_eq!(center_speech.len(), 2);
+
+        // Full operation path on anti-phase stereo WAV aligns with high confidence.
+        let dir = scratch("anti-phase-stereo");
+        let wav = dir.join("anti_phase.wav");
+        let program = MediaProgram::audio_only(vec![anti_phase_stereo]);
+        audio_io::write_media(&wav, &program, None, 0).expect("anti-phase WAV writes");
+        let subtitles = dir.join("subtitles.srt");
+        std::fs::write(&subtitles, srt_text()).expect("subtitles write");
+        let summary = operation(&json!({
+            "action": "analyze",
+            "source": wav.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("anti-phase stereo aligns cleanly");
+        assert_eq!(summary["files"][0]["matched"], json!(2));
+        assert_eq!(summary["files"][0]["confidence"], json!("high"));
+    }
+
+    #[test]
+    fn runtime_dispatched_vector_kernels_match_scalar_across_channel_layouts_and_tails() {
+        let mut kernels = vec![SimdKernel::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse2") {
+                kernels.push(SimdKernel::Sse2);
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                kernels.push(SimdKernel::Avx2Fma);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                kernels.push(SimdKernel::Avx512F);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                kernels.push(SimdKernel::Neon);
+            }
+        }
+        assert!(
+            kernels.contains(&active_simd_kernel()),
+            "active kernel {:?} must be detected on host",
+            active_simd_kernel()
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_ne!(
+            active_simd_kernel(),
+            SimdKernel::Scalar,
+            "x86_64/aarch64 hosts must dispatch a SIMD vector kernel"
+        );
+
+        // Exercise non-power-of-two tail lengths and mono, stereo, 3ch, 5.1 (6ch), 7.1 (8ch), 9ch.
+        for channels in [1usize, 2, 3, 4, 6, 8, 9] {
+            for hop in [1usize, 3, 7, 15, 19, 64, 131] {
+                let mut frame = Vec::with_capacity(hop * channels);
+                for n in 0..hop {
+                    for ch in 0..channels {
+                        let phase = (n * 17 + ch * 31) as f64 * 0.13;
+                        let sign = if ch % 2 == 1 { -1.0 } else { 1.0 };
+                        frame.push((phase.sin() * 0.7 * sign) as f32);
+                    }
+                }
+                let reference =
+                    frame_max_channel_mean_square(&frame, hop, channels, SimdKernel::Scalar);
+                for &kernel in &kernels {
+                    let got = frame_max_channel_mean_square(&frame, hop, channels, kernel);
+                    assert!(
+                        (got - reference).abs() <= 1.0e-12,
+                        "kernel {kernel:?} diverged from scalar for {channels}ch hop={hop}: {got} vs {reference}"
+                    );
+                }
+            }
+        }
+
+        // End-to-end frame_levels equivalence on burst audio.
+        let mono = Soundtrack::new(48_000, 1, burst_audio());
+        let (scalar_levels, _, _) = frame_levels_with_kernel(&mono, 20.0, 2, SimdKernel::Scalar);
+        let (active_levels, _, _) = frame_levels_with_kernel(&mono, 20.0, 2, active_simd_kernel());
+        assert_eq!(scalar_levels.len(), active_levels.len());
+        for (a, b) in scalar_levels.iter().zip(active_levels.iter()) {
+            assert!((a - b).abs() <= 1.0e-12, "level mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn fractional_frame_min_speech_and_min_gap_durations_execute_accurately() {
+        // 48 kHz audio with a 12.5 ms frame (exact 600 samples/frame).
+        // Burst 1: 50 ms..150 ms (100 ms); gap: 150 ms..200 ms (50 ms); Burst 2: 200 ms..300 ms (100 ms).
+        let rate = 48_000u32;
+        let mut samples = vec![0.0f32; rate as usize];
+        for (start_ms, end_ms) in [(50usize, 150usize), (200usize, 300usize)] {
+            let first = start_ms * rate as usize / 1_000;
+            let last = end_ms * rate as usize / 1_000;
+            for (i, s) in samples[first..last].iter_mut().enumerate() {
+                let t = (first + i) as f64 / f64::from(rate);
+                *s = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5;
+            }
+        }
+        let track = Soundtrack::new(rate, 1, samples);
+
+        // With fractional min_gap_ms = 50.5 (requires ceil(50.5 / 12.5) = 5 frames = 62.5 ms),
+        // the 50 ms gap is bridged into one merged 250 ms segment.
+        let merged_cfg = config_of(&json!({
+            "frame_ms": 12.5,
+            "attack_ms": 12.5,
+            "min_speech_ms": 62.5,
+            "min_gap_ms": 50.5,
+        }))
+        .expect("fractional config validates");
+        let (merged, _) = detect_speech(&track, &merged_cfg, 2);
+        assert_eq!(merged.len(), 1, "50 ms gap bridged by 50.5 ms min_gap_ms");
+        assert_eq!(merged[0].start_ms, 50);
+        assert_eq!(merged[0].end_ms, 300);
+
+        // With fractional min_gap_ms = 37.5 (ceil(37.5 / 12.5) = 3 frames = 37.5 ms),
+        // the 50 ms gap splits the two 100 ms bursts cleanly.
+        let split_cfg = config_of(&json!({
+            "frame_ms": 12.5,
+            "attack_ms": 12.5,
+            "min_speech_ms": 87.5,
+            "min_gap_ms": 37.5,
+        }))
+        .expect("fractional split config validates");
+        let (split, _) = detect_speech(&track, &split_cfg, 2);
+        assert_eq!(split.len(), 2, "50 ms gap splits with 37.5 ms min_gap_ms");
+        assert_eq!((split[0].start_ms, split[0].end_ms), (50, 150));
+        assert_eq!((split[1].start_ms, split[1].end_ms), (200, 300));
+
+        // Raising fractional min_speech_ms to 100.5 rejects both 100 ms bursts.
+        let tight_speech_cfg = config_of(&json!({
+            "frame_ms": 12.5,
+            "attack_ms": 12.5,
+            "min_speech_ms": 100.5,
+            "min_gap_ms": 37.5,
+        }))
+        .expect("fractional min_speech_ms validates");
+        assert!(detect_speech(&track, &tight_speech_cfg, 2).0.is_empty());
+
+        // Saved defaults accept fractional values as well.
+        let saved = serde_json::from_str::<Map<String, Value>>(
+            r#"{"frame_ms":12.5,"min_speech_ms":62.5,"min_gap_ms":200.5}"#,
+        )
+        .unwrap();
+        validate_defaults(&saved).expect("fractional saved defaults validate");
+    }
+
+    #[test]
+    fn streaming_offset_peaks_handles_dense_large_inputs_and_honors_memory_budget() {
+        // 600 cues and 1,200 speech segments inside a 30 s window: previously allocated
+        // ~180,000 deltas + ~180,000 windows (~8+ MB); streaming holds only O(cues) + bins.
+        let mut cues = Vec::with_capacity(600);
+        let mut segments = Vec::with_capacity(1_200);
+        let true_offset = 1_250u64;
+        for i in 0..600u64 {
+            let t = 1_000 + i * 500 + (i % 5) * 37;
+            cues.push(cue(t, t + 180, "line"));
+            segments.push(speech(t + true_offset, t + true_offset + 180));
+            segments.push(speech(t + 260, t + 390));
+        }
+        segments.sort_by_key(|s| s.start_ms);
+
+        let all_idx: Vec<usize> = (0..cues.len()).collect();
+        let peaks = find_offset_peaks(
+            &cues, &all_idx, &segments, 1.0, 30_000.0, 20.0, 200.0, 0, 0, 0,
+        )
+        .expect("streaming peak search succeeds");
+        assert!(!peaks.is_empty());
+        assert!(
+            (peaks[0] - true_offset as f64).abs() <= 20.0,
+            "top streaming peak must lock onto true offset 1250 ms, got {}",
+            peaks[0]
+        );
+
+        // Under a tiny Standard-mode ceiling, BudgetLease truthfully refuses excessive working sets;
+        // under YOLO mode, software budget caps are lifted and the exact same call succeeds.
+        let _guard = memory_budget::shared_budget_test_lock();
+        let tiny_std = memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(1_024),
+            ..memory_budget::effective_config()
+        };
+        {
+            let _local = memory_budget::enter_local_config(tiny_std);
+            let err = find_offset_peaks(
+                &cues, &all_idx, &segments, 1.0, 30_000.0, 20.0, 200.0, 0, 0, 0,
+            )
+            .expect_err("tiny Standard ceiling must truthfully refuse working set");
+            assert!(
+                err.to_lowercase().contains("budget")
+                    || err.to_lowercase().contains("memory")
+                    || err.to_lowercase().contains("ceiling"),
+                "{err}"
+            );
+        }
+        let yolo_cfg = memory_budget::BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: memory_budget::Ceiling::Bytes(1_024),
+            ..memory_budget::effective_config()
+        };
+        {
+            let _local = memory_budget::enter_local_config(yolo_cfg);
+            let yolo_peaks = find_offset_peaks(
+                &cues, &all_idx, &segments, 1.0, 30_000.0, 20.0, 200.0, 0, 0, 0,
+            )
+            .expect("YOLO lifts software memory cap");
+            assert_eq!(yolo_peaks, peaks);
+        }
+    }
+
+    #[test]
+    fn uncapped_defaults_align_offsets_beyond_ten_minutes_without_configuration() {
+        let dir = scratch("uncapped-large-offset");
+        let media = dir.join("movie.wav");
+        audio_io::write_media(&media, &burst_program(), None, 0).expect("WAV writes");
+        // Cues shifted by +750,000 ms (12.5 minutes, exceeding the legacy 600,000 ms cap).
+        let subtitles = dir.join("shifted.srt");
+        std::fs::write(
+            &subtitles,
+            "1\n00:12:31,000 --> 00:12:31,200\nHello there\n\n2\n00:12:32,200 --> 00:12:32,400\nGeneral Kenobi\n\n",
+        )
+        .expect("shifted SRT writes");
+
+        let summary = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+        }))
+        .expect("uncapped default configuration aligns >10 minute offset");
+        let file = &summary["files"][0];
+        assert_eq!(file["matched"], json!(2));
+        assert_eq!(file["confidence"], json!("high"));
+        assert!(
+            (file["offset_ms"].as_f64().unwrap() + 750_000.0).abs() <= 20.0,
+            "offset {}",
+            file["offset_ms"]
+        );
+        assert!(summary["vector_kernel"].as_str().is_some());
     }
 }

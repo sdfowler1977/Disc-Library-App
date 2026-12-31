@@ -22088,6 +22088,8 @@ impl App {
                 } else if self.operation.kind == "subtitle_alignment" {
                     match key {
                         "attack_ms" => "Speech attack (ms)",
+                        "max_offset_ms" => "Max offset (ms, 0=uncapped)",
+                        "search_window_ms" => "Search window (ms, 0=uncapped)",
                         "min_drift_scale" => "Min drift scale",
                         "max_drift_scale" => "Max drift scale",
                         "drift_threshold" => "Drift threshold",
@@ -34644,6 +34646,56 @@ mod operation_tests {
             response["files"][0]["speech_segment_list"].as_array().unwrap().len(),
             speech_count
         );
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_accepts_fractional_frame_speech_and_gap_durations() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-fractional-vad");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("frame_ms", "12.5"),
+            ("min_speech_ms", "62.5"),
+            ("min_gap_ms", "200.5"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["frame_ms"], 12.5);
+        assert_eq!(payload["min_speech_ms"], 62.5);
+        assert_eq!(payload["min_gap_ms"], 200.5);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert!(response["vector_kernel"].as_str().is_some());
     }
 
     #[test]

@@ -956,7 +956,7 @@ fn speech_attack_is_saved_and_an_explicit_request_can_shorten_it() {
     let (media, subtitles) = constant_offset_pair(&dir);
     let defaults: Value =
         serde_json::from_str(settings_get(&data)["value"].as_str().unwrap()).unwrap();
-    assert_eq!(defaults["attack_ms"], 40);
+    assert_eq!(defaults["attack_ms"], 30);
     let saved = settings_set(&data, r#"{"attack_ms":301}"#);
     assert!(saved.status.success(), "{}", combined(&saved));
     let invalid = settings_set(&data, r#"{"attack_ms":0}"#);
@@ -2508,4 +2508,139 @@ fn cli_refuses_input_overwrites_batch_collisions_and_converts_scc_mcc_outputs() 
     // Sources remain untouched throughout.
     assert_eq!(fs::read(&media).unwrap(), media_before);
     assert_eq!(fs::read(&subtitles).unwrap(), subs_before);
+}
+
+#[test]
+fn anti_phase_stereo_wav_aligns_identically_to_mono_via_cli() {
+    let dir = scratch("anti-phase-stereo-cli");
+    let data = dir.data();
+    let mono_wav = dir.join("mono.wav");
+    let stereo_wav = dir.join("anti_phase_stereo.wav");
+    let subtitles = dir.join("subtitles.srt");
+
+    // 48 kHz mono bursts at 1000..1300 ms and 3000..3300 ms, plus exact anti-phase stereo (L = +s, R = -s).
+    let total = (5_000 * RATE / 1_000) as usize;
+    let mut mono_samples = vec![0i16; total];
+    for (from_ms, to_ms) in [(1_000u64, 1_300u64), (3_000u64, 3_300u64)] {
+        let from = (from_ms * RATE / 1_000) as usize;
+        let to = (to_ms * RATE / 1_000) as usize;
+        for (i, sample) in mono_samples[from..to].iter_mut().enumerate() {
+            let t = (from + i) as f64 / RATE as f64;
+            *sample = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 16_384.0).round() as i16;
+        }
+    }
+    let mut stereo_samples = Vec::with_capacity(total * 2);
+    for &s in &mono_samples {
+        stereo_samples.push(s);
+        stereo_samples.push(s.saturating_neg());
+    }
+    write_wav(&mono_wav, &mono_samples, 1, RATE as u32);
+    write_wav(&stereo_wav, &stereo_samples, 2, RATE as u32);
+    fs::write(
+        &subtitles,
+        srt_text(&[(1_250, 1_550, "First line"), (3_250, 3_550, "Second line")]),
+    )
+    .unwrap();
+
+    let mono_res = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": mono_wav.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    let stereo_res = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": stereo_wav.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(mono_res["files"][0]["matched"], json!(2));
+    assert_eq!(mono_res["files"][0]["confidence"], json!("high"));
+    assert_eq!(stereo_res["files"][0]["matched"], json!(2));
+    assert_eq!(stereo_res["files"][0]["confidence"], json!("high"));
+    assert_eq!(
+        stereo_res["files"][0]["offset_ms"],
+        mono_res["files"][0]["offset_ms"]
+    );
+    assert_eq!(
+        stereo_res["files"][0]["speech_segment_list"],
+        mono_res["files"][0]["speech_segment_list"]
+    );
+    assert!(stereo_res["vector_kernel"].as_str().is_some());
+}
+
+#[test]
+fn fractional_vad_durations_and_uncapped_offsets_work_across_cli_settings_and_rpc() {
+    let dir = scratch("fractional-vad-e2e");
+    let data = dir.data();
+    let (media, subtitles) = constant_offset_pair(dir.path());
+
+    // 1. Fractional frame_ms, min_speech_ms, and min_gap_ms save in settings and run via CLI.
+    let saved = settings_set(
+        &data,
+        r#"{"frame_ms":12.5,"min_speech_ms":62.5,"min_gap_ms":200.5}"#,
+    );
+    assert!(saved.status.success(), "{}", combined(&saved));
+    let cli_res = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(cli_res["files"][0]["matched"], json!(2));
+    assert_eq!(cli_res["files"][0]["confidence"], json!("high"));
+    assert!(
+        (cli_res["files"][0]["offset_ms"].as_f64().unwrap() + 250.0).abs() <= 15.0,
+        "offset {}",
+        cli_res["files"][0]["offset_ms"]
+    );
+
+    // 2. Served RPC accepts fractional frame_ms, min_speech_ms, and min_gap_ms directly.
+    let server = Serve::start_in(&dir.join("rpc-data"));
+    let rpc_res = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "frame_ms": 12.5,
+            "min_speech_ms": 62.5,
+            "min_gap_ms": 200.5,
+        }),
+    );
+    assert_eq!(rpc_res["files"][0]["matched"], json!(2));
+    assert_eq!(rpc_res["files"][0]["confidence"], json!("high"));
+    assert!(rpc_res["vector_kernel"].as_str().is_some());
+
+    // 3. Uncapped defaults align a >10 minute offset without configuring max_offset_ms or search_window_ms.
+    let far_subtitles = dir.join("far.srt");
+    fs::write(
+        &far_subtitles,
+        srt_text(&[
+            (751_000, 751_300, "Far line one"),
+            (753_000, 753_300, "Far line two"),
+        ]),
+    )
+    .unwrap();
+    let far_res = operation(
+        &dir.join("fresh-data"),
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": far_subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(far_res["files"][0]["matched"], json!(2));
+    assert_eq!(far_res["files"][0]["confidence"], json!("high"));
+    assert!(
+        (far_res["files"][0]["offset_ms"].as_f64().unwrap() + 750_000.0).abs() <= 20.0,
+        "offset {}",
+        far_res["files"][0]["offset_ms"]
+    );
 }
