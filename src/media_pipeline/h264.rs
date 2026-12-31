@@ -10083,10 +10083,37 @@ impl HpelRef {
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
-                    for x in 0..w {
-                        let value = hpel_h_edge(prow, w, x);
+                    let p = std::slice::from_raw_parts(prow, w);
+                    let mut put = |x: usize, value: i32| {
                         row_tmp[x] = value as i16;
                         row_hh[x] = ((value + 16) >> 5).clamp(0, 255) as u8;
+                    };
+                    if w >= 6 {
+                        for x in 0..2 {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
+                        let tmp_mid = &mut row_tmp[2..w - 3];
+                        let hh_mid = &mut row_hh[2..w - 3];
+                        for ((win, t), o) in p.windows(6).zip(tmp_mid.iter_mut()).zip(hh_mid.iter_mut()) {
+                            let value = i32::from(win[0]) - 5 * i32::from(win[1])
+                                + 20 * i32::from(win[2])
+                                + 20 * i32::from(win[3])
+                                - 5 * i32::from(win[4])
+                                + i32::from(win[5]);
+                            *t = value as i16;
+                            *o = ((value + 16) >> 5).clamp(0, 255) as u8;
+                        }
+                        let mut put = |x: usize, value: i32| {
+                            row_tmp[x] = value as i16;
+                            row_hh[x] = ((value + 16) >> 5).clamp(0, 255) as u8;
+                        };
+                        for x in w - 3..w {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
+                    } else {
+                        for x in 0..w {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
                     }
                     for x in 0..w {
                         let value = i32::from(*r0.add(x))
@@ -10478,11 +10505,12 @@ fn sad_at_mv(
 ) -> u32 {
     let bx = (mbx * 16) as i32;
     let by = (mby * 16) as i32;
-    if bx >= 20 && by >= 20 && bx + 36 <= w as i32 && by + 36 <= h as i32 {
+    if bx + 16 <= w as i32 && by + 16 <= h as i32 {
         let phase = ((qy & 3) * 4 + (qx & 3)) as usize;
         let ix = bx + (qx >> 2);
         let iy = by + (qy >> 2);
-        if ix >= 0 && iy >= 0 && ix + 16 <= w as i32 && iy + 16 <= h as i32 {
+        // Phases averaging two planes read one sample further right/down.
+        if ix >= 0 && iy >= 0 && ix + 17 <= w as i32 && iy + 17 <= h as i32 {
             return unsafe {
                 qpel_sad_at(
                     hpel,
@@ -12491,14 +12519,81 @@ fn encode_inter_16x16_mb_cabac(
         }
     }
 
-    // Every inter block uses the 4x4 transform. Evaluating a second 8x8
-    // candidate doubles the luma transform and reconstruction work per
-    // macroblock; at the maximum delivery bitrate the small coding gain is
-    // not worth the frame time.
-    let luma_8x8_zz = [[0i32; 64]; 4];
-    let use_8x8 = false;
-    let _ = &luma_8x8_zz;
-    let cbp_luma = cbp_luma_4x4;
+    // Candidate B: 8x8 transform (High profile). Chosen when its
+    // SSD + lambda * bits beats the 4x4 result; it is typically cheaper on
+    // smooth or noisy HD content where the 4x4 transform spends bits on
+    // many small blocks.
+    let mut luma_8x8_zz = [[0i32; 64]; 4];
+    let mut use_8x8 = false;
+    let mut cbp_luma = cbp_luma_4x4;
+    if st.pps_transform_8x8 && cbp_luma_4x4 != 0 && interior {
+        let coeff_bits = |c: i32| -> u64 { 3 + u64::from(c.unsigned_abs().min(32)) };
+        let mut bits_4x4 = 0u64;
+        for blk in &luma_4x4_zz {
+            for &c in blk {
+                if c != 0 {
+                    bits_4x4 += coeff_bits(c);
+                }
+            }
+        }
+        let mut ssd_4x4 = 0u64;
+        for dy in 0..16 {
+            let row = (by + dy) * w + bx;
+            for dx in 0..16 {
+                let d = i64::from(y[row + dx]) - i64::from(recon_y[row + dx]);
+                ssd_4x4 += (d * d) as u64;
+            }
+        }
+        let mut recon_8x8 = [0u8; 256];
+        let mut cbp_luma_8x8 = 0u8;
+        let mut ssd_8x8 = 0u64;
+        let mut bits_8x8 = 0u64;
+        for sub8 in 0..4 {
+            let sy = (sub8 / 2) * 8;
+            let sx = (sub8 % 2) * 8;
+            let mut res = [0i32; 64];
+            for dy in 0..8 {
+                let row = (by + sy + dy) * w + bx + sx;
+                for dx in 0..8 {
+                    res[dy * 8 + dx] = i32::from(y[row + dx]) - pred[(sy + dy) * 16 + sx + dx];
+                }
+            }
+            let q = quantize_8x8(&forward_dct_8x8(&res), qp, false);
+            let mut any_nz = false;
+            for z in 0..64 {
+                let c = q[ZIGZAG_8X8[z]];
+                luma_8x8_zz[sub8][z] = c;
+                if c != 0 {
+                    any_nz = true;
+                    bits_8x8 += coeff_bits(c);
+                }
+            }
+            let idct = if any_nz {
+                cbp_luma_8x8 |= 1 << sub8;
+                inverse_dct_8x8(&dequantize_8x8(&q, qp))
+            } else {
+                [0i32; 64]
+            };
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    let off = (sy + dy) * 16 + sx + dx;
+                    let r = (pred[off] + idct[dy * 8 + dx]).clamp(0, 255);
+                    recon_8x8[off] = r as u8;
+                    let d = i64::from(res[dy * 8 + dx] + pred[off] - r);
+                    ssd_8x8 += (d * d) as u64;
+                }
+            }
+        }
+        let lambda = lambda_for_qp(qp) as u64;
+        if cbp_luma_8x8 != 0 && ssd_8x8 + 2 * lambda * bits_8x8 < ssd_4x4 + lambda * bits_4x4 {
+            use_8x8 = true;
+            cbp_luma = cbp_luma_8x8;
+            for dy in 0..16 {
+                let row = (by + dy) * w + bx;
+                recon_y[row..row + 16].copy_from_slice(&recon_8x8[dy * 16..dy * 16 + 16]);
+            }
+        }
+    }
 
     let cw = w / 2;
     let ch = h / 2;
