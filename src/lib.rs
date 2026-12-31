@@ -39,6 +39,7 @@ pub mod video_filters;
 pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
+pub mod lip_sync;
 pub mod studio_audio_mixer;
 pub mod studio_compositor;
 pub mod proxy_smartrender;

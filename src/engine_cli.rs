@@ -8141,6 +8141,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "lip_sync_correction" && args.first().is_some_and(|v| v.starts_with("--")) {
+        return lip_sync_media::arguments(args);
+    }
     if name == "audio_phaser" {
         return crate::audio_phaser::arguments(args);
     }
@@ -9286,6 +9289,9 @@ fn operation_defaults_inner(
     if name == "video_stabilizer" {
         crate::video_stabilizer::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "lip_sync_correction" {
+        lip_sync_media::validate_defaults(&values)?;
+    }
     if name == "timecode_slate" {
         crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9815,6 +9821,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::audio_declipping_media::operation(&x, Some(cancel))
         }
+        "lip_sync_correction" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            lip_sync_media::operation(&x, cancel)
+        }
         "media_version_grouping" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10119,6 +10130,16 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
 }
 
+pub(crate) fn lip_sync_defaults() -> R<Value> {
+    merged_operation_fields("lip_sync_correction", &json!({}), true, true)
+}
+
+pub(crate) fn gui_lip_sync(input: &str, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("lip_sync_correction", input, true)?;
+    lip_sync_media::operation(&fields, cancel)
+}
+
 pub(crate) fn version_panel_defaults() -> R<Value> {
     merged_operation_fields("media_version_grouping", &json!({}), true, true)
 }
@@ -10132,6 +10153,7 @@ pub(crate) fn gui_generation_loss(input: &str, progress: &crate::generation_loss
     let fields = operation_input("generation_loss_detection", input, true)?;
     crate::generation_loss_operation::operation(&fields, &progress.cancel, &progress.frames)
 }
+
 pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
 }
@@ -10640,6 +10662,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
+                | "lip_sync_correction"
                 | "time_remap"
                 | "frame_interpolation"
                 | "interchange_atoms"
@@ -12292,6 +12315,10 @@ fn run_operation_inner(
             register_stabilizer_host();
             crate::video_stabilizer::operation(&x)
         }
+        "lip_sync_correction" => {
+            sync_memory_budget_settings()?;
+            lip_sync_media::operation(&x, &std::sync::atomic::AtomicBool::new(false))
+        }
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
@@ -12364,6 +12391,9 @@ fn register_scope_codecs() {
 
 #[path = "video_stabilizer_media.rs"]
 mod video_stabilizer_media;
+
+#[path = "lip_sync_media.rs"]
+mod lip_sync_media;
 
 /// Registers the streaming host media services the video stabilisation
 /// operation runs through.

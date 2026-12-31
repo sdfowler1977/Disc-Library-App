@@ -49,13 +49,60 @@ fn properties_watch_state(_name: &str, props: &mut Value) {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["source"]["minLength"] = json!(1);
+}
 
+#[inline(never)]
+fn properties_lip_sync_correction(_name: &str, props: &mut Value) {
+    for key in ["sensitivity", "min_confidence", "mouth_x", "mouth_y"] {
+        props[key]["minimum"] = json!(0);
+        props[key]["maximum"] = json!(1);
+    }
+    for key in ["window_ms", "step_ms", "grain_ms", "max_offset_ms", "speech_high_hz", "mouth_width", "mouth_height"] {
+        props[key]["exclusiveMinimum"] = json!(0);
+    }
+    for key in ["mouth_width", "mouth_height"] {
+        props[key]["maximum"] = json!(1);
+    }
+    for key in ["fade_ms", "search_ms", "speech_low_hz"] {
+        props[key]["minimum"] = json!(0);
+    }
+    props["drift_ppm"]["exclusiveMinimum"] = json!(-1000000);
+    props["offset_ms"]["description"] = json!("Manual audio lag in ms. Positive means sound arrives late.");
+    props["target_ms"]["description"] = json!("Desired audio lag after correction in ms.");
+    props["audio_track"]["description"] = json!("Zero-based audio track in container order.");
+    props["audio_codec"]["description"] = json!("Output audio codec: auto preserves lossless source codec/precision, or choose pcm, alac, flac, aac, ac3, opus, or vorbis.");
+    props["audio_bit_depth"] = json!({
+        "type": ["string", "integer"],
+        "enum": ["auto", "16", "24", "32", "32f", "64f", 16, 24, 32],
+        "description": "Output sample depth/format for PCM, ALAC, or FLAC (auto preserves source precision)."
+    });
+    props["audio_bitrate_kbps"] = json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": u32::MAX,
+        "description": "Output bitrate in kbps for lossy codecs (0 selects codec default)."
+    });
+    props["segments"] = json!({
+        "type": "array",
+        "description": "Optional ordered non-overlapping timing segments for abrupt timing changes.",
+        "items": {
+            "type": "object",
+            "required": ["start_ms", "end_ms"],
+            "additionalProperties": false,
+            "properties": {
+                "start_ms": {"type": "number", "minimum": 0},
+                "end_ms": {"type": "number", "exclusiveMinimum": 0},
+                "offset_ms": {"type": "number"},
+                "drift_ppm": {"type": "number", "exclusiveMinimum": -1000000}
+            }
+        }
+    });
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
 }
 
 #[inline(never)]
 fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
-
-
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
                 ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
@@ -1061,6 +1108,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("generation_loss_detection", properties_generation_loss_detection),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
+    ("lip_sync_correction", properties_lip_sync_correction),
     ("target_quality_encoding", properties_target_quality_encoding),
     ("webp_sequence", properties_webp_sequence),
     ("pcx_sequence", properties_pcx_sequence),
@@ -1142,6 +1190,8 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     }
     if matches!(name, "target_quality_encoding" | "bloom_effect") {
         schema["required"] = json!(["source", "output"]);
+    } else if name == "lip_sync_correction" {
+        schema["required"] = json!(["source"]);
     }
     if matches!(name, "generation_loss_detection" | "combing_detection") {
         schema["required"] = json!(["source"]);

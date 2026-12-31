@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:debf116911aaed4e9f53709e4aab2b1c2e0a2a98ea3702b78bb8d45bee4bd818",
+  "content_digest": "sha256:eed9434b121f21c7c1cdf118316144dec2ae4e97864853f7ed1d440043c55e78",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4416,6 +4416,41 @@
         "audio_sync_reference:path",
         "label:text",
         "execute:bool"
+      ]
+    },
+    "lip_sync_correction": {
+      "label": "Lip-sync correction",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:analyze|constant|drift",
+        "offset_mode:choice:auto|manual",
+        "offset_ms:float",
+        "drift_ppm:float",
+        "target_ms:float",
+        "segments:list:start_ms.float|end_ms.float|offset_ms.float|drift_ppm.float",
+        "overwrite:bool",
+        "audio_track:uint",
+        "audio_codec:choice:auto|pcm|alac|flac|aac|ac3|opus|vorbis",
+        "audio_bit_depth:choice:auto|16|24|32|32f|64f",
+        "audio_bitrate_kbps:uint",
+        "sensitivity:float",
+        "max_offset_ms:float",
+        "step_ms:float",
+        "window_ms:float",
+        "min_confidence:float",
+        "mouth_mode:choice:auto|region",
+        "analysis_width:uint",
+        "mouth_x:float",
+        "mouth_y:float",
+        "mouth_width:float",
+        "mouth_height:float",
+        "speech_low_hz:float",
+        "speech_high_hz:float",
+        "grain_ms:float",
+        "search_ms:float",
+        "fade_ms:float",
+        "workers:uint"
       ]
     },
     "video_stabilizer": {
