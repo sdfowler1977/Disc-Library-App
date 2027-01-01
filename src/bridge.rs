@@ -13043,6 +13043,11 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "faded_color_restoration" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::faded_color_media::operation(&merged, Some(cancel));
+        }
         if k == "keyframe_restoration" {
             return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
         }

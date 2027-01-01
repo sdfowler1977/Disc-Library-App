@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:093ebab64097df0c565259a4a0473e1f890b31b249d1a26a29a883bc64cab83e",
+  "content_digest": "sha256:eda5395ac83b171e1d179618c48bfffeb3fab8754046a3e2c626b94bebb604dc",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3514,6 +3514,37 @@
         "start_utc:text",
         "now_utc:text",
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
+      ]
+    },
+    "faded_color_restoration": {
+      "label": "Faded color restoration",
+      "actions": [
+        "analyze",
+        "restore"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "strength:float",
+        "black_percentile:float",
+        "white_percentile:float",
+        "temporal_smoothing:float",
+        "lighting_protection:float",
+        "workers:uint",
+        "balance_strength:float",
+        "contrast_strength:float",
+        "color_strength:float",
+        "neutral_radius:float",
+        "target_black:float",
+        "target_white:float",
+        "target_chroma:float",
+        "cut_threshold:float",
+        "drift_tracking:float",
+        "bitrate_kbps:uint",
+        "read_cache_frames:uint",
+        "min_chroma_tile:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "overwrite:bool"
       ]
     },
     "clip_color_match": {

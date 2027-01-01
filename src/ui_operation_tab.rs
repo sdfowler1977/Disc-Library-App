@@ -12935,6 +12935,18 @@ fn format_post_save_verification_lines(resp: &OperationValue) -> Vec<String> {
     }
     lines
 }
+// The two paths often share a very long directory prefix. Keep the
+// distinguishing filename visible without changing the editable value.
+// Operations path style at 486cf20d: 13 px type, 12 px of entry padding.
+// The 760 px saved-path preview only affects the caption.
+fn restoration_path_label(path: &str, width: i32, font_px: i32) -> String {
+    let reversed: String = path.chars().rev().collect();
+    crate::ui_font::fit_text(&reversed, width, font_px, true)
+        .chars()
+        .rev()
+        .collect()
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -12949,6 +12961,36 @@ fn operation_result_lines(
         ], "Audio bitcrusher"));
     }
     if let Some(resp) = response {
+        if kind == "faded_color_restoration" {
+            let backend = resp["compute"]["selected_backend"]
+                .as_str()
+                .unwrap_or("cpu");
+            let cache = resp["read_cache_frames"].as_u64().unwrap_or(0);
+            let mut lines = vec![format!(
+                "{} shots   ·   {} frames   ·   {} audio tracks   ·   {} workers   ·   {}   ·   cache {}",
+                resp["shot_count"], resp["frames"], resp["audio_tracks"], resp["threads_used"],
+                backend, cache
+            )];
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Saved {}", restoration_path_label(output, 760, 13)));
+            }
+            for (i, shot) in resp["shots"].as_array().into_iter().flatten().enumerate() {
+                let number = |key: &str| shot[key].as_f64().unwrap_or_default();
+                lines.push(format!(
+                    "Shot {}   {:.2}–{:.2} s   ·   Black {:.1}%   ·   White {:.1}%   ·   Fade {:.0}%",
+                    i + 1, number("start_seconds"), number("end_seconds"),
+                    100.0 * number("black_point"), 100.0 * number("white_point"), 100.0 * number("color_fade")
+                ));
+                let cast = &shot["white_balance"]["highlight_cb_cr"];
+                lines.push(format!(
+                    "White balance Cb {:+.3}   Cr {:+.3}   ·   Color gain {:.2}×   ·   Confidence {:.0}%",
+                    cast[0].as_f64().unwrap_or_default(), cast[1].as_f64().unwrap_or_default(),
+                    shot["midpoint_correction"]["chroma_gain"].as_f64().unwrap_or_default(),
+                    100.0 * number("confidence")
+                ));
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "audio_bitcrusher" {
             let rate_label = match resp["downsample_hz"].as_f64() {
                 Some(hz) if hz > 0.0 => format!("{} Hz target", resp["downsample_hz"]),
@@ -15500,6 +15542,7 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    restoration_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -15521,6 +15564,9 @@ struct OperationPanel {
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.restoration_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(stop) = &self.redaction_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -15709,6 +15755,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            restoration_stop: None,
             phaser_stop: None,
             bloom_cancel: None,
             subtitle_cancel: None,
@@ -15961,6 +16008,8 @@ impl OperationPanel {
                     ),
                 }
             });
+        } else if self.kind == "faded_color_restoration" && self.action == "analyze" {
+            fields.retain(|spec| !matches!(*spec, "output:path" | "overwrite:bool" | "bitrate_kbps:uint"));
         } else if self.kind == "clip_color_match" {
             if let Ok(allowed) = crate::clip_color_match::allowed_fields_for_action(self.action) {
                 fields.retain(|field| {
@@ -17281,6 +17330,7 @@ impl OperationPanel {
             self.kind,
             "per_app_audio"
                 | "target_quality_encoding"
+                | "faded_color_restoration"
                 | "keyframe_restoration"
                 | "audio_bitcrusher"
                 | "audio_declipping"
@@ -17361,6 +17411,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "rolling_shutter"
                 | "teletext_subtitles"
+                | "faded_color_restoration"
                 | "combing_detection"
                 | "silence_splitting"
                 | "caption_burn_in"
@@ -19564,6 +19615,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-faded-color" {
+            if let Some(stop) = &self.operation.restoration_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.generation {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -20266,7 +20324,7 @@ impl App {
                 self.operation.output.clear();
                 self.operation.workers.clear();
                 "analyze"
-            } else if value == "clip_color_match" {
+            } else if matches!(value, "clip_color_match" | "faded_color_restoration") {
                 "analyze"
             } else if value == "timecode_slate" {
                 "burn"
@@ -20367,6 +20425,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "faded_color_restoration" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::color_restoration_defaults()?
             } else if value == "audio_declipping" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
@@ -21725,7 +21788,7 @@ impl App {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
             if matches!(
                 self.operation.kind,
-                "per_app_audio" | "library_export" | "job_notifications"
+                "per_app_audio" | "library_export" | "job_notifications" | "faded_color_restoration"
             ) {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
@@ -22264,6 +22327,7 @@ impl App {
                     | "target_quality_encoding"
                     | "keyframe_restoration"
                     | "lip_sync_correction"
+                    | "faded_color_restoration"
                     | "combing_detection"
             ) && field == "output";
             let declipped = self.operation.kind == "audio_declipping" && field == "output";
@@ -22370,6 +22434,11 @@ impl App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Video");
                     path.push(format!("{stem}-restored.mp4"));
+                } else if self.operation.kind == "faded_color_restoration" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-restored.mov"));
+                    self.operation.fields.remove("overwrite");
                 } else if phaser_output {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source
@@ -22509,6 +22578,7 @@ impl App {
                     | "lip_sync_correction"
                     | "audio_phaser"
                     | "audio_tremolo"
+                    | "faded_color_restoration"
                     | "combing_detection"
                     | "silence_splitting"
                     | "audio_vibrato"
@@ -22661,6 +22731,17 @@ impl App {
                 thread::spawn(move || {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|x| crate::stereo_media::operation(&x, &cancel));
+                    let _ = tx.send(result);
+                });
+            } else if name == "faded_color_restoration" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.restoration_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::faded_color_media::operation(&input, Some(&stop))
+                        });
                     let _ = tx.send(result);
                 });
             } else if name == "audio_phaser" {
@@ -23179,6 +23260,16 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "faded_color_restoration" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Recording or tape capture".into(),
+                "output" => "Movie path (.mp4 or .mov)".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                "read_cache_frames" if default == 0 => "Automatic (0)".into(),
+                "bitrate_kbps" if default == 0 => "Lossless (0)".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "clip_color_match" {
             match &self.operation.clip_defaults[key] {
                 OperationValue::Number(value) => format!("Default   {value}"),
@@ -23239,6 +23330,7 @@ impl App {
                         | "lip_sync_correction"
                         | "audio_phaser"
                         | "audio_tremolo"
+                        | "faded_color_restoration"
                         | "combing_detection"
                         | "silence_splitting"
                         | "audio_vibrato"
@@ -23284,6 +23376,10 @@ impl App {
                 .chars()
                 .rev()
                 .collect::<String>()
+        } else if self.operation.kind == "faded_color_restoration" && path_field && !active {
+            // Canvas::text scales the 13-unit label to a minimum 9-pixel
+            // font. Fit in physical pixels so rounding preserves the suffix.
+            restoration_path_label(&value, c.px(entry_width - 12), c.px(13).max(9))
         } else {
             value.clone()
         };
@@ -24153,6 +24249,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
+                self.operation.restoration_stop = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
@@ -25675,6 +25772,8 @@ impl App {
                 ("caption_burn_in", "live_ingest") => "Live Ingest",
                 ("caption_burn_in", "live_status") => "Live Status",
                 ("caption_burn_in", "live_stop") => "Live Stop",
+                ("faded_color_restoration", "analyze") => "Analyze",
+                ("faded_color_restoration", "restore") => "Restore",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
                 ("clip_color_match", "match") => "Match",
@@ -25960,7 +26059,10 @@ impl App {
             c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
         }
         let mut fields = self.operation.visible_fields();
-        if self.operation.kind == "render_queue" {
+        if self.operation.kind == "faded_color_restoration" {
+            // Keep replacement consent next to the run button on every page.
+            fields.retain(|spec| *spec != "overwrite:bool");
+        } else if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
                 match self.operation.action {
@@ -26320,6 +26422,7 @@ impl App {
                         ("lip_sync_correction", "mouth_mode") => "Mouth location".into(),
                         ("lip_sync_correction", "audio_codec") => "Output audio codec".into(),
                         ("lip_sync_correction", "audio_bit_depth") => "Output bit depth".into(),
+                        ("faded_color_restoration", "accelerator") => "Accelerator".into(),
                         ("combing_detection", "artifacts") => "Artifact types".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
@@ -26534,6 +26637,7 @@ impl App {
                     self.operation.kind,
                     "spherical_video" | "keyframe_restoration"
                 )
+                    || (self.operation.kind == "faded_color_restoration" && key == "accelerator")
                     || self.operation.kind == "audio_bitcrusher"
                     || self.operation.kind == "replay_gain_tagging"
                     || self.operation.kind == "audio_declipping"
@@ -26948,6 +27052,15 @@ impl App {
                             "pipe" => "Pipe",
                             other => other,
                         }
+                    } else if self.operation.kind == "faded_color_restoration" && key == "accelerator" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "gpu" => "GPU",
+                            "npu" => "NPU",
+                            "simd" => "SIMD",
+                            "cpu" => "CPU",
+                            other => other,
+                        }
                     } else {
                         *choice
                     };
@@ -26992,6 +27105,7 @@ impl App {
                                     | "live_private_data_redaction"
                                     | "lip_sync_correction"
                                     | "teletext_subtitles"
+                                    | "faded_color_restoration"
                                     | "combing_detection"
                             ) && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -27429,6 +27543,30 @@ impl App {
                         _ => key,
                     }
                     .to_owned()
+                } else if self.operation.kind == "faded_color_restoration" {
+                    match key {
+                        "source" => "Source video",
+                        "output" => "Restored video",
+                        "strength" => "Correction strength (0–1)",
+                        "black_percentile" => "Black percentile (0–100)",
+                        "white_percentile" => "White percentile (0–100)",
+                        "target_black" => "Black target (0–1)",
+                        "target_white" => "White target (0–1)",
+                        "target_chroma" => "Chroma spread target (0–1)",
+                        "neutral_radius" => "Neutral color radius (0–1)",
+                        "balance_strength" => "White balance (0–1)",
+                        "contrast_strength" => "Contrast (0–1)",
+                        "color_strength" => "Color recovery (0–1)",
+                        "cut_threshold" => "Cut threshold (0–1)",
+                        "temporal_smoothing" => "Temporal smoothing (seconds)",
+                        "drift_tracking" => "Drift tracking (0–1)",
+                        "lighting_protection" => "Lighting protection (0–1)",
+                        "workers" => "Workers (0 for automatic)",
+                        "read_cache_frames" => "Read cache frames (0 auto)",
+                        "min_chroma_tile" => "Min chroma tile (samples)",
+                        "bitrate_kbps" => "Video kbps (0 for lossless)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "clip_color_match" {
                     match key {
                         "reference" => "Reference clip or picture",
@@ -27639,6 +27777,7 @@ impl App {
                     | "audio_declipping"
                     | "lip_sync_correction"
                     | "teletext_subtitles"
+                    | "faded_color_restoration"
                     | "combing_detection"
                     | "audio_tremolo"
                     | "audio_phaser"
@@ -27798,6 +27937,8 @@ impl App {
                 "Encode MP4"
             } else if self.operation.kind == "keyframe_restoration" {
                 "Restore movie"
+            } else if self.operation.kind == "faded_color_restoration" {
+                if self.operation.action == "analyze" { "Analyze shots" } else { "Restore video" }
             } else if self.operation.kind == "combing_detection" {
                 if self.operation.action == "preview" {
                     "Export preview"
@@ -27859,6 +28000,11 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
+        } else if self.operation.restoration_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-faded-color", "Cancel", 0);
+        } else if self.operation.kind == "faded_color_restoration" && self.operation.action == "restore" {
+            let replace = self.operation.effective_bool("overwrite");
+            self.toggle(c, x + 206, submit_y + 5, 212, "op:toggle:overwrite", "Replace output", replace);
         } else if self.operation.phaser_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-phaser", "Cancel", 0);
         } else if self.operation.generation.is_some() || self.operation.combing.is_some() {
@@ -52601,6 +52747,200 @@ mod operation_tests {
         let embedded = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(embedded["output_pid"], 420);
         assert!(fs::metadata(&app.operation.output).unwrap().len() > fs::metadata(source).unwrap().len());
+    }
+
+    #[test]
+    fn faded_color_restoration_controls_settings_media_and_cancellation() {
+        use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-restoration-panel");
+        let source = data.path.join("family.mov");
+        let output = data.path.join("restored.mov");
+        let mut movie = Mp4Writer::create(&source, 64, 48, 25, &Default::default(), &[]).unwrap();
+        movie.set_brand(Mp4Brand::QuickTime);
+        movie.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for frame in 0..8 {
+            let mut bytes = Vec::new();
+            for i in 0..64 * 48 {
+                let x = if frame < 4 { i % 64 } else { 63 - i % 64 };
+                let y = 9000 + x * 700;
+                for sample in [u16::MAX - i, y + 3000, y, y - 2000] {
+                    bytes.extend(sample.to_be_bytes());
+                }
+            }
+            movie.write_video_sample(&bytes, true).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let name = "faded_color_restoration";
+        app.action(
+            r#"cfg:set:faded_color_restoration:{"strength":0.7,"workers":2,"min_chroma_tile":23}"#,
+        )
+        .unwrap();
+        for invalid in [
+            r#"{"min_chroma_tile":0}"#,
+            r#"{"source":"other.mov"}"#,
+            r#"{"overwrite":true}"#,
+            r#"{"white_percentile":3,"black_percentile":4}"#,
+            r#"{"temporal_smoothing":-1}"#,
+        ] {
+            assert!(app.action(&format!("cfg:set:{name}:{invalid}")).is_err());
+        }
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == name).unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        let select = format!("op:kind:{name}");
+        assert!(app.hits.iter().any(|h| h.action == select));
+        app.action(&select).unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.remap_defaults["strength"], 0.7);
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let analysis = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(analysis["shot_count"], 2);
+        assert_eq!(analysis["min_chroma_tile"], 23);
+        assert_eq!(analysis["settings"]["strength"], 0.7);
+        assert!(!output.exists());
+        app.action("op:action:restore").unwrap();
+        let mut reached = BTreeSet::new();
+        for page in 0..3 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
+            assert!(!app.hits.iter().any(|h| h.action == "op:fields:3"));
+            reached.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for spec in widget_list(name, "fields") {
+            let parts: Vec<_> = spec.splitn(3, ':').collect();
+            let key = parts[0];
+            if key == "overwrite" {
+                assert!(
+                    reached.contains("op:toggle:overwrite"),
+                    "unreachable op:toggle:overwrite"
+                );
+            } else if parts.get(1) == Some(&"choice") {
+                for choice in parts[2].split('|') {
+                    let action = format!("op:choice:{key}:{choice}");
+                    assert!(reached.contains(&action), "unreachable {action}");
+                }
+            } else {
+                let action = format!("op:field:{key}");
+                assert!(reached.contains(&action), "unreachable {action}");
+            }
+        }
+        for control in [
+            "op:execute",
+            "op:action:restore",
+            "op:action:analyze",
+            "op:pick:output",
+        ] {
+            assert!(reached.contains(control), "missing {control}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key, text) in [
+            ("output", output.to_str().unwrap()),
+            ("strength", "0.85"),
+            ("temporal_smoothing", "0.25"),
+            ("workers", "3"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:fields:2").unwrap();
+        app.action("op:field:read_cache_frames").unwrap();
+        app.input("7");
+        app.action("op:choice:accelerator:simd").unwrap();
+        app.action("op:field:min_chroma_tile").unwrap();
+        app.input("11");
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_LIBRARY_RESTORATION_TILE_PNG") {
+            let (w, h) = (canvas.w as usize, canvas.h as usize);
+            fs::write(path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:fields:0").unwrap();
+        fs::write(&output, b"previous").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(
+            app.operation.result.contains("already exists"),
+            "{}",
+            app.operation.result
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-faded-color").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"previous");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(result["settings"]["strength"], 0.85);
+        assert_eq!(result["settings"]["temporal_smoothing"], 0.25);
+        assert_eq!(result["workers"], 3);
+        assert_eq!(result["read_cache_frames"], 7);
+        assert_eq!(result["min_chroma_tile"], 11);
+        assert_eq!(result["accelerator"], "simd");
+        assert_eq!(result["video"]["bit_depth"], 16);
+        assert_eq!(result["frames"], 8);
+        let lines = operation_result_lines(name, Some(result), "").unwrap().0;
+        assert!(lines.iter().any(|line| line.contains("White balance")));
+        assert!(lines[1].ends_with("restored.mov"));
+        let toggle = app
+            .hits
+            .iter()
+            .find(|h| h.action == "op:toggle:overwrite")
+            .unwrap();
+        assert!(toggle.w - 50 >= crate::ui_font::measure_width("Replace output", 13, true));
+        for (key, filename) in [("source", "family.mov"), ("output", "restored.mov")] {
+            let field = app
+                .hits
+                .iter()
+                .find(|h| h.action == format!("op:field:{key}"))
+                .unwrap();
+            let width = canvas.px(field.w - 12);
+            let font_px = canvas.px(13).max(9);
+            let label = restoration_path_label(app.operation.field(key), width, font_px);
+            assert!(label.ends_with(filename), "{label}");
+            assert!(crate::ui_font::measure_width(&label, font_px, true) <= width);
+        }
+        let mut reader = crate::footage::PrecisionVideoReader::open(&output, 2).unwrap();
+        let crate::footage::PrecisionFrame::Rgb16(pic) = reader.load_frame(1).unwrap() else {
+            panic!()
+        };
+        assert_eq!(pic.alpha_at(20, 0), Some(u16::MAX - 20));
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_LIBRARY_RESTORATION_PANEL_PNG") {
+            let (w, h) = (canvas.w as usize, canvas.h as usize);
+            fs::write(path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:analyze").unwrap();
+        app.operation.source = data.path.join("missing.mov").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(
+            app.operation.result.contains("source"),
+            "{}",
+            app.operation.result
+        );
+        app.operation.source = source.display().to_string();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["frames"], 8);
     }
 
     #[test]

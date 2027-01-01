@@ -7951,6 +7951,13 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        // Settings::default preserves the 16-sample minimum from 486cf20d,
+        // src/faded_color_restoration.rs:827.
+        "faded_color_restoration",
+        "Faded color restoration (analyze or restore a recording with per-shot neutral balance, black and white percentiles, chroma recovery, lighting protection, temporal smoothing in seconds, runtime-configurable accelerator policy, min_chroma_tile in chroma samples per axis and decoded read_cache_frames)",
+        r#"{"strength":1.0,"balance_strength":1.0,"contrast_strength":1.0,"color_strength":1.0,"black_percentile":1.0,"white_percentile":99.0,"target_black":0.02,"target_white":0.98,"target_chroma":0.09,"neutral_radius":0.085,"lighting_protection":1.0,"cut_threshold":0.22,"temporal_smoothing":0.4,"drift_tracking":0.5,"workers":0,"read_cache_frames":0,"accelerator":"auto","min_chroma_tile":16,"bitrate_kbps":0}"#,
+    ),
+    (
         "clip_color_match",
         "Clip colour matching against a reference clip or frame (analyze, preview, match, export_lut; reference, targets, output, output_dir, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, match_strength, attributes, consistency, consistency_window, distribution_bins, analysis_frames, iterations, damping, contrast_damping, lut_edge, workers)",
         r#"{"match_strength":1.0,"attributes":["exposure","white_balance","contrast","saturation","color_distribution"],"consistency":"sequence","consistency_window":3,"distribution_bins":12,"analysis_frames":6,"iterations":12,"damping":0.7,"contrast_damping":0.6,"lut_edge":33,"workers":0}"#,

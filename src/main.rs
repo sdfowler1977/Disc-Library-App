@@ -65,6 +65,7 @@ mod tremolo_media;
 mod vibrato;
 mod surround_upmix;
 mod clip_color_match;
+mod faded_color_media;
 mod audio_fingerprint;
 mod command;
 mod conversion_resources;

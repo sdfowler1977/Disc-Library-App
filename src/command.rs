@@ -300,7 +300,7 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
         | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
         | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping" | "actor_director_tag_search"
-        | "vhs_calibration" | "vhs_restore" | "guided_start"
+        | "vhs_calibration" | "vhs_restore" | "faded_color_restoration" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
         | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
         return Err("Unknown studio action".into());

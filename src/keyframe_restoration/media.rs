@@ -165,6 +165,7 @@ impl Encoder {
             dimensions: (w as u32, height as u32, 24),
             codec: *b"b64a",
             config: None,
+            color: None,
             extensions: Vec::new(),
         };
         let encoder = if h.has_alpha || !h.is_native_yuv {

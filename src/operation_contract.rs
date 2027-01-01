@@ -983,6 +983,43 @@ fn properties_teletext_subtitles(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_faded_color_restoration(_name: &str, props: &mut Value) {
+    // Settings::validate defines unit fractions 0..1, percentiles 0..100,
+    // and nonnegative seconds. Zero selects automatic workers/cache or
+    // lossless coding. Encoder bitrate uses u32. A path needs one character.
+    // Positive chroma dimensions follow YuvPicture (u32). The previous minimum
+    // was 16 samples per axis at 486cf20d, src/faded_color_restoration.rs:827.
+    props["min_chroma_tile"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX,
+        "default":disc_library::faded_color_restoration::DEFAULT_MIN_CHROMA_TILE,
+        "description":"Minimum width and height in chroma samples for GPU/NPU color balancing"});
+    for key in [
+        "strength",
+        "balance_strength",
+        "contrast_strength",
+        "color_strength",
+        "target_black",
+        "target_white",
+        "target_chroma",
+        "neutral_radius",
+        "lighting_protection",
+        "cut_threshold",
+        "drift_tracking",
+    ] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    for key in ["black_percentile", "white_percentile"] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":100});
+    }
+    props["temporal_smoothing"] = json!({"type":"number","minimum":0,"description":"Time constant in seconds, zero disables smoothing"});
+    props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero selects automatic CPU scheduling; positive values request that many workers"});
+    props["read_cache_frames"] = json!({"type":"integer","minimum":0,"description":"Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"],"description":"Compute accelerator policy (auto schedules compatible GPU/NPU/media/SIMD accelerators by default with deterministic CPU fallback)"});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Zero selects lossless video"});
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+}
+
+#[inline(never)]
 fn properties_rolling_shutter(_name: &str, props: &mut Value) {
     props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
@@ -1229,6 +1266,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ),
     ("midi_control", properties_midi_control),
     ("render_queue", properties_render_queue),
+    ("faded_color_restoration", properties_faded_color_restoration),
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
@@ -1250,6 +1288,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "faded_color_restoration" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     if name == "audio_tremolo" {
         schema["required"] = json!(["source", "output"]);
         schema["additionalProperties"] = json!(false);

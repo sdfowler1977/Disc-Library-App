@@ -36,6 +36,7 @@ pub mod multicam_sync;
 pub mod quality_guard;
 pub mod generation_loss;
 pub mod video_filters;
+pub mod faded_color_restoration;
 pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
