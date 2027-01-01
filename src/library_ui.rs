@@ -2393,6 +2393,38 @@ impl App {
             );
         }
     }
+    /// Compute the logical `(label_x, label_w, buttons_x)` geometry for the
+    /// `"NFO files"` control group in the Library search filters popup.
+    ///
+    /// At small window sizes (such as the 640x480 minimum), physical font height
+    /// floors at 9 px while logical coordinates shrink by `c.scale`. Measuring
+    /// the rendered text width on `c` keeps the complete `"NFO files"` label
+    /// visible without clipping or overlapping adjacent controls.
+    fn library_filter_nfo_layout(
+        c: &mut Canvas,
+        dup_end_x: i32,
+        right: i32,
+        button_widths: &[i32],
+    ) -> (i32, i32, i32) {
+        const LABEL: &str = "NFO files";
+        const MIN_LABEL_W: i32 = 82;
+        const LABEL_GAP: i32 = 4;
+        const BTN_GAP: i32 = 8;
+
+        let label_x = dup_end_x + 18;
+        let buttons_w: i32 = button_widths.iter().copied().sum::<i32>()
+            + BTN_GAP * i32::try_from(button_widths.len().saturating_sub(1)).unwrap_or(0);
+        let max_label_w = (right - label_x - buttons_w - LABEL_GAP).max(MIN_LABEL_W);
+        let measured_px = c.text_size(LABEL, max_label_w, 13, true).0;
+        let measured_logical = if c.scale > 0.0 {
+            (measured_px as f32 / c.scale).ceil() as i32
+        } else {
+            MIN_LABEL_W
+        };
+        let label_w = (measured_logical + 8).clamp(MIN_LABEL_W, max_label_w);
+        let buttons_x = label_x + label_w + LABEL_GAP;
+        (label_x, label_w, buttons_x)
+    }
     fn library_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let sw = (w - 44).min(960);
         let sh = (h - 36).min(770);
@@ -3632,7 +3664,22 @@ impl App {
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
                 }
-                let wide_nfo_end_x = (dx - x) + 18 + 86 + 110 + 8 + 78 + 8 + 86;
+                let default_nfo_label = if crate::library_search::include_nfo_setting() {
+                    "Setting (On)"
+                } else {
+                    "Setting (Off)"
+                };
+                let nfo_opts = [
+                    (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
+                    (Some(true), "Include", "lib:library-filter-nfo-on", 78),
+                    (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
+                ];
+                let nfo_widths = nfo_opts.map(|(_, _, _, width)| width);
+                let nfo_buttons_w: i32 = nfo_widths.iter().copied().sum::<i32>()
+                    + 8 * i32::try_from(nfo_widths.len().saturating_sub(1)).unwrap_or(0);
+                let (wide_nfo_label_x, wide_nfo_label_w, wide_nfo_buttons_x) =
+                    Self::library_filter_nfo_layout(c, dx, right, &nfo_widths);
+                let wide_nfo_end_x = (wide_nfo_buttons_x - x) + nfo_buttons_w;
                 let wide_note_w = disc_library::ui_font::measure_width(
                     crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
                     13,
@@ -3642,19 +3689,14 @@ impl App {
                 // wide row pitch 41 => 7 px vertical gap) above the footer buttons at y = bottom - 58.
                 let wide_fits_h = t + 541 + 34 + 7 <= bottom - 58;
                 let compact = span < wide_nfo_end_x || span < wide_note_w || !wide_fits_h;
-                let default_nfo_label = if crate::library_search::include_nfo_setting() {
-                    "Setting (On)"
-                } else {
-                    "Setting (Off)"
-                };
                 if compact {
-                    c.txt(x, t + 136, 96, "NFO files", 13, true, CYAN);
-                    let mut nx = x + 100;
-                    for (val, label, action, width) in [
-                        (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
-                        (Some(true), "Include", "lib:library-filter-nfo-on", 78),
-                        (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
-                    ] {
+                    let (_, measured_compact_w, _) =
+                        Self::library_filter_nfo_layout(c, x - 18, right, &nfo_widths);
+                    let compact_max_w = (right - x - nfo_buttons_w - 4).max(96);
+                    let compact_label_w = measured_compact_w.clamp(96, compact_max_w);
+                    c.txt(x, t + 136, compact_label_w, "NFO files", 13, true, CYAN);
+                    let mut nx = x + compact_label_w + 4;
+                    for (val, label, action, width) in nfo_opts {
                         let active = self.lib.search_include_nfo == val;
                         self.btn(c, nx, t + 130, width, 30, action, label, if active { 2 } else { 0 });
                         nx += width + 8;
@@ -3666,14 +3708,17 @@ impl App {
                     };
                     c.txt(x, t + 165, span, nfo_note, 13, false, SOFT);
                 } else {
-                    let nfo_label_x = dx + 18;
-                    c.txt(nfo_label_x, t + 100, 82, "NFO files", 13, true, CYAN);
-                    let mut nx = nfo_label_x + 86;
-                    for (val, label, action, width) in [
-                        (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
-                        (Some(true), "Include", "lib:library-filter-nfo-on", 78),
-                        (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
-                    ] {
+                    c.txt(
+                        wide_nfo_label_x,
+                        t + 100,
+                        wide_nfo_label_w,
+                        "NFO files",
+                        13,
+                        true,
+                        CYAN,
+                    );
+                    let mut nx = wide_nfo_buttons_x;
+                    for (val, label, action, width) in nfo_opts {
                         let active = self.lib.search_include_nfo == val;
                         self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                         nx += width + 8;
@@ -6394,4 +6439,168 @@ fn audio_resync_gui_view_has_zero_overlap_and_runs_lossless_resync() {
     let synced_copy = tmp.join("movie-synced.mp4");
     assert!(synced_copy.is_file());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn library_filter_nfo_credits_label_fits_at_min_and_large_window_sizes() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("gui-nfo-small-window-label");
+    let mut app = App::new(start(true));
+    app.page = Page::Library;
+    app.lib.library_view = true;
+    app.lib.search_filters_open = true;
+
+    let sizes = [
+        (640, 480),
+        (800, 600),
+        (1200, 750),
+        (1440, 900),
+        (1920, 1080),
+        (2560, 1440),
+    ];
+
+    for (w, h) in sizes {
+        let mut c = Canvas::new(w, h);
+        app.draw(&mut c);
+
+        // Every control hit must remain in bounds and pairwise non-overlapping.
+        assert!(!app.hits.is_empty(), "filters popup had no hits at {w}x{h}");
+        for (i, r) in app.hits.iter().enumerate() {
+            assert!(
+                r.x >= 0 && r.y >= 0 && c.px(r.x + r.w) <= w && c.px(r.y + r.h) <= h,
+                "filters popup out-of-bounds hit {} at {w}x{h}",
+                r.action
+            );
+            for b in &app.hits[i + 1..] {
+                assert!(
+                    r.x + r.w <= b.x
+                        || b.x + b.w <= r.x
+                        || r.y + r.h <= b.y
+                        || b.y + b.h <= r.y,
+                    "filters popup overlapping hits at {w}x{h}: {} vs {}",
+                    r.action,
+                    b.action
+                );
+            }
+        }
+
+        let dup_no = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-dup-no")
+            .expect("Unique only button present");
+        let nfo_default = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-default")
+            .expect("NFO default button present");
+        let nfo_on = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-on")
+            .expect("NFO Include button present");
+        let nfo_off = app
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library-filter-nfo-off")
+            .expect("NFO Skip NFO button present");
+
+        let log_w = (c.w as f32 / c.scale + 1e-4) as i32;
+        let log_h = (c.h as f32 / c.scale + 1e-4) as i32;
+        let sw = (log_w - 44).min(960);
+        let sh = (log_h - 36).min(770);
+        let l = (log_w - sw) / 2;
+        let t = (log_h - sh) / 2;
+        let x = l + 26;
+        let span = sw - 52;
+        let right = x + span;
+        let dup_end_x = dup_no.x + dup_no.w + 8;
+
+        let (label_x, label_w, buttons_x) =
+            App::library_filter_nfo_layout(&mut c, dup_end_x, right, &[110, 78, 86]);
+
+        // Label sits cleanly between "Unique only" and "Setting (On/Off)" with zero overlap,
+        // and all three NFO buttons stay within the panel's right edge.
+        assert!(
+            label_x > dup_no.x + dup_no.w,
+            "NFO files label overlaps Unique only button at {w}x{h}"
+        );
+        assert!(
+            label_x + label_w < nfo_default.x,
+            "NFO files label overlaps Setting button at {w}x{h}"
+        );
+        assert_eq!(buttons_x, nfo_default.x, "button start mismatch at {w}x{h}");
+        assert!(
+            nfo_default.x + nfo_default.w < nfo_on.x
+                && nfo_on.x + nfo_on.w < nfo_off.x
+                && nfo_off.x + nfo_off.w <= right,
+            "NFO filter buttons out of panel bounds at {w}x{h}"
+        );
+
+        // Measured platform font width must fit completely inside the rendered label box.
+        let measured_px = c.text_size("NFO files", span, 13, true).0;
+        let box_px = c.px(label_x + label_w) - c.px(label_x);
+        assert!(
+            box_px >= measured_px,
+            "NFO files label clipped at {w}x{h}: box={box_px}px < measured={measured_px}px"
+        );
+
+        // Pixel-level proof against an unconstrained wide render: if the label were
+        // ellipsized (e.g. "NFO fi…") or overlapped by another control, pixels would differ.
+        let mut reference = Canvas::new(w, h);
+        reference.data().fill(PANEL);
+        reference.txt(label_x, t + 100, 400, "NFO files", 13, true, CYAN);
+
+        let rx0 = c.px(label_x).max(0);
+        let rx1 = c.px(label_x + label_w).min(w);
+        let ry0 = c.px(t + 100).max(0);
+        let ry1 = c.px(t + 100 + 21).min(h);
+        let wide_x1 = reference.px(label_x + 400).min(w);
+        c.flush();
+        reference.flush();
+        {
+            let actual_px = c.data();
+            let ref_px = reference.data();
+            let mut lit_pixels = 0usize;
+            let mut mismatched = 0usize;
+            for py in ry0..ry1 {
+                let row = (py * w) as usize;
+                for px in rx0..rx1 {
+                    let a = actual_px[row + px as usize];
+                    let r = ref_px[row + px as usize];
+                    if r != PANEL {
+                        lit_pixels += 1;
+                    }
+                    if a != r {
+                        mismatched += 1;
+                    }
+                }
+                for px in rx1..wide_x1 {
+                    assert_eq!(
+                        ref_px[row + px as usize],
+                        PANEL,
+                        "unconstrained NFO files glyph extended past label box at {w}x{h} (px={px}, rx1={rx1})"
+                    );
+                }
+            }
+            assert!(
+                lit_pixels > 0,
+                "expected visible NFO files pixels at {w}x{h}"
+            );
+            assert_eq!(
+                mismatched, 0,
+                "NFO files pixels differed from unconstrained render at {w}x{h} ({mismatched} mismatches)"
+            );
+        }
+
+        if let Some(dir) = std::env::var_os("DISC_NFO_FILTER_SNAPSHOT_DIR") {
+            let out_dir = PathBuf::from(dir);
+            fs::create_dir_all(&out_dir).unwrap();
+            let path = out_dir.join(format!("library-filters-{w}x{h}.png"));
+            c.save_snapshot(
+                path.to_str().unwrap(),
+                &format!("Library filters {w}x{h}"),
+            );
+        }
+    }
 }
