@@ -170,7 +170,7 @@ const VIDEO_EXTS: &[&str] = &[
 const AUDIO_EXTS: &[&str] = &[
     "wav", "flac", "m4a", "m4b", "aac", "ac3", "eac3", "mp3", "mp2", "mpa", "ogg", "oga", "opus",
     "wma", "aiff", "aif", "aifc", "aac", "mka", "amr", "awb", "caf", "w64", "caff", "mid", "midi",
-    "kar", "rmi", "voc", "au", "snd",
+    "kar", "rmi", "voc", "au", "snd", "pvf",
 ];
 /// Single-file disc image extensions. A VIDEO_TS folder is a directory and
 /// is recognised by name, not by extension.
