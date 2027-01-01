@@ -671,6 +671,18 @@ fn convert_scheduled(
         let _ = fs::remove_dir(&dir);
         result
     })?;
+    // Keep the published path in the review queue. The temporary conversion
+    // directory no longer exists when the user requests another measurement.
+    let job_name = if req.tags.title.trim().is_empty() {
+        req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
+    } else {
+        req.tags.title.trim()
+    };
+    crate::post_save_verification::verify_after_save(
+        &req.output,
+        crate::post_save_verification::Reference::Media(&req.source),
+        job_name,
+    );
     Ok((receipt, job.receipt()))
 }
 
@@ -806,6 +818,7 @@ fn convert_inner(
             audio_out: None,
             neural: None,
             reframe: None,
+            picture_hook: None,
             progress: &mut |fraction| progress(fraction).inspect_err(|e| cancelled = Some(e.clone())),
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {

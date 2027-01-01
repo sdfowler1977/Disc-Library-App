@@ -9,12 +9,9 @@
 //! reads the pixels that came out of the compositor, and a check that reads
 //! the sound reads the samples that came out of the mixer.
 
-#[path = "../src/studio_compositor.rs"]
-mod studio_compositor;
-
-use studio_compositor::*;
+use disc_library::studio_compositor::*;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A frame of the given size holding the given pixels.
 fn frame_of(width: u32, height: u32, pixels: &[u8]) -> Frame {
@@ -52,12 +49,14 @@ fn level(frames: usize, channels: usize, amplitude: f32) -> Vec<f32> {
     vec![amplitude; frames * channels]
 }
 
-/// A scratch folder inside the project, for the files a check writes.
+/// A scratch folder inside the configured target/temp directory so tests
+/// never bypass `CARGO_TARGET_DIR` or pollute the repository root.
 fn scratch_dir(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("studio-compositor-scratch")
-        .join(name);
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join("studio-compositor-scratch").join(name);
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).expect("the scratch folder is created");
     path

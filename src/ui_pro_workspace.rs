@@ -618,6 +618,9 @@ impl App {
         layer_sig: usize,
     ) -> Option<crate::screen_capture::frame::Frame> {
         let key = (scene_index, layer_sig);
+        if crate::private_data_redaction::live().ok()?.enabled {
+            self.pro_scene_frame_cache.clear();
+        }
         if let Some(frame) = self.pro_scene_frame_cache.get(&key) {
             return Some(frame.clone());
         }
@@ -690,11 +693,12 @@ impl App {
 
         let mut presented_picture = false;
         if is_program {
-            let p = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
-            );
-            presented_picture = p.picture;
+            if crate::private_data_redaction::live().is_ok_and(|p| !p.enabled) {
+                presented_picture = self.viewport.present(
+                    c,
+                    crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
+                ).picture;
+            }
             if !presented_picture {
                 if let Some(live_frame) = live_program_frame {
                     presented_picture = c.blit_bgra_fit(
@@ -1051,10 +1055,7 @@ impl App {
         let preview_peak = if monitoring_muted {
             0.0
         } else {
-            self.preview_audio
-                .recent_peak
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                / 32768.0
+            self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
