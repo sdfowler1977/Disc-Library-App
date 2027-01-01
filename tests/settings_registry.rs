@@ -3270,6 +3270,60 @@ fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
 }
 
 #[test]
+fn wave64_import_settings_keep_the_output_choice_and_the_requested_workers() {
+    let key = "wave64_import";
+    let mut registry = SettingsRegistry::new();
+    let mut settings: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(settings["format"], "auto");
+    assert_eq!(settings["workers"], 0);
+
+    for format in [
+        "auto", "wav", "wave", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "aifc",
+        "ogg", "opus",
+    ] {
+        settings["format"] = json!(format);
+        registry
+            .set_user(key, SettingValue::Text(settings.to_string()))
+            .unwrap_or_else(|e| panic!("wave64_import format {format} must be accepted: {e}"));
+    }
+    for bad in ["w64", "WAV", "", "pcm"] {
+        settings["format"] = json!(bad);
+        assert!(
+            registry
+                .set_user(key, SettingValue::Text(settings.to_string()))
+                .is_err(),
+            "wave64_import format {bad:?} must be refused"
+        );
+    }
+    settings["workers"] = json!(513);
+    registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved["workers"], 513);
+    assert_eq!(saved["format"], "opus");
+
+    // The per-call fields never join a persisted defaults document.
+    for extra in [
+        r#"{"source":"x.w64"}"#,
+        r#"{"output":"x.wav"}"#,
+        r#"{"action":"probe"}"#,
+        r#"{"overwrite":true}"#,
+    ] {
+        let mut document: Value = serde_json::from_str(&saved.to_string()).unwrap();
+        for (key, value) in serde_json::from_str::<Value>(extra).unwrap().as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        let mut probe = SettingsRegistry::new();
+        assert!(
+            probe
+                .set_user(key, SettingValue::Text(document.to_string()))
+                .is_err(),
+            "wave64_import must refuse the persisted field {extra}"
+        );
+    }
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 

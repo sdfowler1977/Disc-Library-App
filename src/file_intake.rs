@@ -53,6 +53,8 @@ pub enum Container {
     Ogg,
     /// RIFF WAVE audio container.
     Wave,
+    /// Sony Wave64: the 64-bit GUID-marked descendant of RIFF WAVE.
+    Wave64,
     /// Free Lossless Audio Codec container.
     Flac,
     /// A raw elementary video or audio stream.
@@ -74,6 +76,7 @@ impl Container {
             Self::Flv => "flv",
             Self::Ogg => "ogg",
             Self::Wave => "wave",
+            Self::Wave64 => "wave64",
             Self::Flac => "flac",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
@@ -305,6 +308,9 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 
 /// Recognize a container from the head of a file.
 pub fn detect_container(head: &[u8]) -> Container {
+    if crate::wave64::is_wave64(head) {
+        return Container::Wave64;
+    }
     if head.len() >= 8
         && matches!(
             &head[4..8],
@@ -390,6 +396,7 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Flv => probe_flv(&head),
         Container::Ogg => probe_ogg(&head),
         Container::Wave => probe_wave(&head),
+        Container::Wave64 => probe_wave64(&head),
         Container::Flac => probe_flac(&head),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
@@ -1552,6 +1559,69 @@ fn probe_wave(head: &[u8]) -> MediaInfo {
     }
     if byte_rate > 0 && data_len > 0 {
         info.duration_ms = Some((u64::from(data_len) * 1000) / u64::from(byte_rate));
+    }
+    info
+}
+
+/// Reads one Sony Wave64 file's `fmt ` and `data` chunks by GUID. The head of
+/// a Wave64 file carries the `fmt ` chunk at a fixed 40-byte offset, so the
+/// survey never needs the samples to describe the audio.
+fn probe_wave64(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Wave64,
+        ..MediaInfo::default()
+    };
+    let read_le16 = |at: usize| -> Option<u16> {
+        Some(u16::from_le_bytes([*head.get(at)?, *head.get(at + 1)?]))
+    };
+    let read_le32 = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes([
+            *head.get(at)?,
+            *head.get(at + 1)?,
+            *head.get(at + 2)?,
+            *head.get(at + 3)?,
+        ]))
+    };
+    if head.len() < 40 {
+        return info;
+    }
+    let mut byte_rate = 0u32;
+    let mut data_bytes = 0u64;
+    let mut at = 40usize;
+    while at + 24 <= head.len() {
+        let guid = &head[at..at + 16];
+        let size = u64::from_le_bytes(head[at + 16..at + 24].try_into().unwrap());
+        if size < 24 {
+            break;
+        }
+        let body = at + 24;
+        if guid == crate::wave64::GUID_FMT && body + 18 <= head.len() {
+            let format_tag = read_le16(body).unwrap_or(0);
+            // An EXTENSIBLE header keeps the real tag in its sub-format GUID.
+            let pcm_tag = if format_tag == 0xfffe {
+                read_le16(body + 24).unwrap_or(format_tag)
+            } else {
+                format_tag
+            };
+            info.audio = Some(AudioTrack {
+                codec: match pcm_tag {
+                    0x0001 | 0x0003 => AudioCodec::Pcm,
+                    _ => AudioCodec::Unknown,
+                },
+                sample_rate: read_le32(body + 4).filter(|rate| *rate > 0),
+                channels: read_le16(body + 2).map(u32::from).filter(|ch| *ch > 0),
+            });
+            byte_rate = read_le32(body + 8).unwrap_or(0);
+        } else if guid == crate::wave64::GUID_DATA {
+            data_bytes = (size - 24).min((head.len() - body) as u64);
+        }
+        at = body + usize::try_from(size - 24).unwrap_or(usize::MAX);
+        if at % 8 != 0 {
+            at += 8 - at % 8;
+        }
+    }
+    if byte_rate > 0 && data_bytes > 0 {
+        info.duration_ms = Some((data_bytes * 1000) / u64::from(byte_rate));
     }
     info
 }

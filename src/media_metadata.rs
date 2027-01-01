@@ -48,6 +48,8 @@ pub enum Container {
     OggFlac,
     /// A RIFF WAVE file.
     Wav,
+    /// A Sony Wave64 file: the 64-bit GUID-marked descendant of RIFF WAVE.
+    Wave64,
     /// An AIFF, AIFC or AINC file.
     Aiff,
     /// A RIFF AVI file.
@@ -89,6 +91,7 @@ impl Container {
             Self::OggOpus => "ogg_opus",
             Self::OggFlac => "ogg_flac",
             Self::Wav => "wav",
+            Self::Wave64 => "wave64",
             Self::Aiff => "aiff",
             Self::Avi => "avi",
             Self::Asf => "asf",
@@ -453,6 +456,9 @@ impl ExtractedMetadata {
 /// Recognizes the container of one file from its leading bytes, falling back
 /// to the file extension when the magic says nothing.
 pub fn detect_container(path: &Path, head: &[u8]) -> Container {
+    if crate::wave64::is_wave64(head) {
+        return Container::Wave64;
+    }
     if head.starts_with(b"ID3") {
         return if path
             .extension()
@@ -543,6 +549,7 @@ pub fn detect_container(path: &Path, head: &[u8]) -> Container {
         Some("ogg" | "oga" | "ogv") => Container::OggVorbis,
         Some("opus") => Container::OggOpus,
         Some("wav" | "wave") => Container::Wav,
+        Some("w64") => Container::Wave64,
         Some("aif" | "aiff" | "aifc" | "ainc") => Container::Aiff,
         Some("avi") => Container::Avi,
         Some("asf" | "wmv" | "wma") => Container::Asf,
@@ -1955,6 +1962,37 @@ fn read_wav(
             .audio_codec
             .clone()
             .unwrap_or_else(|| "pcm".to_owned()),
+        language: None,
+        name: None,
+        width: None,
+        height: None,
+        sample_rate_hz: technical.sample_rate_hz,
+        channels: technical.channels,
+        bit_depth: technical.bit_depth,
+        duration_seconds: technical.duration_seconds,
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Wave64
+// ---------------------------------------------------------------------------
+
+/// Reads one Sony Wave64 file. The container carries no descriptive tags of
+/// its own, so only the technical record and the audio stream are reported;
+/// the chunk walk and the scoped errors come from the in-house parser.
+fn read_wave64(bytes: &[u8], technical: &mut Technical, streams: &mut Vec<Stream>) -> R<()> {
+    let facts = crate::wave64::probe_bytes(bytes)?;
+    let format = &facts.format;
+    technical.sample_rate_hz = Some(format.sample_rate);
+    technical.channels = Some(u32::try_from(format.channels).unwrap_or(u32::MAX));
+    technical.bit_depth = Some(u32::from(format.bits_per_sample));
+    technical.audio_codec = Some(format.encoding.name().to_owned());
+    technical.duration_seconds = Some(facts.frames as f64 / f64::from(format.sample_rate));
+    streams.push(Stream {
+        index: 0,
+        kind: "audio".to_owned(),
+        codec: format.encoding.name().to_owned(),
         language: None,
         name: None,
         width: None,
@@ -4010,6 +4048,7 @@ fn fill_bytes(
             result
         }
         Container::Wav => read_wav(bytes, descriptive, technical, streams, chapters, cover),
+        Container::Wave64 => read_wave64(bytes, technical, streams),
         Container::Aiff => read_aiff(bytes, descriptive, technical, streams, chapters, cover),
         Container::Avi => read_avi(bytes, descriptive, technical, streams),
         Container::Asf => read_asf(bytes, descriptive, technical, streams),

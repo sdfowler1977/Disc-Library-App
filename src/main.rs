@@ -54,6 +54,7 @@ mod stereo_media;
 mod tremolo_media;
 mod vibrato;
 mod surround_upmix;
+mod wave64;
 mod clip_color_match;
 mod audio_fingerprint;
 mod command;

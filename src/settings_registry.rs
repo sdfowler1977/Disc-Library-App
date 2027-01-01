@@ -7547,6 +7547,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "wave64_import",
+        "Sony Wave64 import (probe, convert; source, output, format, overwrite, workers)",
+        r#"{"format":"auto","workers":0}"#,
+    ),
+    (
         "music_video_rip",
         "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, workers, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
         r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,

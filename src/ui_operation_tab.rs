@@ -5768,6 +5768,46 @@ fn stereo_readout(response: &OperationValue) -> Vec<String> {
       lines
   }
 
+/// The lines the Wave64 import panel shows after a probe or a conversion.
+///
+/// A probe reports the container's own layout, so the readout leads with the
+/// chunk table; a conversion reports what was decoded and where it landed.
+fn wave64_readout(response: &OperationValue) -> Vec<String> {
+    let encoding = response["encoding"].as_str().unwrap_or("unknown");
+    let probing = response["action"].as_str() == Some("probe");
+    let mut lines = vec![format!(
+        "Wave64 {}   ·   {}   ·   {} Hz   ·   {} ch   ·   {} frames",
+        if probing { "probe" } else { "import" },
+        encoding,
+        response["sample_rate"],
+        response["channels"],
+        response["frames"]
+    )];
+    if probing {
+        let fact = match response["fact_frames"].as_u64() {
+            Some(n) => format!("{n} frames"),
+            None => "absent".to_owned(),
+        };
+        push_wrapped(&mut lines, format!(
+            "fact chunk   ·   {fact}   ·   {} data bytes at offset {}",
+            response["data_bytes"], response["data_offset"]
+        ));
+        for chunk in response["chunks"].as_array().into_iter().flatten() {
+            lines.push(format!("   {}   ·   {} bytes",
+                chunk[0].as_str().unwrap_or_default(), chunk[1].as_u64().unwrap_or(0)));
+        }
+    } else {
+        push_wrapped(&mut lines, format!(
+            "Decoded with {} CPU workers   ·   {} bit source depth",
+            response["workers"], response["bit_depth"]
+        ));
+        if let Some(output) = response["output"].as_str() {
+            push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+        }
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" { "Stereo pan" } else { "Tremolo" };
@@ -12016,6 +12056,9 @@ fn operation_result_lines(
         if kind == "audio_stereo_widening" {
             return Some((stereo_readout(resp), "Page"));
         }
+        if kind == "wave64_import" {
+            return Some((wave64_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -12500,6 +12543,7 @@ fn operation_result_lines(
                 | "audio_phaser"
                 | "audio_reverb"
                 | "audio_stereo_widening"
+                | "wave64_import"
                 | "audio_tremolo"
                 | "audio_vibrato"
                 | "surround_upmix"
@@ -13110,6 +13154,7 @@ struct OperationPanel {
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    wave64_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -13129,6 +13174,9 @@ impl Drop for OperationPanel {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.stereo_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.wave64_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
@@ -13270,6 +13318,7 @@ impl Default for OperationPanel {
             quality: None,
             generation: None,
             stereo_cancel: None,
+            wave64_cancel: None,
             combing: None,
             tremolo_stop: None,
             silence_stop: None,
@@ -13325,6 +13374,12 @@ impl OperationPanel {
             fields.retain(|field| match field.split(":").next() {
                 Some("output" | "overwrite" | "bitrate_kbps") => self.action == "render",
                 Some("hardware") => self.action != "render",
+                _ => true,
+            });
+            return fields;
+        } else if self.kind == "wave64_import" {
+            fields.retain(|field| match field.split(":").next() {
+                Some("output" | "overwrite") => self.action == "convert",
                 _ => true,
             });
             return fields;
@@ -14559,6 +14614,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "wave64_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else {
             raw
         }
@@ -14597,7 +14654,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "wave64_import") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -14646,6 +14703,7 @@ impl OperationPanel {
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "audio_stereo_widening"
+                | "wave64_import"
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
@@ -16274,6 +16332,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-wave64" {
+            if let Some(cancel) = &self.operation.wave64_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling Wave64 import…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.generation {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16837,6 +16902,8 @@ impl App {
                 "preserve"
             } else if value == "midi_control" {
                 "devices"
+            } else if value == "wave64_import" {
+                "convert"
             } else {
                 "render"
             };
@@ -16860,6 +16927,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::stereo_panel_defaults()?
+            } else if value == "wave64_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::wave64_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -16914,6 +16986,15 @@ impl App {
             }
             if value == "audio_stereo_widening" {
                 self.operation.bool_defaults.insert("hardware".into(), true);
+            }
+            if value == "wave64_import" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for (key, fallback) in [("overwrite", false)] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        defaults[key].as_bool().unwrap_or(fallback),
+                    );
+                }
             }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
@@ -18085,6 +18166,11 @@ impl App {
                 self.operation.last_response = None;
                 self.operation.result.clear();
             }
+            if self.operation.kind == "wave64_import" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "job_notifications" {
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -18592,7 +18678,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "wave64_import") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -18653,6 +18739,14 @@ impl App {
                 thread::spawn(move || {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|x| crate::stereo_media::operation(&x, &cancel));
+                    let _ = tx.send(result);
+                });
+            } else if name == "wave64_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.wave64_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|x| crate::wave64::operation(&x, &cancel));
                     let _ = tx.send(result);
                 });
             } else if name == "audio_phaser" {
@@ -18982,6 +19076,16 @@ impl App {
                 "bass_mono_hz" if default == 0 => "Off (0)".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "wave64_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Sony Wave64 (.w64) file".into(),
+                "output" => "Converted audio path".into(),
+                "format" => "Match the source encoding".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                "overwrite" => "Keep the existing file".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -19135,7 +19239,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "wave64_import")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19179,6 +19283,10 @@ impl App {
             } else if value.is_empty() {
                 &hint
             } else if self.operation.kind == "audio_stereo_widening" && path_field && !active
+                && value.chars().count() as i32 * 10 > entry_width - 16
+            {
+                stereo_filename(&value)
+            } else if self.operation.kind == "wave64_import" && path_field && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
             {
                 stereo_filename(&value)
@@ -19721,6 +19829,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
+                self.operation.wave64_cancel = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
@@ -20739,6 +20848,8 @@ impl App {
                 ("audio_stereo_widening", "render") => "Render",
                 ("audio_stereo_widening", "preview") => "Stereo preview",
                 ("audio_stereo_widening", "mono") => "Mono check",
+                ("wave64_import", "probe") => "Probe layout",
+                ("wave64_import", "convert") => "Import audio",
                 ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
@@ -21143,6 +21254,8 @@ impl App {
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "wave64_import" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "combing_detection" && key == "overwrite" {
@@ -21268,6 +21381,9 @@ impl App {
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb" | "audio_phaser", "resource_mode") => "Resource mode".into(),
                         ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
+                        ("wave64_import", "format") => "Output format".into(),
+                        ("wave64_import", "workers") => "CPU workers".into(),
+                        ("wave64_import", "overwrite") => "Overwrite existing".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -21688,6 +21804,15 @@ impl App {
                         "track" => "Audio track (from zero)",
                         "workers" => "CPU workers (0 for auto)",
                         "bitrate_kbps" => "Lossy audio bitrate (kbps)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "wave64_import" {
+                    match key {
+                        "source" => "Wave64 source",
+                        "output" => "Converted audio file",
+                        "format" => "Output format",
+                        "workers" => "CPU workers (0 = auto)",
+                        "overwrite" => "Replace existing file",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "audio_tremolo" {
@@ -22171,6 +22296,8 @@ impl App {
                 "Analyze video"
             } else if self.operation.kind == "audio_stereo_widening" {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
+            } else if self.operation.kind == "wave64_import" {
+                if self.operation.action == "convert" { "Convert audio" } else { "Read layout" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
@@ -22198,6 +22325,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.stereo_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
+        } else if self.operation.wave64_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-wave64", "Cancel", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
         } else if self.operation.phaser_stop.is_some() {
