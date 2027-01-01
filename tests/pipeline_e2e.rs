@@ -3846,6 +3846,9 @@ mod audio_mastering;
 // ResourceMode type instead of a second path-loaded copy.
 #[allow(dead_code)]
 #[cfg(windows)]
+use disc_library::playback_loops;
+#[allow(dead_code)]
+#[cfg(windows)]
 #[path = "../src/audio_io.rs"]
 mod audio_io;
 #[allow(dead_code)]
