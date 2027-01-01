@@ -1840,6 +1840,54 @@ pub fn video_timing(pts_ms: u64) -> i64 {
     (pts_ms as i64).saturating_mul(10_000)
 }
 
+// A local file can be pulled at the output cadence. Asking it for all audio
+// elapsed during a slow encode makes the next block even more expensive.
+// Live devices, network streams and variable-rate output keep real time.
+fn file_scene(scene: &super::scene::Scene) -> bool {
+    let mut media = false;
+    for layer in scene.layers.iter().filter(|layer| layer.visible) {
+        match layer.source.kind {
+            SourceKind::MediaFile => media = true,
+            SourceKind::Color => {}
+            _ => return false,
+        }
+    }
+    media
+}
+
+#[derive(Default)]
+struct ProgramClock {
+    wall_origin: Option<(u64, u64)>,
+    last_pts: Option<u64>,
+    remainder: u64,
+}
+
+impl ProgramClock {
+    fn advance(&mut self, wall_ms: u64, file_rate: Option<u32>) -> u64 {
+        let raw = if let Some(fps) = file_rate {
+            // Carry the remainder of 1,000 ms per second so fractional
+            // millisecond frame periods never accumulate rounding drift.
+            let pts = self.last_pts.map_or(0, |previous| {
+                let ticks = self.remainder + 1_000;
+                self.remainder = ticks % u64::from(fps);
+                previous.saturating_add(ticks / u64::from(fps))
+            });
+            self.wall_origin = Some((wall_ms, pts));
+            pts
+        } else {
+            self.remainder = 0;
+            let (origin, pts) = self.wall_origin.unwrap_or_default();
+            pts.saturating_add(wall_ms.saturating_sub(origin))
+        };
+        // Packetizer timestamps must advance by at least one tick (1 ms).
+        let pts = self
+            .last_pts
+            .map_or(raw, |prev| raw.max(prev.saturating_add(1)));
+        self.last_pts = Some(pts);
+        pts
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     settings: &EngineSettings,
@@ -2742,7 +2790,10 @@ fn run(
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut step_iters = 0u64;
-    let mut last_pts_ms: Option<u64> = None;
+    let mut program_clock = ProgramClock::default();
+    let file_recording = role == Output::Recording
+        && !live_audio_input
+        && settings.studio.timing.eq_ignore_ascii_case("cfr");
     let mut delay_applied: Option<(u64, usize)> = None;
     let mut applied_filters: Option<Arc<SourceFilters>> = None;
     let mut scroll_applied: Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)> =
@@ -2753,9 +2804,13 @@ fn run(
         }
         step_iters += 1;
         let tick = Instant::now();
-        let raw_pts = start.elapsed().as_millis() as u64;
-        let pts = last_pts_ms.map_or(raw_pts, |prev| raw_pts.max(prev.saturating_add(1)));
-        last_pts_ms = Some(pts);
+        let file_rate = (file_recording
+            && session.active_transition.is_none()
+            && session.scenes().active_scene().is_some_and(file_scene))
+        .then_some(fps);
+        let wall_ms = u64::try_from(start.elapsed().as_millis())
+            .map_err(|_| "Recording duration exceeds the millisecond clock")?;
+        let pts = program_clock.advance(wall_ms, file_rate);
         clock.store(pts + input_offset, Ordering::Relaxed);
         if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
             last_window_probe_ms = Some(pts);
@@ -7574,37 +7629,122 @@ pub(crate) fn register_scene_sources(
     Ok(game_capture_notes)
 }
 
-struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }
+struct MediaFileSource {
+    clip: crate::footage::Clip,
+    video: Option<Box<crate::footage::PrecisionVideoReader>>,
+    clock: Clock,
+    audio_at: u64,
+}
 
 impl MediaFileSource {
     fn open(path: &Path, clock: Clock) -> R<Self> {
-        let clip = crate::footage::read(path)?;
-        if clip.frames.is_empty() { return Err("Media source has no video frames".into()); }
-        let mut clip = clip;
-        clip.audio = clip.audio.into_iter().map(|sound| {
-            if (1..=8).contains(&sound.channels) {
-                sound
-            } else {
-                crate::audio_mastering::fold_to_channels(
-                    &sound,
-                    2,
-                    crate::audio_mastering::LowFrequencyRouting::Drop,
-                )
+        // Pull AVC pictures by presentation index. Opening an entire movie
+        // up front can take longer than the capture itself. The mixer uses
+        // only the primary soundtrack, in the reader's usual language order.
+        let indexed = crate::media_pipeline::mp4::read_tracks(path).is_ok_and(|tracks| {
+            tracks
+                .iter()
+                .find(|t| t.is_video())
+                .is_some_and(|v| matches!(v.codec.as_str(), "avc1" | "avc3"))
+                && tracks
+                    .iter()
+                    .filter(|t| t.is_audio())
+                    .all(|t| t.codec == "mp4a" && !t.sizes.is_empty())
+        });
+        let (mut clip, video) = if indexed {
+            // PrecisionVideoReader::open_budgeted has a two-picture minimum
+            // cache. Sequential playback needs the current and previous frame.
+            let mut reader = Box::new(crate::footage::PrecisionVideoReader::open(path, 2)?);
+            reader.load_frame(0)?;
+            let mut audio = Vec::new();
+            if reader.header().audio_tracks != 0 {
+                let status = disc_library::memory_budget::shared_status();
+                let budget = (!status.mode.is_yolo()).then_some(status.headroom_system);
+                audio.push(reader.read_audio_track(0, budget)?.0);
             }
-        }).collect();
-        Ok(Self { clip, clock, audio_at: 0 })
+            let header = reader.header();
+            let clip = crate::footage::Clip {
+                width: header.width,
+                height: header.height,
+                fps: header.fps,
+                frames: Vec::new(),
+                audio,
+            };
+            (clip, Some(reader))
+        } else {
+            let clip = crate::footage::read(path)?;
+            if clip.frames.is_empty() {
+                return Err("Media source has no video frames".into());
+            }
+            (clip, None)
+        };
+        clip.audio = clip
+            .audio
+            .into_iter()
+            .map(|sound| {
+                // ExtraTrackBlock carries 1 through 8 channels on
+                // this bus. Other layouts use the existing stereo fold (2).
+                if (1..=8).contains(&sound.channels) {
+                    sound
+                } else {
+                    crate::audio_mastering::fold_to_channels(
+                        &sound,
+                        2,
+                        crate::audio_mastering::LowFrequencyRouting::Drop,
+                    )
+                }
+            })
+            .collect();
+        Ok(Self {
+            clip,
+            video,
+            clock,
+            audio_at: 0,
+        })
+    }
+
+    fn frame_count(&self) -> usize {
+        self.video
+            .as_ref()
+            .map_or(self.clip.frames.len(), |reader| reader.header().frame_count)
     }
 }
 
 impl FrameSource for MediaFileSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         let pts = self.clock.load(Ordering::Relaxed);
-        let index = (u128::from(pts) * u128::from(self.clip.fps.0) /
-            (1000 * u128::from(self.clip.fps.1))) as usize;
-        let rgb = &self.clip.frames[index % self.clip.frames.len()];
+        let position = u128::from(pts) * u128::from(self.clip.fps.0)
+            / (1_000 * u128::from(self.clip.fps.1));
+        let index = usize::try_from(position % self.frame_count() as u128)
+            .map_err(|_| "Media frame index exceeds the host address space")?;
+        let decoded;
+        let rgb = if let Some(reader) = &mut self.video {
+            let crate::footage::PrecisionFrame::Yuv(frame) = reader.load_frame(index)? else {
+                return Err("Unexpected AVC picture format".into());
+            };
+            let (y, u, v) = frame.to_yuv420p8();
+            decoded = crate::media_pipeline::color::yuv420p_to_rgb24(
+                &y,
+                &u,
+                &v,
+                self.clip.width,
+                self.clip.height,
+            )?;
+            &decoded
+        } else {
+            &self.clip.frames[index]
+        };
+        // RGB24 has 3 bytes per pixel. BGRA8 has 4, with opaque alpha 255.
         let mut bgra = Vec::with_capacity(self.clip.width * self.clip.height * 4);
-        for pixel in rgb.chunks_exact(3) { bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]); }
-        Ok(Some(Frame::from_bgra(self.clip.width as u32, self.clip.height as u32, pts, bgra)?))
+        for pixel in rgb.chunks_exact(3) {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        Ok(Some(Frame::from_bgra(
+            u32::try_from(self.clip.width).map_err(|_| "Media width exceeds frame format")?,
+            u32::try_from(self.clip.height).map_err(|_| "Media height exceeds frame format")?,
+            pts,
+            bgra,
+        )?))
     }
 
     fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<AudioChunk>> {
@@ -7620,7 +7760,7 @@ impl FrameSource for MediaFileSource {
         let end = (u128::from(pts_ms) * 48_000 / 1000) as usize;
         self.audio_at = pts_ms;
         let mut samples = Vec::with_capacity((end - start) * ch);
-        let video_frames_at_48k = (self.clip.frames.len() as u128 * 48_000
+        let video_frames_at_48k = (self.frame_count() as u128 * 48_000
             * u128::from(self.clip.fps.1) / u128::from(self.clip.fps.0)).max(1);
         for output_frame in start..end {
             let within_video = output_frame as u128 % video_frames_at_48k;
@@ -10148,8 +10288,11 @@ fn open_recording(
         }
     };
     opts.rate_control = settings.studio.rate_control.clone();
-    opts.video_codec =
-        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    let effective_codec = settings.studio.effective_video_codec(opts.container);
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        opts.container,
+    )?;
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
@@ -10275,8 +10418,11 @@ fn open_recording(
         }
     };
     opts.rate_control = settings.studio.rate_control.clone();
-    opts.video_codec =
-        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    let effective_codec = settings.studio.effective_video_codec(opts.container);
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        opts.container,
+    )?;
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
@@ -10584,7 +10730,7 @@ mod tests {
                     frames: vec![vec![0;16*16*3]], audio: vec![sound],
                 };
                 session.registry_mut().register(id, Box::new(MediaFileSource {
-                    clip, clock: clock.clone(), audio_at: 0,
+                    clip, video: None, clock: clock.clone(), audio_at: 0,
                 }));
             }
             let media = StingerClip::new(vec![Picture::solid(16, 16, Color::from_rgb8(0, 255, 0))], 100).unwrap();
@@ -10669,7 +10815,7 @@ mod tests {
                 session.registry_mut().register(
                     id,
                     Box::new(MediaFileSource {
-                        clip,
+                        clip, video: None,
                         clock: clock.clone(),
                         audio_at: 0,
                     }),
@@ -10912,7 +11058,7 @@ mod tests {
             };
             session.registry_mut().register(
                 id,
-                Box::new(MediaFileSource { clip, clock: clock.clone(), audio_at: 0 }),
+                Box::new(MediaFileSource { clip, video: None, clock: clock.clone(), audio_at: 0 }),
             );
         }
         let effect = Arc::new(Transition::new(TransitionKind::CrossFade, 100));
@@ -10962,12 +11108,43 @@ mod tests {
     }
 
     #[test]
+    fn indexed_media_opens_on_first_picture_and_loops_in_presentation_order() {
+        let path = std::env::temp_dir().join(format!("scene-index-{}.mp4", std::process::id()));
+        let clip = crate::footage::Clip {
+            // One H.264 macroblock. Three pictures at 25 fps loop at 120 ms.
+            width: 16,
+            height: 16,
+            fps: (25, 1),
+            frames: [40, 100, 170].map(|v| vec![v; 16 * 16 * 3]).into(),
+            audio: Vec::new(),
+        };
+        crate::footage::write(&path, &clip, 600).unwrap();
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut source = MediaFileSource::open(&path, clock.clone()).unwrap();
+        assert_eq!(source.video.as_ref().unwrap().frames_decoded(), 1);
+        let reference = crate::footage::read(&path).unwrap();
+        for (pts, rgb) in [0, 40, 80, 120]
+            .into_iter()
+            .zip(reference.frames.iter().cycle())
+        {
+            clock.store(pts, Ordering::Relaxed);
+            let frame = source.read_frame().unwrap().unwrap();
+            assert_eq!(frame.pts_ms, pts);
+            for (bgra, pixel) in frame.bgra.chunks_exact(4).zip(rgb.chunks_exact(3)) {
+                assert_eq!(bgra, [pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn media_source_audio_follows_capture_clock() {
         let sound = crate::audio_mastering::Soundtrack::new(48_000, 2,
             vec![0.25; 48_000 * 2]);
         let clip = crate::footage::Clip { width: 16, height: 16, fps: (25, 1),
             frames: vec![vec![0; 16 * 16 * 3]], audio: vec![sound] };
-        let mut source = MediaFileSource { clip, clock: Arc::new(AtomicU64::new(0)), audio_at: 0 };
+        let mut source = MediaFileSource { clip, video: None, clock: Arc::new(AtomicU64::new(0)), audio_at: 0 };
         let chunk = source.take_audio(20).unwrap().unwrap();
         assert_eq!((chunk.sample_rate, chunk.channels), (48_000, 2));
         assert_eq!(chunk.samples.len(), 960 * 2);
@@ -10978,6 +11155,20 @@ mod tests {
 
     fn session() -> StudioSession {
         StudioSession::load(&EngineSettings::default()).unwrap()
+    }
+
+    #[test]
+    fn file_clock_preserves_audio_duration_across_slow_encodes_and_live_takes() {
+        let mut clock = ProgramClock::default();
+        // At 30 fps, 30 periods span exactly one second of source audio
+        // even when each encode takes one wall-clock second.
+        for frame in 0..=30 {
+            let pts = clock.advance(frame * 1_000, Some(30));
+            assert_eq!(pts, frame * 1_000 / 30);
+        }
+        assert_eq!(clock.advance(30_040, None), 1_040);
+        assert_eq!(clock.advance(30_140, None), 1_140);
+        assert_eq!(clock.advance(30_240, Some(30)), 1_173);
     }
 
     #[test]
@@ -14654,6 +14845,8 @@ mod tests {
         let out_path = scratch_root.join("langs.mp4");
 
         let mut reg = SettingsRegistry::new();
+        reg.set_user("speech_boost.enabled", SettingValue::Bool(false))
+            .unwrap();
         reg.set_user(
             "output.record_audio_tracks",
             SettingValue::Text("1,2,3".into()),
@@ -14770,6 +14963,10 @@ mod tests {
 
     #[test]
     fn selected_desktop_and_app_audio_sources_wire_into_live_studio_mixer_and_tracks() {
+        super::super::with_private_process(check_desktop_and_app_audio_selection);
+    }
+
+    fn check_desktop_and_app_audio_selection() {
         use disc_library::desktop_audio_loopback::{
             clear_studio_source, select_studio_source, CaptureSource, StudioDesktopSelection,
         };
@@ -16640,13 +16837,18 @@ mod tests {
 
     #[test]
     fn live_capture_sync_delay_and_aligner_enforce_memory_budget_and_recover() {
+        super::super::with_private_process(check_live_capture_sync_delay_and_aligner_memory_budget);
+    }
+
+    fn check_live_capture_sync_delay_and_aligner_memory_budget() {
         use disc_library::memory_budget::{
-            apply_shared_config, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
+            enter_local_config, BudgetConfig, Ceiling, ResourceMode,
         };
         use disc_library::studio_audio_mixer::{PanLaw, SourceBalanceSyncConfig};
 
-        let _guard = SharedBudgetTestGuard::lock();
-        apply_shared_config(BudgetConfig {
+        // Only this mix should see the deliberately tight ceiling. Other
+        // capture sessions must keep their own budgets while it is active.
+        let _guard = enter_local_config(BudgetConfig {
             mode: ResourceMode::Standard,
             ceiling: Ceiling::Bytes(8 * 1024 * 1024), // 8 MiB Standard ceiling
             reserve: None,
@@ -16659,6 +16861,15 @@ mod tests {
         let mut state = AudioMixDspState::default();
         let tracks = std::collections::BTreeMap::new();
         let solo = std::collections::BTreeSet::new();
+
+        // A different session can still fit the same timeline prepend
+        // refused below, even while this thread has the small ceiling.
+        std::thread::spawn(|| {
+            let mut peer = LiveAudioTimelineAligner::new(0, 0, 2, 48_000);
+            peer.update_sync_offset_ms(120_000.0, 5.0).unwrap();
+        })
+        .join()
+        .unwrap();
 
         // Seed a valid live block with a small 10 ms offset.
         let mut valid_balance = std::collections::BTreeMap::new();

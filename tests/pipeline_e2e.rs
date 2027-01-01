@@ -3682,7 +3682,6 @@ mod comparison;
 #[allow(dead_code)]
 #[path = "../src/post_save_verification.rs"]
 mod post_save_verification;
-#[cfg(windows)]
 #[path = "../src/capture_select.rs"]
 mod capture_select;
 #[path = "../src/mp4_mux.rs"]
@@ -3805,7 +3804,7 @@ mod capture_performance;
 
 pub use disc_library::{
     audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
-    settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
+    monitor_picker, settings_registry, studio_compositor, tape_media, vhs_restore, web_page,
 };
 // The browser source resolves a redirect with the product's own URL rules,
 // and a camera layer registers the capture device behind it. The capture
@@ -3817,7 +3816,7 @@ pub use disc_library::stream_ingest;
 mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
+    captions_engine, motion_graphics, playback_loops, streaming_outputs, transport_rist,
     transport_srt,
 };
 
@@ -3846,8 +3845,6 @@ mod audio_mastering;
 // The dereverberation operation is carried by the readers module below,
 // and the memory budget comes from the library so both sides share one
 // ResourceMode type instead of a second path-loaded copy.
-#[cfg(windows)]
-use disc_library::playback_loops;
 #[allow(dead_code)]
 #[cfg(windows)]
 #[path = "../src/audio_io.rs"]
@@ -4329,7 +4326,6 @@ mod engine_cli {
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
@@ -5834,6 +5830,16 @@ fn capture_geometry_resolves_focus_region_and_physical_size() {
     assert_eq!(pinned, CaptureRect::new(1920, 0, 2560, 1440));
     let union = resolve_capture_region(&MonitorFocus::AutoDetect, &monitors).expect("region");
     assert_eq!(union, CaptureRect::new(-1280, 0, 5760, 1440));
+
+    // A saved display ID and the recorder's indexed focus must agree on physical pixels.
+    let displays: Vec<_> = monitors
+        .iter()
+        .map(|m| capture_select::DisplayRecord::from_monitor_with_logical(m, m.index, false))
+        .collect();
+    let source = capture_select::SourceSelection::DisplayId(monitors[1].id.clone());
+    let selected = capture_select::resolve_selection(&source, &displays, &[], None, true).unwrap();
+    assert_eq!(selected.grab, pinned);
+    assert_eq!(resolve_capture_region(&selected.focus, &monitors).unwrap(), pinned);
 
     // Capture dimensions follow the DPI awareness: a DPI-aware process
     // captures the logical size, and a non-aware one the scaled size. Odd
