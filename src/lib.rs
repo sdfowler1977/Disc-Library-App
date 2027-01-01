@@ -19,6 +19,7 @@ pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod composition_outputs;
 pub mod simulcast_failover;
 pub mod stream_health;
 pub mod jpeg;
@@ -287,6 +288,7 @@ pub mod title_set;
 pub mod scene_collections;
 pub mod web_page;
 pub mod text_input;
+pub mod copy_repair;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.
