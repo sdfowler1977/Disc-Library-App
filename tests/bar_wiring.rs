@@ -217,6 +217,336 @@ impl Drop for Server {
         let _ = self.0.wait();
     }
 }
+fn validate_and_normalize_execution_telemetry(
+    name: &str,
+    cli_receipt: &mut Value,
+    served_receipt: &mut Value,
+) -> Result<(), String> {
+    let (Some(e_exec), Some(a_exec)) = (
+        cli_receipt
+            .pointer_mut("/detail/execution")
+            .and_then(Value::as_object_mut),
+        served_receipt
+            .pointer_mut("/detail/execution")
+            .and_then(Value::as_object_mut),
+    ) else {
+        return Ok(());
+    };
+
+    if e_exec.contains_key("elapsed_us") || a_exec.contains_key("elapsed_us") {
+        if e_exec.get("elapsed_us").and_then(Value::as_u64).is_none() {
+            return Err(format!(
+                "{name}: missing non-negative integer elapsed_us in CLI receipt: {e_exec:?}"
+            ));
+        }
+        if a_exec.get("elapsed_us").and_then(Value::as_u64).is_none() {
+            return Err(format!(
+                "{name}: missing non-negative integer elapsed_us in served receipt: {a_exec:?}"
+            ));
+        }
+        e_exec.insert("elapsed_us".into(), json!(0));
+        a_exec.insert("elapsed_us".into(), json!(0));
+    }
+
+    let has_measured = e_exec.contains_key("process_memory_measured")
+        || a_exec.contains_key("process_memory_measured");
+    let e_measured = e_exec.get("process_memory_measured").and_then(Value::as_bool);
+    let a_measured = a_exec.get("process_memory_measured").and_then(Value::as_bool);
+    if has_measured && (e_measured.is_none() || e_measured != a_measured) {
+        return Err(format!(
+            "{name}: process_memory_measured mismatch (CLI={e_measured:?}, served={a_measured:?})"
+        ));
+    }
+    let measured = e_measured.unwrap_or(true);
+    let has_ws = e_exec.contains_key("process_working_set_bytes")
+        || a_exec.contains_key("process_working_set_bytes");
+    let has_peak = e_exec.contains_key("process_peak_working_set_bytes")
+        || a_exec.contains_key("process_peak_working_set_bytes");
+    if has_ws || has_peak {
+        for (label, exec) in [("CLI", &mut *e_exec), ("served", &mut *a_exec)] {
+            if measured {
+                let ws = if has_ws {
+                    let Some(v) = exec
+                        .get("process_working_set_bytes")
+                        .and_then(Value::as_u64)
+                    else {
+                        return Err(format!(
+                            "{name}: missing integer process_working_set_bytes in {label} receipt: {exec:?}"
+                        ));
+                    };
+                    if v == 0 {
+                        return Err(format!(
+                            "{name}: process_working_set_bytes must be > 0 in {label} receipt: {exec:?}"
+                        ));
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                if has_peak {
+                    let Some(peak) = exec
+                        .get("process_peak_working_set_bytes")
+                        .and_then(Value::as_u64)
+                    else {
+                        return Err(format!(
+                            "{name}: missing integer process_peak_working_set_bytes in {label} receipt: {exec:?}"
+                        ));
+                    };
+                    if peak == 0 {
+                        return Err(format!(
+                            "{name}: process_peak_working_set_bytes must be > 0 in {label} receipt: {exec:?}"
+                        ));
+                    }
+                    if let Some(ws) = ws {
+                        if peak < ws {
+                            return Err(format!(
+                                "{name}: process_peak_working_set_bytes ({peak}) < process_working_set_bytes ({ws}) in {label} receipt"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                if has_ws
+                    && !exec
+                        .get("process_working_set_bytes")
+                        .is_some_and(Value::is_null)
+                {
+                    return Err(format!(
+                        "{name}: unmeasured process_working_set_bytes must be null in {label} receipt: {exec:?}"
+                    ));
+                }
+                if has_peak
+                    && !exec
+                        .get("process_peak_working_set_bytes")
+                        .is_some_and(Value::is_null)
+                {
+                    return Err(format!(
+                        "{name}: unmeasured process_peak_working_set_bytes must be null in {label} receipt: {exec:?}"
+                    ));
+                }
+            }
+            if has_ws {
+                exec.insert("process_working_set_bytes".into(), json!(0));
+            }
+            if has_peak {
+                exec.insert("process_peak_working_set_bytes".into(), json!(0));
+            }
+        }
+    }
+
+    for array_key in ["executed_devices", "pipeline_stages"] {
+        if e_exec.contains_key(array_key) || a_exec.contains_key(array_key) {
+            let Some(e_rows) = e_exec.get_mut(array_key).and_then(Value::as_array_mut) else {
+                return Err(format!(
+                    "{name}: {array_key} must be an array in CLI receipt"
+                ));
+            };
+            let Some(a_rows) = a_exec.get_mut(array_key).and_then(Value::as_array_mut) else {
+                return Err(format!(
+                    "{name}: {array_key} must be an array in served receipt"
+                ));
+            };
+            if e_rows.len() != a_rows.len() {
+                return Err(format!(
+                    "{name}: {array_key} length mismatch between CLI ({}) and served ({}) receipts",
+                    e_rows.len(),
+                    a_rows.len()
+                ));
+            }
+            for (idx, (e_row, a_row)) in e_rows.iter_mut().zip(a_rows.iter_mut()).enumerate() {
+                if let (Some(e_obj), Some(a_obj)) = (e_row.as_object_mut(), a_row.as_object_mut()) {
+                    if e_obj.contains_key("elapsed_us") || a_obj.contains_key("elapsed_us") {
+                        if e_obj.get("elapsed_us").and_then(Value::as_u64).is_none() {
+                            return Err(format!(
+                                "{name}: missing non-negative integer {array_key}[{idx}].elapsed_us in CLI receipt: {e_obj:?}"
+                            ));
+                        }
+                        if a_obj.get("elapsed_us").and_then(Value::as_u64).is_none() {
+                            return Err(format!(
+                                "{name}: missing non-negative integer {array_key}[{idx}].elapsed_us in served receipt: {a_obj:?}"
+                            ));
+                        }
+                        e_obj.insert("elapsed_us".into(), json!(0));
+                        a_obj.insert("elapsed_us".into(), json!(0));
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(e_mem), Some(a_mem)) = (
+        e_exec
+            .get_mut("topology")
+            .and_then(|t| t.get_mut("memory"))
+            .and_then(Value::as_object_mut),
+        a_exec
+            .get_mut("topology")
+            .and_then(|t| t.get_mut("memory"))
+            .and_then(Value::as_object_mut),
+    ) {
+        if e_mem.contains_key("available_system_bytes")
+            || a_mem.contains_key("available_system_bytes")
+        {
+            for (label, mem) in [("CLI", e_mem), ("served", a_mem)] {
+                match mem.get("total_system_bytes") {
+                    Some(Value::Null) | None => {
+                        if !mem
+                            .get("available_system_bytes")
+                            .is_some_and(Value::is_null)
+                        {
+                            return Err(format!(
+                                "{name}: available_system_bytes must be null when total_system_bytes is null in {label} receipt: {mem:?}"
+                            ));
+                        }
+                    }
+                    Some(total_val) => {
+                        let Some(total) = total_val.as_u64() else {
+                            return Err(format!(
+                                "{name}: total_system_bytes must be an integer in {label} receipt: {mem:?}"
+                            ));
+                        };
+                        if total == 0 {
+                            return Err(format!(
+                                "{name}: total_system_bytes must be > 0 in {label} receipt: {mem:?}"
+                            ));
+                        }
+                        let Some(avail) =
+                            mem.get("available_system_bytes").and_then(Value::as_u64)
+                        else {
+                            return Err(format!(
+                                "{name}: missing integer available_system_bytes in {label} receipt: {mem:?}"
+                            ));
+                        };
+                        if avail == 0 || avail > total {
+                            return Err(format!(
+                                "{name}: available_system_bytes ({avail}) out of range (1..={total}) in {label} receipt"
+                            ));
+                        }
+                    }
+                }
+                mem.insert("available_system_bytes".into(), json!(0));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn time_remap_telemetry_validation_checks_types_and_ranges() {
+    let base = json!({
+        "frames": 288000,
+        "detail": {
+            "speed": 2.0,
+            "execution": {
+                "device_id": "cpu:0",
+                "elapsed_us": 471582,
+                "process_memory_measured": true,
+                "process_working_set_bytes": 95_461_376_u64,
+                "process_peak_working_set_bytes": 97_308_672_u64,
+                "executed_devices": [{
+                    "id": "cpu:0",
+                    "bytes_computed": 1_728_000_u64,
+                    "elapsed_us": 471582
+                }],
+                "pipeline_stages": [{
+                    "stage": "audio_retime",
+                    "bytes_computed": 1_728_000_u64,
+                    "elapsed_us": 12000
+                }],
+                "topology": {
+                    "memory": {
+                        "total_system_bytes": 134_977_732_608_u64,
+                        "available_system_bytes": 27_941_867_520_u64,
+                        "ceiling_bytes": 67_488_866_304_u64,
+                        "policy": "standard"
+                    }
+                }
+            }
+        }
+    });
+    let mut cli_receipt = base.clone();
+    let mut served_receipt = base.clone();
+    served_receipt["detail"]["execution"]["elapsed_us"] = json!(469545);
+    served_receipt["detail"]["execution"]["process_working_set_bytes"] = json!(101_000_000_u64);
+    served_receipt["detail"]["execution"]["process_peak_working_set_bytes"] =
+        json!(104_000_000_u64);
+    served_receipt["detail"]["execution"]["executed_devices"][0]["elapsed_us"] = json!(469545);
+    served_receipt["detail"]["execution"]["pipeline_stages"][0]["elapsed_us"] = json!(11500);
+    served_receipt["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+        json!(27_895_848_960_u64);
+
+    validate_and_normalize_execution_telemetry("time_remap", &mut cli_receipt, &mut served_receipt)
+        .expect("legitimately differing live telemetry must validate and normalize");
+    assert_eq!(served_receipt, cli_receipt);
+
+    // Deterministic fields remain untouched so genuine mismatches still fail.
+    let mut det_a = base.clone();
+    let mut det_b = base.clone();
+    det_b["detail"]["execution"]["executed_devices"][0]["bytes_computed"] = json!(1_000_000_u64);
+    validate_and_normalize_execution_telemetry("time_remap", &mut det_a, &mut det_b).unwrap();
+    assert_ne!(det_a, det_b);
+
+    // Unmeasured process memory accepts explicit null on both sides.
+    let mut unmeasured_a = base.clone();
+    let mut unmeasured_b = base.clone();
+    for r in [&mut unmeasured_a, &mut unmeasured_b] {
+        r["detail"]["execution"]["process_memory_measured"] = json!(false);
+        r["detail"]["execution"]["process_working_set_bytes"] = Value::Null;
+        r["detail"]["execution"]["process_peak_working_set_bytes"] = Value::Null;
+    }
+    validate_and_normalize_execution_telemetry("time_remap", &mut unmeasured_a, &mut unmeasured_b)
+        .expect("unmeasured null process memory must validate");
+    assert_eq!(unmeasured_a, unmeasured_b);
+
+    // Reject nonsensical or mistyped telemetry fields.
+    let bad_cases: [(&str, Box<dyn Fn(&mut Value)>); 6] = [
+        (
+            "negative elapsed_us",
+            Box::new(|v| v["detail"]["execution"]["elapsed_us"] = json!(-1)),
+        ),
+        (
+            "zero measured working set",
+            Box::new(|v| v["detail"]["execution"]["process_working_set_bytes"] = json!(0)),
+        ),
+        (
+            "peak below working set",
+            Box::new(|v| {
+                v["detail"]["execution"]["process_working_set_bytes"] = json!(100_000_u64);
+                v["detail"]["execution"]["process_peak_working_set_bytes"] = json!(50_000_u64);
+            }),
+        ),
+        (
+            "non-numeric device elapsed_us",
+            Box::new(|v| {
+                v["detail"]["execution"]["executed_devices"][0]["elapsed_us"] = json!("fast");
+            }),
+        ),
+        (
+            "available memory exceeding total",
+            Box::new(|v| {
+                v["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] =
+                    json!(200_000_000_000_u64);
+            }),
+        ),
+        (
+            "zero available memory when total is nonzero",
+            Box::new(|v| {
+                v["detail"]["execution"]["topology"]["memory"]["available_system_bytes"] = json!(0);
+            }),
+        ),
+    ];
+    for (label, mutate) in bad_cases {
+        let mut a = base.clone();
+        let mut b = base.clone();
+        mutate(&mut b);
+        assert!(
+            validate_and_normalize_execution_telemetry("time_remap", &mut a, &mut b).is_err(),
+            "expected validation error for {label}"
+        );
+    }
+}
+
 #[test]
 fn served_audio_measurements_keep_cli_precision() {
     // A result may pass through both the operation and the RPC envelope.
@@ -475,34 +805,59 @@ fn commands_and_served_operations_share_settings_and_results() {
             "{name}"
         );
         expected["output"] = json!(served_path);
-        if let (Some(e_exec), Some(a_exec)) = (
-            expected
-                .pointer_mut("/detail/execution")
-                .and_then(Value::as_object_mut),
-            actual
-                .pointer_mut("/detail/execution")
-                .and_then(Value::as_object_mut),
-        ) {
-            for live_metric in [
-                "elapsed_us",
-                "process_working_set_bytes",
-                "process_peak_working_set_bytes",
-            ] {
-                if e_exec.contains_key(live_metric) || a_exec.contains_key(live_metric) {
-                    assert!(
-                        e_exec.get(live_metric).and_then(Value::as_u64).is_some(),
-                        "{name}: missing numeric {live_metric} in CLI receipt: {expected}"
-                    );
-                    assert!(
-                        a_exec.get(live_metric).and_then(Value::as_u64).is_some(),
-                        "{name}: missing numeric {live_metric} in served receipt: {actual}"
-                    );
-                    e_exec.insert(live_metric.into(), json!(0));
-                    a_exec.insert(live_metric.into(), json!(0));
-                }
-            }
-        }
+        validate_and_normalize_execution_telemetry(name, &mut expected, &mut actual)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(actual, expected, "{name}: {served}");
+        if name == "time_remap" {
+            // Confirm persisted time_remap settings (speed=2) are shared between
+            // CLI and served RPC when omitted from the request while preserving
+            // live telemetry and deterministic outputs.
+            let cli_default_path = dir.join("remap-default.wav");
+            let served_default_path = dir.join("remap-default-served.wav");
+            let cli_default = cli(
+                &dir,
+                &[
+                    "--time-remap",
+                    &json!({"source": wav, "output": cli_default_path}).to_string(),
+                ],
+            );
+            let served_default_reply = call(
+                "time_remap",
+                json!({"input": json!({"source": wav, "output": served_default_path}).to_string()}),
+            );
+            assert_eq!(
+                served_default_reply["isError"], false,
+                "time_remap(saved_settings): {served_default_reply}"
+            );
+            let served_default = &served_default_reply["structuredContent"];
+            assert_eq!(cli_default["detail"]["speed"].as_f64(), Some(2.0));
+            assert_eq!(served_default["detail"]["speed"].as_f64(), Some(2.0));
+            assert_media(&cli_default_path, true);
+            assert_media(&served_default_path, true);
+            assert_eq!(
+                fs::read(&cli_default_path).unwrap(),
+                fs::read(&served_default_path).unwrap(),
+                "time_remap(saved_settings): output media bytes differ"
+            );
+            assert_eq!(
+                fs::read(&cli_default_path).unwrap(),
+                fs::read(path).unwrap(),
+                "time_remap(saved_settings): saved speed=2 must match explicit speed=2"
+            );
+            let mut expected_default = cli_default.clone();
+            let mut actual_default = served_default.clone();
+            expected_default["output"] = json!(served_default_path);
+            validate_and_normalize_execution_telemetry(
+                "time_remap(saved_settings)",
+                &mut expected_default,
+                &mut actual_default,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                actual_default, expected_default,
+                "time_remap(saved_settings): {served_default_reply}"
+            );
+        }
         if name == "audio_loudness" {
             // The output meter must describe the exact floating-point WAV
             // samples that a subsequent operation reads back.
