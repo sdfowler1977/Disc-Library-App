@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c6c80211f29dbada15da6039dc63e14b73aa08c5ba92955ebdd1ef129884f232",
+  "content_digest": "sha256:5227c5955e525184483ef615944163a5cea16bf094668281a6405bd50f902d7b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2056,6 +2056,34 @@
         "buffer_frames:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "bitrate_kbps:uint"
+      ]
+    },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": [
+        "render",
+        "live",
+        "disable",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_stereo_widening": {
@@ -5115,6 +5143,20 @@
         "hardware:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "au_import": {
+      "label": "AU audio import",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "format:choice:auto|wav|flac|alac|m4a|mp4|mov|mp3|mp2|aac|ac3|aiff|aifc|ogg|opus",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     }
   }
