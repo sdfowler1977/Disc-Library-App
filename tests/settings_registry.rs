@@ -57,6 +57,7 @@ fn audio_dereverberation_preserves_other_filters_and_rejects_bad_source_controls
     }
     let defaults: Value = serde_json::from_str(&registry.get_text("audio_dereverberation").unwrap()).unwrap();
     assert_eq!(defaults["decay_mode"], "auto");
+    assert_eq!(defaults["early_ms"], 50);
     assert_eq!(defaults["workers"], 0);
 }
 

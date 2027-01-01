@@ -4111,6 +4111,23 @@ mod engine_cli {
                 }
                 crate::ad_breaks::operation(&parsed)
             }
+            "audio_dereverberation" => {
+                sync_memory_budget_settings()?;
+                crate::dereverberation::validate_request(&parsed)?;
+                if let Some(fields) = parsed.as_object_mut() {
+                    let settings = runtime_settings()?;
+                    let raw = settings
+                        .get_text("audio_dereverberation")
+                        .map_err(|e| e.to_string())?;
+                    let defaults: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    crate::dereverberation::validate_defaults(&defaults)?;
+                    for (k, v) in defaults {
+                        fields.entry(k).or_insert(v);
+                    }
+                }
+                crate::dereverberation::operation(&parsed, None)
+            }
             other => Err(format!("Unsupported standalone test operation: {other}")),
         }
     }

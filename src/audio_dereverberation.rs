@@ -54,13 +54,35 @@ pub enum Mode {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            // 0.9 subtraction leaves a 1 - 0.9 = 0.1 (-10 dB) residual power floor
+            // (amplitude floor sqrt(0.1) ~= 0.316) to curb musical noise during
+            // spectral subtraction (Berouti, Schwartz & Makhoul, ICASSP 1979,
+            // pp. 208-211; Lebart, Boucher & Denbigh, Acta Acustica 87(3), 2001;
+            // Habets, TU Eindhoven Ph.D. thesis, 2007).
             strength: 0.9,
             mix: 1.0,
             decay_mode: DecayMode::Auto,
+            // 0.6 s RT60 prior matches ANSI/ASA S12.60-2010/Part 1 (maximum 0.6 s
+            // unoccupied RT60 for core speech spaces <= 283 m^3) and the REVERB
+            // Challenge medium-room benchmark (0.5-0.7 s; Kinoshita et al.,
+            // EURASIP J. Adv. Signal Process. 2016:7).
             decay_s: 0.6,
-            early_ms: 45.0,
+            // Speech early reflections generally arrive within 50 ms of direct
+            // sound and reinforce clarity (Venkatesh et al., arXiv:2505.01338v1,
+            // section 1, 2025; ISO 3382-1:2009 speech clarity C50 boundary;
+            // Lebart, Boucher & Denbigh, Acta Acustica 87(3), 2001).
+            early_ms: 50.0,
+            // 10 ms short-time analysis interval / power integration window
+            // (Schroter et al., ICASSP 2022, arXiv:2110.05588; Valin et al.,
+            // Interspeech 2020, arXiv:2008.04259).
             analysis_ms: 10.0,
+            // 5 ms one-pole gain smoothing time constant (Giannoulis, Massberg &
+            // Reiss, J. Audio Eng. Soc. 60(6), pp. 399-408, 2012; ITU-T G.722.2
+            // 5 ms subframe gain smoothing).
             smoothing_ms: 5.0,
+            // 32 ERB-spaced auditory bands (Glasberg & Moore, Hearing Research
+            // 47(1-2), pp. 103-138, 1990; Schroter et al., ICASSP 2022,
+            // arXiv:2110.05588).
             bands: 32,
             workers: 0,
             resource_mode: Mode::Auto,
@@ -143,9 +165,13 @@ struct Fall {
 
 impl Fall {
     fn observe(&mut self, db: f64, seconds: f64, early: f64) -> Option<f64> {
-        // A direct release often drops several dB within a window, followed
-        // by a gentler slope. Fit separate lines across a change between
-        // those regimes. A consistently fast room can still be measured.
+        // A direct release often drops more than half its power (10*log10(2)
+        // ~= 3.01 dB) within one 10 ms analysis step, followed by a gentler
+        // diffuse tail; an upward step > 3.0 dB marks a new vocal onset.
+        // Segmenting free-decay regimes follows blind RT60 pause-decay
+        // estimation (Lebart, Boucher & Denbigh, Acta Acustica 87(3), 2001;
+        // Ratnam et al., J. Acoust. Soc. Am. 114(5), pp. 2877-2892, 2003;
+        // Wen, Habets & Naylor, ICASSP 2008, pp. 329-332).
         let rapid = self.count > 0 && self.last - db > 3.0;
         if self.count == 0 || db > self.last + 3.0 || db >= self.first || rapid != self.rapid {
             *self = Self {
@@ -168,6 +194,11 @@ impl Fall {
             return None;
         }
         let xx = n * (n * n - 1.0) / 12.0;
+        // Coefficient of determination R^2 of the log-energy linear regression.
+        // ISO 3382-2:2008 Annex B evaluates decay linearity via r^2
+        // (xi = 1000 * (1 - r^2)); blind speech-pause estimation relaxes the
+        // controlled-impulse threshold to R^2 >= 0.9 to accept noisy diffuse
+        // tails while rejecting non-exponential segments.
         let quality = self.covariance.powi(2) / (xx * self.variance);
         if quality >= 0.9 && self.covariance < 0.0 {
             Some(-60.0 * xx * seconds / self.covariance)
@@ -367,7 +398,9 @@ impl Processor {
         bands
             .try_reserve_exact(settings.bands)
             .map_err(|e| e.to_string())?;
-        // Equal steps on the equivalent rectangular bandwidth scale.
+        // Equal steps on the equivalent rectangular bandwidth scale
+        // (Glasberg & Moore, Hearing Research 47(1-2), pp. 103-138, 1990;
+        // scaling corner 1000 / 4.37 ~= 228.7 Hz).
         let nyquist = f64::from(rate) / 2.0;
         let edge = |i: usize| {
             if i == settings.bands {
@@ -513,14 +546,15 @@ mod tests {
 
     #[test]
     fn a_direct_level_step_does_not_bias_the_late_decay_fit() {
+        assert!(Settings::default().early_ms >= 50.0);
         let mut fall = Fall::default();
         for level in [15.7, 15.4, 9.9, 5.8] {
-            assert!(fall.observe(level, 0.01, 0.045).is_none());
+            assert!(fall.observe(level, 0.01, 0.050).is_none());
         }
         let mut estimates = Vec::new();
         for i in 1..40 {
             let level = 5.8 - 60.0 * i as f64 * 0.01 / 0.7;
-            if let Some(rt) = fall.observe(level, 0.01, 0.045) {
+            if let Some(rt) = fall.observe(level, 0.01, 0.050) {
                 estimates.push(rt);
             }
         }
@@ -529,7 +563,7 @@ mod tests {
         let mut fast = Fall::default();
         let mut rt = None;
         for i in 0..12 {
-            rt = fast.observe(-5.0 * i as f64, 0.01, 0.045);
+            rt = fast.observe(-5.0 * i as f64, 0.01, 0.050);
         }
         assert!((rt.unwrap() - 0.12).abs() < 1e-10);
     }
