@@ -89,3 +89,10 @@ local to the request, including its background page and nested resources.
 The budget propagation check uses the Standard page fetch deadline of
 10,000 ms from DEFAULT_FETCH_TIMEOUT_MS in src/web_page.rs. The animation
 cadence and renderer settings of production requests are unchanged.
+
+## Settings stack
+
+The application and the integration test use the same target linker.
+The stack reference is the test executable PE SizeOfStackReserve field.
+This avoids assuming one toolchain default for every build. The separate
+registry stress test retains its 256 KiB (262,144 byte) worker stack.

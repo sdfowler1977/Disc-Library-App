@@ -1404,6 +1404,9 @@ fn unsuccessful_or_unverified_recovery_does_not_clear_journal() {
 fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
     for mode in ["crf", "cqp", "cbr"] {
         let dir = scratch(mode);
+        // This color-only scene exercises video rate control and fragment
+        // publication without waiting for host loopback or microphone data.
+        scene_audio::scene_audio_only(&dir);
         for setting in [
             "output.container=hybrid_mp4",
             "output.video_encoder=h264",

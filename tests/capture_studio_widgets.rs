@@ -1619,6 +1619,7 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    // Keep the widget RPC deadline of 30 seconds for single-phase calls.
     rpc_with_timeout(port, key, method, params, std::time::Duration::from_secs(30))
 }
 
@@ -2036,6 +2037,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
         .get_int("srt.timeout_ms")
         .unwrap();
     let phase = std::time::Duration::from_millis(transport_ms.try_into().unwrap());
+    // The live receiver fixture reads four complete transport packets.
     let mut receiver = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
