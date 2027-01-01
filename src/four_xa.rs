@@ -141,7 +141,7 @@ pub fn parse(bytes: &[u8]) -> R<Container> {
     if !opens(bytes) {
         return Err("Not a 4X movie container: missing RIFF 4XMV header".into());
     }
-    let mut streams: Vec<(usize, u32, u32, u32, u32, u32, u32)> = Vec::new();
+    let mut streams: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
     let mut segments: Vec<(u32, usize, usize)> = Vec::new();
     let ceiling = bytes.len().min(8 + read_u32(bytes, 4) as usize);
     let mut pending: Vec<(usize, usize)> = vec![(12, ceiling)];
@@ -168,9 +168,11 @@ pub fn parse(bytes: &[u8]) -> R<Container> {
                             chunk.end - chunk.body
                         ));
                     }
+                    // The stream reference the header opens with is implied by
+                    // the order the streams are stored in, so only the words
+                    // that describe the stream are kept.
                     streams.push((
                         chunk.body,
-                        read_u32(bytes, chunk.body),
                         read_u32(bytes, chunk.body + 4),
                         read_u32(bytes, chunk.body + 16),
                         read_u32(bytes, chunk.body + 28),
@@ -226,9 +228,9 @@ pub fn parse(bytes: &[u8]) -> R<Container> {
         });
     }
     for (track, stream) in tracks.iter_mut().zip(streams.iter()) {
-        track.channels = stream.4.max(1) as usize;
-        track.sample_rate = stream.5;
-        track.bit_depth = stream.6 as u16;
+        track.channels = stream.3.max(1) as usize;
+        track.sample_rate = stream.4;
+        track.bit_depth = stream.5 as u16;
         if track.channels > MAX_CHANNELS {
             return Err(format!(
                 "Audio stream {} declares {} channels, at most {MAX_CHANNELS} are supported",
@@ -446,6 +448,10 @@ mod tests {
         assert_eq!(container.tracks[0].channels, 1);
         assert_eq!(container.tracks[0].sample_rate, 8000);
         assert_eq!(container.tracks[0].bit_depth, 16);
+        // The handler and the declared frame count sit behind the stream
+        // reference, so each must be read from its own word of the header.
+        assert_eq!(container.tracks[0].handler, 2);
+        assert_eq!(container.tracks[0].declared_frames, 1);
         assert_eq!(container.tracks[0].segments.len(), 1);
         assert_eq!(container.tracks[0].frames(), 24);
     }

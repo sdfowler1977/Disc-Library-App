@@ -1840,8 +1840,11 @@ mod tests {
         .unwrap();
         let plain = read_media(&wave).expect("a wave file must read");
         assert_eq!(plain.audio.len(), 1);
-        assert_eq!(plain.audio[0].name, "English");
-        assert_eq!(plain.audio[0].source_pcm_bits, None);
+        // A wave carries no track name and reports the float depth it holds,
+        // while the 4X path names the stream and reports the depth the
+        // container declares. Neither label may leak into the other.
+        assert_eq!(plain.audio[0].name, "Sound");
+        assert_eq!(plain.audio[0].source_pcm_bits, Some(32));
 
         // A stream that declares itself but carries no segment is a scoped error.
         let silent = dir.path.join("silent.4xm");

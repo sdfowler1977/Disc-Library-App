@@ -152,6 +152,12 @@ fn stream_header(channels: usize, rate: u32, frames: u32) -> Vec<u8> {
 /// The container bytes: a `strk` under `HEAD` and every segment as a `snd_`
 /// under `MOVI`, nested the way a packed movie nests its frame lists.
 fn container_bytes(rate: u32, channels: usize, segments: &[Encoded]) -> Vec<u8> {
+    // The header declares the frames the segments really carry, so a report of
+    // what the container claims can be told apart from what it holds.
+    let declared: u32 = segments
+        .iter()
+        .map(|entry| entry.planes.first().map_or(0, |plane| plane.len() as u32))
+        .sum();
     let mut sound = Vec::new();
     for (index, entry) in segments.iter().enumerate() {
         let mut header = Vec::new();
@@ -168,7 +174,7 @@ fn container_bytes(rate: u32, channels: usize, segments: &[Encoded]) -> Vec<u8> 
     let mut payload = list(
         b"LIST",
         b"HEAD",
-        &chunk(b"strk", &stream_header(channels, rate, 0)),
+        &chunk(b"strk", &stream_header(channels, rate, declared)),
     );
     payload.extend(list(b"LIST", b"MOVI", &frames.concat()));
     let mut out = b"RIFF".to_vec();
@@ -348,7 +354,7 @@ fn cli_import_decodes_every_segment_and_matches_the_encoder() {
     assert_eq!(analysis["action"], "analyze");
     assert!(analysis["output"].is_null());
     assert_eq!(analysis["tracks"][0]["frames"], 1024);
-    assert_eq!(analysis["tracks"][0]["declared_frames"], 0);
+    assert_eq!(analysis["tracks"][0]["declared_frames"], 1024);
 }
 
 #[test]
@@ -366,8 +372,10 @@ fn cli_worker_counts_do_not_change_the_decoded_audio() {
         reference.push(entry.planes[0][frame % 256]);
         reference.push(entry.planes[1][frame % 256]);
     }
-    for workers in [1usize, 3, 1] {
-        let output = work.path(&format!("stereo-{workers}.wav"));
+    // The last pass repeats the first worker count: an import must be
+    // reproducible, and each pass keeps its own output to publish into.
+    for (pass, workers) in [1usize, 3, 1].into_iter().enumerate() {
+        let output = work.path(&format!("stereo-{pass}-{workers}.wav"));
         let reply = work
             .run(json!({
                 "source":source,"output":output,"workers":workers,
