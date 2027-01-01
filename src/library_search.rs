@@ -4040,4 +4040,77 @@ mod tests {
             broken_movie.display().to_string()
         );
     }
+
+    #[test]
+    fn library_search_reports_scoped_nfo_error_for_malformed_xml_name_while_matching_valid_sibling()
+    {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-malformed-xml-name-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good_movie = root.join("Valid Cinema (2025).mkv");
+        std::fs::write(&good_movie, b"untagged-valid-movie").unwrap();
+        std::fs::write(
+            good_movie.with_extension("nfo"),
+            "<movie><director>C\u{00E9}line Sciamma</director><actor><name>Ad\u{00E8}le Haenel</name></actor></movie>",
+        )
+        .unwrap();
+
+        let bad_name_movie = root.join("Malformed Name (2025).mkv");
+        std::fs::write(&bad_name_movie, b"untagged-bad-name-movie").unwrap();
+        std::fs::write(
+            bad_name_movie.with_extension("nfo"),
+            "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>",
+        )
+        .unwrap();
+
+        let config = Config {
+            catalog_dir: data.path.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        let search_ghost = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Ghost Person",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(search_ghost["include_nfo"], true);
+        assert_eq!(search_ghost["matched"], 0);
+        let errs = search_ghost["nfo_errors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["path"], bad_name_movie.display().to_string());
+        assert!(errs[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Invalid XML name"));
+
+        let search_valid = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Ad\u{00E8}le Haenel",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(search_valid["matched"], 1);
+        assert_eq!(
+            search_valid["results"][0]["path"],
+            good_movie.display().to_string()
+        );
+        assert_eq!(search_valid["nfo_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            search_valid["nfo_errors"][0]["path"],
+            bad_name_movie.display().to_string()
+        );
+    }
 }

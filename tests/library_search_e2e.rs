@@ -3491,3 +3491,154 @@ fn library_search_streams_over_16_mib_nfo_sidecar_for_direct_and_saved_searches_
     assert_eq!(rpc_errs.len(), 1);
     assert_eq!(rpc_errs[0]["path"], broken_mkv.display().to_string());
 }
+
+#[test]
+fn library_search_reports_scoped_nfo_error_for_malformed_xml_name_via_cli_and_served_rpc() {
+    let scratch = ScratchDir::new("nfo-malformed-xml-name-e2e");
+    let root = scratch.path().join("library");
+    let directory = scratch.path().join("catalog");
+    fs::create_dir_all(&root).unwrap();
+
+    // Real MKV paired with an NFO whose element name starts with U+200B (invalid XML 1.0 NameStartChar).
+    let bad_name_mkv = root.join("Bad Xml Name (2025).mkv");
+    fs::write(
+        &bad_name_mkv,
+        search_mkv(
+            "Bad Xml Name",
+            100.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1280, 720),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        bad_name_mkv.with_extension("nfo"),
+        "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>",
+    )
+    .unwrap();
+
+    // Real MKV paired with a valid Unicode-named XML NFO sidecar.
+    let valid_mkv = root.join("Valid Unicode Xml (2025).mkv");
+    fs::write(
+        &valid_mkv,
+        search_mkv(
+            "Valid Unicode Xml",
+            112.0,
+            &[
+                video_track(1, "V_MPEGH/ISO/HEVC", 1920, 1080),
+                audio_track(2, "A_AAC", *b"eng"),
+            ],
+            &[],
+        ),
+    )
+    .unwrap();
+    fs::write(
+        valid_mkv.with_extension("nfo"),
+        "<movie><\u{00C9}tiquette>ok</\u{00C9}tiquette><director>C\u{00E9}line Sciamma</director><actor><name>No\u{00E9}mie Merlant</name></actor></movie>",
+    )
+    .unwrap();
+
+    // CLI library_search reports scoped nfo_errors for malformed name without failing the valid sibling.
+    let cli_ghost = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "Ghost Person",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_ghost["include_nfo"], true);
+    assert_eq!(cli_ghost["matched"], 0);
+    let cli_errs = cli_ghost["nfo_errors"].as_array().unwrap();
+    assert_eq!(cli_errs.len(), 1);
+    assert_eq!(cli_errs[0]["path"], bad_name_mkv.display().to_string());
+    assert!(cli_errs[0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Invalid XML name"));
+
+    let cli_valid = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "actor": "No\u{00E9}mie Merlant",
+            "include_nfo": true
+        }),
+    );
+    assert_eq!(cli_valid["matched"], 1);
+    assert_eq!(
+        cli_valid["results"][0]["path"],
+        valid_mkv.display().to_string()
+    );
+    assert_eq!(cli_valid["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        cli_valid["nfo_errors"][0]["path"],
+        bad_name_mkv.display().to_string()
+    );
+
+    // Connected actor_director_tag_search CLI also reports the scoped malformed-name error.
+    let tag_out = bin_cmd(scratch.path())
+        .args([
+            "--actor-director-tag-search",
+            "search",
+            &json!({
+                "root": root,
+                "directory": directory,
+                "actor": "No\u{00E9}mie Merlant",
+                "include_nfo": true
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run actor_director_tag_search");
+    assert!(
+        tag_out.status.success(),
+        "actor_director_tag_search failed: {}",
+        String::from_utf8_lossy(&tag_out.stderr)
+    );
+    let tag_json: Value = serde_json::from_slice(&tag_out.stdout).unwrap();
+    assert_eq!(tag_json["matched"], 1);
+    assert_eq!(
+        tag_json["results"][0]["path"],
+        valid_mkv.display().to_string()
+    );
+    assert_eq!(tag_json["nfo_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tag_json["nfo_errors"][0]["path"],
+        bad_name_mkv.display().to_string()
+    );
+
+    // Served RPC library_search returns the exact same scoped nfo_errors.
+    let harness = ServeHarness::start(scratch.path());
+    let rpc_resp = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "actor": "Ghost Person",
+                "include_nfo": true
+            }
+        }),
+    );
+    assert_eq!(rpc_resp["isError"], false, "{}", rpc_error_text(&rpc_resp));
+    assert_eq!(rpc_resp["structuredContent"]["include_nfo"], true);
+    assert_eq!(rpc_resp["structuredContent"]["matched"], 0);
+    let rpc_errs = rpc_resp["structuredContent"]["nfo_errors"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rpc_errs.len(), 1);
+    assert_eq!(rpc_errs[0]["path"], bad_name_mkv.display().to_string());
+    assert!(rpc_errs[0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Invalid XML name"));
+}

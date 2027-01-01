@@ -1636,6 +1636,44 @@ fn xml_character(c: char) -> bool {
     )
 }
 
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4] NameStartChar`:
+/// `":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF] |`
+/// `[#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F] |`
+/// `[#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD] |`
+/// `[#x10000-#xEFFFF]`.
+fn xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// W3C Extensible Markup Language (XML) 1.0 (Fifth Edition), Section 2.3
+/// Common Syntactic Constructs, production `[4a] NameChar`:
+/// `NameStartChar | "-" | "." | [0-9] | #xB7 | [#x0300-#x036F] | [#x203F-#x2040]`.
+fn xml_name_char(c: char) -> bool {
+    xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
 /// UTF-8 sequence byte length for a leading byte per RFC 3629 Section 3.
 fn utf8_sequence_len(lead: u8) -> R<usize> {
     match lead {
@@ -1652,7 +1690,7 @@ fn utf8_sequence_len(lead: u8) -> R<usize> {
 /// entities).
 fn decode_xml_entity_body(body: &str) -> R<char> {
     if let Some(number) = body.strip_prefix('#') {
-        let code = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+        let code = if let Some(hex) = number.strip_prefix('x') {
             if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("Malformed numeric character reference &#x{hex}"));
             }
@@ -2127,46 +2165,64 @@ impl<Rd: Read> StreamingXmlCursor<Rd> {
         }
     }
 
-    fn skip_whitespace(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+    fn skip_whitespace(&mut self, mem: &mut NfoStreamMemory) -> R<bool> {
+        let mut skipped = false;
         loop {
             let bytes = self.chunk.as_bytes();
+            let start = self.pos;
             while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
             {
                 self.pos += 1;
             }
+            if self.pos > start {
+                skipped = true;
+            }
             if self.pos < self.chunk.len() {
-                return Ok(());
+                return Ok(skipped);
             }
             if !self.refill_append(mem)? {
-                return Ok(());
+                return Ok(skipped);
             }
         }
     }
 
+    fn peek_char(&mut self, mem: &mut NfoStreamMemory) -> R<Option<char>> {
+        if self.pos < self.chunk.len() || self.refill_append(mem)? {
+            Ok(self.chunk[self.pos..].chars().next())
+        } else {
+            Ok(None)
+        }
+    }
+
     fn read_name(&mut self, mem: &mut NfoStreamMemory) -> R<String> {
-        let Some(first) = self.peek_byte(mem)? else {
+        let Some(first) = self.peek_char(mem)? else {
             return Err("Invalid XML name".into());
         };
-        // Non-ASCII UTF-8 bytes are >= 0x80 (128) per RFC 3629 Section 3.
-        if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b':') || first >= 0x80) {
+        if !xml_name_start_char(first) {
             return Err("Invalid XML name".into());
         }
         let mut name = String::new();
+        let first_len = first.len_utf8();
+        if let Err(err) = mem.push_str(&mut name, &self.chunk[self.pos..self.pos + first_len]) {
+            mem.sub(name.len());
+            return Err(err);
+        }
+        self.pos += first_len;
         loop {
-            let bytes = self.chunk.as_bytes();
             let start = self.pos;
-            while self.pos < bytes.len() {
-                let b = bytes[self.pos];
-                if b.is_ascii_alphanumeric() || b >= 0x80 || matches!(b, b'_' | b'-' | b'.' | b':')
-                {
-                    self.pos += 1;
+            for c in self.chunk[start..].chars() {
+                if xml_name_char(c) {
+                    self.pos += c.len_utf8();
                 } else {
                     break;
                 }
             }
             if self.pos > start {
                 let part = &self.chunk[start..self.pos];
-                mem.push_str(&mut name, part)?;
+                if let Err(err) = mem.push_str(&mut name, part) {
+                    mem.sub(name.len());
+                    return Err(err);
+                }
             }
             if self.pos < self.chunk.len() {
                 break;
@@ -2175,10 +2231,19 @@ impl<Rd: Read> StreamingXmlCursor<Rd> {
                 break;
             }
         }
-        if name.is_empty() {
-            return Err("Expected an element name".into());
-        }
         Ok(name)
+    }
+
+    fn skip_processing_instruction(&mut self, mem: &mut NfoStreamMemory) -> R<()> {
+        let target = self.read_name(mem)?;
+        mem.sub(target.len());
+        if !self.consume_if_prefix(b"?>", mem)? {
+            if !self.skip_whitespace(mem)? {
+                return Err("Malformed processing instruction".into());
+            }
+            self.skip_until(b"?>", None, mem)?;
+        }
+        Ok(())
     }
 
     fn read_entity(&mut self, mem: &mut NfoStreamMemory) -> R<char> {
@@ -2516,7 +2581,7 @@ fn open_nfo_element<Rd: Read>(
     let mut seen_attrs_bytes: usize = 0;
 
     let self_closing = loop {
-        cursor.skip_whitespace(mem)?;
+        let had_ws = cursor.skip_whitespace(mem)?;
         let Some(b) = cursor.peek_byte(mem)? else {
             mem.sub(seen_attrs_bytes);
             return Err(format!("The <{}> element is not closed", frame.name));
@@ -2529,6 +2594,13 @@ fn open_nfo_element<Rd: Read>(
             cursor.pos += 1;
             cursor.expect_byte(b'>', mem)?;
             break true;
+        }
+        if !had_ws {
+            mem.sub(seen_attrs_bytes);
+            if seen_attrs.is_empty() {
+                return Err("Invalid XML name".into());
+            }
+            return Err("Malformed markup".into());
         }
         let key = cursor.read_name(mem)?;
         if seen_attrs.contains(&key) {
@@ -2739,7 +2811,7 @@ pub fn parse_nfo_credits_strict_reader<Rd: Read>(reader: Rd) -> R<NfoCredits> {
             }
             cursor.pos += 1;
             if cursor.consume_if_prefix(b"?", &mut mem)? {
-                cursor.skip_until(b"?>", None, &mut mem)?;
+                cursor.skip_processing_instruction(&mut mem)?;
                 continue;
             }
             if cursor.consume_if_prefix(b"!", &mut mem)? {
@@ -2792,7 +2864,7 @@ pub fn parse_nfo_credits_strict_reader<Rd: Read>(reader: Rd) -> R<NfoCredits> {
                     continue;
                 }
                 if cursor.consume_if_prefix(b"?", &mut mem)? {
-                    cursor.skip_until(b"?>", None, &mut mem)?;
+                    cursor.skip_processing_instruction(&mut mem)?;
                     continue;
                 }
                 open_nfo_element(&mut cursor, &mut stack, &mut collector, &mut mem)?;
@@ -4581,6 +4653,141 @@ mod tests {
             assert_eq!(credits.actors.len(), 2000);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nfo_credits_strict_reader_enforces_xml_1_0_name_rules() {
+        struct TinyChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+        impl<'a> Read for TinyChunkReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Exact audit defect case: U+200B is not a valid XML 1.0 NameStartChar or NameChar.
+        let zwsp_start = "<movie><\u{200B}actor><name>Ghost Person</name></\u{200B}actor></movie>";
+        for step in [1usize, 3, zwsp_start.len()] {
+            let err = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: zwsp_start.as_bytes(),
+                pos: 0,
+                step,
+            })
+            .expect_err("U+200B name-start must be rejected");
+            assert!(
+                err.contains("Invalid XML name"),
+                "expected Invalid XML name, got: {err}"
+            );
+        }
+
+        // UTF-16LE and UTF-16BE encoding of the same malformed name must also fail.
+        let mut zwsp_utf16_le = vec![0xFF, 0xFE];
+        let mut zwsp_utf16_be = vec![0xFE, 0xFF];
+        for unit in zwsp_start.encode_utf16() {
+            zwsp_utf16_le.extend_from_slice(&unit.to_le_bytes());
+            zwsp_utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert!(parse_nfo_credits_strict(&zwsp_utf16_le).is_err());
+        assert!(parse_nfo_credits_strict(&zwsp_utf16_be).is_err());
+
+        // Malformed XML 1.0 NameStartChar and NameChar boundaries across elements,
+        // attributes, closing tags, and processing instruction targets.
+        let invalid_cases = [
+            // Invalid NameStartChar: NameChar-only code points and excluded Unicode gaps.
+            "<movie><\u{00B7}tag/></movie>",
+            "<movie><\u{0300}tag/></movie>",
+            "<movie><\u{0301}tag/></movie>",
+            "<movie><\u{203F}tag/></movie>",
+            "<movie><\u{00A0}tag/></movie>",
+            "<movie><\u{00D7}tag/></movie>",
+            "<movie><\u{00F7}tag/></movie>",
+            "<movie><\u{037E}tag/></movie>",
+            "<movie><\u{2605}tag/></movie>",
+            "<movie><\u{3000}tag/></movie>",
+            "<movie><\u{FDD0}tag/></movie>",
+            "<movie><\u{F0000}tag/></movie>",
+            "<movie><0tag/></movie>",
+            "<movie><-tag/></movie>",
+            "<movie><.tag/></movie>",
+            // Invalid NameChar in continuation position.
+            "<movie><actor\u{200B}><name>Ghost</name></actor\u{200B}></movie>",
+            "<movie><actor\u{00D7}/></movie>",
+            "<movie><actor\u{3000}/></movie>",
+            "<movie><actor\u{F0000}/></movie>",
+            // Invalid attribute names and missing whitespace between attributes.
+            "<movie><actor \u{200B}name=\"Ghost\"/></movie>",
+            "<movie><actor name\u{200B}=\"Ghost\"/></movie>",
+            "<movie><actor a=\"1\"b=\"2\"/></movie>",
+            // Invalid closing tag names.
+            "<movie><actor></\u{200B}actor></movie>",
+            "<movie><actor></actor\u{200B}></movie>",
+            // Invalid processing instruction targets.
+            "<?\u{200B}pi data?><movie/>",
+            "<?pi\u{200B} data?><movie/>",
+            "<??><movie/>",
+            // Invalid uppercase hex prefix in XML 1.0 CharRef.
+            "<movie><director>&#X41;</director></movie>",
+        ];
+        for bad in invalid_cases {
+            assert!(
+                parse_nfo_credits_strict(bad.as_bytes()).is_err(),
+                "expected XML 1.0 name/syntax rejection for: {bad:?}"
+            );
+        }
+
+        // Valid XML 1.0 NameStartChar and NameChar boundaries must be accepted,
+        // including across 1-byte chunk boundaries, while extracting credits.
+        let valid_unicode = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<movie>",
+            "<\u{00C0}\u{00D6}\u{00D8}\u{00F6}\u{00F8}\u{02FF}/>",
+            "<\u{0370}\u{037D}\u{037F}\u{1FFF}\u{200C}\u{200D}/>",
+            "<\u{2070}\u{218F}\u{2C00}\u{2FEF}\u{3001}\u{D7FF}/>",
+            "<\u{F900}\u{FDCF}\u{FDF0}\u{FFFD}\u{10000}\u{EFFFF}/>",
+            "<e\u{0301}-\u{00B7}.\u{0300}\u{036F}\u{203F}\u{2040}09 attr_\u{00E9}=\"ok\"/>",
+            "<director>C\u{00E9}line Sciamma</director>",
+            "<actor><name>No\u{00E9}mie Merlant</name></actor>",
+            "</movie>"
+        );
+        for step in [1usize, 3, valid_unicode.len()] {
+            let credits = parse_nfo_credits_strict_reader(TinyChunkReader {
+                data: valid_unicode.as_bytes(),
+                pos: 0,
+                step,
+            })
+            .expect("valid XML 1.0 Unicode names must parse");
+            assert_eq!(credits.directors, vec!["Céline Sciamma"]);
+            assert_eq!(credits.actors, vec!["Noémie Merlant"]);
+        }
+
+        // Sidecar reader returns a scoped NfoSidecarError for malformed names.
+        let dir = std::env::temp_dir().join(format!(
+            "nfo-xml-name-rules-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_media = dir.join("Ghost.mkv");
+        std::fs::write(&bad_media, b"media").unwrap();
+        std::fs::write(bad_media.with_extension("nfo"), zwsp_start).unwrap();
+        let err = read_nfo_credits_sidecar(&bad_media, false)
+            .expect_err("malformed XML name sidecar must return scoped NfoSidecarError");
+        assert_eq!(err.path, bad_media.display().to_string());
+        assert_eq!(
+            err.nfo_path,
+            bad_media.with_extension("nfo").display().to_string()
+        );
+        assert!(err.error.contains("Invalid XML name"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
