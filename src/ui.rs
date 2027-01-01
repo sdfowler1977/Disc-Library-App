@@ -3069,6 +3069,7 @@ impl App {
         let allow_library_catalog = key == "lib:library"
             || key == "lib:playlists"
             || key == "lib:watch"
+            || key == "lib:versions"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
@@ -4005,6 +4006,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("media_versions_ui.rs");
 include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
