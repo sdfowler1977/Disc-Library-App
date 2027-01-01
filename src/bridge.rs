@@ -9223,7 +9223,8 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("source_url", json!({"type": "string"})),
         ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("source_auth_header", json!({"type": "string"})),
-        ("source_auth_token", json!({"type": "string"})),
+        ("source_auth_token", json!({"type": "string", "writeOnly": true})),
+        ("clear_auth_token", json!({"type": "boolean"})),
         ("timeout_ms", json!({"type": "integer", "minimum": 1})),
         ("stream", json!({"type": "boolean"})),
         ("item", json!({"type": "string"})),
@@ -9239,7 +9240,7 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("url_template", json!({"type": "string"})),
         ("format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("auth_header", json!({"type": "string"})),
-        ("auth_token", json!({"type": "string"})),
+        ("auth_token", json!({"type": "string", "writeOnly": true})),
         ("enabled", json!({"type": "boolean"})),
     ] {
         props.insert(k.to_owned(), v);
@@ -13656,6 +13657,16 @@ impl App for Desktop {
                     val.as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
                         .unwrap_or_else(|| val.to_json())
+                } else if desc.key == "library.credits.sources_json" {
+                    val.as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
+                        .unwrap_or_else(|| val.to_json())
                 } else {
                     val.to_json()
                 };
@@ -13918,6 +13929,10 @@ impl App for Desktop {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
                     }
+                } else if key == "library.credits.sources_json" {
+                    if let Some(raw) = applied.as_text() {
+                        let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json(raw);
+                    }
                 }
                 if let Some(device) = encode_device {
                     let mut guard = self.cfg.lock().unwrap();
@@ -14028,6 +14043,17 @@ impl App for Desktop {
                     applied
                         .as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
+                        .unwrap_or_else(|| applied.to_json())
+                } else if key == "library.credits.sources_json" {
+                    applied
+                        .as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
                         .unwrap_or_else(|| applied.to_json())
                 } else {
                     applied.to_json()
