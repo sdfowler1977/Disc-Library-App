@@ -8346,6 +8346,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         "transport_srt"
             | "audio_bitcrusher"
             | "job_notifications"
+            | "save_locations"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -10331,6 +10332,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         crate::operation_contract::check(name, request, false)?;
         return Ok(request.clone());
     }
+    // The save locations are a patch too: a configure call only changes the
+    // locations it names, and a preview or status reads without writing.
+    if name == "save_locations" {
+        crate::operation_contract::check(name, request, false)?;
+        return Ok(request.clone());
+    }
     merged_operation_fields(name, request, gui, false)
 }
 
@@ -12260,6 +12267,11 @@ fn run_operation_inner(
     if name == "job_notifications" {
         return notification_operation(&x);
     }
+    // The save locations are settings and previews only: no media policy,
+    // no media work, and no worker pool is consulted for them.
+    if name == "save_locations" {
+        return save_locations_operation(&x);
+    }
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -13575,6 +13587,82 @@ fn notification_operation(input: &Value) -> R<Value> {
     };
     report["operation"] = json!("job_notifications");
     report["action"] = action;
+    Ok(report)
+}
+
+/// The `save_locations` operation: report the configured audio and video
+/// save locations, change them at runtime, or preview the destination a
+/// completed conversion output would receive. Nothing here touches media.
+fn save_locations_operation(input: &Value) -> R<Value> {
+    use crate::save_locations::{SaveLocations, OPERATION};
+    use crate::settings_registry::SettingValue;
+    let mut fields = input
+        .as_object()
+        .ok_or("Expected save location fields")?
+        .clone();
+    let action = fields
+        .remove("action")
+        .unwrap_or_else(|| json!("status"));
+    let action = action
+        .as_str()
+        .ok_or("The save locations action must be text")?;
+    // Each action's field list is closed, so a misspelled field is refused
+    // here instead of silently changing a different part of the request.
+    let allowed = crate::save_locations::allowed_fields_for_action(action)?;
+    for key in fields.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "Unknown save_locations field {key:?} for action {action:?}"
+            ));
+        }
+    }
+    let mut report = match action {
+        "configure" => {
+            let audio = match fields.remove("audio_dir") {
+                Some(value) => Some(crate::save_locations::validate_directory(
+                    "audio_dir",
+                    &value,
+                )?),
+                None => None,
+            };
+            let video = match fields.remove("video_dir") {
+                Some(value) => Some(crate::save_locations::validate_directory(
+                    "video_dir",
+                    &value,
+                )?),
+                None => None,
+            };
+            let dir = crate::queue::home();
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            for (key, value) in [
+                (crate::save_locations::AUDIO_DIR_KEY, audio),
+                (crate::save_locations::VIDEO_DIR_KEY, video),
+            ] {
+                let Some(value) = value else {
+                    // A configure patch only changes the locations it names.
+                    continue;
+                };
+                let kind = settings
+                    .descriptor(key)
+                    .ok_or("Unknown save location setting")?
+                    .kind;
+                let value =
+                    SettingValue::from_json(&Value::String(value), kind).map_err(|e| e.to_string())?;
+                settings.set_user(key, value).map_err(|e| e.to_string())?;
+            }
+            save_studio_settings_unlocked(&settings, &dir)?;
+            crate::save_locations::status(&SaveLocations::from_settings(&settings)?)
+        }
+        "preview" => crate::save_locations::preview(&Value::Object(fields))?,
+        "status" => {
+            let config = SaveLocations::load()?;
+            crate::save_locations::status(&config)
+        }
+        _ => unreachable!("the action was validated above"),
+    };
+    report["operation"] = json!(OPERATION);
+    report["action"] = json!(action);
     Ok(report)
 }
 
