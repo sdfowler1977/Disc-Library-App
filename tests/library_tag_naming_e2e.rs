@@ -831,6 +831,10 @@ fn real_wave_tags_after_sound_and_served_collision_isolation() {
     use disc_library::audio_track_splitter::{audio_codecs::PcmTrack, stream};
     let library = Library::new("wave");
     let mut bytes = stream::write_wav(&PcmTrack::new(8000, 1, vec![0.25, -0.25, 0.0])).unwrap();
+    // RIFF WORD alignment adds a pad byte after odd-sized PCM before LIST.
+    if bytes.len() % 2 != 0 {
+        bytes.push(0);
+    }
     let mut info = b"INFO".to_vec();
     for (key, text) in [
         (b"INAM", "Dawn"),
@@ -907,4 +911,72 @@ fn two_sources_claiming_one_new_name_are_resolved_before_any_move() {
     assert_eq!(preview["plans"], applied["plans"]);
     assert_eq!(applied["renamed"], names.len());
     assert!(library.root.join("Common (2).mkv").is_file());
+}
+
+#[test]
+fn real_mp3_uses_embedded_metadata_and_keeps_missing_filename_fields() {
+    use disc_library::audio_track_splitter::{
+        audio_codecs::{mpeg_audio, PcmTrack},
+        tags::{prepend_id3v2, TrackTags},
+    };
+    let library = Library::new("mp3");
+    let track = PcmTrack::new(44100, 1, vec![0.0; 44100]);
+    let bytes = prepend_id3v2(
+        mpeg_audio::encode_mp3(&track, 128).unwrap(),
+        &TrackTags {
+            title: Some("Été / Matin".into()),
+            artist: Some("Studio".into()),
+            track_number: Some(105),
+            disc_number: Some(2),
+            year: Some(2025),
+            ..TrackTags::default()
+        },
+    );
+    let source = library.root.join("Other - Signals - 03 Mistake.mp3");
+    fs::write(&source, &bytes).unwrap();
+    let options = json!({"rules":"music_artist_album_track_title", "folders":"rule",
+        "template":"{disc}-{track:02} {title} ({year})"});
+    let preview = library.action("preview", options.clone());
+    let tags = &preview["plans"][0]["tags"];
+    assert_eq!(tags["title"], "Été / Matin");
+    assert_eq!(tags["album"], "Signals");
+    assert_eq!(tags["disc"], 2);
+    let applied = library.action("apply", options);
+    assert_eq!(preview["plans"], applied["plans"]);
+    assert_eq!(
+        fs::read(
+            library
+                .root
+                .join("Studio/Signals/2-105 Été _ Matin (2025).mp3")
+        )
+        .unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn workers_reuse_the_scan_order_across_nested_directories() {
+    let library = Library::new("directory-order");
+    for file in [
+        "West/Title.mkv",
+        "East/Inside/Title.mkv",
+        "East/Title.mkv",
+        "East.mkv",
+        "Before.mkv",
+    ] {
+        library.media(file);
+    }
+    let sequential = library.action("preview", json!({"rules":"title_only","workers":1}));
+    let multiple = library.action("preview", json!({"rules":"title_only","workers":2}));
+    assert_eq!(sequential["plans"], multiple["plans"]);
+    let paths: Vec<_> = sequential["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| Path::new(row["source"].as_str().unwrap()))
+        .collect();
+    assert!(paths.is_sorted());
+    assert_eq!(paths.len(), library.names().len());
+    let flat = library.action("preview", json!({"rules":"title_only","recursive":false}));
+    assert_eq!(flat["files"], 2);
 }

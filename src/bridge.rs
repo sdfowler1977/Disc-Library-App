@@ -12367,21 +12367,23 @@ fn operation_tool_media_version_grouping(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_library_tag_naming(entry: &mut V) {
     entry["inputSchema"]["additionalProperties"] = json!(false);
-    // A nonnegative worker count uses 0 for automatic selection (Config::default).
+    // Config::default uses 0 workers for automatic selection and empty templates.
+    // Explicit minLength 0 permits empty overrides in net::matches_schema_type.
+    // net::matches_schema_type defaults to 1 byte for a nonempty path, preset or rule ID.
     entry["inputSchema"]["properties"] = json!({
         "input":{"type":["object","string"]},
         "action":{"type":"string","enum":crate::library_tag_naming::ACTIONS},
-        "root":{"type":"string"},
-        "rules":{"type":["array","string"],"items":{"type":"string"}},
+        "root":{"type":"string","minLength":1},
+        "rules":{"type":["array","string"],"items":{"type":"string","minLength":1}},
         "folders":{"type":"string","enum":crate::library_tag_naming::FOLDERS},
         "collision":{"type":"string","enum":crate::library_tag_naming::COLLISIONS},
         "case":{"type":"string","enum":crate::library_tag_naming::CASES},
-        "separator":{"type":"string"},
+        "separator":{"type":"string","minLength":0},
         "recursive":{"type":"boolean"},
         "workers":{"type":"integer","minimum":0},
-        "template":{"type":"string"},
-        "folder_template":{"type":"string"},
-        "preset":{"type":"string"}
+        "template":{"type":"string","minLength":0},
+        "folder_template":{"type":"string","minLength":0},
+        "preset":{"type":"string","minLength":1}
     });
 }
 

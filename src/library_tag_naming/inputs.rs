@@ -21,7 +21,7 @@ pub(super) fn read(root: &Path, path: &Path) -> R<(MediaTags, Fields)> {
         if let Some(genre) = track.genre {
             fields.insert("genre", genre.into());
         }
-    } else if tags.kind != MediaKind::Music || episode(stem).is_some() {
+    } else {
         video(root, path, stem, &mut tags, &mut fields);
     }
     Ok((tags, fields))
@@ -89,45 +89,65 @@ fn providers(name: &str, scope: &'static str, fields: &mut Fields) -> String {
     clean
 }
 
-fn digits(text: &str) -> Option<(u32, &str)> {
-    let count = text.bytes().take_while(u8::is_ascii_digit).count();
-    Some((text[..count].parse().ok()?, &text[count..]))
+// Keep decimal strings through parsing and formatting. This avoids a digit
+// cutoff, even for values wider than the organizer's integer fields.
+fn digits(text: &str) -> Option<(&str, &str)> {
+    let len = text.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 {
+        return None;
+    }
+    let (value, rest) = text.split_at(len);
+    let normalized = value.trim_start_matches('0');
+    Some((
+        if normalized.is_empty() {
+            "0"
+        } else {
+            normalized
+        },
+        rest,
+    ))
 }
 
-fn season_episode(text: &str) -> Option<(u32, u32, &str)> {
+fn numeric(value: &str) -> Value {
+    // digits has already checked this decimal, including JSON leading zeros.
+    Value::Number(value.parse().expect("normalized decimal"))
+}
+
+fn season_episode(text: &str) -> Option<(&str, &str, &str)> {
     let (season, rest) = digits(text.strip_prefix('s').unwrap_or(text))?;
     let next = if text.starts_with('s') {
-        rest.trim_start_matches(['.', '_', ' ', '-'])
+        let marker = rest.trim_start_matches(['.', '_', ' ', '-']);
+        marker
             .strip_prefix('x')
-            .unwrap_or(rest.trim_start_matches(['.', '_', ' ', '-']))
+            .unwrap_or(marker)
             .strip_prefix('e')?
     } else {
         rest.strip_prefix('x')?
     };
     let (first, rest) = digits(next)?;
-    // Frame geometry is a picture attribute, not an episode.
+    // Exact progressive picture geometries in BT.1543, BT.709 and BT.2020,
+    // never thresholds on the season or episode.
     if !text.starts_with('s')
-        && (text.starts_with("1920x1080")
-            || text.starts_with("3840x2160")
-            || text.starts_with("1280x720")
-            || text.starts_with("7680x4320"))
+        && matches!(
+            (season, first),
+            ("1280", "720") | ("1920", "1080") | ("3840", "2160") | ("7680", "4320")
+        )
     {
         return None;
     }
     Some((season, first, rest))
 }
 
-// The catalog uses two-place minimum padding, matching S01E02 in the
-// episode naming reference. Longer numbers are never truncated.
-fn numbered(text: &str) -> Option<(u32, u32, &str, String, Option<u32>)> {
+// Minimum width 2 follows S01E02 in the episode naming reference.
+// Multi-Episode Files assigns ep01-ep04 to season 1.
+fn numbered(text: &str, fields: &mut Fields) -> Option<String> {
     let (season, first, mut rest) = if let Some(after) = text.strip_prefix("ep") {
         let (first, rest) = digits(after.trim_start_matches(['.', '_', ' ']))?;
-        // Episode naming reference, Multi-Episode Files: ep01-ep04 is Season 1.
-        (1, first, rest)
+        ("1", first, rest)
     } else {
         season_episode(text)?
     };
-    let mut label = format!("S{season:02}E{first:02}");
+    let mut label = format!("S{season:0>2}E{first:0>2}");
     let mut current = season;
     let mut last = None;
     loop {
@@ -154,17 +174,22 @@ fn numbered(text: &str) -> Option<(u32, u32, &str, String, Option<u32>)> {
             label.push('-');
         }
         if current != next_season {
-            label.push_str(&format!("S{next_season:02}"));
+            label.push_str(&format!("S{next_season:0>2}"));
             current = next_season;
         }
-        label.push_str(&format!("E{next:02}"));
+        label.push_str(&format!("E{next:0>2}"));
         last = Some(next);
         rest = tail;
     }
-    if rest.starts_with(|c: char| c.is_alphanumeric()) {
+    if rest.starts_with(char::is_alphanumeric) {
         return None;
     }
-    Some((season, first, rest, label, last))
+    fields.insert("season", numeric(season));
+    fields.insert("episode", numeric(first));
+    if let Some(last) = last {
+        fields.insert("episode_end", numeric(last));
+    }
+    Some(label)
 }
 
 // RFC 3339 §§5.6–5.7 and Appendix C: four-digit year, two-digit month
@@ -207,37 +232,42 @@ fn starts(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-fn episode(name: &str) -> Option<(usize, Option<u32>, Option<u32>, Fields)> {
+fn part(text: &str) -> Option<(&str, Value)> {
+    let token = ["part", "pt", "cd", "disc", "disk", "dvd", "split"]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))?
+        .trim_start_matches([' ', '.', '-', '_'])
+        .split(|ch: char| !ch.is_alphanumeric())
+        .next()?;
+    if let Some((n, "")) = digits(token) {
+        return Some((n, numeric(n)));
+    }
+    // TV Shows, Multiple Parts specifies the four letter suffixes a–d.
+    if matches!(token, "a" | "b" | "c" | "d") {
+        return Some((token, token.into()));
+    }
+    None
+}
+
+fn episode(name: &str) -> Option<(usize, Fields)> {
     let lower = name.to_ascii_lowercase();
     for (index, text) in starts(&lower) {
         let mut fields = Fields::new();
-        let (season, first, mut label) = if let Some((s, e, _, label, last)) = numbered(text) {
-            if let Some(last) = last {
-                fields.insert("episode_end", last.into());
-            }
-            (Some(s), Some(e), label)
+        let mut label = if let Some(label) = numbered(text, &mut fields) {
+            label
         } else if let Some((year, date)) = date(text) {
             fields.insert("date", date.clone().into());
             fields.insert("year", year.into());
-            (None, None, date)
+            date
         } else {
             continue;
         };
-        for (_, suffix) in starts(text) {
-            if let Some(part) = ["part", "pt", "cd", "disc", "disk", "dvd", "split"]
-                .iter()
-                .find_map(|p| suffix.strip_prefix(p))
-                .and_then(|v| digits(v.trim_start_matches([' ', '.', '-', '_'])))
-                .filter(|(_, tail)| !tail.starts_with(char::is_alphanumeric))
-                .map(|(n, _)| n)
-            {
-                fields.insert("part", part.into());
-                label.push_str(&format!(" Part {part}"));
-                break;
-            }
+        if let Some((suffix, value)) = starts(text).find_map(|(_, suffix)| part(suffix)) {
+            fields.insert("part", value);
+            label.push_str(&format!(" Part {suffix}"));
         }
         fields.insert("episode_label", label.into());
-        return Some((index, season, first, fields));
+        return Some((index, fields));
     }
     None
 }
@@ -254,7 +284,7 @@ fn video(root: &Path, path: &Path, stem: &str, tags: &mut MediaTags, fields: &mu
             .to_string_lossy()
             .into_owned()
     };
-    if let Some((index, season, first, mut extra)) = episode(&file) {
+    if let Some((index, mut extra)) = episode(&file) {
         if let Some(ids) = fields.get("file_provider_ids") {
             fields.insert("episode_provider_ids", ids.clone());
         }
@@ -272,14 +302,15 @@ fn video(root: &Path, path: &Path, stem: &str, tags: &mut MediaTags, fields: &mu
             .unwrap_or_default();
         let prefix = auto_tag_stem(file[..index].trim_end_matches([' ', '.', '_', '-']));
         tags.kind = MediaKind::Series;
-        tags.season = season;
-        tags.episode = first;
+        // The complete season and episode values travel in extra, even when the
+        // common media record cannot hold the full decimal.
+        tags.season = None;
+        tags.episode = None;
         tags.title = prefix.title.or(folder.title);
-        tags.year = prefix
-            .year
-            .or(folder.year)
-            .or_else(|| extra.remove("year")?.as_u64()?.try_into().ok());
-        extra.remove("year");
+        let air_year = extra
+            .remove("year")
+            .and_then(|v| v.as_u64()?.try_into().ok());
+        tags.year = prefix.year.or(folder.year).or(air_year);
         fields.extend(extra);
     } else if tags.kind == MediaKind::Movie {
         if let Some(dir) = parent {
@@ -288,5 +319,37 @@ fn video(root: &Path, path: &Path, stem: &str, tags: &mut MediaTags, fields: &mu
         if let Some(ids) = fields.get("file_provider_ids") {
             fields.insert("movie_provider_ids", ids.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_dates_require_real_days() {
+        assert!(episode("Daily 2023-02-29").is_none());
+        assert!(episode("Daily 1900-02-29").is_none());
+        assert!(episode("Daily 2020.04.31").is_none());
+        let (_, fields) = episode("Daily 29.02.2000 - pt-b").unwrap();
+        assert_eq!(fields["episode_label"], "2000-02-29 Part b");
+    }
+
+    #[test]
+    fn repeated_markers_and_long_decimals_are_lossless() {
+        for (text, expected) in [
+            ("Show S02.E03-S02E05", "S02E03-E05"),
+            ("Show S02xE05-07", "S02E05-E07"),
+            ("Show S2E5-part-1", "S02E05 Part 1"),
+            ("Show 1x2x3 DiscD", "S01E02E03 Part d"),
+            (
+                "Show s123456789012345678901e123456789012345678902",
+                "S123456789012345678901E123456789012345678902",
+            ),
+        ] {
+            let (_, fields) = episode(text).unwrap();
+            assert_eq!(fields["episode_label"], expected);
+        }
+        assert!(episode("Film 1920x1080").is_none());
     }
 }

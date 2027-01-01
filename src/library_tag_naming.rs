@@ -107,7 +107,7 @@ impl Scope {
     }
 }
 
-/// One naming rule: a template over the tags a file name states.
+/// One naming rule: a template over the tags a file supplies.
 #[derive(Clone, Copy, Debug)]
 pub struct Rule {
     /// The stable name of the rule.
@@ -132,7 +132,7 @@ const SERIES_FOLDER: &str = "{showtitle}/Season {season:02}";
 const MUSIC_FOLDER: &str = "{artist}/{album}";
 
 /// The naming rules the library ships with. The catalog uses minimum width 2
-/// for track numbers (03 in the music naming example in docs/library-tag-naming.md)
+/// for tracks (tracknumber,2 in the naming script reference, see docs/library-tag-naming.md)
 /// and season numbers (Season 01 in the TV shows naming reference).
 pub const CATALOG: &[Rule] = &[
     Rule {
@@ -270,6 +270,24 @@ pub const CATALOG: &[Rule] = &[
         scope: Scope::Movie,
         file_template: "{title} [{year}] [{resolution_p}]",
         folder_template: Some(MOVIE_FOLDER),
+    },
+    Rule {
+        id: "movie_title_year_ids",
+        name: "Movie title, year and identifiers",
+        description: "Include provider identifiers from the file or movie folder.",
+        scope: Scope::Movie,
+        file_template: "{title} ({year}) {movie_provider_ids}",
+        folder_template: Some("{title} ({year}) {movie_provider_ids}"),
+    },
+    Rule {
+        id: "series_show_episode_ids",
+        name: "Show, episode and identifiers",
+        description: "Keep episode, season and show identifiers at their respective levels.",
+        scope: Scope::Series,
+        file_template: "{showtitle} - {episode_label} {episode_provider_ids}",
+        folder_template: Some(
+            "{showtitle} {show_provider_ids}/Season {season:02} {season_provider_ids}",
+        ),
     },
     Rule {
         id: "series_show_season_episode",
@@ -866,11 +884,11 @@ struct Item {
 
 /// How many workers read the library: every core by default, and the count
 /// the caller names when it names one.
-fn worker_count(requested: u64) -> usize {
+fn worker_count(requested: u64) -> u64 {
     if requested == 0 {
-        crate::memory_budget::host_cpu_cores()
+        crate::memory_budget::host_cpu_cores() as u64
     } else {
-        requested as usize
+        requested
     }
 }
 
@@ -925,16 +943,31 @@ fn rendered_folder(
     let Some(template) = template else {
         return Ok(None);
     };
-    let template = if template == SERIES_FOLDER && values.contains_key("date") {
-        "{showtitle}/{year}"
+    let template = if config.folder_template.is_empty()
+        && values.contains_key("date")
+        && rule.scope == Scope::Series
+    {
+        if rule.id == "series_show_episode_ids" {
+            "{showtitle} {show_provider_ids}/{year} {season_provider_ids}"
+        } else {
+            "{showtitle}/{year}"
+        }
     } else {
         template
     };
-    let folder = render(template, values, &config.separator)?;
-    if folder.is_empty() {
-        return Ok(None);
+    // Render folder components separately. An absent artist or show title
+    // can omit a level without turning the remaining path into an absolute path.
+    if template.starts_with('/') {
+        return Err(format!("The library path {template} is absolute"));
     }
-    Ok(Some(PathBuf::from(folder)))
+    let mut folder = PathBuf::new();
+    for level in template.split('/') {
+        let name = render(level, values, &config.separator)?;
+        if !name.is_empty() {
+            folder.push(name);
+        }
+    }
+    Ok((!folder.as_os_str().is_empty()).then_some(folder))
 }
 
 fn plan(root: &Path, item: Item, config: &Config, rules: &[&Rule]) -> R<Plan> {
@@ -1084,7 +1117,12 @@ fn resolve_destination(
     claimed: &mut Claims,
 ) -> R<(PathBuf, &'static str)> {
     let key = path_key(destination);
-    let exists = destination.symlink_metadata().is_ok();
+    let occupied = |path: &Path| match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Cannot inspect {}: {e}", path.display())),
+    };
+    let exists = occupied(destination)?;
     if !exists && claimed.insert(key) {
         return Ok((destination.to_owned(), "write"));
     }
@@ -1113,7 +1151,7 @@ fn resolve_destination(
     loop {
         let candidate = destination.with_file_name(format!("{stem} ({counter}){extension}"));
         let candidate_key = path_key(&candidate);
-        if !candidate.symlink_metadata().is_ok() && claimed.insert(candidate_key) {
+        if !occupied(&candidate)? && claimed.insert(candidate_key) {
             return Ok((candidate, "rename"));
         }
         counter = counter
@@ -1353,6 +1391,14 @@ pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
             .map(|object| object)
             .unwrap_or(&Map::new()),
     )?;
+    if matches!(action.as_str(), "preview" | "apply") {
+        let root = library_root(request)?;
+        let asked = effective_config(request)?;
+        if asked.rules.is_empty() {
+            return Err("Choose at least one naming rule".into());
+        }
+        return work::operation(&root, &asked, &action, cancel);
+    }
     let config = crate::engine_cli::library_catalog_config();
     let dir = config.catalog_dir.clone();
     let state = read_state(&dir)?;
@@ -1427,14 +1473,6 @@ pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
                 "preset": name,
                 "presets": presets_value(&saved),
             }))
-        }
-        "preview" | "apply" => {
-            let root = library_root(request)?;
-            let asked = effective_config(request)?;
-            if asked.rules.is_empty() {
-                return Err("Choose at least one naming rule".into());
-            }
-            work::operation(&root, &asked, &action, cancel)
         }
         _ => Err(format!("The action {action:?} is not known")),
     }
@@ -1562,6 +1600,20 @@ mod tests {
         let mut values = tag_values(&tags);
         apply_case(&mut values, "lower");
         assert_eq!(render("{title}", &values, " - ").unwrap(), "the matrix");
+    }
+
+    #[test]
+    fn omitted_music_tags_do_not_create_absolute_folders() {
+        let rule = rule_by_id("music_artist_album_track_title").unwrap();
+        let config = Config {
+            folders: "rule".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            rendered_folder(rule, &config, &values(&[("album", "Signals")])).unwrap(),
+            Some(PathBuf::from("Signals"))
+        );
+        assert_eq!(rendered_folder(rule, &config, &values(&[])).unwrap(), None);
     }
 
     #[test]

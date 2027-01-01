@@ -72,7 +72,7 @@ fn resolve(mut plan: Plan, claimed: &mut Claims, collision: &str) -> R<Value> {
 fn preflight(
     root: &Path,
     config: &Config,
-    workers: usize,
+    workers: u64,
     cancel: Option<&AtomicBool>,
 ) -> R<Vec<Value>> {
     let rules = config.chosen();
@@ -89,7 +89,8 @@ fn preflight(
         rows.push(resolve(next?, &mut claimed, &config.collision)?);
         Ok(())
     };
-    // Rendezvous channels keep one file in flight per active worker. Workers
+    // std::sync::mpsc::sync_channel(0) is a rendezvous with zero buffered
+    // messages, keeping one file in flight per active worker. Workers
     // start on demand and are reused. Drain in input order, even for ties.
     std::thread::scope(|scope| -> R<()> {
         let mut active: VecDeque<Worker> = VecDeque::new();
@@ -101,7 +102,7 @@ fn preflight(
         };
         let mut can_spawn = true;
         scan(root, config.recursive, cancel, |path| {
-            if can_spawn && active.len() < workers {
+            if can_spawn && (active.len() as u64) < workers {
                 let (input, paths) = sync_channel(0);
                 let (results, output) = sync_channel(0);
                 let run = &run;
