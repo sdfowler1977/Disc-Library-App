@@ -15,7 +15,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type R<T> = Result<T, String>;
@@ -72,6 +73,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "write_nfo",
     "timeout_ms",
     "workers",
+    "source_workers",
     "metadata_source",
 ];
 
@@ -693,10 +695,10 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     .ok_or_else(|| format!("{NAME}: saved default timeout_ms must be > 0"))?;
                 let _ = n;
             }
-            "workers" => {
+            "workers" | "source_workers" => {
                 value
                     .as_u64()
-                    .ok_or_else(|| format!("{NAME}: saved default workers must be >= 0"))?;
+                    .ok_or_else(|| format!("{NAME}: saved default {key} must be >= 0"))?;
             }
             "metadata_source" => {
                 let s = value.as_str().ok_or_else(|| {
@@ -1342,6 +1344,284 @@ pub fn parse_online_json_records(value: &Value, source_name: &str) -> Vec<Online
         _ => {}
     }
     out
+}
+
+/// One configured metadata source fetch task for concurrent execution.
+#[derive(Debug, Clone)]
+pub struct MetadataFetchTask {
+    pub source: MetadataSource,
+    pub url: String,
+    pub timeout: Duration,
+}
+
+/// Incremental event emitted while fetching multiple metadata sources concurrently.
+#[derive(Debug, Clone)]
+pub enum ConcurrentFetchEvent {
+    Record {
+        source_index: usize,
+        record_index: usize,
+        record: OnlineTitleRecord,
+    },
+    SourceError {
+        source_index: usize,
+        source_name: String,
+        error: String,
+    },
+}
+
+/// Measured execution summary of a concurrent multi-source metadata fetch run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcurrentFetchStats {
+    pub total_sources: usize,
+    pub worker_count: usize,
+    pub peak_in_flight: usize,
+    pub records_fetched: usize,
+    pub failed_sources: usize,
+}
+
+/// Fetch multiple metadata sources concurrently across up to `requested_workers`
+/// threads (honoring explicit user worker counts without capping them to CPU
+/// core count, bounded only by the number of source tasks).
+///
+/// Records and per-source errors are streamed to `on_event` on the caller's
+/// thread as soon as they arrive. One failing source emits a scoped
+/// [`ConcurrentFetchEvent::SourceError`] and never discards results from other
+/// sources.
+pub fn fetch_multiple_sources_concurrent(
+    tasks: &[MetadataFetchTask],
+    requested_workers: usize,
+    cancel: Option<&AtomicBool>,
+    on_event: &mut dyn FnMut(ConcurrentFetchEvent) -> R<()>,
+) -> R<ConcurrentFetchStats> {
+    if tasks.is_empty() {
+        return Ok(ConcurrentFetchStats::default());
+    }
+    check_cancelled(cancel)?;
+
+    let pool = requested_workers.max(1).min(tasks.len());
+    if pool <= 1 {
+        let mut records_fetched = 0usize;
+        let mut failed_sources = 0usize;
+        for (source_index, task) in tasks.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let mut record_index = 0usize;
+            let mut callback_err: Option<String> = None;
+            let res = fetch_online_records_streaming(
+                &task.source,
+                &task.url,
+                task.timeout,
+                cancel,
+                &mut |record| {
+                    let seq = record_index;
+                    record_index += 1;
+                    records_fetched += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                        source_index,
+                        record_index: seq,
+                        record,
+                    }) {
+                        callback_err = Some(err.clone());
+                        return Err(err);
+                    }
+                    Ok(())
+                },
+            );
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            if let Err(err_msg) = res {
+                check_cancelled(cancel)?;
+                failed_sources += 1;
+                on_event(ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name: task.source.name.clone(),
+                    error: err_msg,
+                })?;
+            }
+        }
+        return Ok(ConcurrentFetchStats {
+            total_sources: tasks.len(),
+            worker_count: 1,
+            peak_in_flight: 1,
+            records_fetched,
+            failed_sources,
+        });
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let in_flight = AtomicUsize::new(0);
+    let peak_in_flight = AtomicUsize::new(0);
+    let effective_cancel =
+        AtomicBool::new(cancel.is_some_and(|flag| flag.load(Ordering::Acquire)));
+    let (tx, rx) = mpsc::channel::<ConcurrentFetchEvent>();
+
+    let mut spawned = 0usize;
+    let mut records_fetched = 0usize;
+    let mut failed_sources = 0usize;
+    let mut callback_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..pool {
+            let tx_worker = tx.clone();
+            let tasks_ref = tasks;
+            let next_ref = &next_index;
+            let in_flight_ref = &in_flight;
+            let peak_ref = &peak_in_flight;
+            let cancel_ref = &effective_cancel;
+            let ext_cancel = cancel;
+            let spawn_result = std::thread::Builder::new()
+                .name("metadata-fetch".to_owned())
+                .spawn_scoped(scope, move || loop {
+                    if cancel_ref.load(Ordering::Acquire)
+                        || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || disc_os_ffi::fs::shutdown_requested()
+                    {
+                        break;
+                    }
+                    let source_index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if source_index >= tasks_ref.len() {
+                        break;
+                    }
+                    let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_ref.fetch_max(active, Ordering::AcqRel);
+
+                    let task = &tasks_ref[source_index];
+                    let mut record_index = 0usize;
+                    let res = fetch_online_records_streaming(
+                        &task.source,
+                        &task.url,
+                        task.timeout,
+                        Some(cancel_ref),
+                        &mut |record| {
+                            let seq = record_index;
+                            record_index += 1;
+                            tx_worker
+                                .send(ConcurrentFetchEvent::Record {
+                                    source_index,
+                                    record_index: seq,
+                                    record,
+                                })
+                                .map_err(|_| format!("{NAME}: cancelled"))
+                        },
+                    );
+                    in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+
+                    if let Err(err_msg) = res {
+                        let is_cancelled = cancel_ref.load(Ordering::Acquire)
+                            || ext_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || disc_os_ffi::fs::shutdown_requested();
+                        if !is_cancelled {
+                            let _ = tx_worker.send(ConcurrentFetchEvent::SourceError {
+                                source_index,
+                                source_name: task.source.name.clone(),
+                                error: err_msg,
+                            });
+                        }
+                    }
+                });
+            if spawn_result.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        drop(tx);
+
+        if spawned == 0 {
+            drop(rx);
+            // Graceful fallback to sequential execution on the caller thread
+            // if the OS refused every worker thread spawn.
+            for (source_index, task) in tasks.iter().enumerate() {
+                if let Err(err) = check_cancelled(cancel) {
+                    callback_err = Some(err);
+                    break;
+                }
+                let mut record_index = 0usize;
+                let mut local_cb_err: Option<String> = None;
+                let res = fetch_online_records_streaming(
+                    &task.source,
+                    &task.url,
+                    task.timeout,
+                    cancel,
+                    &mut |record| {
+                        let seq = record_index;
+                        record_index += 1;
+                        records_fetched += 1;
+                        if let Err(err) = on_event(ConcurrentFetchEvent::Record {
+                            source_index,
+                            record_index: seq,
+                            record,
+                        }) {
+                            local_cb_err = Some(err.clone());
+                            return Err(err);
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some(err) = local_cb_err {
+                    callback_err = Some(err);
+                    break;
+                }
+                if let Err(err_msg) = res {
+                    if let Err(err) = check_cancelled(cancel) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                    failed_sources += 1;
+                    if let Err(err) = on_event(ConcurrentFetchEvent::SourceError {
+                        source_index,
+                        source_name: task.source.name.clone(),
+                        error: err_msg,
+                    }) {
+                        callback_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            peak_in_flight.store(1, Ordering::Release);
+            spawned = 1;
+            return;
+        }
+
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || disc_os_ffi::fs::shutdown_requested()
+            {
+                effective_cancel.store(true, Ordering::Release);
+                callback_err = Some(format!("{NAME}: cancelled"));
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => {
+                    match &event {
+                        ConcurrentFetchEvent::Record { .. } => records_fetched += 1,
+                        ConcurrentFetchEvent::SourceError { .. } => failed_sources += 1,
+                    }
+                    if let Err(err) = on_event(event) {
+                        effective_cancel.store(true, Ordering::Release);
+                        callback_err = Some(err);
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(rx);
+    });
+
+    if let Some(err) = callback_err {
+        return Err(err);
+    }
+    check_cancelled(cancel)?;
+
+    Ok(ConcurrentFetchStats {
+        total_sources: tasks.len(),
+        worker_count: spawned,
+        peak_in_flight: peak_in_flight.load(Ordering::Acquire),
+        records_fetched,
+        failed_sources,
+    })
 }
 
 /// Fetch records from a configured online metadata source (`http://`,
@@ -2159,5 +2439,204 @@ mod tests {
         assert_eq!(records[0].actors.len(), 2);
         assert_eq!(records[0].actors[0].name, "Amy Adams");
         assert_eq!(records[0].actors[0].role.as_deref(), Some("Louise Banks"));
+    }
+
+    #[test]
+    fn validate_defaults_accepts_source_workers_and_rejects_invalid() {
+        let mut ok = Map::new();
+        ok.insert("source_workers".into(), json!(0));
+        ok.insert("workers".into(), json!(12));
+        validate_defaults(&ok).unwrap();
+
+        let mut uncapped = Map::new();
+        uncapped.insert("source_workers".into(), json!(64));
+        validate_defaults(&uncapped).unwrap();
+
+        let mut neg = Map::new();
+        neg.insert("source_workers".into(), json!(-1));
+        assert!(validate_defaults(&neg).is_err());
+
+        let mut bad_type = Map::new();
+        bad_type.insert("source_workers".into(), json!("fast"));
+        assert!(validate_defaults(&bad_type).is_err());
+    }
+
+    #[test]
+    fn fetch_multiple_sources_concurrent_runs_in_parallel_and_isolates_failures() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct Rendezvous {
+            state: Mutex<(usize, usize)>, // (active, max_active)
+            cvar: Condvar,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let rendezvous = Arc::new(Rendezvous {
+            state: Mutex::new((0, 0)),
+            cvar: Condvar::new(),
+        });
+        let rv_bg = rendezvous.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let rv = rv_bg.clone();
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/fail") {
+                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            if path.starts_with("/barrier/") {
+                                let mut guard = rv.state.lock().unwrap();
+                                guard.0 += 1;
+                                if guard.0 > guard.1 {
+                                    guard.1 = guard.0;
+                                }
+                                rv.cvar.notify_all();
+                                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                                while guard.1 < 3 {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (g, _) = rv
+                                        .cvar
+                                        .wait_timeout(guard, deadline - now)
+                                        .unwrap();
+                                    guard = g;
+                                }
+                                let reached = guard.1 >= 3;
+                                drop(guard);
+                                if !reached {
+                                    let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 14\r\nConnection: close\r\n\r\nnot concurrent";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let mut guard = rv.state.lock().unwrap();
+                                    guard.0 = guard.0.saturating_sub(1);
+                                    return;
+                                }
+                                // Stagger completion so gamma finishes before alpha, proving out-of-order safety.
+                                let delay_ms = if path.contains("alpha") {
+                                    45
+                                } else if path.contains("beta") {
+                                    20
+                                } else {
+                                    0
+                                };
+                                if delay_ms > 0 {
+                                    std::thread::sleep(Duration::from_millis(delay_ms));
+                                }
+                                let title = if path.contains("alpha") {
+                                    "Alpha Film"
+                                } else if path.contains("beta") {
+                                    "Beta Film"
+                                } else {
+                                    "Gamma Film"
+                                };
+                                let body = json!({
+                                    "results": [{
+                                        "title": title,
+                                        "year": 2021,
+                                        "directors": ["Denis Villeneuve"],
+                                        "actors": [{"name": "Amy Adams", "role": "Lead"}]
+                                    }]
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let mut guard = rv.state.lock().unwrap();
+                                guard.0 = guard.0.saturating_sub(1);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let make_task = |name: &str, route: &str| MetadataFetchTask {
+            source: MetadataSource {
+                name: name.to_owned(),
+                url_template: format!("http://127.0.0.1:{port}{route}"),
+                format: "json".to_owned(),
+                auth_header: None,
+                auth_token: None,
+                timeout_ms: Some(5000),
+                enabled: true,
+            },
+            url: format!("http://127.0.0.1:{port}{route}"),
+            timeout: Duration::from_secs(5),
+        };
+
+        let tasks = vec![
+            make_task("alpha", "/barrier/alpha"),
+            make_task("broken", "/fail"),
+            make_task("beta", "/barrier/beta"),
+            make_task("gamma", "/barrier/gamma"),
+        ];
+
+        let mut records: Vec<(usize, usize, String)> = Vec::new();
+        let mut errors: Vec<(usize, String)> = Vec::new();
+        let stats = fetch_multiple_sources_concurrent(&tasks, 4, None, &mut |ev| {
+            match ev {
+                ConcurrentFetchEvent::Record {
+                    source_index,
+                    record_index,
+                    record,
+                } => records.push((source_index, record_index, record.title)),
+                ConcurrentFetchEvent::SourceError {
+                    source_index,
+                    source_name,
+                    ..
+                } => errors.push((source_index, source_name)),
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let observed_max = rendezvous.state.lock().unwrap().1;
+        assert!(
+            observed_max >= 3,
+            "server must observe >= 3 simultaneous in-flight fetches, got {observed_max}"
+        );
+        assert_eq!(stats.total_sources, 4);
+        assert_eq!(stats.worker_count, 4);
+        assert!(stats.peak_in_flight >= 3, "stats: {stats:?}");
+        assert_eq!(stats.records_fetched, 3);
+        assert_eq!(stats.failed_sources, 1);
+
+        records.sort_by_key(|(si, ri, _)| (*si, *ri));
+        let titles: Vec<&str> = records.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha Film", "Beta Film", "Gamma Film"]);
+        assert_eq!(errors, vec![(1, "broken".to_owned())]);
     }
 }

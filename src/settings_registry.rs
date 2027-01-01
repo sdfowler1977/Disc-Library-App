@@ -8026,8 +8026,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "actor_director_tag_search",
-        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
-        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
+        "Search library media by actor and director (local catalog default with optional user-triggered concurrent online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0,"source_workers":0}"#,
     ),
     (
         "media_metadata",
@@ -15593,6 +15593,16 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "library.credits.workers",
         "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.source_workers",
+        "Parallel workers for concurrent online metadata source fetching (zero uses automatic or library.credits.workers)",
         ValueType::Int,
         Unit::Count,
         DefaultSpec::Int(0),

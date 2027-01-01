@@ -13127,6 +13127,23 @@ fn operation_result_lines(
                             "Scope: {scope}   ·   Local matches: {matched}   ·   Online matches: {online_matched}   ·   Streamed: {streamed}   ·   Workers: {workers}"
                         ),
                     );
+                    let active_source_workers = resp["active_source_workers"].as_u64().unwrap_or(0);
+                    if active_source_workers > 0 {
+                        let source_workers = resp["source_workers"].as_u64().unwrap_or(workers);
+                        let peak_concurrent =
+                            resp["peak_concurrent_sources"].as_u64().unwrap_or(0);
+                        let queried_count = resp["queried_sources"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let status = resp["online_status"].as_str().unwrap_or("queried");
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Sources: {queried_count} ({status})   ·   Source workers: {source_workers} ({active_source_workers} active, peak {peak_concurrent} concurrent)"
+                            ),
+                        );
+                    }
                     for err in resp["source_errors"].as_array().into_iter().flatten() {
                         let src = err["source"].as_str().unwrap_or("source");
                         let msg = err["error"].as_str().unwrap_or("error");
@@ -17942,7 +17959,7 @@ impl OperationPanel {
                 "choice" if self.kind == "library_export" && key == "kinds" => {
                     OperationValue::String(raw.to_owned())
                 }
-                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors") => {
+                "array" if self.kind == "actor_director_tag_search" && matches!(key, "actors" | "directors" | "metadata_sources") => {
                     if raw.trim_start().starts_with('[') {
                         serde_json::from_str::<OperationValue>(raw)
                             .map_err(|e| format!("{key} must be valid JSON array or comma-separated names: {e}"))?
@@ -25876,7 +25893,7 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("keyframe_restoration", _) => "Choose keyframes or start at each shot. Corrections follow motion until the next scene cut.",
-            ("actor_director_tag_search", "online_search") => "Query a configured metadata source explicitly by actor, director or title. Local library files remain untouched.",
+            ("actor_director_tag_search", "online_search") => "Query configured metadata sources concurrently by actor, director or title. Local library files remain untouched.",
             ("actor_director_tag_search", "apply_credits") => "Apply selected online credits to a library item. Existing user edits are preserved unless overwrite is explicitly confirmed.",
             ("actor_director_tag_search", "edit_credits") => "Save manual actor and director credits on a library item and mark them as protected user edits.",
             ("actor_director_tag_search", "sources") => "List, add or remove configured online metadata sources for optional credit lookup.",
@@ -56571,6 +56588,151 @@ mod operation_tests {
                 .any(|l| l.contains("User edits preserved")),
             "{conflict_lines:?}"
         );
+
+        // Concurrent multi-source online_search through the Operations UI
+        // wires `metadata_sources` and `source_workers` and isolates failing sources.
+        {
+            use std::io::{Read as _, Write as _};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Condvar, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let rv = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+            let rv_bg = rv.clone();
+
+            let server = std::thread::spawn(move || {
+                let mut handlers = Vec::new();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let rv_conn = rv_bg.clone();
+                            handlers.push(std::thread::spawn(move || {
+                                let _ = stream
+                                    .set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                                let mut buf = [0u8; 2048];
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let path = req
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/");
+                                if path.starts_with("/fail") {
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+                                let (lock, cvar) = &*rv_conn;
+                                let mut g = lock.lock().unwrap();
+                                g.0 += 1;
+                                if g.0 > g.1 {
+                                    g.1 = g.0;
+                                }
+                                cvar.notify_all();
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(4);
+                                while g.1 < 2 {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (next_g, _) =
+                                        cvar.wait_timeout(g, deadline - now).unwrap();
+                                    g = next_g;
+                                }
+                                let ok_rv = g.1 >= 2;
+                                drop(g);
+                                if !ok_rv {
+                                    let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+                                let title = if path.contains("one") {
+                                    "Arrival"
+                                } else {
+                                    "Dune"
+                                };
+                                let body = json!({
+                                    "results": [{
+                                        "title": title,
+                                        "year": 2021,
+                                        "directors": ["Denis Villeneuve"],
+                                        "actors": [{"name": "Amy Adams", "role": "Lead"}]
+                                    }]
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let mut g = lock.lock().unwrap();
+                                g.0 = g.0.saturating_sub(1);
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for h in handlers {
+                    let _ = h.join();
+                }
+            });
+
+            app.action("op:action:online_search").unwrap();
+            *app.operation.field_mut("director").unwrap() = "Denis Villeneuve".into();
+            *app.operation.field_mut("metadata_sources").unwrap() = format!(
+                "http://127.0.0.1:{port}/one, http://127.0.0.1:{port}/fail, http://127.0.0.1:{port}/two"
+            );
+            *app.operation.field_mut("source_workers").unwrap() = "3".into();
+            let online_payload = app.operation.payload().unwrap();
+            let parsed_online_payload: OperationValue =
+                serde_json::from_str(&online_payload).unwrap();
+            assert_eq!(parsed_online_payload["source_workers"], 3);
+            assert_eq!(
+                parsed_online_payload["metadata_sources"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            let online_resp =
+                crate::engine_cli::gui_operation("actor_director_tag_search", &online_payload)
+                    .unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let _ = server.join();
+
+            assert_eq!(online_resp["online_status"], "partial");
+            assert_eq!(online_resp["matched"], 2);
+            assert_eq!(online_resp["source_workers"], 3);
+            assert_eq!(online_resp["active_source_workers"], 3);
+            assert!(
+                online_resp["peak_concurrent_sources"].as_u64().unwrap() >= 2,
+                "{online_resp}"
+            );
+            assert_eq!(online_resp["source_errors"].as_array().unwrap().len(), 1);
+            let (online_lines, _) =
+                operation_result_lines("actor_director_tag_search", Some(&online_resp), "")
+                    .unwrap();
+            assert!(
+                online_lines
+                    .iter()
+                    .any(|l| l.contains("Source workers: 3") && l.contains("concurrent")),
+                "{online_lines:?}"
+            );
+            assert!(
+                online_lines.iter().any(|l| l.contains("Source error")),
+                "{online_lines:?}"
+            );
+        }
 
         // Library Search Filters popup exposes distinct Actor and Director inputs.
         app.page = Page::Library;

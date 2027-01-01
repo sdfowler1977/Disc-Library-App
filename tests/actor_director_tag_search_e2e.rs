@@ -1104,3 +1104,459 @@ fn served_rpc_streaming_and_scoped_failure_isolation_and_widget_diagnostics() {
         String::from_utf8_lossy(&diag.stderr)
     );
 }
+
+/// Multi-threaded loopback HTTP/1.1 metadata server that enforces a real
+/// concurrency rendezvous across simultaneous connections so sequential
+/// fetching would time out while concurrent fetching completes immediately.
+struct ConcurrentBarrierServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    peak_in_flight: Arc<AtomicUsize>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ConcurrentBarrierServer {
+    fn start(required_concurrent: usize) -> Self {
+        use std::sync::{Condvar, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_bg = peak_in_flight.clone();
+        let rendezvous = Arc::new((Mutex::new((0usize, 0usize, 0usize)), Condvar::new()));
+        let rv_bg = rendezvous.clone();
+
+        let handle = thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let rv = rv_bg.clone();
+                        let peak = peak_bg.clone();
+                        conns.push(thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req_text = String::from_utf8_lossy(&buf[..n]);
+                            let path = req_text
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            assert!(
+                                !req_text.to_ascii_lowercase().contains("user-agent:"),
+                                "metadata request must omit User-Agent header: {req_text}"
+                            );
+
+                            if path.starts_with("/fail") {
+                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+
+                            let is_barrier = path.starts_with("/barrier/");
+                            if is_barrier {
+                                let (lock, cvar) = &*rv;
+                                let mut guard = lock.lock().unwrap();
+                                // tuple = (in_flight, arrived_in_gen, generation)
+                                guard.0 += 1;
+                                peak.fetch_max(guard.0, Ordering::AcqRel);
+                                let my_gen = guard.2;
+                                guard.1 += 1;
+                                if guard.1 >= required_concurrent {
+                                    guard.2 += 1;
+                                    guard.1 = 0;
+                                    cvar.notify_all();
+                                } else {
+                                    let deadline =
+                                        std::time::Instant::now() + Duration::from_secs(4);
+                                    while guard.2 == my_gen {
+                                        let now = std::time::Instant::now();
+                                        if now >= deadline {
+                                            break;
+                                        }
+                                        let (next_g, _) =
+                                            cvar.wait_timeout(guard, deadline - now).unwrap();
+                                        guard = next_g;
+                                    }
+                                }
+                                let reached = guard.2 > my_gen;
+                                drop(guard);
+                                if !reached {
+                                    let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 14\r\nConnection: close\r\n\r\nnot concurrent";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let mut g = lock.lock().unwrap();
+                                    g.0 = g.0.saturating_sub(1);
+                                    return;
+                                }
+                                // Stagger completion in reverse order (alpha slowest, gamma fastest)
+                                // so deterministic result ordering is actively tested.
+                                if path.contains("alpha") {
+                                    thread::sleep(Duration::from_millis(60));
+                                } else if path.contains("beta") {
+                                    thread::sleep(Duration::from_millis(25));
+                                }
+                            }
+
+                            if path.contains("gamma") {
+                                let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movies>
+  <movie>
+    <id>gamma-1</id>
+    <title>Sicario</title>
+    <year>2015</year>
+    <director>Denis Villeneuve</director>
+    <actor><name>Emily Blunt</name><role>Kate Macer</role></actor>
+  </movie>
+</movies>"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    xml.len(),
+                                    xml
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            } else if path.contains("beta") {
+                                let line = json!({
+                                    "id": "beta-1",
+                                    "title": "Blade Runner 2049",
+                                    "year": 2017,
+                                    "directors": ["Denis Villeneuve"],
+                                    "actors": [{"name": "Ryan Gosling", "role": "K"}]
+                                })
+                                .to_string();
+                                let payload = format!("{line}\n");
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            } else {
+                                let body = json!({
+                                    "results": [{
+                                        "id": "alpha-1",
+                                        "title": "Dune",
+                                        "year": 2021,
+                                        "directors": ["Denis Villeneuve"],
+                                        "actors": [{"name": "Timothée Chalamet", "role": "Paul Atreides"}]
+                                    }]
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+
+                            if is_barrier {
+                                let (lock, _) = &*rv;
+                                let mut g = lock.lock().unwrap();
+                                g.0 = g.0.saturating_sub(1);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            peak_in_flight,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for ConcurrentBarrierServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn concurrent_multi_source_fetching_cli_rpc_and_scoped_failure_isolation() {
+    let scratch = ScratchDir::new("concurrent-e2e");
+    let data = scratch.path.join("data");
+    let root = scratch.path.join("library");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+
+    fs::write(
+        root.join("Dune (2021).mp4"),
+        build_tagged_mp4("Dune", "2021", &["Denis Villeneuve"], &["Timothée Chalamet"]),
+    )
+    .unwrap();
+
+    // 1. Default multicore concurrent fetching (no explicit workers or source_workers):
+    // uses a 2-source barrier so it proves default concurrency on any >= 2-core host.
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores >= 2 {
+        let default_server = ConcurrentBarrierServer::start(2);
+        let default_online = run_cli_json(
+            &data,
+            &[
+                "--actor-director-tag-search",
+                "online_search",
+                &json!({
+                    "director": "Denis Villeneuve",
+                    "metadata_sources": [
+                        format!("{}/barrier/alpha", default_server.base_url()),
+                        format!("{}/barrier/beta", default_server.base_url())
+                    ]
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(default_online["online_status"], "queried");
+        assert_eq!(default_online["matched"], 2);
+        assert!(
+            default_online["source_workers"].as_u64().unwrap() >= 2,
+            "default multicore mode must allocate >= 2 source workers: {default_online}"
+        );
+        assert!(
+            default_online["peak_concurrent_sources"].as_u64().unwrap() >= 2,
+            "{default_online}"
+        );
+        assert!(
+            default_server.peak_in_flight.load(Ordering::Acquire) >= 2,
+            "server must observe >= 2 simultaneous requests under default multicore workers"
+        );
+        let titles: Vec<&str> = default_online["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec!["Dune", "Blade Runner 2049"]);
+    }
+
+    // 2. Configure 4 enabled sources in settings (alpha JSON, broken 503, beta NDJSON, gamma XML)
+    // and verify concurrent fetching, uncapped explicit worker count, deterministic order, and
+    // scoped failure isolation across CLI and served RPC (tools/call + NDJSON + SSE).
+    let server = ConcurrentBarrierServer::start(3);
+    for (name, route, fmt) in [
+        ("alpha_json", "/barrier/alpha", "json"),
+        ("broken_503", "/fail/503", "json"),
+        ("beta_ndjson", "/barrier/beta", "ndjson"),
+        ("gamma_xml", "/barrier/gamma", "xml_nfo"),
+    ] {
+        run_cli_json(
+            &data,
+            &[
+                "--actor-director-tag-search",
+                "sources",
+                &json!({
+                    "source_action": "add",
+                    "source_name": name,
+                    "source_url": format!("{}{route}", server.base_url()),
+                    "source_format": fmt
+                })
+                .to_string(),
+            ],
+        );
+    }
+
+    // CLI combined local + concurrent online search with explicit uncapped source_workers=12.
+    let cli_partial = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "search",
+            &json!({
+                "root": root.display().to_string(),
+                "director": "Denis Villeneuve",
+                "online": true,
+                "source_workers": 12
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cli_partial["scope"], "local+online");
+    assert_eq!(cli_partial["online_status"], "partial");
+    assert_eq!(cli_partial["source_workers"], 12);
+    assert_eq!(cli_partial["active_source_workers"], 4);
+    assert!(
+        cli_partial["peak_concurrent_sources"].as_u64().unwrap() >= 3,
+        "{cli_partial}"
+    );
+    assert!(
+        server.peak_in_flight.load(Ordering::Acquire) >= 3,
+        "server must observe >= 3 simultaneous connections"
+    );
+    assert_eq!(cli_partial["matched"], 1);
+    assert_eq!(cli_partial["online_matched"], 3);
+    assert_eq!(cli_partial["source_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_partial["source_errors"][0]["source"], "broken_503");
+    let online_titles: Vec<&str> = cli_partial["online_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        online_titles,
+        vec!["Dune", "Blade Runner 2049", "Sicario"],
+        "deterministic configured source order must be preserved"
+    );
+    assert_eq!(
+        cli_partial["online_results"][0]["matching_local_paths"],
+        json!([root.join("Dune (2021).mp4").display().to_string()])
+    );
+
+    // Compare deterministic output between serial (source_workers=1) and concurrent (source_workers=3)
+    // on fast non-barrier routes.
+    let fast_sources = json!([
+        format!("{}/fast/alpha", server.base_url()),
+        format!("{}/fail/503", server.base_url()),
+        format!("{}/fast/beta", server.base_url()),
+        format!("{}/fast/gamma", server.base_url())
+    ]);
+    let serial_cmp = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "online_search",
+            &json!({
+                "director": "Denis Villeneuve",
+                "metadata_sources": fast_sources,
+                "source_workers": 1
+            })
+            .to_string(),
+        ],
+    );
+    let parallel_cmp = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "online_search",
+            &json!({
+                "director": "Denis Villeneuve",
+                "metadata_sources": fast_sources,
+                "source_workers": 3
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(serial_cmp["results"], parallel_cmp["results"]);
+    assert_eq!(serial_cmp["source_errors"], parallel_cmp["source_errors"]);
+    assert_eq!(serial_cmp["active_source_workers"], 1);
+    assert_eq!(parallel_cmp["active_source_workers"], 3);
+
+    // 3. Served RPC concurrent multi-source fetch + NDJSON streaming + scoped failure isolation.
+    let rpc = ServedRpc::start(&data);
+    rpc.handshake();
+
+    let rpc_call = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "actor_director_tag_search",
+            "arguments": {
+                "action": "online_search",
+                "root": root.display().to_string(),
+                "director": "Denis Villeneuve",
+                "source_workers": 4
+            }
+        }),
+    );
+    assert_eq!(rpc_call["result"]["isError"], false, "{rpc_call}");
+    let sc = &rpc_call["result"]["structuredContent"];
+    assert_eq!(sc["online_status"], "partial");
+    assert_eq!(sc["matched"], 3);
+    assert_eq!(sc["source_workers"], 4);
+    assert_eq!(sc["active_source_workers"], 4);
+    assert!(sc["peak_concurrent_sources"].as_u64().unwrap() >= 3, "{sc}");
+    assert_eq!(sc["source_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["source_errors"][0]["source"], "broken_503");
+
+    // Dedicated NDJSON streaming route with explicit metadata_sources + uncapped source_workers=16.
+    let (nd_status, _, nd_body) = rpc.post_raw(
+        "/stream/actor_director_tag_search",
+        "application/x-ndjson",
+        &json!({
+            "action": "online_search",
+            "director": "Denis Villeneuve",
+            "metadata_sources": ["alpha_json", "broken_503", "beta_ndjson", "gamma_xml"],
+            "source_workers": 16
+        }),
+    );
+    assert_eq!(nd_status, 200);
+    let nd_events: Vec<Value> = String::from_utf8(nd_body)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        nd_events.iter().filter(|e| e["event"] == "online_match").count(),
+        3
+    );
+    assert_eq!(
+        nd_events.iter().filter(|e| e["event"] == "source_error").count(),
+        1
+    );
+    let summary = nd_events
+        .iter()
+        .find(|e| e["event"] == "summary")
+        .expect("summary event");
+    assert_eq!(summary["payload"]["source_workers"], 16);
+    assert_eq!(summary["payload"]["active_source_workers"], 4);
+    assert!(
+        summary["payload"]["peak_concurrent_sources"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+
+    // Scoped all-sources-fail error must fail truthfully and locally without impacting server readiness.
+    let all_fail = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "actor_director_tag_search",
+            "arguments": {
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_sources": [
+                    format!("{}/fail/1", server.base_url()),
+                    format!("{}/fail/2", server.base_url())
+                ],
+                "source_workers": 2
+            }
+        }),
+    );
+    assert_eq!(all_fail["result"]["isError"], true, "{all_fail}");
+
+    // Immediately subsequent unrelated RPC and local search remain healthy.
+    let jobs = rpc.rpc("tools/call", json!({"name": "list_jobs", "arguments": {}}));
+    assert_eq!(jobs["result"]["isError"], false, "{jobs}");
+    let local_again = rpc.rpc(
+        "actor_director_tag_search",
+        json!({
+            "action": "search",
+            "root": root.display().to_string(),
+            "director": "Denis Villeneuve"
+        }),
+    );
+    assert_eq!(local_again["result"]["matched"], 1, "{local_again}");
+}

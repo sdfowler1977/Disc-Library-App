@@ -9,11 +9,12 @@ use crate::library_search::{
     field_selection_for, refresh_mode_for, SearchDoc, SearchIndex, INDEX_CACHE_FILE,
 };
 use disc_library::actor_director_search_core::{
-    dedupe_names, expand_url_template, fetch_online_records_streaming, name_matches,
+    dedupe_names, expand_url_template, fetch_multiple_sources_concurrent, name_matches,
     normalize_title_key, parse_nfo_credits, plan_apply_credits, split_credit_names,
     validate_conflict_policy, validate_match_mode, validate_role, validate_source_format,
-    validate_source_url, validate_sources_json, write_nfo_credits_sidecar, CreditEditRecord,
-    CreditEntry, CreditsStore, MetadataSource, OnlineTitleRecord,
+    validate_source_url, validate_sources_json, write_nfo_credits_sidecar, ConcurrentFetchEvent,
+    ConcurrentFetchStats, CreditEditRecord, CreditEntry, CreditsStore, MetadataFetchTask,
+    MetadataSource, OnlineTitleRecord,
 };
 pub use disc_library::actor_director_search_core::{
     SearchStreamEvent, ACTIONS, CONFLICT_POLICIES, CREDITS_STORE_FILE, DEFAULT_TIMEOUT_MS,
@@ -52,11 +53,13 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "offset",
             "online",
             "metadata_source",
+            "metadata_sources",
             "source_url",
             "source_format",
             "source_auth_header",
             "source_auth_token",
             "timeout_ms",
+            "source_workers",
             "stream",
         ],
         "online_search" => &[
@@ -74,6 +77,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "year_min",
             "year_max",
             "metadata_source",
+            "metadata_sources",
             "source_url",
             "source_format",
             "source_auth_header",
@@ -83,6 +87,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "offset",
             "stream",
             "workers",
+            "source_workers",
         ],
         "apply_credits" => &[
             "action",
@@ -185,6 +190,32 @@ pub fn resolve_workers(requested: Option<usize>) -> usize {
         return count;
     }
     crate::library_search::resolve_workers(None)
+}
+
+/// Resolve the worker count for concurrent online metadata source fetching:
+/// explicit positive `source_workers` is honored verbatim without capping,
+/// then explicit positive `workers` on the request, then
+/// `library.credits.source_workers`, then `resolve_workers(None)` (multicore
+/// CPU default).
+pub fn resolve_source_workers(
+    requested_source_workers: Option<usize>,
+    requested_workers: Option<usize>,
+) -> usize {
+    if let Some(count) = requested_source_workers.filter(|c| *c > 0) {
+        return count;
+    }
+    if let Some(count) = requested_workers.filter(|c| *c > 0) {
+        return count;
+    }
+    let configured_source = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|s| s.get_int("library.credits.source_workers").ok())
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|c| *c > 0);
+    if let Some(count) = configured_source {
+        return count;
+    }
+    resolve_workers(None)
 }
 
 /// Load the credit edits store for one catalog directory.
@@ -868,6 +899,35 @@ fn parse_sort(raw: &str) -> R<(String, bool)> {
     Ok((field, desc))
 }
 
+fn parse_metadata_sources_input(input: &Value) -> R<Option<Vec<String>>> {
+    match input.get("metadata_sources").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let parts: Vec<String> = s
+                .split([',', ';', '|', '\n', '\r'])
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Ok((!parts.is_empty()).then_some(parts))
+        }
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let s = entry
+                    .as_str()
+                    .ok_or_else(|| format!("{NAME}: metadata_sources list entries must be text"))?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            Ok((!out.is_empty()).then_some(out))
+        }
+        Some(_) => Err(format!("{NAME}: metadata_sources must be a list or text")),
+    }
+}
+
 /// Resolve configured online metadata sources from request overrides and
 /// runtime settings (`library.credits.sources_json`, `library.credits.metadata_source`).
 fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
@@ -875,6 +935,7 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
     let default_source_setting = setting_text("library.credits.metadata_source");
     let req_source_url = opt_str(input, "source_url")?;
     let req_source_name = opt_str(input, "metadata_source")?;
+    let req_source_list = parse_metadata_sources_input(input)?;
     let req_format = match opt_str(input, "source_format")? {
         Some(f) => Some(validate_source_format(f)?.to_owned()),
         None => None,
@@ -886,7 +947,85 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
         return Err(format!("{NAME}: timeout_ms must be greater than zero"));
     }
 
-    // 1. Explicit ad-hoc source_url in the request.
+    let resolve_selector = |selector: &str, fallback_name: String| -> R<MetadataSource> {
+        if let Some(found) = configured
+            .iter()
+            .find(|src| src.name.eq_ignore_ascii_case(selector))
+        {
+            let mut src = found.clone();
+            if let Some(fmt) = &req_format {
+                src.format = fmt.clone();
+            }
+            if req_auth_header.is_some() {
+                src.auth_header = req_auth_header.clone();
+            }
+            if req_auth_token.is_some() {
+                src.auth_token = req_auth_token.clone();
+            }
+            if req_timeout_ms.is_some() {
+                src.timeout_ms = req_timeout_ms;
+            }
+            return Ok(src);
+        }
+        if selector.starts_with("http://")
+            || selector.starts_with("https://")
+            || selector.starts_with("file://")
+            || Path::new(selector).is_file()
+        {
+            validate_source_url(selector)?;
+            return Ok(MetadataSource {
+                name: fallback_name,
+                url_template: selector.to_owned(),
+                format: req_format.clone().unwrap_or_else(|| "auto".to_owned()),
+                auth_header: req_auth_header.clone(),
+                auth_token: req_auth_token.clone(),
+                timeout_ms: req_timeout_ms,
+                enabled: true,
+            });
+        }
+        Err(format!(
+            "{NAME}: unknown metadata_source {selector:?}; configure it in library.credits.sources_json or supply source_url"
+        ))
+    };
+
+    // 1. Explicit multi-source list in `metadata_sources` (names or direct URLs).
+    if let Some(selectors) = req_source_list {
+        let mut resolved = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(url) = req_source_url {
+            validate_source_url(url)?;
+            let src = MetadataSource {
+                name: req_source_name.unwrap_or("custom").to_owned(),
+                url_template: url.to_owned(),
+                format: req_format.clone().unwrap_or_else(|| "auto".to_owned()),
+                auth_header: req_auth_header.clone(),
+                auth_token: req_auth_token.clone(),
+                timeout_ms: req_timeout_ms,
+                enabled: true,
+            };
+            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
+            if seen.insert(key) {
+                resolved.push(src);
+            }
+        } else if let Some(selector) = req_source_name {
+            let src = resolve_selector(selector, "configured".to_owned())?;
+            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
+            if seen.insert(key) {
+                resolved.push(src);
+            }
+        }
+        for (idx, selector) in selectors.iter().enumerate() {
+            let fallback = format!("source_{}", idx + 1);
+            let src = resolve_selector(selector, fallback)?;
+            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
+            if seen.insert(key) {
+                resolved.push(src);
+            }
+        }
+        return Ok(resolved);
+    }
+
+    // 2. Explicit ad-hoc source_url in the request.
     if let Some(url) = req_source_url {
         validate_source_url(url)?;
         return Ok(vec![MetadataSource {
@@ -900,54 +1039,16 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
         }]);
     }
 
-    // 2. Named source (or direct URL) in request `metadata_source` or setting `library.credits.metadata_source`.
+    // 3. Named source (or direct URL) in request `metadata_source` or setting `library.credits.metadata_source`.
     let wanted = req_source_name.or_else(|| {
         let s = default_source_setting.trim();
         (!s.is_empty()).then_some(s)
     });
     if let Some(selector) = wanted {
-        if let Some(found) = configured
-            .iter()
-            .find(|src| src.name.eq_ignore_ascii_case(selector))
-        {
-            let mut src = found.clone();
-            if let Some(fmt) = req_format {
-                src.format = fmt;
-            }
-            if req_auth_header.is_some() {
-                src.auth_header = req_auth_header;
-            }
-            if req_auth_token.is_some() {
-                src.auth_token = req_auth_token;
-            }
-            if req_timeout_ms.is_some() {
-                src.timeout_ms = req_timeout_ms;
-            }
-            return Ok(vec![src]);
-        }
-        // If selector looks like a URL or existing file path, treat it as a direct source.
-        if selector.starts_with("http://")
-            || selector.starts_with("https://")
-            || selector.starts_with("file://")
-            || Path::new(selector).is_file()
-        {
-            validate_source_url(selector)?;
-            return Ok(vec![MetadataSource {
-                name: "configured".to_owned(),
-                url_template: selector.to_owned(),
-                format: req_format.unwrap_or_else(|| "auto".to_owned()),
-                auth_header: req_auth_header,
-                auth_token: req_auth_token,
-                timeout_ms: req_timeout_ms,
-                enabled: true,
-            }]);
-        }
-        return Err(format!(
-            "{NAME}: unknown metadata_source {selector:?}; configure it in library.credits.sources_json or supply source_url"
-        ));
+        return Ok(vec![resolve_selector(selector, "configured".to_owned())?]);
     }
 
-    // 3. All enabled sources in `library.credits.sources_json`.
+    // 4. All enabled sources in `library.credits.sources_json`.
     let enabled: Vec<MetadataSource> = configured
         .into_iter()
         .filter(|src| src.enabled)
@@ -961,6 +1062,98 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
     Ok(enabled)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_online_sources_concurrent(
+    sources: &[MetadataSource],
+    criteria: &QueryCriteria,
+    title_map: &HashMap<String, Vec<(String, Option<i64>)>>,
+    timeout_ms: u64,
+    source_workers: usize,
+    cancel: Option<&AtomicBool>,
+    streamed_count: &mut usize,
+    on_event: &mut dyn FnMut(&SearchStreamEvent) -> R<()>,
+) -> R<(Vec<String>, Vec<Value>, Vec<Value>, ConcurrentFetchStats)> {
+    let queried_sources: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
+    let tasks: Vec<MetadataFetchTask> = sources
+        .iter()
+        .map(|source| {
+            let url = expand_url_template(
+                &source.url_template,
+                criteria.actor.as_deref(),
+                criteria.director.as_deref(),
+                criteria.query.as_deref(),
+                criteria.title.as_deref(),
+                criteria.year_min.or(criteria.year_max),
+                &criteria.role,
+            );
+            let timeout = Duration::from_millis(source.timeout_ms.unwrap_or(timeout_ms));
+            MetadataFetchTask {
+                source: source.clone(),
+                url,
+                timeout,
+            }
+        })
+        .collect();
+
+    let mut indexed_results: Vec<(usize, usize, Value)> = Vec::new();
+    let mut indexed_errors: Vec<(usize, Value)> = Vec::new();
+
+    let fetch_stats = fetch_multiple_sources_concurrent(
+        &tasks,
+        source_workers,
+        cancel,
+        &mut |event| match event {
+            ConcurrentFetchEvent::Record {
+                source_index,
+                record_index,
+                record,
+            } => {
+                let actor_names = record.actor_names();
+                let mut all_people = actor_names.clone();
+                all_people.extend(record.directors.iter().cloned());
+                if let Some((m_actors, m_dirs, score)) = criteria.matches_credits(
+                    &record.title,
+                    record.year,
+                    &actor_names,
+                    &record.directors,
+                    &all_people,
+                ) {
+                    let local_matches = matching_local_paths(title_map, &record);
+                    let mut row = record.to_json(&local_matches);
+                    row["matched_actors"] = json!(m_actors);
+                    row["matched_directors"] = json!(m_dirs);
+                    row["match_score"] = json!(score);
+                    on_event(&SearchStreamEvent::OnlineMatch { item: row.clone() })?;
+                    *streamed_count += 1;
+                    indexed_results.push((source_index, record_index, row));
+                }
+                Ok(())
+            }
+            ConcurrentFetchEvent::SourceError {
+                source_index,
+                source_name,
+                error,
+            } => {
+                on_event(&SearchStreamEvent::SourceError {
+                    source: source_name.clone(),
+                    error: error.clone(),
+                })?;
+                indexed_errors.push((source_index, json!({"source": source_name, "error": error})));
+                Ok(())
+            }
+        },
+    )?;
+
+    // Deterministic result and error ordering matching configured source order
+    // and each source's stream order regardless of network completion order.
+    indexed_results.sort_by_key(|(src_idx, rec_idx, _)| (*src_idx, *rec_idx));
+    indexed_errors.sort_by_key(|(src_idx, _)| *src_idx);
+
+    let online_results = indexed_results.into_iter().map(|(_, _, row)| row).collect();
+    let source_errors = indexed_errors.into_iter().map(|(_, err)| err).collect();
+    Ok((queried_sources, online_results, source_errors, fetch_stats))
+}
+
 fn search_action(
     input: &Value,
     config: &Config,
@@ -969,7 +1162,10 @@ fn search_action(
 ) -> R<Value> {
     let criteria = QueryCriteria::from_input(input)?;
     let requested_workers = opt_usize(input, "workers")?;
+    let requested_source_workers = opt_usize(input, "source_workers")?;
     let effective_workers = resolve_workers(requested_workers);
+    let effective_source_workers =
+        resolve_source_workers(requested_source_workers, requested_workers);
     let include_nfo = opt_bool(input, "include_nfo")?
         .unwrap_or_else(|| setting_bool("library.credits.include_nfo", true));
     // Local catalog is always the default; online search is optional and user-triggered.
@@ -1010,6 +1206,7 @@ fn search_action(
     let mut online_results: Vec<Value> = Vec::new();
     let mut source_errors: Vec<Value> = Vec::new();
     let mut queried_sources: Vec<String> = Vec::new();
+    let mut fetch_stats = ConcurrentFetchStats::default();
     let mut online_status = "disabled";
 
     if online_requested {
@@ -1026,61 +1223,28 @@ fn search_action(
                 source_errors.push(json!({"source": "none", "error": err_msg}));
             }
             Ok(sources) => {
-                online_status = "queried";
-                for source in sources {
-                    check_cancel(cancel)?;
-                    queried_sources.push(source.name.clone());
-                    let url = expand_url_template(
-                        &source.url_template,
-                        criteria.actor.as_deref(),
-                        criteria.director.as_deref(),
-                        criteria.query.as_deref(),
-                        criteria.title.as_deref(),
-                        criteria.year_min.or(criteria.year_max),
-                        &criteria.role,
-                    );
-                    let src_timeout = Duration::from_millis(source.timeout_ms.unwrap_or(timeout_ms));
-                    let fetch_result = fetch_online_records_streaming(
-                        &source,
-                        &url,
-                        src_timeout,
-                        cancel,
-                        &mut |record| {
-                            let actor_names = record.actor_names();
-                            let mut all_people = actor_names.clone();
-                            all_people.extend(record.directors.iter().cloned());
-                            if let Some((m_actors, m_dirs, score)) = criteria.matches_credits(
-                                &record.title,
-                                record.year,
-                                &actor_names,
-                                &record.directors,
-                                &all_people,
-                            ) {
-                                let local_matches = matching_local_paths(&title_map, &record);
-                                let mut row = record.to_json(&local_matches);
-                                row["matched_actors"] = json!(m_actors);
-                                row["matched_directors"] = json!(m_dirs);
-                                row["match_score"] = json!(score);
-                                on_event(&SearchStreamEvent::OnlineMatch { item: row.clone() })?;
-                                streamed_count += 1;
-                                online_results.push(row);
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Err(err_msg) = fetch_result {
-                        on_event(&SearchStreamEvent::SourceError {
-                            source: source.name.clone(),
-                            error: err_msg.clone(),
-                        })?;
-                        source_errors.push(json!({"source": source.name, "error": err_msg}));
-                    }
-                }
-                if !source_errors.is_empty() && online_results.is_empty() {
-                    online_status = "error";
-                } else if !source_errors.is_empty() {
-                    online_status = "partial";
-                }
+                let total_sources = sources.len();
+                let (queried, results, errors, stats_out) = execute_online_sources_concurrent(
+                    &sources,
+                    &criteria,
+                    &title_map,
+                    timeout_ms,
+                    effective_source_workers,
+                    cancel,
+                    &mut streamed_count,
+                    on_event,
+                )?;
+                queried_sources = queried;
+                online_results = results;
+                source_errors = errors;
+                fetch_stats = stats_out;
+                online_status = if source_errors.is_empty() {
+                    "queried"
+                } else if source_errors.len() == total_sources && online_results.is_empty() {
+                    "error"
+                } else {
+                    "partial"
+                };
             }
             Err(err_msg) => {
                 online_status = "error";
@@ -1102,6 +1266,9 @@ fn search_action(
         "online_status": online_status,
         "queried_sources": queried_sources,
         "workers": effective_workers,
+        "source_workers": effective_source_workers,
+        "active_source_workers": fetch_stats.worker_count,
+        "peak_concurrent_sources": fetch_stats.peak_in_flight,
         "include_nfo": include_nfo,
         "indexed_files": indexed_files,
         "total_indexed": items.len(),
@@ -1134,7 +1301,10 @@ fn online_search_action(
 ) -> R<Value> {
     let criteria = QueryCriteria::from_input(input)?;
     let requested_workers = opt_usize(input, "workers")?;
+    let requested_source_workers = opt_usize(input, "source_workers")?;
     let effective_workers = resolve_workers(requested_workers);
+    let effective_source_workers =
+        resolve_source_workers(requested_source_workers, requested_workers);
     let timeout_ms = opt_u64(input, "timeout_ms")?
         .unwrap_or_else(|| setting_u64("library.credits.timeout_ms", DEFAULT_TIMEOUT_MS));
     if timeout_ms == 0 {
@@ -1159,55 +1329,18 @@ fn online_search_action(
     };
     let title_map = build_local_title_map(&local_items);
 
-    let mut online_results: Vec<Value> = Vec::new();
-    let mut source_errors: Vec<Value> = Vec::new();
-    let mut queried_sources: Vec<String> = Vec::new();
     let mut streamed_count = 0usize;
-
-    for source in &sources {
-        check_cancel(cancel)?;
-        queried_sources.push(source.name.clone());
-        let url = expand_url_template(
-            &source.url_template,
-            criteria.actor.as_deref(),
-            criteria.director.as_deref(),
-            criteria.query.as_deref(),
-            criteria.title.as_deref(),
-            criteria.year_min.or(criteria.year_max),
-            &criteria.role,
-        );
-        let src_timeout = Duration::from_millis(source.timeout_ms.unwrap_or(timeout_ms));
-        let fetch_result =
-            fetch_online_records_streaming(source, &url, src_timeout, cancel, &mut |record| {
-                let actor_names = record.actor_names();
-                let mut all_people = actor_names.clone();
-                all_people.extend(record.directors.iter().cloned());
-                if let Some((m_actors, m_dirs, score)) = criteria.matches_credits(
-                    &record.title,
-                    record.year,
-                    &actor_names,
-                    &record.directors,
-                    &all_people,
-                ) {
-                    let local_matches = matching_local_paths(&title_map, &record);
-                    let mut row = record.to_json(&local_matches);
-                    row["matched_actors"] = json!(m_actors);
-                    row["matched_directors"] = json!(m_dirs);
-                    row["match_score"] = json!(score);
-                    on_event(&SearchStreamEvent::OnlineMatch { item: row.clone() })?;
-                    streamed_count += 1;
-                    online_results.push(row);
-                }
-                Ok(())
-            });
-        if let Err(err_msg) = fetch_result {
-            on_event(&SearchStreamEvent::SourceError {
-                source: source.name.clone(),
-                error: err_msg.clone(),
-            })?;
-            source_errors.push(json!({"source": source.name, "error": err_msg}));
-        }
-    }
+    let (queried_sources, online_results, source_errors, fetch_stats) =
+        execute_online_sources_concurrent(
+            &sources,
+            &criteria,
+            &title_map,
+            timeout_ms,
+            effective_source_workers,
+            cancel,
+            &mut streamed_count,
+            on_event,
+        )?;
 
     // If every targeted online source failed, return a scoped error truthfully.
     if source_errors.len() == sources.len() {
@@ -1224,12 +1357,21 @@ fn online_search_action(
         .map(|lim| offset.saturating_add(lim).min(total_matched))
         .unwrap_or(total_matched);
     let returned = online_results[offset..end].to_vec();
+    let online_status = if source_errors.is_empty() {
+        "queried"
+    } else {
+        "partial"
+    };
 
     let payload = json!({
         "action": "online_search",
         "scope": "online",
+        "online_status": online_status,
         "queried_sources": queried_sources,
         "workers": effective_workers,
+        "source_workers": effective_source_workers,
+        "active_source_workers": fetch_stats.worker_count,
+        "peak_concurrent_sources": fetch_stats.peak_in_flight,
         "matched": total_matched,
         "returned": returned.len(),
         "streamed_count": streamed_count,
@@ -1438,6 +1580,7 @@ fn sources_action(input: &Value) -> R<Value> {
             "default_source": setting_text("library.credits.metadata_source"),
             "online_enabled_default": setting_bool("library.credits.online_enabled", false),
             "timeout_ms": setting_u64("library.credits.timeout_ms", DEFAULT_TIMEOUT_MS),
+            "source_workers": setting_u64("library.credits.source_workers", 0),
             "count": sources.len(),
             "sources": sources.iter().map(MetadataSource::public_json).collect::<Vec<_>>(),
         })),
@@ -2000,6 +2143,7 @@ mod tests {
             "director:text",
             "online:bool",
             "metadata_source:text",
+            "metadata_sources:array",
             "source_url:text",
             "item:path",
             "actors:array",
@@ -2008,11 +2152,240 @@ mod tests {
             "confirm_overwrite:bool",
             "stream:bool",
             "workers:uint",
+            "source_workers:uint",
         ] {
             assert!(
                 fields.iter().any(|f| f == spec),
                 "missing field {spec} in actor_director_tag_search declaration"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_multi_source_fetch_preserves_order_honors_workers_and_isolates_failures() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Verify resolve_source_workers honors explicit user counts verbatim without capping.
+        let cores = crate::memory_budget::host_cpu_cores();
+        if cores > 1 {
+            assert!(
+                resolve_source_workers(None, None) >= 2,
+                "multicore default must use >= 2 source workers on {cores}-core host"
+            );
+        }
+        assert_eq!(resolve_source_workers(Some(1), None), 1);
+        assert_eq!(resolve_source_workers(Some(25), Some(2)), 25);
+        assert_eq!(resolve_source_workers(None, Some(17)), 17);
+        assert_eq!(resolve_source_workers(Some(3), Some(1)), 3);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let rv = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let rv_bg = rv.clone();
+
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let rv_conn = rv_bg.clone();
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/fail") {
+                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable";
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            let is_barrier = path.starts_with("/barrier/");
+                            if is_barrier {
+                                let (lock, cvar) = &*rv_conn;
+                                let mut g = lock.lock().unwrap();
+                                g.0 += 1;
+                                if g.0 > g.1 {
+                                    g.1 = g.0;
+                                }
+                                cvar.notify_all();
+                                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                                while g.1 < 3 {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (next_g, _) =
+                                        cvar.wait_timeout(g, deadline - now).unwrap();
+                                    g = next_g;
+                                }
+                                let reached = g.1 >= 3;
+                                drop(g);
+                                if !reached {
+                                    let resp = "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let mut g = lock.lock().unwrap();
+                                    g.0 = g.0.saturating_sub(1);
+                                    return;
+                                }
+                                // Stagger responses so source 3 arrives before source 1.
+                                if path.contains("first") {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                } else if path.contains("second") {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                            let title = if path.contains("first") {
+                                "Arrival"
+                            } else if path.contains("second") {
+                                "Blade Runner 2049"
+                            } else {
+                                "Dune"
+                            };
+                            let body = json!({
+                                "results": [{
+                                    "title": title,
+                                    "year": 2021,
+                                    "directors": ["Denis Villeneuve"],
+                                    "actors": [{"name": "Rebecca Ferguson", "role": "Lead"}]
+                                }]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            if is_barrier {
+                                let (lock, _) = &*rv_conn;
+                                let mut g = lock.lock().unwrap();
+                                g.0 = g.0.saturating_sub(1);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let root = scratch_dir("concurrent-sources");
+        let cfg = Config {
+            catalog_dir: root.join(".catalog"),
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // 1. Concurrent fetch with 3 barrier sources + 1 failing source.
+        let mut events = Vec::new();
+        let concurrent = operation_streaming(
+            &json!({
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_sources": [
+                    format!("http://127.0.0.1:{port}/barrier/first"),
+                    format!("http://127.0.0.1:{port}/fail"),
+                    format!("http://127.0.0.1:{port}/barrier/second"),
+                    format!("http://127.0.0.1:{port}/barrier/third")
+                ],
+                "source_workers": 4
+            }),
+            &cfg,
+            None,
+            &mut |ev| {
+                events.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(concurrent["online_status"], "partial");
+        assert_eq!(concurrent["source_workers"], 4);
+        assert_eq!(concurrent["active_source_workers"], 4);
+        assert!(
+            concurrent["peak_concurrent_sources"].as_u64().unwrap() >= 3,
+            "expected >= 3 concurrent sources: {concurrent}"
+        );
+        assert_eq!(concurrent["matched"], 3);
+        assert_eq!(concurrent["source_errors"].as_array().unwrap().len(), 1);
+        let concurrent_titles: Vec<&str> = concurrent["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            concurrent_titles,
+            vec!["Arrival", "Blade Runner 2049", "Dune"],
+            "deterministic source order must be preserved despite out-of-order HTTP responses"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SearchStreamEvent::OnlineMatch { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SearchStreamEvent::SourceError { .. }))
+                .count(),
+            1
+        );
+
+        // 2. Compare serial (source_workers=1) vs concurrent (source_workers=3) on non-barrier routes:
+        // results and source_errors must match identically.
+        let non_barrier_sources = json!([
+            format!("http://127.0.0.1:{port}/fast/first"),
+            format!("http://127.0.0.1:{port}/fail"),
+            format!("http://127.0.0.1:{port}/fast/second"),
+            format!("http://127.0.0.1:{port}/fast/third")
+        ]);
+        let serial = operation(
+            &json!({
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_sources": non_barrier_sources,
+                "source_workers": 1
+            }),
+            &cfg,
+        )
+        .unwrap();
+        let parallel = operation(
+            &json!({
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_sources": non_barrier_sources,
+                "source_workers": 3
+            }),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(serial["active_source_workers"], 1);
+        assert_eq!(serial["peak_concurrent_sources"], 1);
+        assert_eq!(parallel["active_source_workers"], 3);
+        assert_eq!(serial["results"], parallel["results"]);
+        assert_eq!(serial["source_errors"], parallel["source_errors"]);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4931,6 +4931,7 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         "preserve_user_edits"
     );
     assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
+    assert_eq!(reg.get_u64("library.credits.source_workers").unwrap(), 0);
     assert!(reg.get_bool("library.credits.include_nfo").unwrap());
     assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
 
@@ -4940,6 +4941,7 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert_eq!(op_defaults["online"], false);
     assert_eq!(op_defaults["conflict_policy"], "preserve_user_edits");
     assert_eq!(op_defaults["workers"], 0);
+    assert_eq!(op_defaults["source_workers"], 0);
 
     // Valid configured sources JSON and conflict policy choices round-trip cleanly.
     let sources = json!([{
@@ -4972,6 +4974,8 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     }
     reg.set_user("library.credits.workers", SettingValue::Int(12))
         .unwrap();
+    reg.set_user("library.credits.source_workers", SettingValue::Int(16))
+        .unwrap();
     reg.set_user("library.credits.timeout_ms", SettingValue::Int(2500))
         .unwrap();
 
@@ -4995,9 +4999,18 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         .set_user("library.credits.workers", SettingValue::Int(-1))
         .is_err());
     assert!(reg
+        .set_user("library.credits.source_workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
         .set_user(
             "actor_director_tag_search",
             SettingValue::Text(r#"{"root":"/should/not/persist"}"#.into()),
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(r#"{"source_workers":-2}"#.into()),
         )
         .is_err());
 
@@ -5008,6 +5021,10 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         "catalog_feed"
     );
     assert_eq!(reloaded.get_u64("library.credits.workers").unwrap(), 12);
+    assert_eq!(
+        reloaded.get_u64("library.credits.source_workers").unwrap(),
+        16
+    );
     assert_eq!(
         reloaded.get_u64("library.credits.timeout_ms").unwrap(),
         2500

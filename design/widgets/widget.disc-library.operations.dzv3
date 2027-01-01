@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c246821334b9d5f9e87b1158ecf94922002b71e1732b1d99f7c794d5a81bffef",
+  "content_digest": "sha256:c6c80211f29dbada15da6039dc63e14b73aa08c5ba92955ebdd1ef129884f232",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4065,6 +4065,7 @@
         "year_max:int",
         "online:bool",
         "metadata_source:text",
+        "metadata_sources:array",
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
@@ -4082,6 +4083,7 @@
         "limit:uint",
         "offset:uint",
         "workers:uint",
+        "source_workers:uint",
         "refresh:text",
         "source_action:text",
         "source_name:text",
