@@ -186,6 +186,8 @@ struct Librarian {
     search_genre: String,
     search_collection: String,
     search_person: String,
+    search_actor: String,
+    search_director: String,
     search_artist: String,
     search_album: String,
     search_min_bitrate: String,
@@ -549,6 +551,8 @@ impl App {
             "library-search-genre" => Some(&mut self.lib.search_genre),
             "library-search-collection" => Some(&mut self.lib.search_collection),
             "library-search-person" => Some(&mut self.lib.search_person),
+            "library-search-actor" => Some(&mut self.lib.search_actor),
+            "library-search-director" => Some(&mut self.lib.search_director),
             "library-search-artist" => Some(&mut self.lib.search_artist),
             "library-search-album" => Some(&mut self.lib.search_album),
             "library-search-min-bitrate" => Some(&mut self.lib.search_min_bitrate),
@@ -670,6 +674,8 @@ impl App {
             &self.lib.search_genre,
             &self.lib.search_collection,
             &self.lib.search_person,
+            &self.lib.search_actor,
+            &self.lib.search_director,
             &self.lib.search_artist,
             &self.lib.search_album,
             &self.lib.search_min_bitrate,
@@ -700,6 +706,8 @@ impl App {
         self.lib.search_genre.clear();
         self.lib.search_collection.clear();
         self.lib.search_person.clear();
+        self.lib.search_actor.clear();
+        self.lib.search_director.clear();
         self.lib.search_artist.clear();
         self.lib.search_album.clear();
         self.lib.search_min_bitrate.clear();
@@ -754,6 +762,8 @@ impl App {
             ("genre", self.lib.search_genre.trim()),
             ("collection", self.lib.search_collection.trim()),
             ("person", self.lib.search_person.trim()),
+            ("actor", self.lib.search_actor.trim()),
+            ("director", self.lib.search_director.trim()),
             ("artist", self.lib.search_artist.trim()),
             ("album", self.lib.search_album.trim()),
         ] {
@@ -930,6 +940,24 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "versions" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:media_version_grouping")?;
+            if !self.operation.running && !self.operation.field("root").is_empty() {
+                self.operation.action = "list";
+                self.operation_action("op:execute")?;
+            }
+            return Ok(());
+        }
+        if k == "credits-search" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:actor_director_tag_search")?;
+            return Ok(());
+        }
+        if k == "playlists" {
+            self.page = Page::Operations;
+            return self.operation_action("op:kind:library_playlists");
+        }
         if k == "watch" {
             self.page = Page::Operations;
             return self.operation_action("op:kind:watch_state");
@@ -3591,6 +3619,8 @@ impl App {
                 let genre = self.lib.search_genre.clone();
                 let collection = self.lib.search_collection.clone();
                 let person = self.lib.search_person.clone();
+                let actor = self.lib.search_actor.clone();
+                let director = self.lib.search_director.clone();
                 let artist = self.lib.search_artist.clone();
                 let album = self.lib.search_album.clone();
                 let min_bitrate = self.lib.search_min_bitrate.clone();
@@ -3624,12 +3654,14 @@ impl App {
                 self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
                 self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
                 self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
+                self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
                 c.txt(
                     col2,
-                    t + 504,
+                    t + 546,
                     col_w,
                     &format!(
                         "{} active filter(s)   ·   effective probe workers: {effective_w}",
@@ -3793,12 +3825,15 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 302,
+                span - 712,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 696, t + 17, 106, 34, "lib:credits-search", "Credits", 0);
+            self.btn(c, right - 580, t + 17, 164, 34, "lib:versions", "Media versions", 0);
+            self.btn(c, right - 406, t + 17, 110, 34, "lib:playlists", "Playlists", 1);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
@@ -4248,12 +4283,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 286,
                 cat_decl.root_title("Media catalog & duplicates"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 270, t + 17, 164, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
             let undo_ready = self
                 .lib
@@ -5213,7 +5249,8 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let data = crate::overrides::TestDataDir::new("library-catalog-ui-studio-json");
     let movies = data.path.join("Movies");
     fs::create_dir_all(&movies).unwrap();
-    fs::write(movies.join("Arrival.2016.mp4"), b"arrival movie content").unwrap();
+    let movie = crate::guided::tests::playback(&data.path, true);
+    fs::rename(movie, movies.join("Arrival.2016.mp4")).unwrap();
 
     // Configure disc.movie_folder ONLY in studio.json (no legacy settings file).
     fs::write(
@@ -5281,7 +5318,13 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     );
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
+    if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+        let png = crate::snapshot_png::encode(1200, 750, c.data(), &[]);
+        fs::write(PathBuf::from(dir).join("playlist-catalog.png"), png).unwrap();
+    }
     for expected in [
+        "lib:versions",
+        "lib:playlists",
         "lib:watch",
         "lib:library-back",
         "lib:library-refresh",
@@ -5294,6 +5337,10 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
             "missing Library catalog view control {expected}"
         );
     }
+    a.action("lib:playlists").unwrap();
+    assert!(a.page == Page::Operations);
+    assert_eq!(a.operation.kind, "library_playlists");
+    assert_eq!(a.operation.action, "status");
     a.action("lib:watch").unwrap();
     assert!(a.page == Page::Operations);
     assert_eq!(a.operation.kind, "watch_state");

@@ -286,6 +286,14 @@ pub struct Descriptive {
     /// the rest, split on the separators taggers use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<String>,
+    /// The actors credited by container tags, preserved separately from
+    /// directors and other roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<String>,
+    /// The directors credited by container tags, preserved separately from
+    /// actors and other roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directors: Vec<String>,
     /// Every recognized tag the container carries that no field above
     /// projects, so a re-extraction never drops a value the file states.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -636,6 +644,8 @@ fn apply_tag_key(descriptive: &mut Descriptive, raw_key: &str, value: &str) {
         "ORGANIZATION" | "PUBLISHER" => "publisher",
         "PART_OF_SET" | "PARTOFSET" | "SET" | "GROUPING" | "COLLECTION" => "collection",
         "LANGUAGE" => "language",
+        "ACTOR" | "ACTORS" | "CAST" => "actors",
+        "DIRECTOR" | "DIRECTORS" => "directors",
         _ => "tags",
     };
     match mapped {
@@ -734,6 +744,34 @@ fn apply_tag_key(descriptive: &mut Descriptive, raw_key: &str, value: &str) {
         }
         "language" => {
             descriptive.language.get_or_insert_with(|| value.to_owned());
+        }
+        "actors" => {
+            for person in split_people(value) {
+                if !descriptive.actors.contains(&person) {
+                    descriptive.actors.push(person.clone());
+                }
+                if !descriptive.people.contains(&person) {
+                    descriptive.people.push(person);
+                }
+            }
+            descriptive
+                .tags
+                .entry(key)
+                .or_insert_with(|| value.to_owned());
+        }
+        "directors" => {
+            for person in split_people(value) {
+                if !descriptive.directors.contains(&person) {
+                    descriptive.directors.push(person.clone());
+                }
+                if !descriptive.people.contains(&person) {
+                    descriptive.people.push(person);
+                }
+            }
+            descriptive
+                .tags
+                .entry(key)
+                .or_insert_with(|| value.to_owned());
         }
         _ => {
             descriptive
@@ -1778,6 +1816,20 @@ fn embedded_id3(
             title,
         });
     }
+}
+
+/// Read embedded INFO and ID3 fields from an already buffered recording.
+pub(crate) fn wave_tags(bytes: &[u8]) -> R<Descriptive> {
+    let mut tags = Descriptive::default();
+    read_wav(
+        bytes,
+        &mut tags,
+        &mut Technical::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )?;
+    Ok(tags)
 }
 
 /// Reads one RIFF WAVE file.
@@ -3672,6 +3724,20 @@ fn fill_mp4(
                 for name in split_people(person) {
                     if !descriptive.people.contains(&name) {
                         descriptive.people.push(name);
+                    }
+                }
+            }
+            for actor in &meta.actors {
+                for name in split_people(actor) {
+                    if !descriptive.actors.contains(&name) {
+                        descriptive.actors.push(name);
+                    }
+                }
+            }
+            for director in &meta.directors {
+                for name in split_people(director) {
+                    if !descriptive.directors.contains(&name) {
+                        descriptive.directors.push(name);
                     }
                 }
             }

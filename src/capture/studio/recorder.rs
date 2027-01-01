@@ -51,6 +51,7 @@ use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 use disc_library::render_delay_filter::RenderDelayControl;
+use disc_library::source_scroll_filter::ScrollControl;
 
 /// Independent streaming encoder configuration resolved from the `stream.*`
 /// keys in `SettingsRegistry`, completely decoupled from local recording
@@ -900,6 +901,7 @@ pub struct LiveCaptureControl {
     pub track_balance: std::collections::BTreeMap<u64, SourceBalanceSyncConfig>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
     pub latest_program_frame: Option<Arc<Frame>>,
+    program_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     pub latest_program_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
     pub latest_monitor_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
     pub latest_metrics: Option<LiveCaptureMetrics>,
@@ -1391,8 +1393,22 @@ impl DisplaySource {
     }
 }
 
+impl LiveCaptureControl {
+    /// A cached program from before protection changed cannot be sent to a
+    /// new subscriber. The producer replaces it on the next studio step.
+    pub(crate) fn protected_program(&self) -> Option<Frame> {
+        let policy = crate::private_data_redaction::live().ok()?;
+        if policy.enabled && !self.program_policy.as_ref().is_some_and(|old| Arc::ptr_eq(old, &policy)) {
+            return None;
+        }
+        self.latest_program_frame.as_deref().cloned()
+    }
+}
+
 impl FrameSource for DisplaySource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        let positions = policy.observe();
         #[cfg(target_os = "linux")]
         let (w, h, mut bgra) = {
             if self.session.is_none() {
@@ -1493,7 +1509,9 @@ impl FrameSource for DisplaySource {
             px[3] = 255;
         }
         let pts = self.pts_ms.load(Ordering::Relaxed);
-        Ok(Some(Frame::from_bgra(w as u32, h as u32, pts, bgra)?))
+        let mut frame = Frame::from_bgra(w as u32, h as u32, pts, bgra)?;
+        policy.desktop(&mut frame, self.rect, self.window, &positions, &policy.observe())?;
+        Ok(Some(frame))
     }
 }
 
@@ -1707,6 +1725,11 @@ pub fn start_outputs(
     let settings = settings.clone();
     let name = name.to_string();
     let (ready, startup) = std::sync::mpsc::sync_channel::<()>(1);
+    // Startup can return while the worker is still opening sources. Publish
+    // its monitor first so status and threshold changes address this capture
+    // immediately. The worker owns cleanup even if initialization fails.
+    let budget_ms = 1000.0 / f64::from(settings.studio.fps.max(1));
+    let perf = crate::capture_performance::PerformanceSession::from_registry(&registry, budget_ms);
     let worker = thread::spawn(move || {
         run(
             &settings,
@@ -1721,6 +1744,7 @@ pub fn start_outputs(
             ready,
             registry,
             inputs,
+            perf,
         )
     });
     // Guided live launches start asynchronously ("state": "starting") so
@@ -1825,6 +1849,7 @@ fn run(
     ready: std::sync::mpsc::SyncSender<()>,
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
+    mut perf: Option<crate::capture_performance::PerformanceSession>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -1929,6 +1954,21 @@ fn run(
         }
     }
     disc_library::render_delay_filter::register_active(&delay_control);
+    // The scroll each source carries. The control is published the same way
+    // the delay control is, so a scroll, a pause or a reset set while the
+    // capture runs reaches the compositor on its next frame.
+    let scroll_control = Arc::new(Mutex::new(ScrollControl::new()));
+    if let Some(reg) = runtime_reg.as_ref() {
+        let default = disc_library::settings_registry::source_scroll_spec(reg)?;
+        let sources = disc_library::settings_registry::source_scroll_sources(reg)?;
+        if let Ok(mut held) = scroll_control.lock() {
+            held.set_default(default);
+            for (id, spec) in sources {
+                held.set(&id, spec);
+            }
+        }
+    }
+    disc_library::source_scroll_filter::register_active(&scroll_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
@@ -2644,11 +2684,7 @@ fn run(
 
     let fps = settings.studio.fps;
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
-    let start = Instant::now();
     let mut count = 0u64;
-    if settings.automation.start || settings.automation.crop {
-        pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
-    }
     // Discard any audio buffered while sinks, encoders, or live stream handshakes
     // were initializing so Frame 1 starts aligned with `pts = 0` and never dumps
     // seconds of pre-start PCM into the first live packet. If a slow stream
@@ -2671,9 +2707,16 @@ fn run(
         let _ = fresh.read_inputs();
         audio = Some(fresh);
     }
+    // The input container also exists for a video-only scene. Only an
+    // open device or application feed is expected to supply live samples.
+    let live_audio_input = applications.is_some() || audio.as_ref().is_some_and(AudioSource::has_input);
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
+    }
+    let start = Instant::now();
+    if settings.automation.start || settings.automation.crop {
+        pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
     }
     let mut prev_canvas: Option<Arc<Frame>> = None;
     let mut idle_since_ms: Option<u64> = None;
@@ -2689,14 +2732,19 @@ fn run(
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut step_iters = 0u64;
+    let mut last_pts_ms: Option<u64> = None;
     let mut delay_applied: Option<(u64, usize)> = None;
+    let mut scroll_applied: Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)> =
+        None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         if role == Output::Stream && count == 0 && stop.load(Ordering::Acquire) {
             return Err("Stream start cancelled".into());
         }
         step_iters += 1;
         let tick = Instant::now();
-        let pts = start.elapsed().as_millis() as u64;
+        let raw_pts = start.elapsed().as_millis() as u64;
+        let pts = last_pts_ms.map_or(raw_pts, |prev| raw_pts.max(prev.saturating_add(1)));
+        last_pts_ms = Some(pts);
         clock.store(pts + input_offset, Ordering::Relaxed);
         if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
             last_window_probe_ms = Some(pts);
@@ -2742,6 +2790,7 @@ fn run(
                 runtime_reg.as_ref(),
             )?);
             delay_applied = None;
+            scroll_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
                     pts_ms: pts,
@@ -2758,6 +2807,9 @@ fn run(
         // A delay set while the capture runs reaches the compositor here, on
         // the next frame.
         apply_render_delay(session.registry_mut(), &delay_control, &mut delay_applied);
+        // A scroll, a pause or a reset set while the capture runs reaches the
+        // compositor here too, on the next frame.
+        apply_scroll(session.registry_mut(), &scroll_control, &mut scroll_applied);
         let (loopback_chunk, mut mic_chunk) =
             audio.as_mut().map(AudioSource::read_inputs).transpose()?.unwrap_or_default();
         let app_frame = if let Some(app) = &mut applications {
@@ -2950,6 +3002,30 @@ fn run(
             control.as_ref(),
             disc_library::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
         );
+        // Performance monitoring: the studio session measures its own
+        // segments, so each frame reports honest render, encoder and write
+        // times. A picture packet that reached no sink was dropped, and a
+        // step that scheduled no audio while the mixer expects channels and
+        // an audio source is open is an underrun. Warnings never stop or
+        // discard the recording; they are reported.
+        if let Some(session) = perf.as_mut() {
+            let dropped = u64::from(
+                frame.video_kind != super::encoder::PacketKind::Config && frame.packets_sent == 0,
+            );
+            let underruns = u64::from(
+                live_audio_input
+                    && audio_dsp.channel_count > 0
+                    && !frame.audio_scheduled
+                    && stems.is_empty(),
+            );
+            session.frame(crate::capture_performance::FrameMetrics {
+                render_ms: Some(frame.render_ms),
+                encoder_ms: (frame.encoder_ms > 0.0).then_some(frame.encoder_ms),
+                write_ms: Some(frame.write_ms),
+                dropped_frames: dropped,
+                audio_underruns: underruns,
+            });
+        }
         // Feed all enabled isolated auxiliary audio tracks into the shared
         // ReplayBuffer after session.step so Track 0 (Program Mix) and every
         // isolated track stay frame-accurate in one replay clip. Replay follows
@@ -3083,6 +3159,7 @@ fn run(
                     ctrl.camera.publish(picture, fps, revision);
                 }
                 ctrl.latest_program_frame = Some(program.clone());
+                ctrl.program_policy = Some(frame.policy);
                 let mut live_audio_tracks: Vec<Vec<i16>> = Vec::new();
                 if let (Some(app), Some(signals), Some(stream)) = (&applications, &app_frame, &app_stream_override) {
                     // The separate live delivery backend consumes these buses.
@@ -3372,6 +3449,26 @@ fn run(
     }
     let mut chapters_sidecar = None;
     let mut warnings = Vec::new();
+    // Close the performance record: the diagnostic summary rides next to
+    // the media when the operator asked for one, and a monitoring error
+    // never reaches back into the recording. Its warnings join the
+    // recording's warnings so they surface where the capture reports them.
+    if let Some(session) = perf.as_mut() {
+        let summary = session.finish((role != Output::Stream).then_some(output.as_path()));
+        if let Some(history) = summary
+            .get("warnings")
+            .and_then(|warnings| warnings.get("history"))
+            .and_then(|history| history.as_array())
+        {
+            for item in history {
+                if let Some(text) = item.get("message").and_then(|message| message.as_str()) {
+                    if !text.is_empty() {
+                        warnings.push(text.to_owned());
+                    }
+                }
+            }
+        }
+    }
     if role != Output::Stream && auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
@@ -3430,6 +3527,8 @@ fn run(
         .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
     // The capture is over, so the delays it carried are no longer live.
     disc_library::render_delay_filter::clear_active(&delay_control);
+    // The capture is over, so the scrolls it carried are no longer live.
+    disc_library::source_scroll_filter::clear_active(&scroll_control);
     Ok(StudioSummary {
         output,
         frames: count,
@@ -6833,6 +6932,73 @@ fn apply_render_delay(
     }
 }
 
+/// Give every registered source the scroll it carries.
+///
+/// The scrolls come from the control the operation writes to, so a scroll, a
+/// pause or a reset set while the capture runs reaches the compositor on the
+/// next frame. A reset takes the pictures back to their start; the scroll
+/// they carry is kept. The work is skipped when neither the scrolls, the
+/// resets nor the set of sources has changed since the last frame.
+fn apply_scroll(
+    registry: &mut SourceRegistry,
+    control: &Arc<Mutex<ScrollControl>>,
+    applied: &mut Option<(u64, u64, std::collections::BTreeMap<String, u64>, usize)>,
+) {
+    let (generation, reset_epoch, source_epochs, count) = {
+        let Ok(held) = control.lock() else {
+            return;
+        };
+        (
+            held.generation(),
+            held.reset_epoch(),
+            held.source_reset_epochs().clone(),
+            registry.len(),
+        )
+    };
+    let (seen_generation, seen_reset, seen_source_epochs, seen_count) = applied
+        .as_ref()
+        .cloned()
+        .unwrap_or((0, 0, std::collections::BTreeMap::new(), 0));
+    // The first frame always applies, so a scroll the settings carry is on
+    // the sources before the first picture goes out.
+    let first = applied.is_none();
+    let specs_changed =
+        first || generation != seen_generation || count != seen_count;
+    let reset_all = reset_epoch > seen_reset;
+    let mut resets: Vec<String> = Vec::new();
+    for (id, epoch) in &source_epochs {
+        if *epoch > seen_source_epochs.get(id).copied().unwrap_or(0) {
+            resets.push(id.clone());
+        }
+    }
+    if specs_changed || reset_all || !resets.is_empty() {
+        if specs_changed {
+            let (default, sources) = {
+                let Ok(held) = control.lock() else {
+                    return;
+                };
+                (*held.default_spec(), held.specs().clone())
+            };
+            for id in registry.ids() {
+                let spec = sources.get(&id).copied().unwrap_or(default);
+                registry.set_scroll(&id, &spec);
+            }
+        }
+        for id in &resets {
+            registry.reset_scroll(id);
+        }
+        if reset_all {
+            registry.reset_all_scroll();
+        }
+        *applied = Some((generation, reset_epoch, source_epochs, count));
+    }
+    // The state of the scrolls is what the surfaces report.
+    let reports = registry.scroll_reports();
+    if let Ok(mut held) = control.lock() {
+        held.set_reports(reports);
+    }
+}
+
 pub(crate) fn register_scene_sources(
     session: &mut StudioSession,
     settings: &EngineSettings,
@@ -8286,6 +8452,7 @@ impl PacketSink for EncodedStreamSink {
                         force_key = true;
                     }
                 }
+                let encode_start = Instant::now();
                 let res = if self.encoder.is_hardware() {
                     if self.encoder.is_p010() {
                         if self.pixel_buf.len() != self.width * self.height * 3 {
@@ -8349,7 +8516,10 @@ impl PacketSink for EncodedStreamSink {
                         LiveVideoEncoder::SoftwareCabac(_) => unreachable!(),
                     };
                     match hw_out {
-                        Ok(frames) => self.emit_hw_frames(frames, packet.pts_ms),
+                        Ok(frames) => {
+                            super::add_video_encode_time(encode_start.elapsed());
+                            self.emit_hw_frames(frames, packet.pts_ms)
+                        }
                         Err(hw_err) => {
                             if active_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
                                 // Never silently stuff H.264 AVCC bytes into an Enhanced RTMP HEVC/AV1 stream.
@@ -8381,6 +8551,7 @@ impl PacketSink for EncodedStreamSink {
                                 packet.pts_ms.saturating_mul(1000),
                                 force_key,
                             )?;
+                            super::add_video_encode_time(encode_start.elapsed());
                             if compressed.keyframe {
                                 self.inner.write_packet(&Packet {
                                     kind: super::encoder::PacketKind::Config,
@@ -8421,6 +8592,7 @@ impl PacketSink for EncodedStreamSink {
                         packet.pts_ms.saturating_mul(1000),
                         force_key,
                     )?;
+                    super::add_video_encode_time(encode_start.elapsed());
                     if compressed.keyframe {
                         self.inner.write_packet(&Packet {
                             kind: super::encoder::PacketKind::Config,
@@ -9065,6 +9237,14 @@ struct AudioSource {
 }
 
 impl AudioSource {
+    fn has_input(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.linux_fallback_loopback.is_some() {
+            return true;
+        }
+        self.has_mic() || !self.loopback_sources.is_empty()
+    }
+
     fn has_mic(&self) -> bool {
         #[cfg(any(windows, target_os = "linux"))]
         {
@@ -9433,6 +9613,7 @@ impl PacketSink for Mp4Sink {
                         self.height
                     ));
                 }
+                let encode_start = Instant::now();
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
                 // The picture is handed over in the format the profile
                 // names, so a ten bit encoder is fed ten bit samples.
@@ -9459,6 +9640,7 @@ impl PacketSink for Mp4Sink {
                     )
                 };
                 self.frame_index += 1;
+                super::add_video_encode_time(encode_start.elapsed());
                 self.writer.write_video(&self.picture, v_ts, v_dur)
             }
             PacketKind::Audio => {
@@ -9983,10 +10165,12 @@ impl PacketSink for OwnedContainerSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
         match packet.kind {
             super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
-                self.sink
-                    .as_mut()
-                    .ok_or("Recording already finished")?
-                    .push_bgra(&packet.bytes)?;
+                let sink = self.sink.as_mut().ok_or("Recording already finished")?;
+                let before = sink.video_write_time();
+                let started = Instant::now();
+                sink.push_bgra(&packet.bytes)?;
+                let write = sink.video_write_time().saturating_sub(before);
+                super::add_video_encode_time(started.elapsed().saturating_sub(write));
             }
             super::encoder::PacketKind::Audio => {
                 let bytes_per_frame = self.audio_channels.max(1) * 2;

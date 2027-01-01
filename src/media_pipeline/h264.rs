@@ -4144,6 +4144,7 @@ impl SliceScratch {
         st.cbf_luma_4x4[r0 * w4..r1 * w4].fill(0);
         st.cbf_chroma_ac_u[c0 * w2..c1 * w2].fill(0);
         st.cbf_chroma_ac_v[c0 * w2..c1 * w2].fill(0);
+        st.i4_modes[r0 * w4..r1 * w4].fill(2);
     }
 }
 
@@ -4337,8 +4338,18 @@ impl TwoPassVbrSession {
 }
 
 pub struct RealH264Encoder {
+    /// Display (cropped) picture size.
     pub width: usize,
     pub height: usize,
+    /// Coded picture size: the display size rounded up to whole macroblocks.
+    /// Every internal plane (input, reconstruction, references) uses it, so
+    /// the encoder's references match a decoder's sample-for-sample even in
+    /// the cropped edge macroblocks.
+    coded_w: usize,
+    coded_h: usize,
+    /// Display-size copy of the reconstruction, built on demand when the
+    /// coded size differs from the display size.
+    recon_display: std::cell::OnceCell<(Vec<u8>, Vec<u8>, Vec<u8>)>,
     pub fps: u32,
     pub fps_num: u32,
     pub fps_den: u32,
@@ -4383,6 +4394,9 @@ pub struct RealH264Encoder {
     slice_scratch: Vec<SliceScratch>,
     /// Reused half-pel and quarter-pel reference planes.
     hpel_cache: HpelRef,
+    /// Motion vectors of the previous P picture (quarter-pel, per macroblock),
+    /// used as co-located motion search candidates.
+    prev_mvs: Vec<(i32, i32)>,
     /// Reused reconstruction buffers, so a picture does not allocate them again.
     next_recon_y: Vec<u8>,
     next_recon_u: Vec<u8>,
@@ -4454,6 +4468,37 @@ fn cabac_slices(topo: &ComputeTopology, mb_h: usize) -> usize {
     topo.active_workers(mb_h).min(mb_h / 8).max(1)
 }
 
+/// Copy the top-left `dw` x `dh` window of a plane with stride `sw`.
+fn crop_plane_to(src: &[u8], sw: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dw * dh);
+    for row in 0..dh {
+        out.extend_from_slice(&src[row * sw..row * sw + dw]);
+    }
+    out
+}
+
+/// Grow a `sw` x `sh` plane to `dw` x `dh` by replicating its right column
+/// and bottom row. Short input is padded from what is present.
+fn pad_plane_to(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let mut out = vec![128u8; dw * dh];
+    if sw == 0 || sh == 0 {
+        return out;
+    }
+    let rows = sh.min(src.len() / sw);
+    for row in 0..dh {
+        let dst = &mut out[row * dw..row * dw + dw];
+        if rows == 0 {
+            break;
+        }
+        let sr = row.min(rows - 1);
+        let line = &src[sr * sw..sr * sw + sw];
+        dst[..sw].copy_from_slice(line);
+        let edge = line[sw - 1];
+        dst[sw..].fill(edge);
+    }
+    out
+}
+
 impl RealH264Encoder {
     /// Peak workspace for the single-reference VBR streaming path, including
     /// the caller's planar conversion. Reserve before constructing the encoder.
@@ -4516,6 +4561,7 @@ impl RealH264Encoder {
         }
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
+        let (pw, ph) = (mb_w * 16, mb_h * 16);
         let max_refs = config.max_ref_frames.clamp(1, 2);
         config.max_ref_frames = max_refs;
         if config.rate_control == RateControlMode::Lossless {
@@ -4590,6 +4636,9 @@ impl RealH264Encoder {
         Self {
             width: w,
             height: h,
+            coded_w: pw,
+            coded_h: ph,
+            recon_display: std::cell::OnceCell::new(),
             fps,
             fps_num,
             fps_den,
@@ -4606,12 +4655,12 @@ impl RealH264Encoder {
             idr_pic_id: 0,
             keyframe_interval,
             frames_since_idr: 0,
-            recon_y: vec![128u8; w * h],
-            recon_u: vec![128u8; (w / 2) * (h / 2)],
-            recon_v: vec![128u8; (w / 2) * (h / 2)],
-            prev_recon_y: vec![128u8; w * h],
-            prev_recon_u: vec![128u8; (w / 2) * (h / 2)],
-            prev_recon_v: vec![128u8; (w / 2) * (h / 2)],
+            recon_y: vec![128u8; pw * ph],
+            recon_u: vec![128u8; (pw / 2) * (ph / 2)],
+            recon_v: vec![128u8; (pw / 2) * (ph / 2)],
+            prev_recon_y: vec![128u8; pw * ph],
+            prev_recon_u: vec![128u8; (pw / 2) * (ph / 2)],
+            prev_recon_v: vec![128u8; (pw / 2) * (ph / 2)],
             has_ref: false,
             has_prev_ref: false,
             pending_pictures: VecDeque::new(),
@@ -4621,6 +4670,7 @@ impl RealH264Encoder {
             poc_base: 0,
             slice_scratch: Vec::new(),
             hpel_cache: HpelRef::new(),
+            prev_mvs: Vec::new(),
             next_recon_y: Vec::new(),
             next_recon_u: Vec::new(),
             next_recon_v: Vec::new(),
@@ -4649,8 +4699,35 @@ impl RealH264Encoder {
         self.keyframe_interval
     }
 
+    /// The reconstruction of the last coded picture at the display size.
     pub fn recon_planes(&self) -> (&[u8], &[u8], &[u8]) {
-        (&self.recon_y, &self.recon_u, &self.recon_v)
+        if self.coded_w == self.width && self.coded_h == self.height {
+            return (&self.recon_y, &self.recon_u, &self.recon_v);
+        }
+        let (y, u, v) = self.recon_display.get_or_init(|| {
+            (
+                crop_plane_to(&self.recon_y, self.coded_w, self.width, self.height),
+                crop_plane_to(&self.recon_u, self.coded_w / 2, self.width / 2, self.height / 2),
+                crop_plane_to(&self.recon_v, self.coded_w / 2, self.width / 2, self.height / 2),
+            )
+        });
+        (y, u, v)
+    }
+
+    /// Whether display-size planes must be padded to the coded size.
+    #[inline]
+    fn needs_padding(&self, y: &[u8]) -> bool {
+        (self.coded_w != self.width || self.coded_h != self.height)
+            && y.len() != self.coded_w * self.coded_h
+    }
+
+    /// Pad display-size planes to the coded size by edge replication.
+    fn pad_to_coded(&self, y: &[u8], u: &[u8], v: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            pad_plane_to(y, self.width, self.height, self.coded_w, self.coded_h),
+            pad_plane_to(u, self.width / 2, self.height / 2, self.coded_w / 2, self.coded_h / 2),
+            pad_plane_to(v, self.width / 2, self.height / 2, self.coded_w / 2, self.coded_h / 2),
+        )
     }
 
     /// Pass 2 complexity-guided QP and bit-target override for the next picture.
@@ -4795,10 +4872,10 @@ impl RealH264Encoder {
         let mut sum_sq = 0.0f64;
         let mut cnt = 0u64;
         let mut py = 0usize;
-        while py < self.height {
-            let row_off = py * self.width;
+        while py < self.coded_h {
+            let row_off = py * self.coded_w;
             let mut px = 0usize;
-            while px < self.width {
+            while px < self.coded_w {
                 let v = f64::from(y[row_off + px]);
                 sum += v;
                 sum_sq += v * v;
@@ -4815,16 +4892,20 @@ impl RealH264Encoder {
     /// Fast 4x4-strided temporal luma MAD between current frame and last reference for
     /// scene-cut IDR detection and MB-tree / lookahead complexity QP weighting.
     fn compute_temporal_mad(&self, y: &[u8]) -> f64 {
+        if self.needs_padding(y) {
+            let py = pad_plane_to(y, self.width, self.height, self.coded_w, self.coded_h);
+            return self.compute_temporal_mad(&py);
+        }
         if !self.has_ref || self.recon_y.len() != y.len() {
             return 0.0;
         }
         let mut sum = 0u64;
         let mut cnt = 0u64;
         let mut py = 0usize;
-        while py < self.height {
-            let row_off = py * self.width;
+        while py < self.coded_h {
+            let row_off = py * self.coded_w;
             let mut px = 0usize;
-            while px < self.width {
+            while px < self.coded_w {
                 sum += u64::from(y[row_off + px].abs_diff(self.recon_y[row_off + px]));
                 cnt += 1;
                 px += 4;
@@ -4838,17 +4919,21 @@ impl RealH264Encoder {
     /// real perceptual CRF modulation and 2-pass VBR bit allocation.
     #[allow(dead_code)]
     fn compute_spatial_complexity(&self, y: &[u8]) -> f64 {
-        if y.len() < self.width * self.height || self.width < 8 || self.height < 8 {
+        if self.needs_padding(y) {
+            let py = pad_plane_to(y, self.width, self.height, self.coded_w, self.coded_h);
+            return self.compute_spatial_complexity(&py);
+        }
+        if y.len() < self.coded_w * self.coded_h || self.coded_w < 8 || self.coded_h < 8 {
             return 18.0;
         }
         let mut grad_sum = 0u64;
         let mut cnt = 0u64;
         let mut py = 0usize;
-        while py + 4 < self.height {
-            let row0 = py * self.width;
-            let row1 = (py + 4) * self.width;
+        while py + 4 < self.coded_h {
+            let row0 = py * self.coded_w;
+            let row1 = (py + 4) * self.coded_w;
             let mut px = 0usize;
-            while px + 4 < self.width {
+            while px + 4 < self.coded_w {
                 let c = y[row0 + px];
                 let r = y[row0 + px + 4];
                 let d = y[row1 + px];
@@ -4878,7 +4963,7 @@ impl RealH264Encoder {
             self.rate_ctrl.last_selected_qp = qp;
             return qp;
         }
-        let spatial_c = measure_spatial_complexity(y, self.width, self.height, 2);
+        let spatial_c = measure_spatial_complexity(y, self.coded_w, self.coded_h, 2);
         let temporal_mad = self.compute_temporal_mad(y);
         self.rate_ctrl
             .select_qp_for_picture(is_idr, spatial_c, temporal_mad)
@@ -5024,8 +5109,8 @@ impl RealH264Encoder {
         pts_us: u64,
     ) -> (CompressedFrame, ExecReceipt) {
         let start = Instant::now();
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let cw = w / 2;
         let ch = h / 2;
         let raw_yuv_bytes = w * h + cw * ch * 2;
@@ -5289,6 +5374,19 @@ impl RealH264Encoder {
         force_keyframe: bool,
         refuse_impossible_ceiling: bool,
     ) -> Result<(CompressedFrame, ExecReceipt), String> {
+        if self.needs_padding(y) {
+            let (py, pu, pv) = self.pad_to_coded(y, u, v);
+            return self.encode_yuv420p_inner(
+                topo,
+                &py,
+                &pu,
+                &pv,
+                pts_us,
+                force_keyframe,
+                refuse_impossible_ceiling,
+            );
+        }
+        self.recon_display.take();
         if self.config.rate_control == RateControlMode::Lossless {
             return Ok(self.encode_lossless_ipcm_idr(y, u, v, pts_us));
         }
@@ -5409,7 +5507,7 @@ impl RealH264Encoder {
             self.restore_encode_state(&snap);
             return Err(format!(
                 "Requested max_bitrate_kbps ({max_kbps} kbps) cannot be satisfied for {}x{} H.264: minimum spec-compliant frame size ({fb_bits} bits) exceeds strict 1-second ceiling ({hard_rem} bits remaining)",
-                self.width, self.height
+                self.coded_w, self.coded_h
             ));
         }
         Ok(fallback)
@@ -5453,6 +5551,7 @@ impl RealH264Encoder {
         self.pictures_coded = snap.pictures_coded;
         self.display_index = snap.display_index;
         self.poc_base = snap.poc_base;
+        self.recon_display.take();
     }
 
     /// Encode a minimal ITU-T H.264 spec-compliant Intra_16x16 DC-only IDR slice
@@ -5468,8 +5567,8 @@ impl RealH264Encoder {
         let start = Instant::now();
         let qp = 51u8;
         let qp_delta = i32::from(qp) - 26;
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let cw = w / 2;
         let ch = h / 2;
         let mb_w = self.mb_w;
@@ -5680,8 +5779,8 @@ impl RealH264Encoder {
         pts_us: u64,
     ) -> (CompressedFrame, ExecReceipt) {
         let start = Instant::now();
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let cw = w / 2;
         let ch = h / 2;
         let raw_yuv_bytes = y.len() + u.len() + v.len();
@@ -5856,8 +5955,8 @@ impl RealH264Encoder {
         poc_lsb: u32,
         tier: IntraCeilingTier,
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let mb_w = self.mb_w;
         let mb_h = self.mb_h;
         let pw = mb_w * 16;
@@ -6496,9 +6595,9 @@ impl RealH264Encoder {
         let mut avcc_sample = Vec::with_capacity(4 + nal.len());
         avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         avcc_sample.extend_from_slice(&nal);
-        let recon_y = vec![128u8; self.width * self.height];
-        let recon_u = vec![128u8; (self.width / 2) * (self.height / 2)];
-        let recon_v = vec![128u8; (self.width / 2) * (self.height / 2)];
+        let recon_y = vec![128u8; self.coded_w * self.coded_h];
+        let recon_u = vec![128u8; (self.coded_w / 2) * (self.coded_h / 2)];
+        let recon_v = vec![128u8; (self.coded_w / 2) * (self.coded_h / 2)];
         (avcc_sample, recon_y, recon_u, recon_v)
     }
     /// Build a spec-compliant all-`P_Skip` slice sample referencing `ref_idx_l0 = 0`
@@ -6595,8 +6694,8 @@ impl RealH264Encoder {
                 let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                 return Err(format!(
                     "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} duplicate P-frame: minimum all-skip slice is {coded_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                    self.width,
-                    self.height,
+                    self.coded_w,
+                    self.coded_h,
                     avcc_sample.len()
                 ));
             }
@@ -6639,8 +6738,8 @@ impl RealH264Encoder {
 
     /// Fast sampled luma spatial variance for Constant Rate Factor complexity scoring.
     fn compute_spatial_variance(&self, y: &[u8]) -> f64 {
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         if w < 4 || h < 4 || y.len() < w * h {
             return 0.0;
         }
@@ -6845,8 +6944,8 @@ impl RealH264Encoder {
         pts_us: u64,
     ) -> (CompressedFrame, ExecReceipt) {
         let start = Instant::now();
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let mb_w = self.mb_w;
         let mb_h = self.mb_h;
         let cw = w / 2;
@@ -7031,8 +7130,8 @@ impl RealH264Encoder {
                         let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                         return Err(format!(
                             "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} IDR frame: minimum compliant IDR is {min_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             min_sample.len()
                         ));
                     }
@@ -7058,8 +7157,8 @@ impl RealH264Encoder {
                         let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                         return Err(format!(
                             "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} P-frame: minimum all-skip slice is {skip_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             skip_sample.len()
                         ));
                     }
@@ -7070,8 +7169,8 @@ impl RealH264Encoder {
                     let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                     return Err(format!(
                         "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} frame: coded size {coded_bits} bits ({} bytes) exceeds allowed budget of {limit_bits} bits",
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         res.0.len()
                     ));
                 }
@@ -7154,8 +7253,8 @@ impl RealH264Encoder {
         retry: bool,
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, usize, usize) {
         let qp_delta = i32::from(qp) - 26;
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
         let mb_w = self.mb_w;
         let mb_h = self.mb_h;
         let w4 = mb_w * 4;
@@ -7249,7 +7348,15 @@ impl RealH264Encoder {
                             for mbx in 0..mb_w {
                                 let mbi = mby * mb_w + mbx;
                                 let target_qp = vaq[mbi];
-                                encode_intra_16x16_mb_cabac(
+                                let lambda = lambda_satd_for_qp(target_qp);
+                                let i16_cost = intra16_best_satd(
+                                    y, &slot.recon_y, w, h, mbx, mby, row_lo, lambda,
+                                );
+                                let plan = intra4x4_plan_if_better(
+                                    &slot.st, y, &slot.recon_y, w, h, mb_w, mbx, mby, target_qp,
+                                    i16_cost,
+                                );
+                                encode_intra_mb_best_cabac(
                                     &mut cabac,
                                     &mut ctx,
                                     &mut slot.st,
@@ -7268,6 +7375,7 @@ impl RealH264Encoder {
                                     target_qp,
                                     &mut cur_qp,
                                     false,
+                                    plan,
                                 );
                                 slot.mb_qps[mbi] = cur_qp;
                                 slot.mb_is_intra[mbi] = true;
@@ -7292,6 +7400,18 @@ impl RealH264Encoder {
             let ref_u = &self.recon_u;
             let ref_v = &self.recon_v;
             let vaq = &frame_vaq_qps;
+            let prev_mvs: &[(i32, i32)] = if self.prev_mvs.len() == mb_w * mb_h {
+                &self.prev_mvs
+            } else {
+                &[]
+            };
+            let me_range: i32 = if w >= 1920 {
+                32
+            } else if w >= 1280 {
+                24
+            } else {
+                16
+            };
             let scratches = &mut self.slice_scratch[..num_slices];
             let slots_ptr = SyncPtr(scratches.as_mut_ptr());
             parallel_for(num_slices, |slice_index| {
@@ -7360,7 +7480,41 @@ impl RealH264Encoder {
                                 let (mvx, mvy, sad) = if pre_skip {
                                     (skip_x, skip_y, skip_sad)
                                 } else {
-                                    diamond_motion_search(y, &hpel, w, h, mbx, mby, mvp_x, mvp_y)
+                                    let mut cands = [(0i32, 0i32); 5];
+                                    let mut nc = 0;
+                                    cands[nc] = (skip_x, skip_y);
+                                    nc += 1;
+                                    if mbx > 0 && slot.mb_refs[mbi - 1] >= 0 {
+                                        cands[nc] = slot.mb_mvs[mbi - 1];
+                                        nc += 1;
+                                    }
+                                    if mby > row_lo {
+                                        if slot.mb_refs[mbi - mb_w] >= 0 {
+                                            cands[nc] = slot.mb_mvs[mbi - mb_w];
+                                            nc += 1;
+                                        }
+                                        if mbx + 1 < mb_w && slot.mb_refs[mbi - mb_w + 1] >= 0 {
+                                            cands[nc] = slot.mb_mvs[mbi - mb_w + 1];
+                                            nc += 1;
+                                        }
+                                    }
+                                    if let Some(&c) = prev_mvs.get(mbi) {
+                                        cands[nc] = c;
+                                        nc += 1;
+                                    }
+                                    rd_motion_search(
+                                        y,
+                                        &hpel,
+                                        w,
+                                        h,
+                                        mbx,
+                                        mby,
+                                        mvp_x,
+                                        mvp_y,
+                                        &cands[..nc],
+                                        lambda_satd_for_qp(qp),
+                                        me_range,
+                                    )
                                 };
                                 let can_skip = pre_skip
                                     || (mvx == skip_x
@@ -7436,41 +7590,29 @@ impl RealH264Encoder {
                                         mby * 16,
                                         &inter_pred_i,
                                     );
-                                    let lambda_satd = (0.85_f64
-                                        * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0))
-                                        .max(1.0) as u32;
-                                    // Intra-in-P can only win when the inter residual is
-                                    // above the gate. Stop at the first intra mode that
-                                    // clears the decision instead of scoring every mode.
-                                    let mut prefer_intra = false;
-                                    if inter_satd > u32::from(qp) * 48 {
-                                        for mode in [2u8, 0, 1, 3] {
-                                            if (mode == 0 && mby == row_lo)
-                                                || (mode == 1 && mbx == 0)
-                                                || (mode == 3 && (mbx == 0 || mby == row_lo))
-                                            {
-                                                continue;
-                                            }
-                                            let ip = build_intra16_pred(
-                                                &slot.recon_y,
-                                                w,
-                                                h,
-                                                mbx,
-                                                mby,
-                                                u32::from(mode),
-                                                row_lo,
-                                            );
-                                            let isatd =
-                                                mb_satd_16x16(y, w, h, mbx * 16, mby * 16, &ip);
-                                            if isatd + 12 * lambda_satd < inter_satd {
-                                                prefer_intra = true;
-                                                break;
-                                            }
-                                        }
-                                    }
+                                    let lambda_satd = lambda_satd_for_qp(qp);
                                     let target_qp = vaq[mbi];
+                                    // Intra-in-P can only win when the inter residual is
+                                    // above the gate. Score Intra 16x16 and Intra 4x4 and
+                                    // take the cheaper one.
+                                    let mut prefer_intra = false;
+                                    let mut intra_plan = None;
+                                    if inter_satd > u32::from(qp) * 48 {
+                                        let i16_cost = intra16_best_satd(
+                                            y, &slot.recon_y, w, h, mbx, mby, row_lo, lambda_satd,
+                                        );
+                                        intra_plan = intra4x4_plan_if_better(
+                                            &slot.st, y, &slot.recon_y, w, h, mb_w, mbx, mby,
+                                            target_qp, i16_cost,
+                                        );
+                                        let intra_cost = intra_plan
+                                            .as_ref()
+                                            .map_or(i16_cost, |p| p.cost);
+                                        prefer_intra = intra_cost.saturating_add(12 * lambda_satd)
+                                            < inter_satd;
+                                    }
                                     if prefer_intra {
-                                        encode_intra_16x16_mb_cabac(
+                                        encode_intra_mb_best_cabac(
                                             &mut cabac,
                                             &mut ctx,
                                             &mut slot.st,
@@ -7489,6 +7631,7 @@ impl RealH264Encoder {
                                             target_qp,
                                             &mut cur_qp,
                                             true,
+                                            intra_plan,
                                         );
                                         slot.mb_refs[mbi] = -1;
                                         slot.mb_qps[mbi] = cur_qp;
@@ -7624,6 +7767,12 @@ impl RealH264Encoder {
             intra_mbs += slot.intra;
             inter_mbs += slot.inter;
         }
+        if !is_idr {
+            self.prev_mvs.clear();
+            self.prev_mvs.extend(
+                deblock_info.iter().map(|m| (i32::from(m.mv_l0.0), i32::from(m.mv_l0.1))),
+            );
+        }
         // Apply ITU-T H.264 §8.7 in-loop deblocking (film tune -1/-1 -> -2/-2)
         // across the stitched frame so DPB references match compliant decoders
         // while preserving crisp AI-enhanced detail and preventing dark banding.
@@ -7722,8 +7871,8 @@ impl RealH264Encoder {
                         let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                         return Err(format!(
                             "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} IDR frame: minimum compliant IDR is {min_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             min_sample.len()
                         ));
                     }
@@ -7746,8 +7895,8 @@ impl RealH264Encoder {
                         let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                         return Err(format!(
                             "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} P-frame: minimum all-skip slice is {skip_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             skip_sample.len()
                         ));
                     }
@@ -7755,8 +7904,8 @@ impl RealH264Encoder {
                     let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                     return Err(format!(
                         "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} frame: coded size {coded_bits} bits ({} bytes) exceeds allowed budget of {limit_bits} bits",
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         res.0.len()
                     ));
                 }
@@ -7840,9 +7989,9 @@ impl RealH264Encoder {
         let qp_delta = i32::from(qp) - 26;
 
         let mut bw = BitWriter::new();
-        let mut next_recon_y = vec![128u8; self.width * self.height];
-        let mut next_recon_u = vec![128u8; (self.width / 2) * (self.height / 2)];
-        let mut next_recon_v = vec![128u8; (self.width / 2) * (self.height / 2)];
+        let mut next_recon_y = vec![128u8; self.coded_w * self.coded_h];
+        let mut next_recon_u = vec![128u8; (self.coded_w / 2) * (self.coded_h / 2)];
+        let mut next_recon_v = vec![128u8; (self.coded_w / 2) * (self.coded_h / 2)];
 
         let w4 = self.mb_w * 4;
         let h4 = self.mb_h * 4;
@@ -7862,7 +8011,7 @@ impl RealH264Encoder {
         {
             vec![qp; self.mb_w * self.mb_h]
         } else {
-            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
+            compute_frame_vaq_qps(y, self.coded_w, self.coded_h, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
         };
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
 
@@ -7906,8 +8055,8 @@ impl RealH264Encoder {
                             &mut next_recon_u,
                             &mut next_recon_v,
                             &mut nz_luma,
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             self.mb_w,
                             mbx,
                             mby,
@@ -7938,8 +8087,8 @@ impl RealH264Encoder {
                             &mut nz_luma,
                             &mut nz_u,
                             &mut nz_v,
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             self.mb_w,
                             mbx,
                             mby,
@@ -7957,9 +8106,9 @@ impl RealH264Encoder {
             let mb_coords: Vec<(usize, usize)> = (0..self.mb_h)
                 .flat_map(|mby| (0..self.mb_w).map(move |mbx| (mbx, mby)))
                 .collect();
-            let hpel = HpelRef::build(&self.recon_y, self.width, self.height);
-            let w = self.width;
-            let h = self.height;
+            let hpel = HpelRef::build(&self.recon_y, self.coded_w, self.coded_h);
+            let w = self.coded_w;
+            let h = self.coded_h;
             let (mvs, me_receipt) =
                 parallel_map(topo, "h264_motion_search", &mb_coords, |&(mbx, mby)| {
                     diamond_motion_search(y, &hpel, w, h, mbx, mby, 0, 0)
@@ -8004,8 +8153,8 @@ impl RealH264Encoder {
                 let rows_per_chunk = self.mb_h.div_ceil(num_threads);
                 let mut out = vec![(0i32, 0i32, u32::MAX); self.mb_w * self.mb_h];
                 let mb_w = self.mb_w;
-                let w = self.width;
-                let h = self.height;
+                let w = self.coded_w;
+                let h = self.coded_h;
                 let prev_y = &self.prev_recon_y;
                 let qp_thresh = u32::from(qp) * 16;
                 std::thread::scope(|sc| {
@@ -8046,7 +8195,7 @@ impl RealH264Encoder {
                     let can_skip = mvx == skip_x
                         && mvy == skip_y
                         && sad <= skip_thresh
-                        && chroma_skip_ok(u, v, &self.recon_u, &self.recon_v, self.width, self.height, mbx, mby, skip_x, skip_y, qp);
+                        && chroma_skip_ok(u, v, &self.recon_u, &self.recon_v, self.coded_w, self.coded_h, mbx, mby, skip_x, skip_y, qp);
 
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
@@ -8057,7 +8206,7 @@ impl RealH264Encoder {
                         copy_mb_from_ref(
                             &self.recon_y, &self.recon_u, &self.recon_v,
                             &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
-                            self.width, self.height, mbx, mby, skip_x, skip_y,
+                            self.coded_w, self.coded_h, mbx, mby, skip_x, skip_y,
                         );
                         clear_mb_nz(&mut nz_luma, &mut nz_u, &mut nz_v, self.mb_w, mbx, mby);
                         mb_mvs[idx] = (skip_x, skip_y);
@@ -8073,19 +8222,19 @@ impl RealH264Encoder {
                             if (mode == 0 && mby == 0) || (mode == 1 && mbx == 0) || (mode == 3 && (mbx == 0 || mby == 0)) {
                                 continue;
                             }
-                            let ip = build_intra16_pred(&next_recon_y, self.width, self.height, mbx, mby, u32::from(mode), 0);
-                            let isatd = mb_satd_16x16(y, self.width, self.height, mbx * 16, mby * 16, &ip);
+                            let ip = build_intra16_pred(&next_recon_y, self.coded_w, self.coded_h, mbx, mby, u32::from(mode), 0);
+                            let isatd = mb_satd_16x16(y, self.coded_w, self.coded_h, mbx * 16, mby * 16, &ip);
                             if isatd < best_intra_satd {
                                 best_intra_satd = isatd;
                             }
                         }
                         let mut inter_pred_i = [0i32; 256];
-                        predict_luma_block_qpel(&self.recon_y, self.width, self.height, mbx * 16, mby * 16, mvx, mvy, &mut inter_pred_i);
+                        predict_luma_block_qpel(&self.recon_y, self.coded_w, self.coded_h, mbx * 16, mby * 16, mvx, mvy, &mut inter_pred_i);
                         let mut inter_pred_mb = [0u8; 256];
                         for i in 0..256 {
                             inter_pred_mb[i] = inter_pred_i[i] as u8;
                         }
-                        let inter_satd = mb_satd_16x16(y, self.width, self.height, mbx * 16, mby * 16, &inter_pred_mb);
+                        let inter_satd = mb_satd_16x16(y, self.coded_w, self.coded_h, mbx * 16, mby * 16, &inter_pred_mb);
                         let lambda_satd = (0.85_f64 * 2.0_f64.powf((f64::from(qp) - 12.0) / 6.0)).max(1.0) as u32;
                         let prefer_intra = best_intra_satd + 12 * lambda_satd < inter_satd && inter_satd > u32::from(qp) * 48;
                         if prefer_intra {
@@ -8095,7 +8244,7 @@ impl RealH264Encoder {
                                 y, u, v,
                                 &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
                                 &mut nz_luma,
-                                self.width, self.height, self.mb_w, mbx, mby, target_qp, &mut cur_qp, true,
+                                self.coded_w, self.coded_h, self.mb_w, mbx, mby, target_qp, &mut cur_qp, true,
                             );
                             mb_refs[idx] = -1;
                             mb_qps[idx] = cur_qp;
@@ -8133,7 +8282,7 @@ impl RealH264Encoder {
                                 ry_ref, ru_ref, rv_ref,
                                 &mut next_recon_y, &mut next_recon_u, &mut next_recon_v,
                                 &mut nz_luma,
-                                self.width, self.height, self.mb_w, mbx, mby,
+                                self.coded_w, self.coded_h, self.mb_w, mbx, mby,
                                 c_mvx, c_mvy, c_mvpx, c_mvpy, target_qp, &mut cur_qp,
                                 multi_ref, chosen_ref, left_ref_nz, top_ref_nz,
                                 false, 0, None,
@@ -8170,8 +8319,8 @@ impl RealH264Encoder {
                         v,
                         &self.recon_u,
                         &self.recon_v,
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         mbx,
                         mby,
                         mvx,
@@ -8187,8 +8336,8 @@ impl RealH264Encoder {
                         &mut next_recon_y,
                         &mut next_recon_u,
                         &mut next_recon_v,
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         mbx,
                         mby,
                         mvx,
@@ -8234,8 +8383,8 @@ impl RealH264Encoder {
                             &mut nz_luma,
                             &mut nz_u,
                             &mut nz_v,
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             self.mb_w,
                             mbx,
                             mby,
@@ -8260,8 +8409,8 @@ impl RealH264Encoder {
                         &mut nz_luma,
                         &mut nz_u,
                         &mut nz_v,
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         self.mb_w,
                         mbx,
                         mby,
@@ -8314,8 +8463,8 @@ impl RealH264Encoder {
             &mut next_recon_y,
             &mut next_recon_u,
             &mut next_recon_v,
-            self.width,
-            self.height,
+            self.coded_w,
+            self.coded_h,
             &deblock_info,
             0,
             0,
@@ -8396,6 +8545,11 @@ impl RealH264Encoder {
         pts_us: u64,
         force_keyframe: bool,
     ) -> Result<Vec<(CompressedFrame, ExecReceipt)>, String> {
+        if self.needs_padding(y) {
+            let (py, pu, pv) = self.pad_to_coded(y, u, v);
+            return self.try_encode_picture(topo, &py, &pu, &pv, pts_us, force_keyframe);
+        }
+        self.recon_display.take();
         let display_index = self.pictures_seen;
         let waiting = self.b_frames();
         let period = u64::from(waiting) + 1;
@@ -8434,6 +8588,7 @@ impl RealH264Encoder {
         &mut self,
         topo: &ComputeTopology,
     ) -> Result<Vec<(CompressedFrame, ExecReceipt)>, String> {
+        self.recon_display.take();
         let mut out = Vec::new();
         while let Some(picture) = self.pending_pictures.pop_back() {
             out.push(self.code_waiting_picture(topo, picture)?);
@@ -8554,16 +8709,16 @@ impl RealH264Encoder {
                         let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                         return Err(format!(
                             "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} B-frame: minimum all-skip slice is {skip_bits} bits ({} bytes), exceeding allowed budget of {limit_bits} bits",
-                            self.width,
-                            self.height,
+                            self.coded_w,
+                            self.coded_h,
                             skip_sample.len()
                         ));
                     }
                     let cap_kbps = self.rate_ctrl.hard_max_bitrate_kbps().unwrap_or(0);
                     return Err(format!(
                         "H.264 hard maximum bitrate ({cap_kbps} kbps) cannot be satisfied for {}x{} B-frame: coded size {coded_bits} bits ({} bytes) exceeds allowed budget of {limit_bits} bits",
-                        self.width,
-                        self.height,
+                        self.coded_w,
+                        self.coded_h,
                         cand.len()
                     ));
                 }
@@ -8619,8 +8774,8 @@ impl RealH264Encoder {
         qp: u8,
     ) -> (Vec<u8>, usize) {
         let qp_delta = i32::from(qp) - 26;
-        let w = self.width;
-        let h = self.height;
+        let w = self.coded_w;
+        let h = self.coded_h;
 
         let mut bw = BitWriter::new();
         let mut next_recon_y = vec![128u8; w * h];
@@ -8695,9 +8850,9 @@ impl RealH264Encoder {
             let (mv_l0x, mv_l0y, sad_l0) = mvs_l0[idx];
             let (mv_l1x, mv_l1y, sad_l1) = mvs_l1[idx];
             let (mvp_l0x, mvp_l0y) =
-                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
+                predict_mv_16x16_b_list(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 0, 0);
             let (mvp_l1x, mvp_l1y) =
-                predict_mv_16x16_ref(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
+                predict_mv_16x16_b_list(&mb_mvs, &mb_refs, self.mb_w, mbx, mby, 1, 0);
             let cost_l0 = u64::from(sad_l0)
                 + lambda * mvd_bits(mv_l0x - mvp_l0x, mv_l0y - mvp_l0y);
             let cost_l1 = u64::from(sad_l1)
@@ -8964,10 +9119,91 @@ fn predict_skip_mv(
 
 /// ITU-T H.264 §8.4.1.3.1 median luma motion vector prediction.
 ///
-/// A neighbouring macroblock only offers its motion vector to the reference
-/// list it was predicted from, so a macroblock that took the other list
-/// counts as absent for this one.
+/// ITU-T H.264 §8.4.1.3.1 median MV prediction for 16x16 P-slice macroblocks.
+///
+/// `mb_refs[i]` is the neighbour's `ref_idx_l0` (`0` or `1`, or `-1` for intra).
+/// Every L0-predicted neighbour contributes its motion vector to the median even
+/// when its `ref_idx_l0` differs from `cur_ref`; only the single-match shortcut
+/// tests `ref == cur_ref`.
 fn predict_mv_16x16_ref(
+    mb_mvs: &[(i32, i32)],
+    mb_refs: &[i8],
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    cur_ref: i8,
+    slice_top: usize,
+) -> (i32, i32) {
+    let avail_a = mbx > 0;
+    let avail_b = mby > slice_top;
+    let avail_c = mby > slice_top && (mbx + 1) < mb_w;
+    let avail_d = mby > slice_top && mbx > 0;
+
+    let idx_a = if avail_a { Some(mby * mb_w + mbx - 1) } else { None };
+    let idx_b = if avail_b { Some((mby - 1) * mb_w + mbx) } else { None };
+    let idx_c = if avail_c {
+        Some((mby - 1) * mb_w + mbx + 1)
+    } else if avail_d {
+        Some((mby - 1) * mb_w + mbx - 1)
+    } else {
+        None
+    };
+
+    let mut mv_a = (0i32, 0i32);
+    let mut ref_a = -1i8;
+    let mut mv_b = (0i32, 0i32);
+    let mut ref_b = -1i8;
+    let mut mv_c = (0i32, 0i32);
+    let mut ref_c = -1i8;
+    if let Some(i) = idx_a {
+        if mb_refs[i] >= 0 {
+            mv_a = mb_mvs[i];
+            ref_a = mb_refs[i];
+        }
+    }
+    if let Some(i) = idx_b {
+        if mb_refs[i] >= 0 {
+            mv_b = mb_mvs[i];
+            ref_b = mb_refs[i];
+        }
+    }
+    if let Some(i) = idx_c {
+        if mb_refs[i] >= 0 {
+            mv_c = mb_mvs[i];
+            ref_c = mb_refs[i];
+        }
+    }
+
+    // ITU-T H.264 §8.4.1.3.1: when B and C are unavailable and A is available,
+    // use A's MV directly regardless of ref_idx.
+    if !avail_b && idx_c.is_none() && avail_a {
+        return mv_a;
+    }
+
+    let matches_a = ref_a == cur_ref;
+    let matches_b = ref_b == cur_ref;
+    let matches_c = ref_c == cur_ref;
+    let count = usize::from(matches_a) + usize::from(matches_b) + usize::from(matches_c);
+    if count == 1 {
+        if matches_a {
+            mv_a
+        } else if matches_b {
+            mv_b
+        } else {
+            mv_c
+        }
+    } else {
+        (median3(mv_a.0, mv_b.0, mv_c.0), median3(mv_a.1, mv_b.1, mv_c.1))
+    }
+}
+
+/// ITU-T H.264 §8.4.1.3.1 median MV prediction for unipred 16x16 B-slice
+/// macroblocks where each list has a single reference (`ref_idx = 0`).
+///
+/// `mb_refs[i]` is the neighbour's chosen list (`0` = L0, `1` = L1). A
+/// neighbouring macroblock predicted from the other list has `ref = -1` and
+/// `mv = (0, 0)` on `cur_list`.
+fn predict_mv_16x16_b_list(
     mb_mvs: &[(i32, i32)],
     mb_refs: &[i8],
     mb_w: usize,
@@ -8991,9 +9227,6 @@ fn predict_mv_16x16_ref(
         None
     };
 
-    // The motion vector and the reference index of a neighbouring partition
-    // that is absent, that is coded as an intra macroblock, or that did not
-    // use this reference list.
     let mut mv_a = (0i32, 0i32);
     let mut ref_a = -1i8;
     let mut mv_b = (0i32, 0i32);
@@ -9019,13 +9252,8 @@ fn predict_mv_16x16_ref(
         }
     }
 
-    // When the second and the third neighbour are absent and the first one is
-    // there, the first one stands in for both of them.
     if !avail_b && idx_c.is_none() && avail_a {
-        mv_b = mv_a;
-        ref_b = ref_a;
-        mv_c = mv_a;
-        ref_c = ref_a;
+        return mv_a;
     }
 
     let matches_a = ref_a == 0;
@@ -9930,10 +10158,37 @@ impl HpelRef {
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
-                    for x in 0..w {
-                        let value = hpel_h_edge(prow, w, x);
+                    let p = std::slice::from_raw_parts(prow, w);
+                    let mut put = |x: usize, value: i32| {
                         row_tmp[x] = value as i16;
                         row_hh[x] = ((value + 16) >> 5).clamp(0, 255) as u8;
+                    };
+                    if w >= 6 {
+                        for x in 0..2 {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
+                        let tmp_mid = &mut row_tmp[2..w - 3];
+                        let hh_mid = &mut row_hh[2..w - 3];
+                        for ((win, t), o) in p.windows(6).zip(tmp_mid.iter_mut()).zip(hh_mid.iter_mut()) {
+                            let value = i32::from(win[0]) - 5 * i32::from(win[1])
+                                + 20 * i32::from(win[2])
+                                + 20 * i32::from(win[3])
+                                - 5 * i32::from(win[4])
+                                + i32::from(win[5]);
+                            *t = value as i16;
+                            *o = ((value + 16) >> 5).clamp(0, 255) as u8;
+                        }
+                        let mut put = |x: usize, value: i32| {
+                            row_tmp[x] = value as i16;
+                            row_hh[x] = ((value + 16) >> 5).clamp(0, 255) as u8;
+                        };
+                        for x in w - 3..w {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
+                    } else {
+                        for x in 0..w {
+                            put(x, hpel_h_edge(prow, w, x));
+                        }
                     }
                     for x in 0..w {
                         let value = i32::from(*r0.add(x))
@@ -10154,13 +10409,56 @@ unsafe fn sad16_block_neon(
     vaddvq_u32(acc)
 }
 
+/// Sum of absolute differences of two interior 16x16 blocks with SSE2
+/// (`psadbw`). SSE2 is part of the x86_64 baseline, so no runtime check is
+/// needed.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn sad16_block_sse2(a: *const u8, b: *const u8, stride_a: usize, stride_b: usize) -> u32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm_setzero_si128();
+    for row in 0..16 {
+        let va = _mm_loadu_si128(a.add(row * stride_a) as *const __m128i);
+        let vb = _mm_loadu_si128(b.add(row * stride_b) as *const __m128i);
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(va, vb));
+    }
+    (_mm_cvtsi128_si32(acc) + _mm_cvtsi128_si32(_mm_srli_si128(acc, 8))) as u32
+}
+
+/// SAD against the rounded average of two blocks with SSE2. `pavgb` computes
+/// `(a + b + 1) >> 1`, exactly the H.264 quarter-sample average.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn sad16_avg_sse2(
+    cur: *const u8,
+    a: *const u8,
+    b: *const u8,
+    stride_cur: usize,
+    stride_a: usize,
+    stride_b: usize,
+) -> u32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm_setzero_si128();
+    for row in 0..16 {
+        let vc = _mm_loadu_si128(cur.add(row * stride_cur) as *const __m128i);
+        let va = _mm_loadu_si128(a.add(row * stride_a) as *const __m128i);
+        let vb = _mm_loadu_si128(b.add(row * stride_b) as *const __m128i);
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(vc, _mm_avg_epu8(va, vb)));
+    }
+    (_mm_cvtsi128_si32(acc) + _mm_cvtsi128_si32(_mm_srli_si128(acc, 8))) as u32
+}
+
 #[inline]
 unsafe fn sad16_block(a: *const u8, b: *const u8, stride_a: usize, stride_b: usize) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         return sad16_block_neon(a, b, stride_a, stride_b);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        return sad16_block_sse2(a, b, stride_a, stride_b);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut total = 0u32;
         for row in 0..16 {
@@ -10213,7 +10511,11 @@ unsafe fn sad16_avg_block(
     {
         return sad16_avg_neon(cur, a, b, stride_cur, stride_a, stride_b);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        return sad16_avg_sse2(cur, a, b, stride_cur, stride_a, stride_b);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut total = 0u32;
         for row in 0..16 {
@@ -10278,11 +10580,12 @@ fn sad_at_mv(
 ) -> u32 {
     let bx = (mbx * 16) as i32;
     let by = (mby * 16) as i32;
-    if bx >= 20 && by >= 20 && bx + 36 <= w as i32 && by + 36 <= h as i32 {
+    if bx + 16 <= w as i32 && by + 16 <= h as i32 {
         let phase = ((qy & 3) * 4 + (qx & 3)) as usize;
         let ix = bx + (qx >> 2);
         let iy = by + (qy >> 2);
-        if ix >= 0 && iy >= 0 && ix + 16 <= w as i32 && iy + 16 <= h as i32 {
+        // Phases averaging two planes read one sample further right/down.
+        if ix >= 0 && iy >= 0 && ix + 17 <= w as i32 && iy + 17 <= h as i32 {
             return unsafe {
                 qpel_sad_at(
                     hpel,
@@ -10306,6 +10609,173 @@ fn sad_at_mv(
         }
     }
     s
+}
+
+/// Approximate bits of one motion vector difference component (signed
+/// Exp-Golomb length of the quarter-pel difference).
+#[inline]
+fn mvd_comp_bits(d: i32) -> u32 {
+    let code = (d.unsigned_abs() << 1) + 1;
+    2 * (31 - code.leading_zeros()) + 1
+}
+
+/// Rate-aware 16x16 motion search (returns quarter-pel MV and its raw SAD).
+///
+/// The search starts from the best of the motion predictor, the zero vector
+/// and the supplied candidate vectors (neighbours, co-located vector of the
+/// previous picture), runs a hexagon search with a square refinement inside
+/// `range` full-pel samples of the predictor, falls back to a coarse
+/// multi-scale pattern when the match is still poor, and finishes with
+/// half-pel and quarter-pel refinement. Every stage scores
+/// `SAD + lambda * bits(mv - mvp)`, so vectors that are cheap to code win
+/// ties and the field stays smooth.
+#[allow(clippy::too_many_arguments)]
+fn rd_motion_search(
+    cur_y: &[u8],
+    hpel: &HpelRef,
+    w: usize,
+    h: usize,
+    mbx: usize,
+    mby: usize,
+    mvp_x: i32,
+    mvp_y: i32,
+    candidates: &[(i32, i32)],
+    lambda: u32,
+    range: i32,
+) -> (i32, i32, u32) {
+    let bx = (mbx * 16) as i32;
+    let by = (mby * 16) as i32;
+    let cur_base = (by as usize) * w + (bx as usize);
+    let block_inside = bx + 16 <= w as i32 && by + 16 <= h as i32;
+    let sad_qpel = |qx: i32, qy: i32| -> u32 {
+        if block_inside {
+            let ix = bx + (qx >> 2);
+            let iy = by + (qy >> 2);
+            // Phases that average two planes may read one sample further
+            // right or down.
+            if ix >= 0 && iy >= 0 && ix + 17 <= w as i32 && iy + 17 <= h as i32 {
+                let phase = ((qy & 3) * 4 + (qx & 3)) as usize;
+                return unsafe {
+                    qpel_sad_at(
+                        hpel,
+                        phase,
+                        ix as usize,
+                        iy as usize,
+                        cur_y.as_ptr().add(cur_base),
+                        w,
+                    )
+                };
+            }
+        }
+        sad_at_mv(cur_y, hpel, w, h, mbx, mby, qx, qy)
+    };
+    let mv_cost = |qx: i32, qy: i32| -> u32 { lambda * (mvd_comp_bits(qx - mvp_x) + mvd_comp_bits(qy - mvp_y)) };
+
+    // Exact predictor first: a near-perfect match costs no vector bits.
+    let mvp_sad = sad_qpel(mvp_x, mvp_y);
+    if mvp_sad < 128 {
+        return (mvp_x, mvp_y, mvp_sad);
+    }
+
+    // Full-pel search window around the predictor: ITU-T H.264 Table A-1
+    // Level 3.1+ specifies MaxVmvR = +/-512 full-pel (+/-2048 qpel), and
+    // horizontal vectors stay within +/-2048 full-pel; +/-500 full-pel
+    // leaves headroom for the +/-3 qpel sub-pel refinement pass.
+    let cx0 = (mvp_x + 2) >> 2;
+    let cy0 = (mvp_y + 2) >> 2;
+    let lo_x = (cx0 - range).max(-bx - 64).max(-2048);
+    let hi_x = (cx0 + range).min(w as i32 - bx + 48).min(2047);
+    let lo_y = (cy0 - range).max(-by - 64).max(-500);
+    let hi_y = (cy0 + range).min(h as i32 - by + 48).min(500);
+    let in_window = |dx: i32, dy: i32| dx >= lo_x && dx <= hi_x && dy >= lo_y && dy <= hi_y;
+    let cost_int = |dx: i32, dy: i32| -> (u32, u32) {
+        let s = sad_qpel(dx * 4, dy * 4);
+        (s + mv_cost(dx * 4, dy * 4), s)
+    };
+
+    let mut best_dx = cx0.clamp(lo_x, hi_x);
+    let mut best_dy = cy0.clamp(lo_y, hi_y);
+    let (mut best_cost, mut best_raw) = cost_int(best_dx, best_dy);
+    let try_int = |dx: i32, dy: i32, best_dx: &mut i32, best_dy: &mut i32, best_cost: &mut u32, best_raw: &mut u32| -> bool {
+        if !in_window(dx, dy) || (dx == *best_dx && dy == *best_dy) {
+            return false;
+        }
+        let (c, s) = cost_int(dx, dy);
+        if c < *best_cost {
+            *best_cost = c;
+            *best_raw = s;
+            *best_dx = dx;
+            *best_dy = dy;
+            true
+        } else {
+            false
+        }
+    };
+    try_int(0, 0, &mut best_dx, &mut best_dy, &mut best_cost, &mut best_raw);
+    for &(qx, qy) in candidates {
+        try_int((qx + 2) >> 2, (qy + 2) >> 2, &mut best_dx, &mut best_dy, &mut best_cost, &mut best_raw);
+    }
+
+    if best_raw >= 160 {
+        // Poor start: coarse multi-scale probe to catch large motion.
+        if best_raw > 1400 {
+            for step in [16, 8, 4] {
+                if step > range {
+                    continue;
+                }
+                let (sx, sy) = (best_dx, best_dy);
+                for (ux, uy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    try_int(sx + ux * step, sy + uy * step, &mut best_dx, &mut best_dy, &mut best_cost, &mut best_raw);
+                }
+            }
+        }
+        // Hexagon search.
+        const HEX: [(i32, i32); 6] = [(-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2)];
+        for _ in 0..(range / 2).max(2) {
+            let (sx, sy) = (best_dx, best_dy);
+            let mut moved = false;
+            for (ux, uy) in HEX {
+                moved |= try_int(sx + ux, sy + uy, &mut best_dx, &mut best_dy, &mut best_cost, &mut best_raw);
+            }
+            if !moved {
+                break;
+            }
+        }
+        // Square refinement.
+        let (sx, sy) = (best_dx, best_dy);
+        for (ux, uy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+            try_int(sx + ux, sy + uy, &mut best_dx, &mut best_dy, &mut best_cost, &mut best_raw);
+        }
+    }
+
+    // Half-pel then quarter-pel refinement on the same rate-aware cost.
+    let mut best_qx = best_dx * 4;
+    let mut best_qy = best_dy * 4;
+    if (mvp_x - best_qx).abs() <= 2 && (mvp_y - best_qy).abs() <= 2 {
+        let c = mvp_sad + mv_cost(mvp_x, mvp_y);
+        if c < best_cost {
+            best_cost = c;
+            best_raw = mvp_sad;
+            best_qx = mvp_x;
+            best_qy = mvp_y;
+        }
+    }
+    for scale in [2, 1] {
+        let (sx, sy) = (best_qx, best_qy);
+        for (ux, uy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+            let qx = sx + ux * scale;
+            let qy = sy + uy * scale;
+            let s = sad_qpel(qx, qy);
+            let c = s + mv_cost(qx, qy);
+            if c < best_cost {
+                best_cost = c;
+                best_raw = s;
+                best_qx = qx;
+                best_qy = qy;
+            }
+        }
+    }
+    (best_qx, best_qy, best_raw)
 }
 
 /// Multi-scale +/-16 integer diamond search + half-pel + quarter-pel refinement (returns quarter-pel MV).
@@ -10713,6 +11183,8 @@ struct CabacSliceState {
     cbf_chroma_ac_v: Vec<u8>,
     prev_qp_delta_nz: bool,
     pps_transform_8x8: bool,
+    /// Intra 4x4 prediction mode per 4x4 luma block (raster over the picture).
+    i4_modes: Vec<u8>,
 }
 
 impl CabacSliceState {
@@ -10738,6 +11210,7 @@ impl CabacSliceState {
             cbf_chroma_ac_v: vec![0; total * 4],
             prev_qp_delta_nz: false,
             pps_transform_8x8: true,
+            i4_modes: vec![2; total * 16],
         }
     }
 
@@ -11205,6 +11678,665 @@ fn encode_intra_16x16_mb_cabac(
     }
 }
 
+/// Rate-distortion multiplier in the SATD domain (`0.85 * 2^((qp - 12) / 6)`).
+#[inline]
+fn lambda_satd_for_qp(qp: u8) -> u32 {
+    const POW6: [f64; 6] = [
+        1.0,
+        1.122_462_048_309_373,
+        1.259_921_049_894_873_2,
+        1.414_213_562_373_095,
+        1.587_401_051_968_199_4,
+        1.781_797_436_280_678_5,
+    ];
+    let q = i32::from(qp.min(51)) - 12;
+    if q <= 0 {
+        return 1;
+    }
+    ((0.85 * POW6[(q % 6) as usize] * f64::from(1u32 << (q / 6))) as u32).max(1)
+}
+
+/// Hadamard SATD of one 4x4 residual block.
+#[inline]
+fn satd_4x4_residual(d: &[i32; 16]) -> u32 {
+    let mut t = [0i32; 16];
+    for r in 0..4 {
+        let a0 = d[r * 4] + d[r * 4 + 1];
+        let a1 = d[r * 4] - d[r * 4 + 1];
+        let a2 = d[r * 4 + 2] + d[r * 4 + 3];
+        let a3 = d[r * 4 + 2] - d[r * 4 + 3];
+        t[r * 4] = a0 + a2;
+        t[r * 4 + 1] = a1 + a3;
+        t[r * 4 + 2] = a0 - a2;
+        t[r * 4 + 3] = a1 - a3;
+    }
+    let mut sum = 0u32;
+    for c in 0..4 {
+        let a0 = t[c] + t[4 + c];
+        let a1 = t[c] - t[4 + c];
+        let a2 = t[8 + c] + t[12 + c];
+        let a3 = t[8 + c] - t[12 + c];
+        sum += (a0 + a2).unsigned_abs()
+            + (a1 + a3).unsigned_abs()
+            + (a0 - a2).unsigned_abs()
+            + (a1 - a3).unsigned_abs();
+    }
+    (sum + 1) >> 1
+}
+
+/// ITU-T H.264 §8.3.1.2 Intra_4x4 sample prediction.
+///
+/// `top[0]` is p[-1,-1] and `top[1..=8]` are p[0..=7,-1] (the caller has
+/// already substituted p[3,-1] for an unavailable top-right). `left[0]` is
+/// p[-1,-1] and `left[1..=4]` are p[-1,0..=3].
+#[inline]
+fn intra4x4_predict(
+    mode: u8,
+    top: &[i32; 9],
+    left: &[i32; 5],
+    has_top: bool,
+    has_left: bool,
+    out: &mut [i32; 16],
+) {
+    let t = |i: i32| top[(i + 1) as usize];
+    let l = |j: i32| left[(j + 1) as usize];
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            let v = match mode {
+                0 => t(x),
+                1 => l(y),
+                3 => {
+                    if x == 3 && y == 3 {
+                        (t(6) + 3 * t(7) + 2) >> 2
+                    } else {
+                        (t(x + y) + 2 * t(x + y + 1) + t(x + y + 2) + 2) >> 2
+                    }
+                }
+                4 => {
+                    if x > y {
+                        (t(x - y - 2) + 2 * t(x - y - 1) + t(x - y) + 2) >> 2
+                    } else if x < y {
+                        (l(y - x - 2) + 2 * l(y - x - 1) + l(y - x) + 2) >> 2
+                    } else {
+                        (t(0) + 2 * t(-1) + l(0) + 2) >> 2
+                    }
+                }
+                5 => {
+                    let z = 2 * x - y;
+                    if z >= 0 && z & 1 == 0 {
+                        (t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 1) >> 1
+                    } else if z >= 0 {
+                        (t(x - (y >> 1) - 2) + 2 * t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                    } else {
+                        (l(y - 1) + 2 * l(y - 2) + l(y - 3) + 2) >> 2
+                    }
+                }
+                6 => {
+                    let z = 2 * y - x;
+                    if z >= 0 && z & 1 == 0 {
+                        (l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 1) >> 1
+                    } else if z >= 0 {
+                        (l(y - (x >> 1) - 2) + 2 * l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 2) >> 2
+                    } else if z == -1 {
+                        (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                    } else {
+                        (t(x - 1) + 2 * t(x - 2) + t(x - 3) + 2) >> 2
+                    }
+                }
+                7 => {
+                    if y & 1 == 0 {
+                        (t(x + (y >> 1)) + t(x + (y >> 1) + 1) + 1) >> 1
+                    } else {
+                        (t(x + (y >> 1)) + 2 * t(x + (y >> 1) + 1) + t(x + (y >> 1) + 2) + 2) >> 2
+                    }
+                }
+                8 => {
+                    let z = x + 2 * y;
+                    if z > 5 {
+                        l(3)
+                    } else if z == 5 {
+                        (l(2) + 3 * l(3) + 2) >> 2
+                    } else if z & 1 == 0 {
+                        (l(y + (x >> 1)) + l(y + (x >> 1) + 1) + 1) >> 1
+                    } else {
+                        (l(y + (x >> 1)) + 2 * l(y + (x >> 1) + 1) + l(y + (x >> 1) + 2) + 2) >> 2
+                    }
+                }
+                _ => match (has_top, has_left) {
+                    (true, true) => {
+                        (t(0) + t(1) + t(2) + t(3) + l(0) + l(1) + l(2) + l(3) + 4) >> 3
+                    }
+                    (true, false) => (t(0) + t(1) + t(2) + t(3) + 2) >> 2,
+                    (false, true) => (l(0) + l(1) + l(2) + l(3) + 2) >> 2,
+                    (false, false) => 128,
+                },
+            };
+            out[(y * 4 + x) as usize] = v;
+        }
+    }
+}
+
+/// Intra 4x4 analysis result for one macroblock (nothing written to the slice yet).
+struct Intra4x4Plan {
+    /// Prediction mode per 4x4 block, raster order (`blk_y * 4 + blk_x`).
+    modes: [u8; 16],
+    /// Predicted (most probable) mode per block, raster order.
+    predicted: [u8; 16],
+    /// Quantised coefficients per block in zig-zag order, raster block order.
+    coeffs: [[i32; 16]; 16],
+    /// Reconstructed 16x16 luma.
+    recon: [u8; 256],
+    cbp_luma: u8,
+    /// SATD + lambda * mode bits, including the macroblock overhead.
+    cost: u32,
+}
+
+/// Whether the encoder can code an Intra 4x4 macroblock here with every
+/// prediction sample present in the encoder's picture buffers.
+#[inline]
+fn intra4x4_allowed(w: usize, h: usize, mb_w: usize, mbx: usize, mby: usize) -> bool {
+    let bx = mbx * 16;
+    let by = mby * 16;
+    bx + 16 <= w && by + 16 <= h && (mbx + 1 == mb_w || bx + 20 <= w)
+}
+
+/// Choose the Intra 4x4 modes of one macroblock and reconstruct it locally.
+#[allow(clippy::too_many_arguments)]
+fn analyse_intra_4x4(
+    st: &CabacSliceState,
+    y: &[u8],
+    recon_y: &[u8],
+    w: usize,
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    qp: u8,
+    lambda: u32,
+) -> Intra4x4Plan {
+    let bx = mbx * 16;
+    let by = mby * 16;
+    let mb_has_top = mby > st.slice_top;
+    let mb_has_left = mbx > 0;
+    let mb_has_tr = mb_has_top && mbx + 1 < mb_w;
+    let w4 = mb_w * 4;
+    let mut plan = Intra4x4Plan {
+        modes: [2; 16],
+        predicted: [2; 16],
+        coeffs: [[0; 16]; 16],
+        recon: [0; 256],
+        cbp_luma: 0,
+        cost: 24 * lambda,
+    };
+    // Raster -> z-scan index, for the in-macroblock top-right availability rule.
+    let mut zidx = [0usize; 16];
+    for (z, &(xx, yy)) in LUMA_4X4_ZORDER.iter().enumerate() {
+        zidx[yy * 4 + xx] = z;
+    }
+    let left_i4 = mb_has_left && st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
+    let top_i4 = mb_has_top && st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
+    for &(blk_x, blk_y) in &LUMA_4X4_ZORDER {
+        let ri = blk_y * 4 + blk_x;
+        let has_top = blk_y > 0 || mb_has_top;
+        let has_left = blk_x > 0 || mb_has_left;
+        let has_tr = if blk_y == 0 {
+            if blk_x < 3 { mb_has_top } else { mb_has_tr }
+        } else if blk_x == 3 {
+            false
+        } else {
+            zidx[(blk_y - 1) * 4 + blk_x + 1] < zidx[ri]
+        };
+        // Most probable mode (§8.3.1.1).
+        let predicted = if !has_top || !has_left {
+            2
+        } else {
+            let mode_a = if blk_x > 0 {
+                plan.modes[ri - 1]
+            } else if left_i4 {
+                st.i4_modes[(mby * 4 + blk_y) * w4 + mbx * 4 - 1]
+            } else {
+                2
+            };
+            let mode_b = if blk_y > 0 {
+                plan.modes[ri - 4]
+            } else if top_i4 {
+                st.i4_modes[(mby * 4 - 1) * w4 + mbx * 4 + blk_x]
+            } else {
+                2
+            };
+            mode_a.min(mode_b)
+        };
+        plan.predicted[ri] = predicted;
+        // Gather neighbouring samples (MB-relative coordinates).
+        let px0 = (blk_x * 4) as i32;
+        let py0 = (blk_y * 4) as i32;
+        let sample = |sx: i32, sy: i32, local: &[u8; 256]| -> i32 {
+            if sx >= 0 && sy >= 0 && sx < 16 && sy < 16 {
+                i32::from(local[(sy * 16 + sx) as usize])
+            } else {
+                let fx = (bx as i32 + sx) as usize;
+                let fy = (by as i32 + sy) as usize;
+                i32::from(recon_y[fy * w + fx])
+            }
+        };
+        let mut top = [128i32; 9];
+        let mut left = [128i32; 5];
+        if has_top {
+            for i in 0..4 {
+                top[1 + i] = sample(px0 + i as i32, py0 - 1, &plan.recon);
+            }
+            if has_tr {
+                for i in 4..8 {
+                    top[1 + i] = sample(px0 + i as i32, py0 - 1, &plan.recon);
+                }
+            } else {
+                for i in 4..8 {
+                    top[1 + i] = top[4];
+                }
+            }
+        }
+        if has_left {
+            for j in 0..4 {
+                left[1 + j] = sample(px0 - 1, py0 + j as i32, &plan.recon);
+            }
+        }
+        if has_top && has_left {
+            let tl = sample(px0 - 1, py0 - 1, &plan.recon);
+            top[0] = tl;
+            left[0] = tl;
+        }
+        let mut src = [0i32; 16];
+        for dy in 0..4 {
+            let row = (by + blk_y * 4 + dy) * w + bx + blk_x * 4;
+            for dx in 0..4 {
+                src[dy * 4 + dx] = i32::from(y[row + dx]);
+            }
+        }
+        let mut best_mode = 2u8;
+        let mut best_cost = u32::MAX;
+        let mut best_pred = [0i32; 16];
+        let mut pred = [0i32; 16];
+        for mode in [2u8, 0, 1, 3, 4, 5, 6, 7, 8] {
+            let ok = match mode {
+                0 | 3 | 7 => has_top,
+                1 | 8 => has_left,
+                4..=6 => has_top && has_left,
+                _ => true,
+            };
+            if !ok {
+                continue;
+            }
+            intra4x4_predict(mode, &top, &left, has_top, has_left, &mut pred);
+            let mut d = [0i32; 16];
+            for k in 0..16 {
+                d[k] = src[k] - pred[k];
+            }
+            let bits = if mode == predicted { 1 } else { 4 };
+            let c = satd_4x4_residual(&d) + lambda * bits;
+            if c < best_cost {
+                best_cost = c;
+                best_mode = mode;
+                best_pred = pred;
+            }
+        }
+        plan.cost = plan.cost.saturating_add(best_cost);
+        plan.modes[ri] = best_mode;
+        let mut res = [0i32; 16];
+        for k in 0..16 {
+            res[k] = src[k] - best_pred[k];
+        }
+        let dct = forward_dct_4x4(&res);
+        let q = quantize_4x4(&dct, qp, true);
+        let mut any = false;
+        for z in 0..16 {
+            let c = q[ZIGZAG_4X4[z]];
+            plan.coeffs[ri][z] = c;
+            any |= c != 0;
+        }
+        if any {
+            plan.cbp_luma |= 1 << ((blk_y / 2) * 2 + blk_x / 2);
+            let idct = inverse_dct_4x4(&dequantize_4x4(&q, qp));
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    plan.recon[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx] =
+                        (best_pred[dy * 4 + dx] + idct[dy * 4 + dx]).clamp(0, 255) as u8;
+                }
+            }
+        } else {
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    plan.recon[(blk_y * 4 + dy) * 16 + blk_x * 4 + dx] = best_pred[dy * 4 + dx] as u8;
+                }
+            }
+        }
+    }
+    plan
+}
+
+/// SATD cost of the best Intra 16x16 prediction of a macroblock.
+fn intra16_best_satd(
+    y: &[u8],
+    recon_y: &[u8],
+    w: usize,
+    h: usize,
+    mbx: usize,
+    mby: usize,
+    slice_top: usize,
+    lambda: u32,
+) -> u32 {
+    let mut best = u32::MAX;
+    for mode in [2u32, 0, 1, 3] {
+        if (mode == 0 && mby <= slice_top)
+            || (mode == 1 && mbx == 0)
+            || (mode == 3 && (mbx == 0 || mby <= slice_top))
+        {
+            continue;
+        }
+        let p = build_intra16_pred(recon_y, w, h, mbx, mby, mode, slice_top);
+        let c = mb_satd_16x16(y, w, h, mbx * 16, mby * 16, &p) + lambda * 2;
+        best = best.min(c);
+    }
+    best
+}
+
+/// Choose and code the best intra chroma prediction (DC / horizontal /
+/// vertical) for one macroblock, reconstructing it in place.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn intra_chroma_code(
+    u: &[u8],
+    v: &[u8],
+    recon_u: &mut [u8],
+    recon_v: &mut [u8],
+    w: usize,
+    h: usize,
+    mbx: usize,
+    mby: usize,
+    has_top: bool,
+    qp: u8,
+) -> (u8, u8, [i32; 4], [[i32; 15]; 4], [i32; 4], [[i32; 15]; 4]) {
+    let cw = w / 2;
+    let ch = h / 2;
+    let has_left = mbx > 0;
+    let qpc = QPC_TABLE[usize::from(qp.min(51))];
+    let cbx = mbx * 8;
+    let cby = mby * 8;
+    let chroma_sad = |plane: &[u8], pred: &[u8; 64]| -> u32 {
+        let mut s = 0u32;
+        for dy in 0..8 {
+            let py = (cby + dy).min(ch - 1);
+            for dx in 0..8 {
+                let px = (cbx + dx).min(cw - 1);
+                s += u32::from(plane[py * cw + px].abs_diff(pred[dy * 8 + dx]));
+            }
+        }
+        s
+    };
+    let mut mode = 0u8;
+    let mut pred_u = predict_chroma_dc_8x8(recon_u, cw, ch, mbx, mby, has_top);
+    let mut pred_v = predict_chroma_dc_8x8(recon_v, cw, ch, mbx, mby, has_top);
+    let mut best = chroma_sad(u, &pred_u) + chroma_sad(v, &pred_v);
+    if has_left {
+        let mut hu = [0u8; 64];
+        let mut hv = [0u8; 64];
+        for dy in 0..8 {
+            let py = (cby + dy).min(ch - 1);
+            hu[dy * 8..dy * 8 + 8].fill(recon_u[py * cw + cbx - 1]);
+            hv[dy * 8..dy * 8 + 8].fill(recon_v[py * cw + cbx - 1]);
+        }
+        let s = chroma_sad(u, &hu) + chroma_sad(v, &hv);
+        if s < best {
+            best = s;
+            mode = 1;
+            pred_u = hu;
+            pred_v = hv;
+        }
+    }
+    if has_top {
+        let mut vu = [0u8; 64];
+        let mut vv = [0u8; 64];
+        for dy in 0..8 {
+            for dx in 0..8 {
+                let px = (cbx + dx).min(cw - 1);
+                vu[dy * 8 + dx] = recon_u[(cby - 1) * cw + px];
+                vv[dy * 8 + dx] = recon_v[(cby - 1) * cw + px];
+            }
+        }
+        let s = chroma_sad(u, &vu) + chroma_sad(v, &vv);
+        if s < best {
+            mode = 2;
+            pred_u = vu;
+            pred_v = vv;
+        }
+    }
+    let (u_dc_nz, u_ac_nz, u_dc_q, u_ac_q) =
+        transform_quant_recon_chroma_8x8(u, &pred_u, recon_u, cw, ch, mbx, mby, qpc, true);
+    let (v_dc_nz, v_ac_nz, v_dc_q, v_ac_q) =
+        transform_quant_recon_chroma_8x8(v, &pred_v, recon_v, cw, ch, mbx, mby, qpc, true);
+    let cbp_chroma: u8 = if u_ac_nz || v_ac_nz { 2 } else if u_dc_nz || v_dc_nz { 1 } else { 0 };
+    (mode, cbp_chroma, u_dc_q, u_ac_q, v_dc_q, v_ac_q)
+}
+
+/// Code one Intra 4x4 macroblock from an analysis plan (CABAC, 4:2:0).
+#[allow(clippy::too_many_arguments)]
+fn encode_intra_4x4_mb_cabac(
+    cabac: &mut CabacEncoder,
+    ctx: &mut [CabacCtx; 460],
+    st: &mut CabacSliceState,
+    plan: &Intra4x4Plan,
+    u: &[u8],
+    v: &[u8],
+    recon_y: &mut [u8],
+    recon_u: &mut [u8],
+    recon_v: &mut [u8],
+    nz_luma: &mut [u8],
+    w: usize,
+    h: usize,
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    qp: u8,
+    cur_qp: &mut u8,
+    in_p_slice: bool,
+) {
+    let bx = mbx * 16;
+    let by = mby * 16;
+    let has_top = mby > st.slice_top;
+    let idx = st.mb_idx(mbx, mby);
+    for dy in 0..16 {
+        let row = (by + dy) * w + bx;
+        recon_y[row..row + 16].copy_from_slice(&plan.recon[dy * 16..dy * 16 + 16]);
+    }
+    let (chroma_mode, cbp_chroma, u_dc_q, u_ac_q, v_dc_q, v_ac_q) =
+        intra_chroma_code(u, v, recon_u, recon_v, w, h, mbx, mby, has_top, qp);
+    let cbp_luma = plan.cbp_luma;
+
+    if in_p_slice {
+        cabac.encode_mb_type_p_intra_4x4(ctx);
+    } else {
+        let left_not_i4 = mbx > 0 && !st.mb_is_i4x4[st.mb_idx(mbx - 1, mby)];
+        let top_not_i4 = has_top && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
+        cabac.encode_mb_type_i_4x4(ctx, left_not_i4, top_not_i4);
+    }
+    if st.pps_transform_8x8 {
+        let left_8x8 = mbx > 0
+            && !st.mb_skipped[st.mb_idx(mbx - 1, mby)]
+            && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
+        let top_8x8 = has_top
+            && !st.mb_skipped[st.mb_idx(mbx, mby - 1)]
+            && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
+        cabac.encode_transform_size_8x8_flag(ctx, left_8x8, top_8x8, false);
+    }
+    for &(blk_x, blk_y) in &LUMA_4X4_ZORDER {
+        let ri = blk_y * 4 + blk_x;
+        cabac.encode_intra4x4_pred_mode(ctx, plan.predicted[ri], plan.modes[ri]);
+    }
+    let left_cz = mbx > 0
+        && st.mb_is_intra[st.mb_idx(mbx - 1, mby)]
+        && st.mb_chroma_mode_nz[st.mb_idx(mbx - 1, mby)];
+    let top_cz = has_top
+        && st.mb_is_intra[st.mb_idx(mbx, mby - 1)]
+        && st.mb_chroma_mode_nz[st.mb_idx(mbx, mby - 1)];
+    cabac.encode_intra_chroma_pred_mode(ctx, left_cz, top_cz, chroma_mode);
+    let luma_cond = [
+        st.cbp_luma_cond(mbx, mby, 0, cbp_luma),
+        st.cbp_luma_cond(mbx, mby, 1, cbp_luma),
+        st.cbp_luma_cond(mbx, mby, 2, cbp_luma),
+        st.cbp_luma_cond(mbx, mby, 3, cbp_luma),
+    ];
+    let (cc_a, cc_b) = st.cbp_chroma_cond(mbx, mby);
+    cabac.encode_cbp(ctx, cbp_luma, cbp_chroma, luma_cond, cc_a, cc_b);
+
+    st.mb_skipped[idx] = false;
+    st.mb_is_i4x4[idx] = true;
+    st.mb_is_intra[idx] = true;
+    st.mb_transform_8x8[idx] = false;
+    st.mb_chroma_mode_nz[idx] = chroma_mode != 0;
+    st.mb_mvd[idx] = (0, 0);
+    st.mb_pred_list[idx] = -1;
+    st.mb_cbp_luma[idx] = cbp_luma;
+    st.mb_cbp_chroma[idx] = cbp_chroma;
+    st.cbf_luma_dc[idx] = 0;
+    let w4 = mb_w * 4;
+    for blk_y in 0..4 {
+        for blk_x in 0..4 {
+            st.i4_modes[(mby * 4 + blk_y) * w4 + mbx * 4 + blk_x] = plan.modes[blk_y * 4 + blk_x];
+        }
+    }
+
+    let w2 = mb_w * 2;
+    if cbp_luma == 0 && cbp_chroma == 0 {
+        st.prev_qp_delta_nz = false;
+        for dy in 0..4 {
+            for dx in 0..4 {
+                st.cbf_luma_4x4[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
+                nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] = 0;
+            }
+        }
+        st.cbf_chroma_dc_u[idx] = 0;
+        st.cbf_chroma_dc_v[idx] = 0;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                st.cbf_chroma_ac_u[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
+                st.cbf_chroma_ac_v[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
+            }
+        }
+        return;
+    }
+    let dq_qp = i32::from(qp) - i32::from(*cur_qp);
+    cabac.encode_mb_qp_delta(ctx, st.prev_qp_delta_nz, dq_qp);
+    st.prev_qp_delta_nz = dq_qp != 0;
+    *cur_qp = qp;
+
+    for (z_idx, &(blk_x, blk_y)) in LUMA_4X4_ZORDER.iter().enumerate() {
+        let bx4 = mbx * 4 + blk_x;
+        let by4 = mby * 4 + blk_y;
+        if (cbp_luma & (1 << (z_idx / 4))) != 0 {
+            let (ca, cb) = st.cbf_cond_4x4(&st.cbf_luma_4x4, w4, bx4, by4, true);
+            let cbf = cabac.encode_residual_block(ctx, 2, &plan.coeffs[blk_y * 4 + blk_x], ca, cb);
+            st.cbf_luma_4x4[by4 * w4 + bx4] = u8::from(cbf);
+            nz_luma[by4 * w4 + bx4] = u8::from(cbf);
+        } else {
+            st.cbf_luma_4x4[by4 * w4 + bx4] = 0;
+            nz_luma[by4 * w4 + bx4] = 0;
+        }
+    }
+    if cbp_chroma >= 1 {
+        let (cau, cbu) = st.cbf_cond_mb(&st.cbf_chroma_dc_u, mbx, mby, true);
+        st.cbf_chroma_dc_u[idx] = u8::from(cabac.encode_residual_block(ctx, 3, &u_dc_q, cau, cbu));
+        let (cav, cbv) = st.cbf_cond_mb(&st.cbf_chroma_dc_v, mbx, mby, true);
+        st.cbf_chroma_dc_v[idx] = u8::from(cabac.encode_residual_block(ctx, 3, &v_dc_q, cav, cbv));
+    } else {
+        st.cbf_chroma_dc_u[idx] = 0;
+        st.cbf_chroma_dc_v[idx] = 0;
+    }
+    if cbp_chroma == 2 {
+        for (plane_ac, arr_is_u) in [(&u_ac_q, true), (&v_ac_q, false)] {
+            for by2 in 0..2 {
+                for bx2 in 0..2 {
+                    let cx2 = mbx * 2 + bx2;
+                    let cy2 = mby * 2 + by2;
+                    let arr = if arr_is_u { &st.cbf_chroma_ac_u } else { &st.cbf_chroma_ac_v };
+                    let (ca, cb) = st.cbf_cond_4x4(arr, w2, cx2, cy2, true);
+                    let cbf = cabac.encode_residual_block(ctx, 4, &plane_ac[by2 * 2 + bx2], ca, cb);
+                    if arr_is_u {
+                        st.cbf_chroma_ac_u[cy2 * w2 + cx2] = u8::from(cbf);
+                    } else {
+                        st.cbf_chroma_ac_v[cy2 * w2 + cx2] = u8::from(cbf);
+                    }
+                }
+            }
+        }
+    } else {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                st.cbf_chroma_ac_u[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
+                st.cbf_chroma_ac_v[(mby * 2 + dy) * w2 + (mbx * 2 + dx)] = 0;
+            }
+        }
+    }
+}
+
+/// Code one intra macroblock with the better of Intra 4x4 and Intra 16x16.
+///
+/// `i16_cost` may carry an already measured Intra 16x16 SATD cost.
+#[allow(clippy::too_many_arguments)]
+fn encode_intra_mb_best_cabac(
+    cabac: &mut CabacEncoder,
+    ctx: &mut [CabacCtx; 460],
+    st: &mut CabacSliceState,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    recon_y: &mut [u8],
+    recon_u: &mut [u8],
+    recon_v: &mut [u8],
+    nz_luma: &mut [u8],
+    w: usize,
+    h: usize,
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    qp: u8,
+    cur_qp: &mut u8,
+    in_p_slice: bool,
+    plan: Option<Intra4x4Plan>,
+) {
+    if let Some(plan) = plan {
+        encode_intra_4x4_mb_cabac(
+            cabac, ctx, st, &plan, u, v, recon_y, recon_u, recon_v, nz_luma, w, h, mb_w, mbx, mby,
+            qp, cur_qp, in_p_slice,
+        );
+    } else {
+        encode_intra_16x16_mb_cabac(
+            cabac, ctx, st, y, u, v, recon_y, recon_u, recon_v, nz_luma, w, h, mb_w, mbx, mby, qp,
+            cur_qp, in_p_slice,
+        );
+    }
+}
+
+/// Intra 4x4 plan for a macroblock when it beats Intra 16x16 (`None` otherwise).
+#[allow(clippy::too_many_arguments)]
+fn intra4x4_plan_if_better(
+    st: &CabacSliceState,
+    y: &[u8],
+    recon_y: &[u8],
+    w: usize,
+    h: usize,
+    mb_w: usize,
+    mbx: usize,
+    mby: usize,
+    qp: u8,
+    i16_cost: u32,
+) -> Option<Intra4x4Plan> {
+    if !intra4x4_allowed(w, h, mb_w, mbx, mby) {
+        return None;
+    }
+    let lambda = lambda_satd_for_qp(qp);
+    let plan = analyse_intra_4x4(st, y, recon_y, w, mb_w, mbx, mby, qp, lambda);
+    (plan.cost < i16_cost).then_some(plan)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_inter_16x16_mb_cabac(
     cabac: &mut CabacEncoder,
@@ -11460,14 +12592,81 @@ fn encode_inter_16x16_mb_cabac(
         }
     }
 
-    // Every inter block uses the 4x4 transform. Evaluating a second 8x8
-    // candidate doubles the luma transform and reconstruction work per
-    // macroblock; at the maximum delivery bitrate the small coding gain is
-    // not worth the frame time.
-    let luma_8x8_zz = [[0i32; 64]; 4];
-    let use_8x8 = false;
-    let _ = &luma_8x8_zz;
-    let cbp_luma = cbp_luma_4x4;
+    // Candidate B: 8x8 transform (High profile). Chosen when its
+    // SSD + lambda * bits beats the 4x4 result; it is typically cheaper on
+    // smooth or noisy HD content where the 4x4 transform spends bits on
+    // many small blocks.
+    let mut luma_8x8_zz = [[0i32; 64]; 4];
+    let mut use_8x8 = false;
+    let mut cbp_luma = cbp_luma_4x4;
+    if st.pps_transform_8x8 && cbp_luma_4x4 != 0 && interior {
+        let coeff_bits = |c: i32| -> u64 { 3 + u64::from(c.unsigned_abs().min(32)) };
+        let mut bits_4x4 = 0u64;
+        for blk in &luma_4x4_zz {
+            for &c in blk {
+                if c != 0 {
+                    bits_4x4 += coeff_bits(c);
+                }
+            }
+        }
+        let mut ssd_4x4 = 0u64;
+        for dy in 0..16 {
+            let row = (by + dy) * w + bx;
+            for dx in 0..16 {
+                let d = i64::from(y[row + dx]) - i64::from(recon_y[row + dx]);
+                ssd_4x4 += (d * d) as u64;
+            }
+        }
+        let mut recon_8x8 = [0u8; 256];
+        let mut cbp_luma_8x8 = 0u8;
+        let mut ssd_8x8 = 0u64;
+        let mut bits_8x8 = 0u64;
+        for sub8 in 0..4 {
+            let sy = (sub8 / 2) * 8;
+            let sx = (sub8 % 2) * 8;
+            let mut res = [0i32; 64];
+            for dy in 0..8 {
+                let row = (by + sy + dy) * w + bx + sx;
+                for dx in 0..8 {
+                    res[dy * 8 + dx] = i32::from(y[row + dx]) - pred[(sy + dy) * 16 + sx + dx];
+                }
+            }
+            let q = quantize_8x8(&forward_dct_8x8(&res), qp, false);
+            let mut any_nz = false;
+            for z in 0..64 {
+                let c = q[ZIGZAG_8X8[z]];
+                luma_8x8_zz[sub8][z] = c;
+                if c != 0 {
+                    any_nz = true;
+                    bits_8x8 += coeff_bits(c);
+                }
+            }
+            let idct = if any_nz {
+                cbp_luma_8x8 |= 1 << sub8;
+                inverse_dct_8x8(&dequantize_8x8(&q, qp))
+            } else {
+                [0i32; 64]
+            };
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    let off = (sy + dy) * 16 + sx + dx;
+                    let r = (pred[off] + idct[dy * 8 + dx]).clamp(0, 255);
+                    recon_8x8[off] = r as u8;
+                    let d = i64::from(res[dy * 8 + dx] + pred[off] - r);
+                    ssd_8x8 += (d * d) as u64;
+                }
+            }
+        }
+        let lambda = lambda_for_qp(qp) as u64;
+        if cbp_luma_8x8 != 0 && ssd_8x8 + 2 * lambda * bits_8x8 < ssd_4x4 + lambda * bits_4x4 {
+            use_8x8 = true;
+            cbp_luma = cbp_luma_8x8;
+            for dy in 0..16 {
+                let row = (by + dy) * w + bx;
+                recon_y[row..row + 16].copy_from_slice(&recon_8x8[dy * 16..dy * 16 + 16]);
+            }
+        }
+    }
 
     let cw = w / 2;
     let ch = h / 2;
@@ -15087,7 +16286,42 @@ impl MbSlot {
     }
 }
 
+/// Optional entropy-domain measurements. Keep magnitudes separate by QP,
+/// transform size and prediction mode so unlike quantizers cannot form a comb.
+#[derive(Default)]
+pub struct AvcCodingStats {
+    pub qp: std::collections::BTreeMap<u8, u64>,
+    pub ac: std::collections::BTreeMap<(u8, bool, bool), [u64; 64]>,
+    pub intra: u64,
+    pub skipped: u64,
+    pub blocks: u64,
+    pub bidirectional: bool,
+    pub intra_picture: bool,
+    pub residual_blocks: u64,
+    pub motion_quarters: u64,
+}
+
+impl AvcCodingStats {
+    fn picture(&mut self, buf: &PicWorkBuf, sh: &SliceHeader) {
+        self.bidirectional |= sh.slice_type % 5 == 1;
+        self.intra_picture |= sh.slice_type % 5 == 2;
+        for mb in buf.mbs.iter().filter(|m| m.decoded) {
+            self.blocks += 1;
+            self.intra += u64::from(mb.is_intra);
+            self.skipped += u64::from(mb.is_skipped);
+            self.residual_blocks += u64::from(mb.cbp_luma != 0 || mb.cbf_luma_dc != 0);
+            if !mb.is_ipcm && !mb.is_skipped {
+                *self.qp.entry(mb.qp).or_default() += 1;
+            }
+            for &(x, y) in mb.mv_l0.iter().chain(&mb.mv_l1) {
+                self.motion_quarters += u64::from(x.unsigned_abs()) + u64::from(y.unsigned_abs());
+            }
+        }
+    }
+}
+
 struct PicWorkBuf {
+    coding: Option<Box<AvcCodingStats>>,
     mb_w: usize,
     mb_h: usize,
     coded_w: usize,
@@ -15120,6 +16354,7 @@ impl PicWorkBuf {
             (coded_w / 2) * (coded_h / 2)
         };
         Self {
+            coding: None,
             mb_w,
             mb_h: slice_mb_h,
             coded_w,
@@ -15132,6 +16367,18 @@ impl PicWorkBuf {
             u: vec![128u8; chroma_len],
             v: vec![128u8; chroma_len],
             mbs: vec![MbSlot::fresh(); total],
+        }
+    }
+
+    #[inline]
+    fn measure_ac(&mut self, qp: u8, intra: bool, levels: &[i32]) {
+        if let Some(stats) = self.coding.as_mut() {
+            let hist = stats.ac.entry((qp, levels.len() == 64, intra)).or_insert([0; 64]);
+            for level in &levels[1..] {
+                if let Some(n) = hist.get_mut(level.unsigned_abs() as usize) {
+                    *n += 1;
+                }
+            }
         }
     }
 
@@ -15982,6 +17229,7 @@ impl PicWorkBuf {
         for blk_y in 0..4 {
             for blk_x in 0..4 {
                 let bidx = blk_y * 4 + blk_x;
+                self.measure_ac(qp, true, &ac_q[bidx]);
                 let mut dq = dequant4x4_scaled(&ac_q[bidx], qp, s4);
                 dq[0] = dq_dc[bidx];
                 let idct = inverse_dct_4x4(&dq);
@@ -16544,6 +17792,7 @@ impl PicWorkBuf {
                         }
                     }
                 } else {
+                    self.measure_ac(qp, false, &luma_8x8_q[sub8]);
                     let idct = inverse_dct_8x8(&dequant8x8_scaled(&luma_8x8_q[sub8], qp, s8));
                     for dy in 0..8usize {
                         let row = base_y + (by_y + sy + dy) * stride_y;
@@ -16575,6 +17824,7 @@ impl PicWorkBuf {
                             }
                         }
                     } else {
+                        self.measure_ac(qp, false, &luma_4x4_q[bidx]);
                         let idct = inverse_dct_4x4(&dequant4x4_scaled(&luma_4x4_q[bidx], qp, s4));
                         for dy in 0..4usize {
                             let row = base_y + (by_y + blk_y * 4 + dy) * stride_y;
@@ -17030,6 +18280,7 @@ fn decode_slice_cabac(
                             q[scan8[z]] = zz[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_8x8(&dequant8x8_scaled(&q, cur_qp, s8));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
@@ -17086,6 +18337,7 @@ fn decode_slice_cabac(
                             }
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
@@ -18040,6 +19292,7 @@ fn decode_slice_cavlc(
                             q64[scan8[z]] = zz64[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q64);
                     let res = inverse_dct_8x8(&dequant8x8_scaled(&q64, cur_qp, s8));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
@@ -18085,6 +19338,7 @@ fn decode_slice_cavlc(
                             q[scan4[z]] = zz[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
@@ -18724,6 +19978,17 @@ impl BaselineH264Decoder {
         &mut self,
         sample: &[u8],
         annex_b: bool,
+        admit: impl FnMut(u64) -> Result<(), String>,
+    ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
+        self.decode_with_coding(sample, annex_b, None, admit)
+    }
+
+    /// Collect measurements in the same decode that supplies the picture.
+    pub fn decode_with_coding(
+        &mut self,
+        sample: &[u8],
+        annex_b: bool,
+        coding: Option<&mut AvcCodingStats>,
         mut admit: impl FnMut(u64) -> Result<(), String>,
     ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
         let ls = self.nal_length_size;
@@ -18774,7 +20039,8 @@ impl BaselineH264Decoder {
         self.dpb
             .try_reserve_exact(2)
             .map_err(|_| "Cannot allocate AVC reference index")?;
-        let (frame, poc, idr) = self.decode_nal_list(&nals)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(&nals, true, false, coding)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr, self.pending_field_frame.is_some()))
     }
 
@@ -19711,6 +20977,7 @@ impl BaselineH264Decoder {
         nals: &[&[u8]],
         materialize: bool,
         luma_only: bool,
+        coding: Option<&mut AvcCodingStats>,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         let mut sei_nals = Vec::new();
@@ -19775,6 +21042,10 @@ impl BaselineH264Decoder {
                     first_field_poc = curr_poc;
                     first_field_idr = sh0.is_idr;
                     first_field_bottom = b0.bottom_field;
+                    let mut first_coding = b0.coding.take();
+                    if let Some(stats) = &mut first_coding {
+                        stats.picture(&b0, &sh0);
+                    }
                     self.deblock_picture(&mut b0);
                     let cg0 = self.build_col_grid(&b0);
                     let y_copy = b0.y.clone();
@@ -19797,6 +21068,7 @@ impl BaselineH264Decoder {
                     b1.y = y_copy;
                     b1.u = u_copy;
                     b1.v = v_copy;
+                    b1.coding = first_coding;
                     work_buf = Some(b1);
                 }
             }
@@ -19833,6 +21105,9 @@ impl BaselineH264Decoder {
                         }
                     }
                 }
+                if coding.is_some() {
+                    b.coding = Some(Box::default());
+                }
                 work_buf = Some(b);
             } else if is_new_field {
                 let (p, tp, bp) = self.compute_poc(&sh, &sps);
@@ -19860,6 +21135,10 @@ impl BaselineH264Decoder {
 
         let mut buf = work_buf.ok_or("no decodable H.264 slice")?;
         let sh = last_sh.ok_or("no decodable H.264 slice header")?;
+        if let (Some(out), Some(mut stats)) = (coding, buf.coding.take()) {
+            stats.picture(&buf, &sh);
+            *out = *stats;
+        }
         let sps = self.sps_list[last_sps_id]
             .as_ref()
             .ok_or("missing active SPS")?
@@ -19990,7 +21269,7 @@ impl BaselineH264Decoder {
     }
 
     fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
-        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false, None)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr))
     }
@@ -20034,7 +21313,7 @@ impl BaselineH264Decoder {
     /// avoiding chroma plane allocation and copy work for luma-only analysis.
     pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
         let nals = self.sample_nals(sample)?;
-        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
+        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true, None)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame.y, frame.width, frame.height))
     }
@@ -20122,7 +21401,7 @@ impl BaselineH264Decoder {
     /// moving megabytes per frame without changing decode work or errors.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
         let nals = self.sample_nals(sample)?;
-        self.decode_nal_list_impl(&nals, false, false).map(|_| ())
+        self.decode_nal_list_impl(&nals, false, false, None).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
@@ -22734,6 +24013,87 @@ mod tests {
                 luma, full.y,
                 "luma-only decode diverged from full decode on frame {f}"
             );
+        }
+    }
+
+    #[test]
+    fn multi_ref_cabac_and_cropped_non16_roundtrip_have_zero_drift() {
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+        let make_frame = |w: usize, h: usize, f: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let (cw, ch) = (w / 2, h / 2);
+            let mut y = vec![0u8; w * h];
+            let mut u = vec![128u8; cw * ch];
+            let mut v = vec![128u8; cw * ch];
+            let bx = (f * 10) % w.saturating_sub(32).max(1);
+            let by = (f * 7) % h.saturating_sub(24).max(1);
+            for r in 0..h {
+                for c in 0..w {
+                    let mut l = 36 + ((c * 48 / w) + (r * 48 / h)) / 2;
+                    if (c / 4 + r / 4) % 2 == 0 {
+                        l += 8;
+                    }
+                    if c >= bx && c < bx + 32 && r >= by && r < by + 24 {
+                        l = 220;
+                    }
+                    y[r * w + c] = l.clamp(16, 235) as u8;
+                }
+            }
+            for r in 0..ch {
+                for c in 0..cw {
+                    let p = (c / 8 + r / 8 + f) % 4;
+                    u[r * cw + c] = (108 + p * 12) as u8;
+                    v[r * cw + c] = (148 - p * 12) as u8;
+                }
+            }
+            (y, u, v)
+        };
+
+        // 1. Multi-ref CABAC P-slices (High profile with 8x8 + Main profile) must match bit-for-bit.
+        for &(profile, qp) in &[(100u8, 1u8), (100, 20), (77, 1)] {
+            let (w, h) = (160usize, 128usize);
+            let mut cfg = H264EncoderConfig::new(w, h, 25, 4000);
+            cfg.rate_control = RateControlMode::Cqp { qp };
+            cfg.profile_idc = Some(profile);
+            cfg.use_cabac = true;
+            cfg.max_ref_frames = 2;
+            cfg.b_frames = 0;
+            cfg.keyframe_interval = 12;
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let avcc = enc.avcc_record();
+            let mut dec = BaselineH264Decoder::from_avcc(&avcc).unwrap();
+            for f in 0..6usize {
+                let (y, u, v) = make_frame(w, h, f);
+                let out = enc.encode_picture(&topo, &y, &u, &v, f as u64 * 40_000, f == 0);
+                for (cf, _) in out {
+                    let d = dec.decode_avcc_sample(&cf.avcc_sample).unwrap();
+                    let (ry, ru, rv) = enc.recon_planes();
+                    assert_eq!(d.y, ry, "luma drift profile={profile} qp={qp} frame={f}");
+                    assert_eq!(d.u, ru, "chroma U drift profile={profile} qp={qp} frame={f}");
+                    assert_eq!(d.v, rv, "chroma V drift profile={profile} qp={qp} frame={f}");
+                }
+            }
+        }
+
+        // 2. Non-16-divisible cropped size (190x106) must round-trip with zero encoder/decoder drift.
+        {
+            let (w, h) = (190usize, 106usize);
+            let mut cfg = H264EncoderConfig::new(w, h, 30, 2500);
+            cfg.rate_control = RateControlMode::Crf { crf: 23 };
+            cfg.profile_idc = Some(100);
+            cfg.use_cabac = true;
+            let mut enc = RealH264Encoder::with_config(cfg);
+            let avcc = enc.avcc_record();
+            let mut dec = BaselineH264Decoder::from_avcc(&avcc).unwrap();
+            for f in 0..6usize {
+                let (y, u, v) = make_frame(w, h, f);
+                let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, f as u64 * 33_333, f == 0);
+                let d = dec.decode_avcc_sample(&cf.avcc_sample).unwrap();
+                let (ry, ru, rv) = enc.recon_planes();
+                assert_eq!((d.width, d.height), (w, h));
+                assert_eq!(d.y, ry, "cropped luma drift frame={f}");
+                assert_eq!(d.u, ru, "cropped U drift frame={f}");
+                assert_eq!(d.v, rv, "cropped V drift frame={f}");
+            }
         }
     }
 }

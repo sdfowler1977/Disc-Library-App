@@ -55,6 +55,17 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+
+// Packet sinks encode synchronously on the studio worker. Attribute the
+// conversion time inside nested output wrappers to the current video step.
+thread_local! {
+    static VIDEO_ENCODE_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn add_video_encode_time(duration: std::time::Duration) {
+    VIDEO_ENCODE_TIME.with(|elapsed| elapsed.set(elapsed.get() + duration));
+}
 #[path = "studio/program_camera.rs"]
 pub mod program_camera;
 #[path = "studio/guidance.rs"]
@@ -92,10 +103,18 @@ const SOURCE_LOST_ATTEMPTS: u32 = 5;
 /// What one session step produced: the composited canvas, the video packet
 /// kind it scheduled and how many packets reached the sinks.
 pub struct StudioStepResult {
+    policy: std::sync::Arc<crate::private_data_redaction::Policy>,
     pub canvas: Frame,
     pub video_kind: PacketKind,
     pub audio_scheduled: bool,
     pub packets_sent: usize,
+    /// Milliseconds the picture pipeline (scene render, transitions,
+    /// filters, scaling and the overlay composite) took for this step.
+    pub render_ms: f64,
+    /// Milliseconds the codec conversion of the picture took for this step.
+    pub encoder_ms: f64,
+    /// Milliseconds the sink packet writes took for this step.
+    pub write_ms: f64,
 }
 
 /// Active program transition blending an outgoing scene into the active scene.
@@ -219,6 +238,7 @@ pub struct StudioSession {
     last_audio_pts: u64,
     video_processing: StudioVideoProcessing,
     prev_processed_frame: Option<Frame>,
+    previous_protection: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     cached_lower_third: Option<(String, u32, u32, disc_library::motion_graphics::Surface)>,
 }
 
@@ -267,6 +287,7 @@ impl StudioSession {
             last_audio_pts: 0,
             video_processing: StudioVideoProcessing::default(),
             prev_processed_frame: None,
+            previous_protection: None,
             cached_lower_third: None,
         })
     }
@@ -565,7 +586,13 @@ impl StudioSession {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
+        let render_started = std::time::Instant::now();
         let active_idx = self.scenes.active;
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.previous_protection.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.prev_processed_frame = None;
+        }
+        self.previous_protection = Some(policy.clone());
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
         if let Some(tr) = self.active_transition.clone() {
@@ -624,12 +651,18 @@ impl StudioSession {
                 composite_motion_surface_bgra(&mut canvas, surf);
             }
         }
+        // Cover text introduced after composition before the ring or any sink sees it.
+        if self.active_transition.is_some() || !self.video_processing.overlay_lower_third.trim().is_empty() {
+            policy.source_text(&mut canvas)?;
+        }
         self.prev_processed_frame = Some(canvas.clone());
 
+        let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
         let kind = self.packetizer.next_video(pts_ms)?;
         // The picture bytes come from the ring. The buffer is handed to the
         // packet and taken back once the sinks have written it, so a step
-        // does not allocate a fresh full size buffer every time.
+        // does not allocate a fresh full size buffer every time. The output
+        // sinks perform the actual codec conversion after packet assembly.
         let mut lease = self
             .pictures
             .lease_free(RING_WAIT)
@@ -649,6 +682,8 @@ impl StudioSession {
                 lease.take_bytes().ok_or("The picture buffer is gone")?
             },
         };
+        VIDEO_ENCODE_TIME.with(|time| time.set(std::time::Duration::ZERO));
+        let write_started = std::time::Instant::now();
         let mut sent = 0;
         let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
@@ -658,6 +693,10 @@ impl StudioSession {
                 Err(_) => {}
             }
         }
+        let dispatch = write_started.elapsed();
+        let conversion = VIDEO_ENCODE_TIME.with(|time| time.take());
+        let encoder_ms = conversion.as_secs_f64() * 1000.0;
+        let write_ms = dispatch.saturating_sub(conversion).as_secs_f64() * 1000.0;
         // The picture buffer goes back into the ring once the sinks have
         // written the packet, even if a sink failed, so the ring never leaks
         // buffers.
@@ -680,10 +719,14 @@ impl StudioSession {
         }
         self.frames += 1;
         Ok(StudioStepResult {
+            policy,
             canvas,
             video_kind: kind,
             audio_scheduled,
             packets_sent: sent,
+            render_ms,
+            encoder_ms,
+            write_ms,
         })
     }
 
@@ -1389,6 +1432,39 @@ mod tests {
             scenes: vec![scene],
             active: 0,
         }
+    }
+
+    #[test]
+    fn private_data_redaction_precedes_preview_record_and_stream() {
+        let _guard = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("redaction-studio");
+        let mut session = StudioSession::new(&EngineSettings::default(), studio_scene()).unwrap();
+        let original = [17, 88, 205, 255];
+        session.registry_mut().register("backdrop", Box::new(backdrop_source(original, 64, 64)));
+        let (record, recorded, _) = SharedSink::new();
+        let (stream, streamed, _) = SharedSink::new();
+        session.add_sink(Box::new(record));
+        session.add_sink_raw(Box::new(stream));
+        assert_eq!(session.step(0, None).unwrap().canvas.pixel(10, 10), original);
+        let name = crate::private_data_redaction::NAME;
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let mut settings = SettingsRegistry::new();
+        settings.set_user(name, SettingValue::Text(r##"{"enabled":true,
+            "protected_windows":["backdrop"],"color":"#123456","workers":2}"##.into())).unwrap();
+        let path = dir.path.join("studio.json");
+        settings.save_file(&path).unwrap();
+        let step = session.step(33, None).unwrap();
+        assert_eq!(step.canvas.pixel(10, 10), [0x56, 0x34, 0x12, 255]);
+        for sink in [recorded, streamed] {
+            let packets = sink.lock().unwrap();
+            let key = packets.iter().find(|p| p.kind == PacketKind::KeyFrame).unwrap();
+            assert_eq!(key.bytes, step.canvas.bgra);
+            assert_eq!(key.pts_ms, 33);
+        }
+        settings.set_user(name, SettingValue::Text(r#"{"enabled":false}"#.into())).unwrap();
+        settings.save_file(&path).unwrap();
+        assert_eq!(session.step(66, None).unwrap().canvas.pixel(10, 10), original);
+        session.finish().unwrap();
     }
 
     #[test]

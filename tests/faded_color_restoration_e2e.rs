@@ -173,6 +173,8 @@ fn pictures(path: &Path) -> Vec<Planes> {
         .collect()
 }
 
+// The 48 kHz fixture peaks at 16000/32768. PCM >0.1 and decoded compressed
+// audio >0.01 detect silence. Exact packet and sample comparisons check fidelity.
 fn verify(source: &Path, restored: &Path) {
     let original = read_tracks(source).unwrap();
     let output = read_tracks(restored).unwrap();
@@ -261,6 +263,8 @@ fn cli_restores_three_shots_and_retains_timeline_audio_and_lighting() {
     assert_eq!(analysis["shots"][1]["start_frame"], 4);
     assert_eq!(analysis["shots"][2]["confidence"], 0.0);
     assert_eq!(analysis["shots"][0]["black_point"], 30.0 / 219.0);
+    // The first ramp has ±10-code patches in 10 of 32 chroma rows.
+    // At the 0.09 target its normalized deficit exceeds 0.3.
     assert!(analysis["shots"][0]["color_fade"].as_f64().unwrap() > 0.3);
     let report = success(cli(
         &dir,
@@ -311,6 +315,54 @@ fn separate_balance_contrast_and_color_controls_reach_encoded_pictures() {
 }
 
 #[test]
+fn chroma_tile_cli_defaults_overrides_and_invalid_values_preserve_output() {
+    let dir = scratch("tile");
+    let source = dir.join("source.mp4");
+    let output = dir.join("restored.mov");
+    recording(&source);
+    let analyze = json!({"source":source,"action":"analyze"});
+    assert_eq!(success(cli(&dir, analyze.clone()))["min_chroma_tile"], 16);
+    let assignment = format!(r#"{NAME}={{"min_chroma_tile":33}}"#);
+    assert!(command(&dir)
+        .args(["--settings-set", &assignment])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    // The transfer's 96×64 luma yields 48×32 chroma. Only height is below 33.
+    let restored = success(cli(&dir, json!({"source":source,"output":output})));
+    assert_eq!(restored["min_chroma_tile"], 33);
+    assert_eq!(restored["compute"]["gpu_npu_dispatches"], 0);
+    assert_eq!(restored["compute"]["fallback_used"], true);
+    assert!(restored["compute"]["fallback_reason"]
+        .as_str()
+        .unwrap()
+        .contains("33 samples"));
+    verify(&source, &output);
+    let before = fs::read(&output).unwrap();
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(u64::from(u32::MAX) + 1),
+    ] {
+        let refused = cli(
+            &dir,
+            json!({"source":source,"output":output,"overwrite":true,"min_chroma_tile":invalid}),
+        );
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("min_chroma_tile"));
+        assert_eq!(fs::read(&output).unwrap(), before);
+    }
+    let explicit = success(cli(
+        &dir,
+        json!({"source":source,"action":"analyze","min_chroma_tile":1}),
+    ));
+    assert_eq!(explicit["min_chroma_tile"], 1);
+    assert_eq!(success(cli(&dir, analyze))["min_chroma_tile"], 33);
+}
+
+#[test]
 fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
     let dir = scratch("rpc");
     let source = dir.join("transfer.mp4");
@@ -347,6 +399,7 @@ fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
         "temporal_smoothing",
         "workers",
         "read_cache_frames",
+        "min_chroma_tile",
         "accelerator",
         "bitrate_kbps",
     ] {
@@ -354,14 +407,18 @@ fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
     }
     assert!(properties["workers"].get("maximum").is_none());
     assert!(properties["read_cache_frames"].get("maximum").is_none());
+    assert_eq!(properties["min_chroma_tile"]["minimum"], 1);
+    assert_eq!(properties["min_chroma_tile"]["maximum"], u32::MAX);
+    assert_eq!(properties["min_chroma_tile"]["default"], 16);
     let result = movie_rpc::tool_call(
         port,
         &key,
         NAME,
-        json!({"source":source,"output":output,"action":"restore","workers":2,"read_cache_frames":6,"accelerator":"auto"}),
+        json!({"source":source,"output":output,"action":"restore","min_chroma_tile":24,"workers":2,"read_cache_frames":6,"accelerator":"auto"}),
     );
     assert_eq!(result["shot_count"], 3);
     assert_eq!(result["read_cache_frames"], 6);
+    assert_eq!(result["min_chroma_tile"], 24);
     assert_eq!(result["accelerator"], "auto");
     assert_eq!(result["compute"]["accelerators_enabled"], true);
     verify(&source, &output);
@@ -390,6 +447,21 @@ fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
     assert_eq!(again["frames"], 12);
     let unrelated = movie_rpc::tool_call(port, &key, "memory_budget", json!({"action":"status"}));
     assert!(unrelated.is_object());
+
+    // Exercise the studio command's method allowlist on the same live server.
+    let connection = dir.join("connection");
+    fs::write(&connection, format!("127.0.0.1:{port}\n{key}\n")).unwrap();
+    let studio = success(
+        command(&dir)
+            .arg("--studio")
+            .arg(&connection)
+            .arg(NAME)
+            .arg(json!({"source":source,"action":"analyze","min_chroma_tile":7}).to_string())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(studio["min_chroma_tile"], 7);
+    assert_eq!(studio["shot_count"], result["shot_count"]);
 }
 
 #[test]
@@ -523,6 +595,8 @@ fn ten_bit_full_range_material_retains_chroma_and_precision() {
         assert_eq!((w, h), (64, 48));
         assert_eq!(frames[0].bit_depth, 10);
         assert_eq!(frames[0].chroma, ChromaSubsampling::Yuv422);
+        // Input Y spans 150..=150+63*11 (843), Cb starts at 535. Codes above
+        // 255 off the four-code grid distinguish 10-bit from upscaled 8-bit.
         assert!(frames[0].y[0] < 150 && frames[0].y[63] > 843);
         assert!(frames[0].y.iter().any(|v| *v > 255 && *v % 4 != 0));
         assert!(frames[0].cb[0] < 535);
@@ -555,6 +629,7 @@ fn tape_capture_keeps_pcm_and_fractional_frame_rate() {
     let frame = decoder
         .decode_avcc_sample(&read_sample(&mut file, video, 0).unwrap())
         .unwrap();
+    // The tape starts at Y/Cb/Cr 56/134/122. Chroma should approach 128.
     assert!(frame.y[0] < 56);
     assert!(frame.u[0] < 134 && frame.v[0] > 122);
     let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
@@ -653,7 +728,7 @@ fn accelerators_and_read_cache_frames_follow_resource_modes_and_explicit_overrid
 
     let r_auto_masked = success(
         command(&dir)
-            .env("CUDA_VISIBLE_DEVICES", "-1")
+            .env("CUDA_VISIBLE_DEVICES", "")
             .args([
                 "--faded-color-restoration",
                 &json!({"source":source,"output":out_auto_masked,"accelerator":"auto","read_cache_frames":9}).to_string(),
@@ -701,10 +776,15 @@ fn accelerators_and_read_cache_frames_follow_resource_modes_and_explicit_overrid
     let pics_auto = pictures(&out_auto);
     assert_eq!(pics_simd, pics_cpu);
     assert_eq!(pics_auto_masked, pics_cpu);
-    if r_auto["compute"]["gpu_npu_dispatches"].as_u64().unwrap_or(0) > 0 {
+    if r_auto["compute"]["gpu_npu_dispatches"]
+        .as_u64()
+        .unwrap_or(0)
+        > 0
+    {
         assert_eq!(pics_auto.len(), pics_cpu.len());
         for (a, b) in pics_auto.iter().zip(&pics_cpu) {
             assert_eq!(a.0, b.0);
+            // Allow one code for final rounding after binary32 device balance.
             assert!(a.1.iter().zip(&b.1).all(|(x, y)| x.abs_diff(*y) <= 1));
             assert!(a.2.iter().zip(&b.2).all(|(x, y)| x.abs_diff(*y) <= 1));
         }

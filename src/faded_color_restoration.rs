@@ -3,7 +3,7 @@
 //! The decoder can discard each picture as soon as it has been measured.
 
 use crate::media_pipeline::{
-    compute::{parallel_map_workers, ComputeTopology},
+    compute::{parallel_map_workers, ComputeTopology, MemoryBudget},
     types::MemoryPolicy,
 };
 use crate::time_remap::{ChromaSubsampling, YuvPicture};
@@ -12,6 +12,12 @@ use std::ops::Range;
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Compatibility default from src/faded_color_restoration.rs:827 at 486cf20d.
+/// Both chroma dimensions were required to span at least 16 samples.
+pub const DEFAULT_MIN_CHROMA_TILE: u32 = 16;
+
+// PrecisionVideoReader::open floors capacity at 2. Automatic sizes follow
+// 486cf20d, src/faded_color_restoration.rs:15–26 (4, 16, max(32, frames)).
 /// Minimum decoded frame cache capacity per video reader.
 pub const MIN_READ_CACHE_FRAMES: usize = 2;
 
@@ -93,8 +99,7 @@ impl AcceleratorMode {
 
 /// True when GPU/NPU probing is masked via `CUDA_VISIBLE_DEVICES=""` or `"-1"`.
 pub fn gpu_masked_by_env() -> bool {
-    std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
+    std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|value| value.is_empty() || value == "-1")
 }
 
 /// Snapshot of OS-discovered accelerators without touching masked GPU devices.
@@ -104,8 +109,11 @@ pub fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>
     }
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
-        (a.device.kind.label(), &a.device.name, &a.device.path)
-            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+        (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
+            b.device.kind.label(),
+            &b.device.name,
+            &b.device.path,
+        ))
     });
     let summary = found
         .iter()
@@ -195,10 +203,12 @@ impl ComputeReceipt {
             self.device_name = other.device_name.clone();
         }
         if other.fallback_used {
-            self.fallback_used = true;
-            if self.fallback_reason.is_none() {
-                self.fallback_reason = other.fallback_reason.clone();
+            // A measured frame fallback takes precedence over an advisory
+            // discovery note, e.g. a small plane on a masked host.
+            if !self.fallback_used || self.fallback_reason.is_none() {
+                self.fallback_reason.clone_from(&other.fallback_reason);
             }
+            self.fallback_used = true;
         } else if self.fallback_reason.is_none() && other.fallback_reason.is_some() {
             self.fallback_reason = other.fallback_reason.clone();
         }
@@ -249,10 +259,22 @@ pub struct Settings {
     pub accelerator: AcceleratorMode,
     /// Decoded frame cache capacity (`0` = automatic per active resource mode).
     pub read_cache_frames: usize,
+    /// Smallest eligible chroma width and height in samples, after subsampling.
+    pub min_chroma_tile: u32,
 }
 
 impl Settings {
+    fn chroma_tile_fits(&self, width: u32, height: u32) -> bool {
+        width >= self.min_chroma_tile && height >= self.min_chroma_tile
+    }
+
+    // Settings domain (docs/faded-color-restoration.md): fractions [0,1],
+    // percentiles [0,100], and nonnegative elapsed seconds. Zero means off.
     pub fn validate(&self) -> Result<()> {
+        // A nonempty chroma plane has at least one sample on each axis.
+        if self.min_chroma_tile == 0 {
+            return Err("min_chroma_tile must be a positive sample count".into());
+        }
         for (key, v) in [
             ("strength", self.strength),
             ("balance_strength", self.balance_strength),
@@ -300,6 +322,9 @@ struct Signal {
 }
 
 impl Signal {
+    // Nominal 8-bit Y 16..235 (219), C 16..240 (224), center 128,
+    // scaled by 2^(depth-8). Full-range YuvPicture uses 0..2^depth-1.
+    // 4:2:0 shares a 2×2 footprint, 4:2:2 a 2×1 footprint, 4:4:4 a 1×1.
     fn new(frame: &YuvPicture) -> Self {
         let scale = f64::from(1u32 << (frame.bit_depth() - 8));
         let full = frame.color().full_range;
@@ -358,6 +383,8 @@ impl Sums {
         self.energy += other.energy;
     }
 
+    // One is the least positive sample count. Empty sums stay zero in
+    // weighted means, support, distance and variance (no phantom samples).
     fn mean(&self, signal: Signal) -> [f64; 3] {
         let n = self.count.max(1) as f64;
         [
@@ -368,6 +395,9 @@ impl Sums {
     }
 }
 
+// Shot comparison grid from 486cf20d, Histogram::measure: 4×4 = 16 regions.
+// Two neutral bands split at the midpoint 0.5. Unit weights use u16::MAX
+// (65535) for unity. Histograms have one bin per code, 0..2^depth-1.
 struct Histogram {
     luma: Vec<u64>,
     total: Sums,
@@ -398,6 +428,8 @@ impl Histogram {
         }
     }
 
+    // A zero-based rank spans 0..count-1. Measured anchors use [0,1]
+    // even when full storage includes superwhite or sub-black samples.
     fn percentile(&self, percent: f64, signal: Signal) -> f64 {
         let rank = (self.total.count.saturating_sub(1) as f64 * percent / 100.0).round() as u64;
         let mut n = 0;
@@ -432,7 +464,7 @@ impl Histogram {
             let r2 = (u * u + v * v) as f64;
             let light = s.luma(code);
             if r2 < radius2 && light > 0.0 && light < 1.0 {
-                let weight = ((1.0 - r2 / radius2).powi(2) * 65535.0).round() as u64;
+                let weight = ((1.0 - r2 / radius2).powi(2) * f64::from(u16::MAX)).round() as u64;
                 hist.neutrals[usize::from(light >= 0.5)].add(code, u, v, weight);
             }
         }
@@ -448,10 +480,13 @@ impl Histogram {
             let [_, a, b] = sums.mean(s);
             result.axis[i] = if sums.count == 0 { [u, v] } else { [a, b] };
         }
-        result.support = combined.count as f64 / (65535.0 * self.total.count.max(1) as f64);
+        result.support =
+            combined.count as f64 / (f64::from(u16::MAX) * self.total.count.max(1) as f64);
         result
     }
 
+    // Use common coverage (smaller count), then the larger of the two
+    // measured differences. A normalized cut score saturates at 1.
     fn distance(&self, other: &Self, s: Signal) -> f64 {
         // Compare both location and distribution. Cumulative histogram
         // distances change continuously when a tone moves by one code.
@@ -562,6 +597,7 @@ fn partitions(len: usize, workers: usize) -> Vec<Range<usize>> {
 impl Settings {
     pub fn worker_count(&self, topology: &ComputeTopology) -> usize {
         if self.workers == 0 {
+            // One runnable caller is guaranteed even if discovery yields zero.
             topology.cpu_cores.max(1)
         } else {
             self.workers
@@ -569,6 +605,8 @@ impl Settings {
     }
 
     pub fn histogram_bytes(&self, topology: &ComputeTopology, depth: u8, pixels: usize) -> u64 {
+        // One u64 (8 bytes) per bin. Allow three aggregates (current shot,
+        // previous frame and reduction) in addition to nonempty partitions.
         let each = (1u64 << depth) * 8 + std::mem::size_of::<Histogram>() as u64;
         (self.worker_count(topology).min(pixels) as u64 + 3).saturating_mul(each)
     }
@@ -645,6 +683,9 @@ impl Analysis {
         Ok(())
     }
 
+    // Variance and expansion distances are nonnegative by definition.
+    // Relative spread, trust, confidence and symmetry are fractions [0,1].
+    // 2*min(a,b)/(a+b) and 4*x*(1-x) peak at 1 for equal shares.
     fn close_shot(&mut self) {
         let h = &self.current;
         let s = self.signal;
@@ -740,6 +781,8 @@ impl Analysis {
                             let [a, d] = prior.balance.axis[b];
                             delta = delta.max((u - a).hypot(v - d));
                         }
+                        // IEEE binary64 spacing at 1 (2^-52) protects zero radii
+                        // and zero-width tonal spans. Similarity cannot be negative.
                         let similarity =
                             (1.0 - delta / cfg.neutral_radius.max(f64::EPSILON)).max(0.0);
                         decay * similarity * prior.confidence.min(shot.confidence)
@@ -760,6 +803,7 @@ impl Analysis {
             reverse[i - 1] = reverse[i - 1].blend(reverse[i], links[i]);
         }
         for ((out, back), frame) in corrections.iter_mut().zip(reverse).zip(&self.frames) {
+            // Equal weights for the two temporal directions (1/2 each).
             *out = out.blend(back, 0.5);
             // A grayscale insert can have excellent neutral support. Neither
             // a shared shot estimate nor a neighboring cast may tint it.
@@ -812,7 +856,10 @@ fn try_device_chroma_balance(
     t_vals: &[f64],
     cast: [[f64; 2]; 2],
 ) -> std::result::Result<DeviceChromaBalance, String> {
-    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Cpu | AcceleratorMode::Simd
+    ) {
         return Err("CPU/SIMD accelerator selected".into());
     }
     if !topology.accelerators_enabled {
@@ -821,11 +868,11 @@ fn try_device_chroma_balance(
     if gpu_masked_by_env() {
         return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
     }
+    // 486cf20d, try_device_chroma_balance: up to 12 bits on f32.
+    // The 0.0001 normalized readback tolerance is at most 0.4095 code
+    // at 12 bits (4095 maximum), but 6.5535 at 16 bits. Keep f64 above 12.
     if signal.depth > 12 {
         return Err("16-bit chroma precision uses exact f64 multicore CPU SIMD".into());
-    }
-    if cw < 16 || ch < 16 {
-        return Err("chroma plane below GPU/NPU tile threshold".into());
     }
     let plane = cw
         .checked_mul(ch)
@@ -839,8 +886,9 @@ fn try_device_chroma_balance(
     let output_len = plane
         .checked_mul(2)
         .ok_or_else(|| "accelerator output tensor overflows".to_owned())?;
-    let transfer_bytes = (input_len.saturating_add(output_len))
-        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let transfer_bytes =
+        (input_len.saturating_add(output_len)).saturating_mul(std::mem::size_of::<f32>()) as u64;
+    // Two outputs × four inputs × 3×3 taps = 72 binary32 weights (4 bytes each).
     let resident_bytes = transfer_bytes.saturating_add(72 * 4);
 
     let report = match settings.accelerator {
@@ -870,13 +918,10 @@ fn try_device_chroma_balance(
             .filter(|&v| v > 0)
             .or(d.shared_bytes)
             .unwrap_or(topology.memory.total_system_bytes);
-        let ceiling = match topology.memory.policy {
-            MemoryPolicy::Standard => dev_cap / 2,
-            MemoryPolicy::Performance => dev_cap
-                .saturating_sub(crate::media_pipeline::compute::MemoryBudget::PERFORMANCE_RESERVE_BYTES)
-                .max(dev_cap / 2),
-            MemoryPolicy::Yolo => u64::MAX,
-        };
+        // MemoryBudget::compute uses half capacity in Standard and at least
+        // half after its 2 GiB Performance reserve. YOLO bypasses this ceiling.
+        let ceiling = MemoryBudget::compute(dev_cap, d.unified, topology.memory.policy)
+            .resident_ceiling_bytes;
         ceiling >= resident_bytes
     }) else {
         return Err("no verified compatible GPU/NPU device within memory budget".into());
@@ -917,8 +962,8 @@ fn try_device_chroma_balance(
         return Err("accelerator returned non-finite or short chroma readback".into());
     }
     let (u_out, v_out) = output.split_at(plane);
-    let step = (plane / 64).max(1);
-    for idx in (0..plane).step_by(step) {
+    // Check every output sample, including the last one on partial tiles.
+    for idx in 0..plane {
         let t = t_vals[idx];
         let cast_u = cast[0][0] * (1.0 - t) + cast[1][0] * t;
         let cast_v = cast[0][1] * (1.0 - t) + cast[1][1] * t;
@@ -1020,6 +1065,9 @@ impl Plan {
             ChromaSubsampling::Yuv422 => (2, 1),
             ChromaSubsampling::Yuv444 => (1, 1),
         };
+        // Limit smoothed shifts to the actual nonnegative target gaps.
+        // Both CPU and device anchors intersect the chroma footprint with the
+        // source rectangle and interpolate in [0,1] between black and white.
         let low = correction
             .shadows
             .min((shot.black - self.settings.target_black).max(0.0));
@@ -1029,13 +1077,21 @@ impl Plan {
 
         // Precompute chroma local normalized luma anchors in parallel when GPU/NPU
         // offload is eligible so a single tensor dispatch balances the whole chroma plane.
+        // The device minimum is a scheduling preference, never a frame crop.
         let mut device_balance: Option<DeviceChromaBalance> = None;
         let mut fallback_used = false;
         let mut fallback_reason: Option<String> = None;
-        if matches!(
+        let device_requested = matches!(
             self.settings.accelerator,
             AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
-        ) {
+        );
+        if device_requested && !self.settings.chroma_tile_fits(cw, ch) {
+            fallback_used = true;
+            fallback_reason = Some(format!(
+                "Chroma plane {cw}×{ch} below GPU/NPU tile minimum of {} samples per axis",
+                self.settings.min_chroma_tile
+            ));
+        } else if device_requested {
             let chroma_len = frame.cb().len();
             let chroma_ranges = partitions(chroma_len, workers);
             let (t_parts, _) = parallel_map_workers(
@@ -1239,6 +1295,7 @@ impl Default for Settings {
             workers: 0,
             accelerator: AcceleratorMode::Auto,
             read_cache_frames: 0,
+            min_chroma_tile: DEFAULT_MIN_CHROMA_TILE,
         }
     }
 }
@@ -1472,16 +1529,70 @@ mod tests {
         assert_eq!(yolo_long, 500);
         assert_eq!(resolve_read_cache_frames(1, MemoryPolicy::Standard, 120), 2);
         assert_eq!(resolve_read_cache_frames(9, MemoryPolicy::Standard, 120), 9);
-        assert_eq!(resolve_read_cache_frames(64, MemoryPolicy::Standard, 120), 64);
+        assert_eq!(
+            resolve_read_cache_frames(64, MemoryPolicy::Standard, 120),
+            64
+        );
         assert_eq!(resolve_read_cache_frames(7, MemoryPolicy::Yolo, 500), 7);
     }
 
     #[test]
+    fn chroma_tile_minimum_checks_both_axes_before_device_work() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.min_chroma_tile, 16);
+        assert!(settings.chroma_tile_fits(16, 16));
+        assert!(!settings.chroma_tile_fits(15, 16));
+        assert!(!settings.chroma_tile_fits(16, 15));
+        settings.min_chroma_tile = 1;
+        assert!(settings.chroma_tile_fits(1, 1));
+        settings.min_chroma_tile = 0;
+        assert!(settings.validate().is_err());
+
+        let frame = bars(7, false);
+        let topology = active_topology(false);
+        let run = |accelerator, min_chroma_tile| {
+            let settings = Settings {
+                accelerator,
+                min_chroma_tile,
+                ..Default::default()
+            };
+            plan(settings, std::slice::from_ref(&frame))
+                .restore_with_receipt(0, &frame, &topology)
+                .unwrap()
+        };
+        let (reference, _) = run(AcceleratorMode::Cpu, 1);
+        for mode in [
+            AcceleratorMode::Auto,
+            AcceleratorMode::Gpu,
+            AcceleratorMode::Npu,
+        ] {
+            // A 32×32 4:2:0 frame has a 16×16 chroma plane.
+            let (picture, blocked) = run(mode, 17);
+            assert_eq!(picture, reference);
+            assert!(blocked.fallback_used);
+            assert_eq!(blocked.gpu_npu_dispatches, 0);
+            assert!(blocked.fallback_reason.unwrap().contains("17 samples"));
+            let (picture, eligible) = run(mode, 16);
+            assert_eq!(picture, reference);
+            assert_eq!(
+                eligible.fallback_reason.as_deref(),
+                Some("accelerators disabled by policy")
+            );
+        }
+    }
+
+    #[test]
     fn accelerator_modes_produce_bit_identical_output_and_truthful_receipts() {
-        assert_eq!(AcceleratorMode::parse("auto").unwrap(), AcceleratorMode::Auto);
+        assert_eq!(
+            AcceleratorMode::parse("auto").unwrap(),
+            AcceleratorMode::Auto
+        );
         assert_eq!(AcceleratorMode::parse("gpu").unwrap(), AcceleratorMode::Gpu);
         assert_eq!(AcceleratorMode::parse("npu").unwrap(), AcceleratorMode::Npu);
-        assert_eq!(AcceleratorMode::parse("simd").unwrap(), AcceleratorMode::Simd);
+        assert_eq!(
+            AcceleratorMode::parse("simd").unwrap(),
+            AcceleratorMode::Simd
+        );
         assert_eq!(AcceleratorMode::parse("cpu").unwrap(), AcceleratorMode::Cpu);
         assert!(AcceleratorMode::parse("quantum").is_err());
 

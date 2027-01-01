@@ -111,6 +111,7 @@ impl Export<'_> {
             codec: *b"avc1",
             config: None,
             color: None,
+            extensions: Vec::new(),
         };
         let encoder = if h.has_alpha
             || (!h.is_native_yuv && h.bit_depth > 8)

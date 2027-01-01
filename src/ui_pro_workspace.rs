@@ -618,6 +618,9 @@ impl App {
         layer_sig: usize,
     ) -> Option<crate::screen_capture::frame::Frame> {
         let key = (scene_index, layer_sig);
+        if crate::private_data_redaction::live().ok()?.enabled {
+            self.pro_scene_frame_cache.clear();
+        }
         if let Some(frame) = self.pro_scene_frame_cache.get(&key) {
             return Some(frame.clone());
         }
@@ -671,7 +674,8 @@ impl App {
         };
         let body_y = c.dock_pane(x, y, w, h, title, badge, badge_col);
         let pad = 8;
-        let footer_h = 28;
+        let show_performance = is_program && (recording || streaming);
+        let footer_h = if show_performance { 58 } else { 28 };
         let vp_x = x + pad;
         let vp_y = body_y + 4;
         let vp_w = w - pad * 2;
@@ -689,11 +693,12 @@ impl App {
 
         let mut presented_picture = false;
         if is_program {
-            let p = self.viewport.present(
-                c,
-                crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
-            );
-            presented_picture = p.picture;
+            if crate::private_data_redaction::live().is_ok_and(|p| !p.enabled) {
+                presented_picture = self.viewport.present(
+                    c,
+                    crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
+                ).picture;
+            }
             if !presented_picture {
                 if let Some(live_frame) = live_program_frame {
                     presented_picture = c.blit_bgra_fit(
@@ -795,6 +800,9 @@ impl App {
         let fy = y + h - footer_h;
         c.fill_rect(x + 1, fy, w - 2, 1, LINE);
         if is_program {
+            if show_performance {
+                self.draw_capture_performance(c, x + 10, fy + 27, w - 20);
+            }
             let elapsed = if let Some(cap) = self.active_capture() {
                 let s = cap.elapsed.as_secs();
                 format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames)
@@ -1047,10 +1055,7 @@ impl App {
         let preview_peak = if monitoring_muted {
             0.0
         } else {
-            self.preview_audio
-                .recent_peak
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                / 32768.0
+            self.preview_audio.recent_peak as f32 / 32768.0
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);

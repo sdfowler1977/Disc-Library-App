@@ -90,6 +90,10 @@ fn tuning(input: &Map<String, Value>) -> R<(Settings, u32)> {
                 config.read_cache_frames =
                     usize::try_from(unsigned()?).map_err(|_| "Read cache frame count overflows")?
             }
+            "min_chroma_tile" => {
+                config.min_chroma_tile = u32::try_from(unsigned()?)
+                    .map_err(|_| "min_chroma_tile exceeds the picture dimension type")?;
+            }
             "accelerator" => {
                 let text = value
                     .as_str()
@@ -141,12 +145,16 @@ impl Source {
         if !meta.is_file() || meta.len() == 0 {
             return Err("Source must be a nonempty media file".into());
         }
+        // tape_media::is_iec_dv_frame checks four 80-byte DIF blocks (320 bytes).
         let mut head = [0; 320];
         let n = file.read(&mut head).map_err(|e| e.to_string())?;
         let is_tape = head[..n].starts_with(&tape_media::TAPE_CONTAINER_MAGIC)
             || tape_media::is_iec_dv_frame(&head[..n]);
         let format = crate::engine_cli::scope_container(path)?;
         let yolo = effective_config().mode.is_yolo();
+        // Source::open at 486cf20d: 8× tape bytes, 16 bytes/decoded pixel,
+        // 3× nonstreamed file bytes, 64 bytes/pixel opening scratch, then
+        // 128 bytes/pixel and 512 bytes/frame. Byte sums saturate at u64::MAX.
         let mut memory = BudgetLease::empty();
         let (decoder, count, rate, audio, width, height, depth, retained, read_cache_frames) =
             if is_tape {
@@ -179,8 +187,10 @@ impl Source {
             } else {
                 let probe = footage::probe_precision_header(path)?;
                 let pixels = (probe.width as u64).saturating_mul(probe.height as u64);
-                let read_cache_frames = settings
-                    .effective_read_cache_frames(topology.memory.policy, probe.frame_count);
+                let read_cache_frames =
+                    settings.effective_read_cache_frames(topology.memory.policy, probe.frame_count);
+                // Budget at most the available frames. A valid source has at
+                // least one. Allocation estimates follow Source::open at 486cf20d.
                 let cache_slots = read_cache_frames.min(probe.frame_count.max(1)) as u64;
                 let cache_estimate = pixels.saturating_mul(16).saturating_mul(cache_slots);
                 let estimate = if probe.supports_streaming {
@@ -308,8 +318,11 @@ impl Source {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn i420_to_nv12(y: &[u8], u: &[u8], v: &[u8], dst: &mut Vec<u8>) {
-    let uv = u.len().min(v.len());
+fn i420_to_nv12(y: &[u8], u: &[u8], v: &[u8], dst: &mut Vec<u8>) -> R<()> {
+    if u.len() != v.len() {
+        return Err("Mismatched chroma plane lengths".into());
+    }
+    let uv = u.len();
     dst.clear();
     dst.reserve(y.len() + uv * 2);
     dst.extend_from_slice(y);
@@ -317,6 +330,7 @@ fn i420_to_nv12(y: &[u8], u: &[u8], v: &[u8], dst: &mut Vec<u8>) {
         dst.push(u[i]);
         dst.push(v[i]);
     }
+    Ok(())
 }
 
 enum HardwareAvc {
@@ -331,11 +345,11 @@ enum HardwareAvc {
 }
 
 impl HardwareAvc {
+    // All-intra video requires a keyframe interval of one picture. Hardware
+    // clocks use 10^6 microseconds or 10^7 hundred-nanosecond ticks per second.
     fn open(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> R<Self> {
-        let safe_w = width.max(2) as u32;
-        let safe_h = height.max(2) as u32;
-        let safe_fps = fps.max(1);
-        let safe_br = bitrate_kbps.max(1);
+        let width = u32::try_from(width).map_err(|_| "AVC width overflows")?;
+        let height = u32::try_from(height).map_err(|_| "AVC height overflows")?;
         let mut errors = Vec::new();
         #[cfg(windows)]
         {
@@ -343,10 +357,10 @@ impl HardwareAvc {
             match MfLiveVideoEncoder::open_codec(
                 VideoCodec::H264,
                 PixelFormat::Nv12,
-                safe_w,
-                safe_h,
-                safe_fps,
-                safe_br,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
                 1,
                 true,
             ) {
@@ -362,10 +376,10 @@ impl HardwareAvc {
             match NvencLiveVideoEncoder::open_codec(
                 VideoCodec::H264,
                 PixelFormat::Nv12,
-                safe_w,
-                safe_h,
-                safe_fps,
-                safe_br,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
                 1,
             ) {
                 Ok(hw) => return Ok(Self::Nvenc(hw)),
@@ -374,10 +388,10 @@ impl HardwareAvc {
             match disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
                 VideoCodec::H264,
                 PixelFormat::Nv12,
-                safe_w,
-                safe_h,
-                safe_fps,
-                safe_br,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
                 1,
             ) {
                 Ok(hw) => return Ok(Self::Vulkan(hw)),
@@ -386,10 +400,10 @@ impl HardwareAvc {
             match VaapiLiveVideoEncoder::open_codec(
                 VideoCodec::H264,
                 PixelFormat::Nv12,
-                safe_w,
-                safe_h,
-                safe_fps,
-                safe_br,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
                 1,
             ) {
                 Ok(hw) => return Ok(Self::Vaapi(hw)),
@@ -452,11 +466,16 @@ impl Encoder {
             }
             _ => None,
         };
+        // Encoder::new at 486cf20d preserves RGB through 12-bit HEVC or
+        // 16-bit MOV. AVC uses even 8-bit 4:2:0 planes at least one 16×16
+        // luma macroblock across, matching combing_video/preview.rs::encoder.
+        // The visual entry declares 24 RGB or 32 RGBA component bits.
         let depth = rgb_depth.map_or(first.bit_depth(), |d| if d <= 12 { 12 } else { 16 });
         let mut format = IntraFormat {
             dimensions: (first.width(), first.height(), 24),
             codec: *b"avc1",
             config: None,
+            extensions: Vec::new(),
             color: Some(color),
         };
         let mode = if bitrate == 0 {
@@ -495,8 +514,13 @@ impl Encoder {
             let want_hw = bitrate > 0
                 && topology.accelerators_enabled
                 && !gpu_masked_by_env()
-                && matches!(settings.accelerator, AcceleratorMode::Auto | AcceleratorMode::Gpu);
+                && matches!(
+                    settings.accelerator,
+                    AcceleratorMode::Auto | AcceleratorMode::Gpu
+                );
             if want_hw {
+                // Hardware accepts whole frames per second. One is the least
+                // positive rate. The source presentation clock remains intact.
                 let nominal_fps = ((f64::from(fps.0) / f64::from(fps.1)).round() as u32).max(1);
                 match HardwareAvc::open(w, h, nominal_fps, bitrate) {
                     Ok(hw) => Self::HwAvc {
@@ -540,9 +564,7 @@ impl Encoder {
     fn backend_label(&self) -> &'static str {
         match self {
             Self::HwAvc {
-                hw,
-                used_fallback,
-                ..
+                hw, used_fallback, ..
             } => {
                 if *used_fallback {
                     "owned-h264"
@@ -590,32 +612,34 @@ impl Encoder {
                 if !*used_fallback {
                     #[cfg(any(windows, target_os = "linux"))]
                     {
-                        i420_to_nv12(&y, &u, &v, nv12);
+                        i420_to_nv12(&y, &u, &v, nv12)?;
                         let pts_us = (time * 1e6).round() as u64;
                         let packets = match hw.as_mut() {
                             #[cfg(windows)]
                             HardwareAvc::Mf(enc) => {
-                                let dur_hns = 10_000_000i64 / i64::from((*fps).max(1));
+                                let dur_hns = 10_000_000i64 / i64::from(*fps);
                                 let pts_hns = (pts_us as i64).saturating_mul(10);
                                 enc.encode_frame(nv12, pts_hns, dur_hns, true)
                             }
                             #[cfg(target_os = "linux")]
                             HardwareAvc::Nvenc(enc) => {
-                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                let dur_us = 1_000_000u64 / u64::from(*fps);
                                 enc.encode_frame(nv12, pts_us, dur_us, true)
                             }
                             #[cfg(target_os = "linux")]
                             HardwareAvc::Vulkan(enc) => {
-                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                let dur_us = 1_000_000u64 / u64::from(*fps);
                                 enc.encode_frame(nv12, pts_us, dur_us, true)
                             }
                             #[cfg(target_os = "linux")]
                             HardwareAvc::Vaapi(enc) => {
-                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                let dur_us = 1_000_000u64 / u64::from(*fps);
                                 enc.encode_frame(nv12, pts_us, dur_us, true)
                             }
                         };
                         if let Ok(mut pkts) = packets {
+                            // render_intra requires exactly one nonempty keyframe per
+                            // input picture. Never mix encoders after emitting a sample.
                             if pkts.len() == 1 && pkts[0].keyframe && !pkts[0].sample.is_empty() {
                                 let pkt = pkts.remove(0);
                                 if let Some(cfg) = pkt.config_record.filter(|c| !c.is_empty()) {
@@ -699,6 +723,7 @@ fn write_audio(
                 .audio_track_compressed_bytes
                 .iter()
                 .fold(0u64, |sum, value| sum.saturating_add(*value));
+            // write_audio at 486cf20d reserves 3× the compressed track bytes.
             let _memory = BudgetLease::reserve(OPERATION, total.saturating_mul(3), yolo)?;
             if let Some(tracks) = crate::legacy_footage::matroska_compressed_audio(path)? {
                 if tracks.len() != source.audio {
@@ -757,6 +782,7 @@ fn write_audio(
                 .map(PcmDepth::from)
                 .unwrap_or(PcmDepth::Float32)
         };
+        // The PCM entry needs a positive rate and 1..=65535 channels (u16).
         if sound.channels == 0
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -785,6 +811,8 @@ fn timeline(writer: &mut Mp4Writer, source: &Source) -> R<()> {
             if times.len() != source.count + 1 {
                 return Err("Video timeline length mismatch".into());
             }
+            // One terminal presentation boundary and one positive duration
+            // per sample, reduced from 10^9 nanoseconds/s to u32 movie ticks.
             let mut unit = 1_000_000_000u64;
             for pair in times.windows(2) {
                 let mut delta = pair[1]
@@ -876,6 +904,8 @@ impl Export<'_> {
             mp4::open_unique_scratch_file(self.output, if self.mov { "mov" } else { "mp4" })?;
         let stage = Stage(temporary);
         let iso = matches!(source.format, "mp4" | "mov");
+        // Movie fiel count/order pairs: progressive 1/0, top first 2/9,
+        // bottom first 2/14 (Export::render at 486cf20d).
         let field_order = match &source.decoder {
             Decoder::Tape(tape) => match tape.frames[0].field_order {
                 MediaFieldOrder::TopFieldFirst => Some((2, 9)),
@@ -885,34 +915,33 @@ impl Export<'_> {
             },
             _ => None,
         };
-        let mut write_frames =
-            |count: usize, write: &mut dyn FnMut(&[u8]) -> R<()>| -> R<Option<Vec<u8>>> {
-                if count != source.count {
-                    return Err("Source frame count changed".into());
-                }
-                for i in 0..count {
-                    check_cancel(cancel)?;
-                    // An untouched RGB sample must avoid even the last bit of
-                    // rounding from a round trip through the working matrix.
-                    if matches!(encoder, Encoder::Rgba) && plan.corrections[i] == Default::default()
-                    {
-                        if let Decoder::Movie(reader) = &mut source.decoder {
-                            if let PrecisionFrame::Rgb16(pic) = reader.load_frame(i)? {
-                                write(&footage::pack_b64a(&pic))?;
-                                continue;
-                            }
+        let mut write_frames = |count: usize,
+                                write: &mut dyn FnMut(&[u8]) -> R<()>|
+         -> R<Option<Vec<u8>>> {
+            if count != source.count {
+                return Err("Source frame count changed".into());
+            }
+            for i in 0..count {
+                check_cancel(cancel)?;
+                // An untouched RGB sample must avoid even the last bit of
+                // rounding from a round trip through the working matrix.
+                if matches!(encoder, Encoder::Rgba) && plan.corrections[i] == Default::default() {
+                    if let Decoder::Movie(reader) = &mut source.decoder {
+                        if let PrecisionFrame::Rgb16(pic) = reader.load_frame(i)? {
+                            write(&footage::pack_b64a(&pic))?;
+                            continue;
                         }
                     }
-                    let frame = source.frame(i)?;
-                    let (restored, frame_receipt) =
-                        plan.restore_with_receipt(i, &frame, topology)?;
-                    receipt.merge(&frame_receipt);
-                    let sample = encoder.encode(&restored, source.time(i), topology)?;
-                    check_cancel(cancel)?;
-                    write(&sample)?;
                 }
-                Ok(encoder.updated_avcc())
-            };
+                let frame = source.frame(i)?;
+                let (restored, frame_receipt) = plan.restore_with_receipt(i, &frame, topology)?;
+                receipt.merge(&frame_receipt);
+                let sample = encoder.encode(&restored, source.time(i), topology)?;
+                check_cancel(cancel)?;
+                write(&sample)?;
+            }
+            Ok(encoder.updated_avcc())
+        };
         if iso {
             render_intra(
                 self.source,
@@ -1064,11 +1093,18 @@ fn run(input: &Value, cancel: &dyn Fn() -> bool) -> R<Value> {
         "duration_seconds":source.time(source.count), "shot_count":shots.len(), "shots":shots,
         "settings":options, "workers":settings.worker_count(&topology), "threads_used":plan.threads,
         "read_cache_frames":source.read_cache_frames, "accelerator":settings.accelerator.key(),
+        "min_chroma_tile":settings.min_chroma_tile,
         "resource_mode":effective_config().mode.key()});
     check_cancel(cancel)?;
     if let Some(export) = export {
-        response["video"] =
-            export.render(&mut source, &plan, settings, &topology, &mut receipt, cancel)?;
+        response["video"] = export.render(
+            &mut source,
+            &plan,
+            settings,
+            &topology,
+            &mut receipt,
+            cancel,
+        )?;
         response["output"] = input["output"].clone();
     }
     response["compute"] = receipt.to_json();
@@ -1152,11 +1188,7 @@ mod tests {
         }
         movie.finish().unwrap();
 
-        let auto = run(
-            &json!({"action":"analyze","source":source}),
-            &|| false,
-        )
-        .unwrap();
+        let auto = run(&json!({"action":"analyze","source":source}), &|| false).unwrap();
         assert_eq!(auto["accelerator"], "auto");
         assert_eq!(auto["compute"]["accelerators_enabled"], true);
         assert_eq!(

@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use disc_library::render_delay_filter::{RenderDelayBuffer, RenderDelayReport, RenderDelaySpec};
+use disc_library::source_scroll_filter::{ScrollEngine, ScrollReport, ScrollSpec};
 use disc_os_ffi::capture_devices::{
     self as devices, list_cameras, probe_sdi_devices, CaptureRect, DeviceKind, MonitorInfo,
     SdiDevice, WindowInfo,
@@ -362,6 +363,30 @@ pub trait FrameSource {
     fn render_delay_report(&self, _source: &str) -> Option<RenderDelayReport> {
         None
     }
+
+    /// Give this source's picture a scroll.
+    ///
+    /// A source that cannot scroll answers false and keeps the behaviour it
+    /// had.
+    fn set_scroll(&mut self, _spec: &ScrollSpec) -> bool {
+        false
+    }
+
+    /// Take this source's picture back to its start, keeping the scroll it
+    /// carries.
+    ///
+    /// A source that cannot reset answers false and keeps the position it
+    /// had.
+    fn reset_scroll(&mut self) -> bool {
+        false
+    }
+
+    /// What this source's scroll is doing right now.
+    ///
+    /// A source that carries no scroll answers nothing.
+    fn scroll_report(&self, _source: &str) -> Option<ScrollReport> {
+        None
+    }
 }
 /// A source whose pictures are held back so it lines up with the other
 /// sources in the mix.
@@ -375,6 +400,7 @@ pub trait FrameSource {
 /// that last released picture on screen until a newer timestamp becomes due,
 /// so color backdrops and still layers never disappear under a global delay.
 pub struct DelayedFrameSource {
+    delay_policy: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     inner: Box<dyn FrameSource>,
     buffer: RenderDelayBuffer<Frame>,
     // Declared before `last_released_lease` so the held frame frees its heap
@@ -388,6 +414,7 @@ impl DelayedFrameSource {
     /// Wrap a source so its pictures can be held back.
     pub fn new(inner: Box<dyn FrameSource>) -> Self {
         Self {
+            delay_policy: None,
             inner,
             buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
             last_released: None,
@@ -483,6 +510,14 @@ impl FrameSource for DelayedFrameSource {
             self.clear_last_released();
             return self.inner.read_frame_at(pts_ms);
         }
+        // A newly protected desktop window may have moved since capture.
+        // Never replay an older unprotected picture across a policy change.
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.delay_policy.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.buffer.clear();
+            self.clear_last_released();
+        }
+        self.delay_policy = Some(policy);
         self.enforce_last_released_budget();
         // Take the source's newest picture and hold it back until it is due.
         let incoming = self.inner.read_frame()?;
@@ -535,6 +570,91 @@ impl FrameSource for DelayedFrameSource {
             allocation_failures: self.buffer.allocation_failures(),
             last_budget_error: self.buffer.last_budget_error().map(str::to_owned),
         })
+    }
+
+    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio_since(start_ms, end_ms)
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio(pts_ms)
+    }
+}
+
+/// A source whose picture is moved across the screen over time.
+///
+/// The scroll is a displacement integrated from the timeline's own
+/// presentation times, so the preview, the recording and every streaming
+/// output all show the same picture at the same moment: a given timeline
+/// always produces the same displacement, whatever the frame rate or which
+/// output asks for it. Changing a speed, pausing or resuming never restarts
+/// the picture; only an explicit reset takes it back to its start.
+///
+/// The wrapper sits outside the delay wrapper, so a source that is held back
+/// and scrolled scrolls the picture it holds, last.
+pub struct ScrollingFrameSource {
+    inner: Box<dyn FrameSource>,
+    engine: ScrollEngine,
+}
+
+impl ScrollingFrameSource {
+    /// Wrap a source so its picture can be scrolled.
+    pub fn new(inner: Box<dyn FrameSource>) -> Self {
+        Self {
+            inner,
+            engine: ScrollEngine::new(),
+        }
+    }
+}
+
+impl FrameSource for ScrollingFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        self.inner.read_frame()
+    }
+
+    fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
+        let mut frame = match self.inner.read_frame_at(pts_ms)? {
+            Some(frame) => frame,
+            None => return Ok(None),
+        };
+        // Carry the picture forward by the time the timeline has moved since
+        // the last picture. The first sight of a timeline only records where
+        // the clock stands, so a source that comes on air never jumps.
+        self.engine.advance(pts_ms);
+        let Some(spec) = self.engine.spec() else {
+            return Ok(Some(frame));
+        };
+        if !spec.enabled {
+            return Ok(Some(frame));
+        }
+        frame.bgra = disc_library::source_scroll_filter::scroll_pixels(
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            &spec,
+            self.engine.offset(),
+        );
+        Ok(Some(frame))
+    }
+
+    fn set_scroll(&mut self, spec: &ScrollSpec) -> bool {
+        // A scroll the source cannot carry is refused, and the scroll the
+        // source already carries is kept.
+        self.engine.set_spec(*spec).is_ok()
+    }
+
+    fn reset_scroll(&mut self) -> bool {
+        self.engine.reset();
+        true
+    }
+
+    fn scroll_report(&self, source: &str) -> Option<ScrollReport> {
+        // A source that is not scrolling is not listed: the report names the
+        // sources whose pictures are moving.
+        if !self.engine.spec().is_some_and(|spec| spec.enabled) {
+            return None;
+        }
+        self.engine.report(source)
     }
 
     fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
@@ -2687,7 +2807,7 @@ impl FrameSource for ImageFrameSource {
 }
 
 /// 5x7 crisp monochrome bitmap glyph rows (top to bottom, 5 LSB bits, bit 4 = left).
-pub(super) fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
@@ -3634,6 +3754,7 @@ pub struct GameCaptureSource {
     mock_backend: Option<Box<dyn FrameSource>>,
     bgra_buf: Vec<u8>,
     last_frame: Option<Frame>,
+    frame_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     last_emit: Option<Instant>,
     budget: StudioBudgetGuard,
 }
@@ -3667,6 +3788,7 @@ impl GameCaptureSource {
             mock_backend: None,
             bgra_buf: Vec::new(),
             last_frame: None,
+            frame_policy: None,
             last_emit: None,
             budget,
         }
@@ -3765,6 +3887,24 @@ impl GameCaptureSource {
     }
 
     fn post_process_frame(&mut self, w: u32, h: u32, mut bgra: Vec<u8>, pts_ms: u64) -> R<Frame> {
+        if let Some(policy) = self.frame_policy.as_ref().filter(|p| p.enabled) {
+            let mut original = Frame::from_bgra(w, h, pts_ms, bgra)?;
+            match &self.current_target {
+                Some(ResolvedGameTarget::Window(window)) => {
+                    policy.layer(&mut original, &window.id.to_string())?;
+                }
+                None => {
+                    if let GameCaptureMode::SpecificWindow(id) = &self.mode {
+                        policy.layer(&mut original, id)?;
+                    }
+                }
+                Some(ResolvedGameTarget::Display { .. }) => {}
+            }
+            if self.options.force_scaling.is_some() {
+                policy.source_text(&mut original)?;
+            }
+            bgra = original.bgra;
+        }
         if !self.options.allow_transparency {
             for px in bgra.chunks_exact_mut(4) {
                 px[3] = 255;
@@ -3791,6 +3931,12 @@ impl GameCaptureSource {
 
 impl FrameSource for GameCaptureSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        if self.frame_policy.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &policy)) {
+            self.last_frame = None;
+            self.last_emit = None;
+            self.frame_policy = Some(policy.clone());
+        }
         if let Some(limit_fps) = self.options.limit_framerate {
             if limit_fps > 0 {
                 let min_gap = Duration::from_millis((1000 / u64::from(limit_fps)).max(1));
@@ -3817,6 +3963,7 @@ impl FrameSource for GameCaptureSource {
 
         #[cfg(windows)]
         if let Some(ref mut gpu) = self.direct_gpu {
+            let positions = policy.observe();
             let (ew, eh) = gpu.dimensions();
             if ew >= 2 && eh >= 2 {
                 self.budget.resize(u64::from(ew) * u64::from(eh) * 4)?;
@@ -3826,8 +3973,12 @@ impl FrameSource for GameCaptureSource {
                     let bytes = u64::from(w) * u64::from(h) * 4;
                     self.budget.resize(bytes)?;
                     let pts_ms = self.clock.load(Ordering::Relaxed);
-                    let pixels = self.bgra_buf[..bytes as usize].to_vec();
-                    return self.post_process_frame(w, h, pixels, pts_ms).map(Some);
+                    let mut frame = Frame::from_bgra(w, h, pts_ms, self.bgra_buf[..bytes as usize].to_vec())?;
+                    let target = self.current_target.as_ref().ok_or("No capture target")?;
+                    if let ResolvedGameTarget::Display { rect, .. } = target {
+                        policy.desktop(&mut frame, *rect, None, &positions, &policy.observe())?;
+                    }
+                    return self.post_process_frame(w, h, frame.bgra, pts_ms).map(Some);
                 }
                 Ok(None) => return Ok(self.last_frame.clone()),
                 Err(_) => {
@@ -3864,10 +4015,16 @@ impl SourceRegistry {
     }
 
     pub fn register(&mut self, id: &str, source: Box<dyn FrameSource>) {
-        // Every source is wrapped so it can carry a delay: the wrapper holds
-        // nothing back until a delay is set on it.
-        self.sources
-            .insert(id.into(), Box::new(DelayedFrameSource::new(source)));
+        // Every source is wrapped so it can carry a delay and a scroll: the
+        // wrappers hold nothing back and move nothing until they are given a
+        // delay or a scroll. The scroll wrapper is the outermost, so a source
+        // that is held back and scrolled scrolls the picture it holds, last.
+        self.sources.insert(
+            id.into(),
+            Box::new(ScrollingFrameSource::new(Box::new(DelayedFrameSource::new(
+                source,
+            )))),
+        );
     }
 
     pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
@@ -4074,6 +4231,44 @@ impl SourceRegistry {
         let mut reports = Vec::new();
         for (id, source) in &self.sources {
             if let Some(report) = source.render_delay_report(id) {
+                reports.push(report);
+            }
+        }
+        reports.sort_by(|left, right| left.source.cmp(&right.source));
+        reports
+    }
+
+    /// Give a source's picture a scroll.
+    ///
+    /// The scroll takes effect on the source's next picture, so a capture
+    /// that is running picks the change up without being restarted.
+    pub fn set_scroll(&mut self, id: &str, spec: &ScrollSpec) -> bool {
+        match self.sources.get_mut(id) {
+            Some(source) => source.set_scroll(spec),
+            None => false,
+        }
+    }
+
+    /// Take one source's picture back to its start, keeping its scroll.
+    pub fn reset_scroll(&mut self, id: &str) -> bool {
+        match self.sources.get_mut(id) {
+            Some(source) => source.reset_scroll(),
+            None => false,
+        }
+    }
+
+    /// Take every source's picture back to its start, keeping their scrolls.
+    pub fn reset_all_scroll(&mut self) {
+        for source in self.sources.values_mut() {
+            source.reset_scroll();
+        }
+    }
+
+    /// What every source's scroll is doing right now.
+    pub fn scroll_reports(&self) -> Vec<ScrollReport> {
+        let mut reports = Vec::new();
+        for (id, source) in &self.sources {
+            if let Some(report) = source.scroll_report(id) {
                 reports.push(report);
             }
         }
