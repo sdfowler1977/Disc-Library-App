@@ -384,7 +384,30 @@ fn properties_halftone_print(_name: &str, props: &mut Value) {
             for key in ["ink", "paper"] {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
+}
 
+#[inline(never)]
+fn properties_emboss_effect(_name: &str, props: &mut Value) {
+            props["angle"] = json!({"type":"number","minimum":0});
+            for key in ["strength", "depth", "contrast", "blend"] {
+                props[key] = json!({"type":"number","minimum":0});
+            }
+            props["grayscale"] = json!({"type":"boolean"});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["time_range_start"] = json!({"type":"number","minimum":0});
+            props["time_range_end"] = json!({"type":"number","minimum":0});
+            props["keyframes"] = json!({"type":"array","items":{"type":"object",
+                "additionalProperties":false,
+                "required":["time"],
+                "properties":{
+                    "time":{"type":"number","minimum":0},
+                    "angle":{"type":"number","minimum":0},
+                    "strength":{"type":"number","minimum":0},
+                    "depth":{"type":"number","minimum":0},
+                    "contrast":{"type":"number","minimum":0},
+                    "blend":{"type":"number","minimum":0},
+                    "grayscale":{"type":"boolean"}}}});
 }
 
 #[inline(never)]
@@ -734,6 +757,7 @@ fn properties_render_queue(_name: &str, props: &mut Value) {
             );
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
+
 }
 
 #[inline(never)]
@@ -836,7 +860,94 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 
 }
 
+#[inline(never)]
+fn properties_studio_compositor(_name: &str, props: &mut Value) {
+    props["action"] = json!({"type": "string", "enum": ["status", "render"]});
+    props["show"] = json!({"type": ["object", "string"]});
+    props["show_file"] = json!({"type": "string", "minLength": 1});
+    props["scene"] = json!({"type": "string"});
+    props["output"] = json!({"type": "string", "minLength": 1});
+    props["sources"] = json!({"type": "object"});
+    props["sources_file"] = json!({"type": "string", "minLength": 1});
+    for key in [
+        "width",
+        "height",
+        "workers",
+        "frames",
+        "fps",
+        "fps_num",
+        "fps_den",
+        "bitrate_kbps",
+        "max_bitrate_kbps",
+        "keyframe_interval",
+    ] {
+        props[key] = json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    }
+    props["bit_depth"] = json!({"type": "integer", "enum": [8, 16]});
+    props["transparent"] = json!({"type": "boolean"});
+    props["cancel_file"] = json!({"type": "string", "minLength": 1});
+    props["accelerator"] = json!({"type": "string", "minLength": 1});
+    props["layout"] = json!({"type": "string", "enum": ["program", "studio_mode", "multiview"]});
+    props["transition"] = json!({"type": "string", "enum": ["cut", "fade", "swipe", "slide", "luma_wipe"]});
+    props["transition_to_scene"] = json!({"type": "string"});
+    props["transition_progress"] = json!({"type": "number", "minimum": 0.0, "maximum": 1.0});
+    props["cfr"] = json!({"type": "boolean"});
+    props["frame_durations_ms"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX}
+    });
+    props["codec"] = json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra"]});
+    props["rate_control"] = json!({"type": "string", "enum": ["vbr", "cbr", "cqp", "crf", "lossless"]});
+    props["passes"] = json!({"type": "integer", "enum": [1, 2]});
+    props["qp"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
+    props["crf"] = json!({"type": "integer", "minimum": 0, "maximum": 51});
+    props["b_frames"] = json!({"type": "integer", "minimum": 0, "maximum": u8::MAX});
+    props["profile"] = json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]});
+    props["color_space"] = json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]});
+    props["full_range"] = json!({"type": "boolean"});
+    props["audio_source"] = json!({"type": "string", "minLength": 1});
+    props["audio_tracks"] = json!({"type": "array", "items": {"type": "object"}});
+    props["audio_bitrate_kbps"] = json!({"type": "integer", "minimum": 1});
+    props["audio_resync"] = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "offset_ms": {"type": "integer"},
+            "video_speed_ratio": {"type": "number", "minimum": 0.5, "maximum": 2.0},
+            "reference_audio": {"type": "string", "minLength": 1}
+        }
+    });
+}
+
+#[inline(never)]
+fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
+    // Binary quantization requires at least 1 bit (2 levels); no artificial upper cap.
+    props["bit_depth"] = json!({"type":"number","minimum":1});
+    // Decimation holds at least 1 source frame per capture.
+    props["rate_divisor"] = json!({"type":"number","minimum":1});
+    // 0 disables/defers to rate_divisor; positive values set Hz (below Nyquist for filters).
+    for hz in ["downsample_hz", "hp_cutoff_hz", "lp_cutoff_hz"] {
+        props[hz] = json!({"type":"number","minimum":0});
+    }
+    // Normalized unit-interval controls [0, 1].
+    for unit in ["mix", "smooth", "scale", "jitter"] {
+        props[unit] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    // Unbounded finite decibel gain staging.
+    for db in ["in_gain_db", "out_gain_db"] {
+        props[db] = json!({"type":"number"});
+    }
+    // Rust u32 capacity for 32-bit unsigned encoder bitrate and bit index parameters.
+    props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+    props["bit_copy_source"]["maximum"] = json!(u32::MAX);
+    for path in ["source", "output"] {
+        props[path]["minLength"] = json!(1);
+    }
+}
+
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
     ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
@@ -868,6 +979,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("bmp_sequence", properties_bmp_sequence),
     ("jpeg_xl_sequence_export", properties_jpeg_xl_sequence_export),
     ("halftone_print", properties_halftone_print),
+    ("emboss_effect", properties_emboss_effect),
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
     ("motion_blur", properties_motion_blur),
@@ -889,6 +1001,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
+    ("studio_compositor", properties_studio_compositor),
 ];
 
 fn properties(name: &str, props: &mut Value) {
@@ -928,6 +1041,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     if name == "silence_splitting" {
         schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
+    }
+    if name == "audio_bitcrusher" {
+        schema["required"] = json!(["source"]);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
@@ -1121,6 +1237,51 @@ mod tests {
     }
 
     #[test]
+    fn audio_bitcrusher_bit_depth_is_continuous_with_no_artificial_ceiling() {
+        let entry = direct("audio_bitcrusher", "", "");
+        let props = &entry["inputSchema"]["properties"];
+        let bit_depth = &props["bit_depth"];
+        assert_eq!(bit_depth["type"], json!("number"));
+        assert_eq!(bit_depth["minimum"], json!(1));
+        assert!(
+            bit_depth.get("maximum").is_none(),
+            "bit_depth must not impose an uncited upper cap: {bit_depth}"
+        );
+        for depth in [json!(1), json!(1.5), json!(32), json!(64), json!(255), json!(256), json!(2048)] {
+            check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
+                .unwrap_or_else(|e| panic!("bit_depth {depth} rejected: {e}"));
+        }
+        for depth in [json!(0), json!(0.5), json!(-1)] {
+            assert!(
+                check("audio_bitcrusher", &json!({"source":"a","bit_depth":depth}), false)
+                    .is_err(),
+                "bit_depth {depth} must be refused"
+            );
+        }
+        check(
+            "audio_bitcrusher",
+            &json!({
+                "source": "a",
+                "bit_depth": 4.5,
+                "downsample_hz": 8000,
+                "low_bit_mode": "preserve",
+                "bit_op": "invert",
+                "bit_mask": 128,
+                "bit_copy_source": 7,
+                "in_gain_db": 6.0,
+                "out_gain_db": -3.0,
+                "smooth": 0.5,
+                "scale": 0.75,
+                "jitter": 0.25,
+                "hp_cutoff_hz": 120,
+                "lp_cutoff_hz": 6500
+            }),
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn splitter_paths_do_not_open_mixed_or_recursive_envelopes() {
         let name = "audio_track_splitter";
         let input = json!({"input":"voice.wav","action":"analyze"});
@@ -1253,6 +1414,80 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn emboss_effect_contract_has_no_artificial_cap_on_workers_or_bitrate() {
+        let entry = direct("emboss_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "emboss_effect.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "emboss_effect",
+            &json!({"source": "in.ppm", "output": "out.ppm", "workers": 4096, "bitrate_kbps": 250000}),
+            false,
+        )
+        .expect("contract accepts a worker count and a bitrate above any house number");
+        check(
+            "emboss_effect",
+            &json!({"source": "in.ppm", "output": "out.ppm", "angle": 361.0}),
+            false,
+        )
+        .expect("the contract no longer caps the angle at one turn");
+    }
+
+    #[test]
+    fn emboss_effect_contract_carries_no_ceiling_on_the_relief_controls() {
+        let entry = direct("emboss_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in ["angle", "strength", "depth", "contrast", "blend"] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "emboss_effect.{key} must not carry a ceiling: {}",
+                props[key]
+            );
+            let moment = &props["keyframes"]["items"]["properties"][key];
+            assert!(
+                moment.get("maximum").is_none(),
+                "an emboss_effect keyframe {key} must not carry a ceiling: {moment}"
+            );
+        }
+        check(
+            "emboss_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "angle": 900.0,
+                "strength": 250.0,
+                "depth": 250.0,
+                "contrast": 250.0,
+                "blend": 250.0
+            }),
+            false,
+        )
+        .expect("the contract accepts relief controls above their old ceilings");
+        check(
+            "emboss_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "keyframes": [{"time": 0.0, "angle": 900.0, "strength": 250.0}]
+            }),
+            false,
+        )
+        .expect("the contract accepts keyframes above the old ceilings");
+        assert!(
+            check(
+                "emboss_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "angle": -1.0}),
+                false,
+            )
+            .is_err(),
+            "the contract must still refuse an angle below its floor"
         );
     }
 

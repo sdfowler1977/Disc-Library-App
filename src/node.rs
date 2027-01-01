@@ -232,6 +232,7 @@ fn process(
         pad: None,
         neural: if neural { Some(&mut raise) } else { None },
         reframe: None,
+        picture_hook: None,
         progress: &mut progress,
     };
     task.update("Converting", 0., mode);

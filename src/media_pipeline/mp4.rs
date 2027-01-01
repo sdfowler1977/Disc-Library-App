@@ -21,6 +21,9 @@ use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 type R<T> = Result<T, String>;
 
+#[path = "mp4_soundtrack.rs"]
+pub mod soundtrack;
+
 /// Container brand written into the leading `ftyp` box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mp4Brand {
@@ -948,6 +951,13 @@ impl Mp4Writer {
             }
         }
         let yolo = self.yolo;
+        // An AAC-LC access unit is an entire frame of 1024 PCM samples.
+        // Explicit per-packet durations and set_audio_frame_samples still win.
+        let samples_per_channel = match &entry {
+            AudioEntry::Encoded { codec: AudioCodec::Aac { .. }, .. } => 1024,
+            AudioEntry::Encoded { codec: AudioCodec::Ac3, .. } => 1536,
+            _ => 0,
+        };
         self.audio.push(AudioState {
             name,
             language,
@@ -957,7 +967,7 @@ impl Mp4Writer {
             sizes: AccountedVec::new("mp4_writer:audio_sizes", yolo),
             durations: AccountedVec::new("mp4_writer:audio_durations", yolo),
             media_start: 0,
-            samples_per_channel: 0,
+            samples_per_channel,
             header: Vec::new(),
             len_rel: 0,
             lead_ms: 0,
@@ -1967,9 +1977,10 @@ impl Mp4Writer {
         entry_body.extend_from_slice(&sample_bits.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
         entry_body.extend_from_slice(&0u16.to_be_bytes());
-        // ISO/IEC 14496-12 §12.2.3: AudioSampleEntry.samplerate is a 16.16
-        // unsigned fixed-point value; the integer part fits in u16::MAX (0xFFFF).
-        entry_body.extend_from_slice(&(sr.min(u32::from(u16::MAX)) << 16).to_be_bytes());
+        // ISO/IEC 14496-12 §12.2.3: AudioSampleEntry.samplerate is 16.16 unsigned
+        // fixed-point (max integer part u16::MAX = 65535 Hz); higher rates write 0
+        // and use the `mdhd` media clock.
+        entry_body.extend_from_slice(&(u32::from(u16::try_from(sr).unwrap_or(0)) << 16).to_be_bytes());
         entry_body.extend_from_slice(&codec_cfg);
         box_wrap(fourcc, &entry_body)
     }

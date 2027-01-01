@@ -80,7 +80,7 @@ maximum corresponds to an exact standard, format, or mathematical reference:
 | Built-in font glyph height | `7 * font_size` | Exact 7-row bitmap height of the built-in 5×7 glyph face in `src/motion_graphics.rs`. |
 | Integer field upper bound & MP4 sample count | `0..=u32::MAX` (`4,294,967,295`), positive fields `1..=u32::MAX` | Rust `u32` and ISO/IEC 14496-12 §8.4.2 (`mdhd`), §8.6.1.2 (`stts`), §8.7.3.2 (`stsz` `unsigned int(32)` `sample_count`). |
 | MP4 `AudioSampleEntry` header length & `stsd` `entry_count` | base `28` B (v0), `44` B (v1), `64` B (v2); `entry_count == 1` | ISO/IEC 14496-12 §8.5.2 & §12.2.3; Apple QuickTime `SoundSampleDescription` v0/v1/v2. |
-| MP4 `AudioSampleEntry.samplerate` | `<= 0xFFFF` (`u16::MAX = 65535`) | ISO/IEC 14496-12 §12.2.3 16.16 unsigned fixed-point `samplerate` field. |
+| MP4 `AudioSampleEntry.samplerate` | `<= 0xFFFF` (`u16::MAX = 65535`); writes `0` above `u16::MAX` | ISO/IEC 14496-12 §12.2.3 16.16 unsigned fixed-point `samplerate` field (higher rates use the `mdhd` media clock). |
 | MP4 `DecoderConfigDescriptor.avgBitrate` | `0..=u32::MAX` bits/s (`0` when duration is zero) | ISO/IEC 14496-1 §7.2.6.6 `unsigned int(32)` `avgBitrate`. |
 | MP4 `mdhd` timescale & `elst` v1 `media_time` | timescale `>= 1`; `media_start <= i64::MAX` | ISO/IEC 14496-12 §8.4.2 non-zero timescale; §8.6.6 signed `int(64)` `media_time`. |
 | Parallel worker dispatch | `default_workers >= 1`; at most `rows` chroma-row bands | Shared R4 multicore baseline (`src/media_pipeline/compute.rs`) and R16 resource policy (`src/memory_budget.rs`); indivisible chroma row count. |

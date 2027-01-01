@@ -64,11 +64,7 @@ pub const DEFAULT_YOLO_MIN_MAX_CACHED_FRAMES: usize = 32;
 /// automatically from the active resource mode: Standard uses 2 frames,
 /// Performance uses 8 frames, and YOLO scales to hold the full source without
 /// an artificial software cap.
-pub fn resolve_max_cached_frames(
-    requested: u64,
-    mode: ResourceMode,
-    frame_count: usize,
-) -> usize {
+pub fn resolve_max_cached_frames(requested: u64, mode: ResourceMode, frame_count: usize) -> usize {
     if requested > 0 {
         usize::try_from(requested).unwrap_or(usize::MAX).max(2)
     } else {
@@ -475,11 +471,7 @@ fn number_field(request: &Value, key: &str, current: f64) -> R<f64> {
     }
 }
 
-fn optional_number(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-    idx: usize,
-) -> R<Option<f64>> {
+fn optional_number(obj: &serde_json::Map<String, Value>, key: &str, idx: usize) -> R<Option<f64>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -576,7 +568,7 @@ pub fn temporal_neighbor_weights(
     let back = settings.temporal_frames / 2;
     let front = settings.temporal_frames - 1 - back;
     let start = frame_index.saturating_sub(back);
-    let end = (frame_index + front).min(total_frames - 1);
+    let end = frame_index.saturating_add(front).min(total_frames - 1);
     let shutter_scale = settings.shutter_angle / 360.0;
     let mut weights = Vec::with_capacity(end - start + 1);
     for idx in start..=end {
@@ -584,7 +576,7 @@ pub fn temporal_neighbor_weights(
         let w = if dist == 0 {
             1.0
         } else {
-            settings.temporal_decay.powi(dist as i32) * shutter_scale
+            settings.temporal_decay.powf(dist as f64) * shutter_scale
         };
         if w > 0.0 || dist == 0 {
             weights.push((idx, w));
@@ -777,7 +769,15 @@ pub fn preview(request: &Value) -> R<Preview> {
             a: 0,
         },
     );
-    blur_samples16_frame(&src.data, &mut dst.data, width, height, &settings, 0, &policy)?;
+    blur_samples16_frame(
+        &src.data,
+        &mut dst.data,
+        width,
+        height,
+        &settings,
+        0,
+        &policy,
+    )?;
     drop(src);
 
     let mut rgba = BlurBuffer::allocate(rgba_bytes, &policy, "preview RGBA")?;
@@ -1099,7 +1099,16 @@ pub fn blur_rgba8_frame(
     frame: u64,
     policy: &BudgetPolicy,
 ) -> R<Report> {
-    blur_rgba8_temporal_frame(&[(src, 1.0)], 0, dst, width, height, settings, frame, policy)
+    blur_rgba8_temporal_frame(
+        &[(src, 1.0)],
+        0,
+        dst,
+        width,
+        height,
+        settings,
+        frame,
+        policy,
+    )
 }
 
 /// Apply optional temporal blending across `neighbors` and spatial motion blur
@@ -1144,7 +1153,8 @@ pub fn blur_rgba8_temporal_frame(
 
     let original = neighbors[center_index].0;
     let trajectory = Trajectory::build(settings, frame, width, height, policy)?;
-    let temporal_active = neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
+    let temporal_active =
+        neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
 
     if count == 0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
         dst.copy_from_slice(original);
@@ -1173,7 +1183,8 @@ pub fn blur_rgba8_temporal_frame(
     let mut temp_buf: Option<BlurBuffer<u8>> = None;
     let mut resident_bytes = trajectory.resident_bytes();
     let spatial_src: &[u8] = if temporal_active {
-        let mut scratch = BlurBuffer::<u8>::allocate(expected_bytes, policy, "temporal RGBA8 buffer")?;
+        let mut scratch =
+            BlurBuffer::<u8>::allocate(expected_bytes, policy, "temporal RGBA8 buffer")?;
         scratch.data.resize(expected_bytes, 0);
         resident_bytes += scratch.lease.host_bytes();
         temporal_blend_rgba8(neighbors, &mut scratch.data, width, &plan)?;
@@ -1260,7 +1271,10 @@ fn temporal_blend_rgba8(
                 Ok(h) => handles.push((band_idx, h)),
                 Err(err) => {
                     worker_error.get_or_insert_with(|| {
-                        format!("Temporal blur worker {} could not start: {err}", band_idx + 1)
+                        format!(
+                            "Temporal blur worker {} could not start: {err}",
+                            band_idx + 1
+                        )
                     });
                     break;
                 }
@@ -1317,14 +1331,9 @@ fn run_spatial_rgba8(
                         let global_idx = y * width + x;
                         let local_idx = dy * width + x;
                         let orig = read_rgba8_norm(original, global_idx);
-                        let blurred_p = eval_spatial_pixel(
-                            x,
-                            y,
-                            width,
-                            height,
-                            trajectory,
-                            |i| read_rgba8_norm(spatial_src, i),
-                        );
+                        let blurred_p = eval_spatial_pixel(x, y, width, height, trajectory, |i| {
+                            read_rgba8_norm(spatial_src, i)
+                        });
                         let out = blend_straight(orig, blurred_p, blend);
                         write_rgba8_norm(band, local_idx, out);
                         let d = pixel_delta(orig, out);
@@ -1385,7 +1394,16 @@ pub fn blur_samples16_frame(
     frame: u64,
     policy: &BudgetPolicy,
 ) -> R<Report> {
-    blur_samples16_temporal_frame(&[(src, 1.0)], 0, dst, width, height, settings, frame, policy)
+    blur_samples16_temporal_frame(
+        &[(src, 1.0)],
+        0,
+        dst,
+        width,
+        height,
+        settings,
+        frame,
+        policy,
+    )
 }
 
 /// Apply optional temporal blending across 16-bit neighbor frames and spatial
@@ -1429,7 +1447,8 @@ pub fn blur_samples16_temporal_frame(
 
     let original = neighbors[center_index].0;
     let trajectory = Trajectory::build(settings, frame, width, height, policy)?;
-    let temporal_active = neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
+    let temporal_active =
+        neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
 
     if count == 0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
         dst.copy_from_slice(original);
@@ -1609,14 +1628,9 @@ fn run_spatial_samples16(
                         let global_idx = y * width + x;
                         let local_idx = dy * width + x;
                         let orig = read_sample16_norm(original, global_idx);
-                        let blurred_p = eval_spatial_pixel(
-                            x,
-                            y,
-                            width,
-                            height,
-                            trajectory,
-                            |i| read_sample16_norm(spatial_src, i),
-                        );
+                        let blurred_p = eval_spatial_pixel(x, y, width, height, trajectory, |i| {
+                            read_sample16_norm(spatial_src, i)
+                        });
                         let out = blend_straight(orig, blurred_p, blend);
                         write_sample16_norm(band, local_idx, out);
                         let d = pixel_delta(orig, out);
@@ -1799,10 +1813,16 @@ mod tests {
         assert_eq!(&dst[center_off..center_off + 4], &[20, 220, 40, 255]);
         // Off-spoke tangential neighbor (x=28, y=14) picks up blurred energy from the spoke.
         let off_spoke = (14 * w + 28) * 4;
-        assert!(dst[off_spoke] > 0, "radial blur should smear spoke tangentially");
+        assert!(
+            dst[off_spoke] > 0,
+            "radial blur should smear spoke tangentially"
+        );
         // Spoke peak at (28, 16) is attenuated compared to 255.
         let on_spoke = (16 * w + 28) * 4;
-        assert!(dst[on_spoke] < 200, "radial blur should spread spoke energy");
+        assert!(
+            dst[on_spoke] < 200,
+            "radial blur should spread spoke energy"
+        );
     }
 
     #[test]
@@ -1838,8 +1858,14 @@ mod tests {
         let center_off = (16 * w + 16) * 4;
         assert_eq!(&dst[center_off..center_off + 4], &[10, 40, 240, 255]);
         // Just inside the ring (r=8 -> x=24, y=16) and outside (r=12 -> x=28, y=16) receive radial streak.
-        assert!(dst[(16 * w + 24) * 4] > 0, "inner ring edge should pick up zoom blur");
-        assert!(dst[(16 * w + 28) * 4] > 0, "outer ring edge should pick up zoom blur");
+        assert!(
+            dst[(16 * w + 24) * 4] > 0,
+            "inner ring edge should pick up zoom blur"
+        );
+        assert!(
+            dst[(16 * w + 28) * 4] > 0,
+            "outer ring edge should pick up zoom blur"
+        );
     }
 
     #[test]
@@ -1873,8 +1899,14 @@ mod tests {
         for x in 6..=9 {
             let off = (2 * w + x) * 4;
             let [r, g, b, a] = [dst[off], dst[off + 1], dst[off + 2], dst[off + 3]];
-            assert!(a > 0 && a < 255, "expected feathered alpha at x={x}, got {a}");
-            assert_eq!(r, 255, "premultiplied alpha must preserve pure red at x={x}, got {r}");
+            assert!(
+                a > 0 && a < 255,
+                "expected feathered alpha at x={x}, got {a}"
+            );
+            assert_eq!(
+                r, 255,
+                "premultiplied alpha must preserve pure red at x={x}, got {r}"
+            );
             assert_eq!(g, 0);
             assert_eq!(b, 0);
         }
@@ -1994,8 +2026,7 @@ mod tests {
         let weights = temporal_neighbor_weights(1, 3, &settings);
         assert_eq!(weights, vec![(0, 0.5), (1, 1.0), (2, 0.5)]);
         let frames = [&f0[..], &f1[..], &f2[..]];
-        let neighbors: Vec<(&[u8], f64)> =
-            weights.iter().map(|&(i, w)| (frames[i], w)).collect();
+        let neighbors: Vec<(&[u8], f64)> = weights.iter().map(|&(i, w)| (frames[i], w)).collect();
         let mut dst = vec![0u8; w * h * 4];
         let policy = test_policy(ResourceMode::Standard);
         let report =
@@ -2024,10 +2055,10 @@ mod tests {
                 a: 65535,
                 ..Sample16::default()
             }; 2];
-            let err8 = blur_rgba8_frame(&[255; 8], &mut dst8, 2, 1, &settings, 0, &policy)
-                .unwrap_err();
-            let err16 = blur_samples16_frame(&src16, &mut dst16, 2, 1, &settings, 0, &policy)
-                .unwrap_err();
+            let err8 =
+                blur_rgba8_frame(&[255; 8], &mut dst8, 2, 1, &settings, 0, &policy).unwrap_err();
+            let err16 =
+                blur_samples16_frame(&src16, &mut dst16, 2, 1, &settings, 0, &policy).unwrap_err();
             for err in [err8, err16] {
                 assert!(
                     err.contains("trajectory") && err.contains("ceiling"),
@@ -2048,8 +2079,8 @@ mod tests {
                 samples: usize::MAX,
                 ..Settings::default()
             };
-            let err = blur_rgba8_frame(&[255; 4], &mut [0; 4], 1, 1, &settings, 0, &policy)
-                .unwrap_err();
+            let err =
+                blur_rgba8_frame(&[255; 4], &mut [0; 4], 1, 1, &settings, 0, &policy).unwrap_err();
             assert!(
                 err.contains("trajectory") && err.contains("overflow"),
                 "{mode:?}: {err}"
@@ -2072,11 +2103,25 @@ mod tests {
         let src16 = [Sample16::default(); 4];
         let mut dst16 = src16;
         let report8 = blur_rgba8_temporal_frame(
-            &[(&src8, 1.0), (&[255; 16], 0.5)], 0, &mut dst8, 2, 2, &settings, 0, &policy,
+            &[(&src8, 1.0), (&[255; 16], 0.5)],
+            0,
+            &mut dst8,
+            2,
+            2,
+            &settings,
+            0,
+            &policy,
         )
         .unwrap();
         let report16 = blur_samples16_temporal_frame(
-            &[(&src16, 1.0), (&src16, 0.5)], 0, &mut dst16, 2, 2, &settings, 0, &policy,
+            &[(&src16, 1.0), (&src16, 0.5)],
+            0,
+            &mut dst16,
+            2,
+            2,
+            &settings,
+            0,
+            &policy,
         )
         .unwrap();
         let table_bytes = settings.samples * std::mem::size_of::<f64>();
@@ -2108,7 +2153,8 @@ mod tests {
         }; 8];
         let mut dst16 = [Sample16::default(); 8];
         let report8 = blur_rgba8_frame(&src8, &mut dst8, 2, 4, &settings, 0, &policy).unwrap();
-        let report16 = blur_samples16_frame(&src16, &mut dst16, 2, 4, &settings, 0, &policy).unwrap();
+        let report16 =
+            blur_samples16_frame(&src16, &mut dst16, 2, 4, &settings, 0, &policy).unwrap();
         assert_eq!(dst8.as_slice(), src8);
         assert_eq!(dst16, src16);
         for report in [report8, report16] {
@@ -2227,7 +2273,10 @@ mod tests {
         // with no artificial upper ceiling.
         assert_eq!(resolve_max_cached_frames(1, ResourceMode::Standard, 10), 2);
         assert_eq!(resolve_max_cached_frames(6, ResourceMode::Standard, 10), 6);
-        assert_eq!(resolve_max_cached_frames(256, ResourceMode::Standard, 10), 256);
+        assert_eq!(
+            resolve_max_cached_frames(256, ResourceMode::Standard, 10),
+            256
+        );
 
         let parsed = Settings::from_json(&json!({"max_cached_frames": 24})).unwrap();
         assert_eq!(parsed.max_cached_frames, 24);

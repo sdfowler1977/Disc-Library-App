@@ -41,6 +41,7 @@ pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
 pub mod studio_audio_mixer;
+pub mod studio_compositor;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod frame_interpolation;
@@ -63,7 +64,10 @@ pub mod cover_art;
 pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
+pub mod audio_bitcrusher;
+pub mod replay_gain;
 pub mod audio_restoration;
+pub mod audio_declipping;
 pub mod live_voice_chain;
 pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;
@@ -104,6 +108,7 @@ pub mod source_scroll_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;
+pub mod playback_loops;
 pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {
