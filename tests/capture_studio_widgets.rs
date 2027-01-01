@@ -4,6 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
+#[path = "support/scene_audio.rs"]
+mod scene_audio;
+
 use disc_library::capture_studio_widgets;
 
 use capture_studio_widgets::{
@@ -1534,6 +1537,16 @@ fn verify_mp4_playback(path: &std::path::Path) {
     }
 }
 
+fn parse_serve_port(line: &str) -> Option<u16> {
+    let trimmed = line.trim();
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host_port = after_scheme.split('/').next()?;
+    let (_, port_text) = host_port.rsplit_once(':')?;
+    port_text.parse::<u16>().ok().filter(|&p| p != 0)
+}
+
 fn start_serve_process(
     bin: &std::path::Path,
     data_dir: &std::path::Path,
@@ -1541,14 +1554,11 @@ fn start_serve_process(
     extra_env: &[(&str, &str)],
 ) -> (ChildGuard, u16, String) {
     use std::io::{BufRead, BufReader};
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Port 0 requests an atomic kernel-assigned ephemeral TCP port inside
+    // `--serve`, avoiding TOCTOU port races across concurrent widget tests.
     let mut cmd = std::process::Command::new(workspace_binary::verified(bin));
     cmd.env("DISC_LIBRARY_DATA", data_dir)
-        .args(["--serve", &port.to_string()])
+        .args(["--serve", "0"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = cwd {
@@ -1591,8 +1601,22 @@ fn start_serve_process(
             .unwrap_or_default();
         panic!("--serve failed to advertise /mcp (got {line:?}, stderr={err:?})");
     }
+    let port = parse_serve_port(&line)
+        .unwrap_or_else(|| panic!("--serve advertised unparseable endpoint: {line:?}"));
     let key = std::fs::read_to_string(data_dir.join("server.key")).unwrap();
     (child, port, key.trim().to_owned())
+}
+
+fn drain_pipe<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    })
 }
 
 fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
@@ -1601,35 +1625,71 @@ fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn bounded command");
+    // Drain stdout and stderr concurrently while polling so output exceeding
+    // the OS pipe buffer never stalls the child until the 30-second deadline.
+    let stdout_drain = drain_pipe(child.stdout.take());
+    let stderr_drain = drain_pipe(child.stderr.take());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if child.try_wait().expect("poll bounded command").is_some() {
-            return child.wait_with_output().expect("collect bounded command");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll bounded command") {
+            break status;
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
-            let output = child.wait_with_output().expect("collect timed out command");
-            panic!("command timed out: {}", String::from_utf8_lossy(&output.stderr));
+            let _ = child.wait();
+            let stdout = stdout_drain
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_drain
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            panic!(
+                "command timed out: stderr={} stdout={}",
+                String::from_utf8_lossy(&stderr),
+                String::from_utf8_lossy(&stdout)
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = stdout_drain
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_drain
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
     }
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    // Keep the widget RPC deadline of 30 seconds for single-phase calls.
+    rpc_with_timeout(port, key, method, params, std::time::Duration::from_secs(30))
+}
+
+fn rpc_with_timeout(
+    port: u16,
+    key: &str,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Value {
     use std::io::{Read, Write};
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     write!(
         stream,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream
+        .read_to_string(&mut response)
+        .unwrap_or_else(|e| panic!("RPC {method} ({params}) timed out/failed after {timeout:?}: {e}"));
     let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
         .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"));
     reply["result"].clone()
@@ -1805,6 +1865,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
 #[test]
 fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let dir = scratch_dir("serve-e2e");
+    scene_audio::scene_audio_only(&dir);
     enable_mcp_settings(&dir);
     let playbooks_dir = dir.join("capture-playbooks");
     std::fs::create_dir_all(&playbooks_dir).unwrap();
@@ -2018,13 +2079,20 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     assert_eq!(pad2["keys"][0]["command"], "start_capture");
     assert_eq!(pad2["clip_window_seconds"], 2);
 
+    // Use the sender's srt.timeout_ms (30,000 ms by default) for each
+    // transport phase. The start RPC waits for both handshake and video.
+    let transport_ms = disc_library::settings_registry::SettingsRegistry::new()
+        .get_int("srt.timeout_ms")
+        .unwrap();
+    let phase = std::time::Duration::from_millis(transport_ms.try_into().unwrap());
+    // The live receiver fixture reads four complete transport packets.
     let mut receiver = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
             "--transport-srt",
             "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": 20000})
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": transport_ms})
                 .to_string(),
         ])
         .stdout(std::process::Stdio::piped())
@@ -2034,9 +2102,14 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_udp_bound(udp);
 
-    let stream_start = call2(
-        "capture_studio_widgets",
-        json!({"commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]}),
+    let stream_start = rpc_with_timeout(
+        port2,
+        &key2,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {
+            "commands": [{"widget": CAPTURE_STUDIO_WIDGET, "command": "start_stream"}]
+        }}),
+        phase + phase,
     );
     assert_eq!(
         stream_start["isError"], false,
@@ -2680,6 +2753,57 @@ fn clip_receipt_duration_formatting_distinguishes_actual_duration_from_requested
     };
     assert_eq!(unmeasured.pad_summary(), "Requested 60 s (0 pkts)");
     assert_eq!(unmeasured.studio_summary(), "last clip req 60 s (0 pkts)");
+}
+
+#[test]
+fn bounded_output_drains_large_stdout_and_concurrent_serve_binds_distinct_ports() {
+    let dir_a = scratch_dir("serve-ephemeral-a");
+    let dir_b = scratch_dir("serve-ephemeral-b");
+    enable_mcp_settings(&dir_a);
+    enable_mcp_settings(&dir_b);
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
+
+    // `--settings-describe` emits well over Linux's 65,536-byte default pipe
+    // buffer (16 * 4,096 B); `bounded_output` must drain concurrently rather
+    // than blocking on a full pipe until the 30-second deadline.
+    let described = bounded_output(
+        std::process::Command::new(workspace_binary::verified(bin))
+            .env("DISC_LIBRARY_DATA", &dir_a)
+            .arg("--settings-describe"),
+    );
+    assert!(
+        described.status.success(),
+        "--settings-describe failed: {}",
+        String::from_utf8_lossy(&described.stderr)
+    );
+    assert!(
+        described.stdout.len() > 65_536,
+        "expected >65,536 bytes from --settings-describe to exercise pipe draining, got {}",
+        described.stdout.len()
+    );
+    let _: Value = serde_json::from_slice(&described.stdout).expect("valid settings-describe JSON");
+
+    let (server_a, port_a, key_a) = start_serve_process(bin, &dir_a, None, &[]);
+    let (server_b, port_b, key_b) = start_serve_process(bin, &dir_b, None, &[]);
+    assert_ne!(port_a, port_b, "concurrent --serve 0 instances must bind distinct ports");
+    let status_a = rpc_call(
+        port_a,
+        &key_a,
+        "tools/call",
+        json!({"name": "studio_status", "arguments": {}}),
+    );
+    let status_b = rpc_call(
+        port_b,
+        &key_b,
+        "tools/call",
+        json!({"name": "studio_status", "arguments": {}}),
+    );
+    assert_eq!(status_a["isError"], false, "{status_a}");
+    assert_eq!(status_b["isError"], false, "{status_b}");
+    drop(server_b);
+    drop(server_a);
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 #[path = "support/workspace_binary.rs"]

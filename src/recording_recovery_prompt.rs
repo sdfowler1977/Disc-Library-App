@@ -3490,8 +3490,32 @@ mod tests {
         assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
     }
 
+    // Decoder leases belong to the whole process. Other tests can be decoding
+    // while we change the ceiling or check that the last lease was released.
+    fn with_private_budget(check: fn()) {
+        let thread = std::thread::current();
+        let name = thread.name().expect("recovery test name");
+        if std::env::args_os().skip(1).eq(["--exact", name]) {
+            return check();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .output()
+            .expect("run recovery test in its own process");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
     #[test]
     fn audio_only_mkv_recovery_streams_under_tight_budget_honors_yolo_and_cancellation() {
+        with_private_budget(check_audio_only_mkv_recovery);
+    }
+
+    fn check_audio_only_mkv_recovery() {
         use disc_library::audio_track_splitter::mkv_audio;
         use disc_library::media_pipeline::aac_lc;
         use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
@@ -3728,6 +3752,10 @@ mod tests {
 
     #[test]
     fn flv_recovery_refuses_undecodable_media_retains_journal_and_verifies_real_playable_flv() {
+        with_private_budget(check_flv_recovery);
+    }
+
+    fn check_flv_recovery() {
         use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
         use disc_library::media_pipeline::compute::ComputeTopology;
         use disc_library::media_pipeline::h264::RealH264Encoder;
