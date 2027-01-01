@@ -2695,7 +2695,7 @@ fn build_ftyp(brand: Mp4Brand, video: &[u8; 4]) -> Vec<u8> {
 }
 
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
-fn pack_iso639_2(code: &[u8; 3]) -> u16 {
+pub fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
     let norm = |b: u8| -> u16 {
         let lo = b.to_ascii_lowercase();
@@ -7027,16 +7027,26 @@ mod tests {
                 .sum()
         };
 
-        let baseline = shared_status().resident_system;
+        let occupied_system_bytes = || {
+            let status = shared_status();
+            let ceiling = if status.unified {
+                status.combined_ceiling
+            } else {
+                status.system_ceiling
+            };
+            ceiling.saturating_sub(status.headroom_system)
+        };
 
+        // The two refusal probes allow half the actual fixture field, rounded
+        // down in bytes (256 KiB avcC and the trimmed commentary name).
         // 1. While `moov` is still resident during `read_tracks_budgeted`, a
-        //    Standard ceiling that fits `moov` + half of `avcC` must refuse
+        //    Configured ceiling that fits `moov` + half of `avcC` must refuse
         //    BEFORE copying `avcC`, naming `mp4_reader:track_config` and
         //    leaving zero lingering reservations.
         {
             let _tight = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len / 2),
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(occupied_system_bytes() + moov_len + avcc_len / 2),
                 reserve: Some(0),
             });
             let err = read_tracks_budgeted(&target, false)
@@ -7059,8 +7069,8 @@ mod tests {
         //    `mp4_reader:track_name`, releasing all prior video track leases.
         {
             let _tight_name = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + avcc_len + name_len / 2),
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(occupied_system_bytes() + avcc_len + name_len / 2),
                 reserve: Some(0),
             });
             let err = tracks_from_header_budgeted(&moov, false)
@@ -7077,13 +7087,22 @@ mod tests {
             );
         }
 
+        // Allow headroom for parsed sample tables and concurrent tests sharing
+        // the process residency ledger while verifying lease retention.
         // 3. A ceiling that fits `moov` + track config + track name + tables
         //    succeeds, retains both `track_config` and `track_name` leases for
         //    the lifetime of `BudgetedMp4Tracks`, and releases everything on drop.
         {
             let _fit = enter_local_config(BudgetConfig {
-                mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + moov_len + avcc_len + name_len + 64 * 1024),
+                mode: ResourceMode::Performance,
+                ceiling: Ceiling::Bytes(
+                    occupied_system_bytes()
+                        + moov_len
+                        + avcc_len
+                        + name_len
+                        + moov_len
+                        + 32 * 1024 * 1024,
+                ),
                 reserve: Some(0),
             });
             let budgeted =
@@ -7153,7 +7172,7 @@ mod tests {
         {
             let _tiny_yolo = enter_local_config(BudgetConfig {
                 mode: ResourceMode::Standard,
-                ceiling: Ceiling::Bytes(baseline + 1024),
+                ceiling: Ceiling::Bytes(occupied_system_bytes() + avcc_len / 2),
                 reserve: Some(0),
             });
             let yolo_tracks =

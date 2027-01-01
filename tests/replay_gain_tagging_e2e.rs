@@ -486,3 +486,71 @@ fn served_cancellation_keeps_the_old_album_and_allows_the_next_request() {
     assert_eq!(answer["analysis_threads"], answer["workers"]);
     near(&answer["album"]["peak"], 0.125, 1e-8);
 }
+
+#[test]
+fn nine_channel_non_extensible_wav_is_refused_without_writing_zero_gain() {
+    let w = Work::new("nine-channel");
+    let source = w.path("nine_ch.wav");
+    let out = w.path("nine_ch_out.wav");
+    let channels = 9u16;
+    let sample_rate = 48_000u32;
+    let frames = 24_000usize;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_bytes = (frames * usize::from(block_align)) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for frame in 0..frames {
+        let s = ((std::f64::consts::TAU * frame as f64 * 1000.0 / f64::from(sample_rate)).sin()
+            * 0.25
+            * 32767.0)
+            .round() as i16;
+        for _ in 0..channels {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    fs::write(&source, &bytes).unwrap();
+
+    for req in [
+        json!({"action": "analyze", "source": source, "workers": 2}),
+        json!({"action": "write", "source": source, "output": out, "workers": 2}),
+    ] {
+        let reply = w.cli("--replay-gain-tagging", &req.to_string());
+        assert!(
+            !reply.status.success(),
+            "9-channel non-extensible WAV must fail: {req}"
+        );
+        let msg = format!(
+            "{}{}",
+            String::from_utf8_lossy(&reply.stdout),
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        assert!(
+            msg.contains("BS.1770-6") && msg.contains("9 channels"),
+            "error must report BS.1770-6 Annex 3 requirement for 9 channels: {msg}"
+        );
+    }
+    assert!(!out.exists(), "failed write must not emit an output file");
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+
+    // Scoped failure isolation: a regular 1-channel WAV still tags cleanly.
+    let mono = w.path("mono.wav");
+    fs::write(&mono, wave(0.25)).unwrap();
+    let ok = w.run(json!({"action": "analyze", "source": mono, "workers": 2}));
+    assert!(
+        ok["tracks"][0]["integrated_lufs"].as_f64().is_some(),
+        "{ok}"
+    );
+}

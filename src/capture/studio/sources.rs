@@ -612,6 +612,14 @@ impl FrameSource for ScrollingFrameSource {
         self.inner.read_frame()
     }
 
+    fn set_render_delay(&mut self, spec: &RenderDelaySpec) -> bool {
+        self.inner.set_render_delay(spec)
+    }
+
+    fn render_delay_report(&self, source: &str) -> Option<RenderDelayReport> {
+        self.inner.render_delay_report(source)
+    }
+
     fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
         let mut frame = match self.inner.read_frame_at(pts_ms)? {
             Some(frame) => frame,
@@ -5088,8 +5096,46 @@ mod tests {
 }
 
 #[cfg(test)]
+fn page_fixture_budget() -> crate::memory_budget::LocalBudgetGuard {
+    use crate::memory_budget::{enter_local_config, BudgetConfig, ResourceMode};
+    // These tiny local pages exercise scheduler behavior. Use the same
+    // zero-byte reserve as the MP4 reader fixtures, retaining Standard
+    // capacity accounting and actual allocation errors.
+    let mut config = BudgetConfig::new(ResourceMode::Standard);
+    config.reserve = Some(0);
+    enter_local_config(config)
+}
+
+#[test]
+fn page_refresh_and_nested_jobs_inherit_only_the_request_budget() {
+    use crate::memory_budget::local_config;
+    use crate::web_page::scheduler::{run_batch, submit_background};
+
+    let before = local_config();
+    let guard = page_fixture_budget();
+    let expected = local_config();
+    let jobs = ["stylesheet", "image", "frame"];
+    let observed = submit_background(None, move || {
+        (
+            local_config(),
+            run_batch(None, jobs.to_vec(), |_| local_config()),
+        )
+    });
+    drop(guard);
+    assert_eq!(local_config(), before);
+    // Use the Standard page fetch deadline (10,000 ms).
+    let timeout = Duration::from_millis(crate::web_page::DEFAULT_FETCH_TIMEOUT_MS);
+    let (page, resources) = observed.recv_timeout(timeout).unwrap();
+    assert_eq!(page, expected);
+    assert_eq!(resources, vec![expected; jobs.len()]);
+    let next = submit_background(None, local_config);
+    assert_eq!(next.recv_timeout(timeout).unwrap(), before);
+}
+
+#[cfg(test)]
 #[test]
 fn web_page_refresh_survives_failure_and_recovers() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
     let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
     write("red");
@@ -5120,6 +5166,7 @@ fn web_page_refresh_survives_failure_and_recovers() {
 #[cfg(test)]
 #[test]
 fn web_page_fps_controls_studio_refresh_cadence() {
+    let _budget = page_fixture_budget();
     let path = std::env::temp_dir().join(format!(
         "page-fps-cadence-{}.html",
         std::process::id()
@@ -5247,8 +5294,26 @@ fn web_page_fps_controls_studio_refresh_cadence() {
     let _ = std::fs::remove_file(&path);
 }
 
+// Reading an idle source can start its next refresh. Poll only the requests
+// submitted for this round, even when an earlier result is already stale.
+#[cfg(test)]
+fn poll_refresh_round(sources: &mut [WebPageFrameSource]) -> bool {
+    for source in sources.iter_mut().filter(|s| s.pending.is_some()) {
+        source.read_frame().unwrap();
+    }
+    sources.iter().any(|s| s.pending.is_some())
+}
+
 #[test]
 fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    // The spawn counter covers every page in the process. Keep all eight
+    // sources concurrent on one scheduler without counting unrelated pages.
+    super::with_private_process(check_shared_page_scheduler);
+}
+
+#[cfg(test)]
+fn check_shared_page_scheduler() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5300,20 +5365,16 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut any_pending = false;
-        for src in &mut sources {
-            src.read_frame().unwrap();
-            if src.pending.is_some() {
-                any_pending = true;
-            }
-        }
-        if !any_pending {
-            break;
-        }
+    while poll_refresh_round(&mut sources) {
         assert!(Instant::now() < deadline, "scheduled refreshes timed out");
         thread::sleep(Duration::from_millis(2));
     }
+
+    // Deterministically simulate a poll delayed beyond the source cadence.
+    for source in &mut sources {
+        source.rendered_at = stale;
+    }
+    assert!(!poll_refresh_round(&mut sources));
 
     let after = crate::web_page::scheduler::stats();
     assert!(
@@ -5333,6 +5394,7 @@ fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
 
 #[test]
 fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
+    let _budget = page_fixture_budget();
     use std::time::SystemTime;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5444,17 +5506,7 @@ fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let mut any_pending = false;
-            for src in &mut sources {
-                src.read_frame().unwrap();
-                if src.pending.is_some() {
-                    any_pending = true;
-                }
-            }
-            if !any_pending {
-                break;
-            }
+        while poll_refresh_round(&mut sources) {
             assert!(
                 Instant::now() < deadline,
                 "concurrent resource-bearing refreshes deadlocked or timed out on round {round}"
