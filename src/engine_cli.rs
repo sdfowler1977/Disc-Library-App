@@ -8445,6 +8445,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
+            | "vc3_codec"
             | "sdi_input"
             | "web_page"
             | "iso_archive"
@@ -10658,6 +10659,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "vc3_codec"
             | "universal_auto_capture"
             | "speech_boost"
             | "spoken_language"
@@ -11466,6 +11468,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
+        "vc3_codec" => Some("vc3."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
         "combing_detection" => Some("combing_detection."),
@@ -11698,6 +11701,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
+                }
+                None if name == "vc3_codec" && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) => {
+                    // The encoder supplies its own defaults. In particular, a raw
+                    // probe must be able to distinguish an unknown clock from 25 fps.
+                    continue
                 }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
@@ -12755,6 +12763,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::screen_capture::studio::compositor::operation(&x)
         }
+        "vc3_codec" => crate::vc3_codec::operation(&x),
         "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;

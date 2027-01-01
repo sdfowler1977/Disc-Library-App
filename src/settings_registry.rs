@@ -459,6 +459,8 @@ pub enum Unit {
     PixelsPerSecond,
     /// Kilobits per second.
     KilobitsPerSecond,
+    /// Megabits per second.
+    MegabitsPerSecond,
     /// Milliseconds.
     Milliseconds,
     /// Seconds.
@@ -502,6 +504,7 @@ impl Unit {
             Unit::Pixels => "pixels",
             Unit::PixelsPerSecond => "pixels per second",
             Unit::KilobitsPerSecond => "kilobits per second",
+            Unit::MegabitsPerSecond => "megabits per second",
             Unit::Milliseconds => "milliseconds",
             Unit::Seconds => "seconds",
             Unit::Minutes => "minutes",
@@ -6493,6 +6496,15 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
+                // Retired encoder labels are accepted only while reading saved state.
+                let migrated;
+                let value = match (descriptor.key, value.as_str()) {
+                    ("output.video_encoder", Some("dnx_hd" | "dnx_hr")) => {
+                        migrated = Value::from(if value == "dnx_hd" { "vc3_hd" } else { "vc3_hr" });
+                        &migrated
+                    }
+                    _ => value,
+                };
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
                     setting_value_from_json(descriptor.key, value, descriptor.kind)?,
@@ -7696,6 +7708,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "vc3_codec",
+        "SMPTE ST 2019-1 (VC-3) intraframe mezzanine encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, alpha_bit_depth, lossless_alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, workers, rate_control, max_slice_bytes, color_primaries, color_transfer, color_matrix, full_range, source, alpha_source, output, container, frames, reference)",
+        r#"{"family":"vc3_hr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"alpha_bit_depth":0,"lossless_alpha":false,"slice_count":0,"workers":0,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":0}"#,
+    ),
+    (
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
@@ -8293,6 +8310,9 @@ for &(key, label, unit, default, min, max) in LIVE_AD_SKIP_THRESHOLDS {
 
 static STUDIO_SPECS_1: &[DescriptorSpec] = &[
     DescriptorSpec::new("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, DefaultSpec::Text("[]"), Rule::Text, BOTH_MODES, 1),
+    // An empty profile names no published point, so the encoder derives a
+    // quantisation step from the bit rate and the picture instead.
+    DescriptorSpec::new("vc3.profile", "Published VC-3 profile point, empty to derive one", ValueType::Text, Unit::None, DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1),
     DescriptorSpec::new("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, DefaultSpec::Text("side_by_side"), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2),
     DescriptorSpec::new("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, DefaultSpec::Text("first"), Rule::Choice(&["first", "second"]), BOTH_MODES, 2),
     DescriptorSpec::new("ab_compare.alignment", "A/B comparison frame pairing: align video inputs by frame index or presentation time", ValueType::Text, Unit::Choice, DefaultSpec::Text("frame"), Rule::Choice(&["frame", "time"]), BOTH_MODES, 2),
@@ -14418,9 +14438,14 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
                 "dnxhr_444",
                 "dnxhd",
                 "ffv1",
+                "vc3",
+                "vc3_hd",
+                "vc3_hr",
                 "mjpeg",
             ],
         ),
+        ("vc3.family", "VC-3 family", "vc3_hr", &["vc3_hd", "vc3_hr"]),
+        ("vc3.chroma", "VC-3 chroma sampling", "422", &["420", "422", "444", "rgb"]),
         (
             "output.rate_control",
             "Video rate control",
@@ -14964,6 +14989,10 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("vc3.alpha", "Carry a VC-3 alpha channel", false),
+        ("vc3.lossless_alpha", "Encode the VC-3 alpha channel with lossless RLE (LLA=1)", false),
+        ("vc3.interlaced", "Code the VC-3 picture as interlaced", false),
+        ("vc3.rate_control", "Run the VC-3 closed-loop bit rate search", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
         ("jpeg2000.signed_components", "Encode JPEG 2000 components as signed samples", false),
         ("jpeg2000.yolo", "Lift software thread and memory throttling for JPEG 2000 encoding", false),
@@ -15054,6 +15083,19 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        // 8..=16-bit I/O range per SMPTE ST 2019-1:2026 / Avid DNx FAQ.
+        ("vc3.bit_depth", "VC-3 sample depth in bits (8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 16 }),
+        ("vc3.alpha_bit_depth", "VC-3 independent alpha depth in bits (0 = match bit_depth, or 8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
+        ("vc3.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.frame_rate", "VC-3 frame rate numerator", 25, Unit::FramesPerSecond, Rule::Positive),
+        ("vc3.frame_rate_denominator", "VC-3 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("vc3.quantisation_scale", "VC-3 quantisation scale, zero to derive one", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
+        ("vc3.slice_count", "VC-3 parallel row-band slices, zero for automatic mode-based parallelism", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.workers", "VC-3 parallel worker threads, zero for automatic mode-based scaling", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.max_slice_bytes", "VC-3 optional maximum slice payload in bytes, zero for unbounded", 0, Unit::Bytes, Rule::NonNegative),
         ("web_page.width", "Web page source width", 1280, Unit::Pixels, Rule::Positive),
         ("web_page.height", "Web page source height", 720, Unit::Pixels, Rule::Positive),
         ("web_page.fps", "Web page source frame rate", 30, Unit::FramesPerSecond, Rule::Positive),

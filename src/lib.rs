@@ -155,6 +155,10 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "dnxhr_tables.rs"]
     pub(crate) mod dnxhr_tables;
     #[path = "dv.rs"]

@@ -6,7 +6,7 @@ use crate::{
     container_recording::{ContainerMediaSink, ExtraAudioTrackConfig, RecordingAudioCodec},
     media_pipeline::{
         aac_lc, ac3, analysis, audio_sync, color, ffv1, h264, mkv, mp2, mp4, mpeg2, prores, ps,
-        source, vc3,
+        source,
     },
 };
 use std::{
@@ -1025,6 +1025,7 @@ enum Pictures {
 enum Picture<'a> {
     Planar(&'a [u8], &'a [u8], &'a [u8]),
     ProRes(&'a prores::DecodedProResFrame),
+    Vc3(&'a disc_library::time_remap::YuvPicture),
 }
 
 struct Source {
@@ -1905,7 +1906,7 @@ impl Source {
                         }
                         Ok(())
                     }
-                    "apco" | "apcs" | "apcn" | "apch" | "AVdh" | "FFV1" => {
+                    "apco" | "apcs" | "apcn" | "apch" | "AVdh" | "AVdn" | "FFV1" => {
                         for i in 0..v.sizes.len() {
                             let sample = mp4::read_sample(&mut file, v, i)?;
                             if v.codec == "FFV1" {
@@ -1916,13 +1917,34 @@ impl Source {
                                     self.height,
                                 )?;
                                 emit(i, Picture::Planar(&y, &u, &w_plane))?;
-                            } else if v.codec == "AVdh" {
-                                let picture = vc3::decode_frame(&sample)?;
-                                if (picture.width, picture.height) != (self.width, self.height) {
-                                    return Err("DNxHR picture size differs from track".into());
-                                }
-                                let (y, u, w_plane) = picture.to_yuv420p_8bit();
-                                emit(i, Picture::Planar(&y, &u, &w_plane))?;
+                            } else if matches!(v.codec.as_str(), "AVdh" | "AVdn") {
+                                let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                                    .map(|info| {
+                                        let (p, t, m, f) = info.resolved_color_tags(v.color_nclx);
+                                        disc_library::time_remap::ColorMetadata {
+                                            primaries: p,
+                                            transfer_characteristics: t,
+                                            matrix_coefficients: m,
+                                            full_range: f,
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        v.color_nclx
+                                            .map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+                                                primaries: p,
+                                                transfer_characteristics: t,
+                                                matrix_coefficients: m,
+                                                full_range: f,
+                                            })
+                                            .unwrap_or_else(
+                                                disc_library::time_remap::ColorMetadata::bt709,
+                                            )
+                                    });
+                                let picture = disc_library::mezzanine_codecs::decode_vc3_planes(
+                                    &sample, self.width, self.height, resolved,
+                                )?
+                                .into_yuv_with_color(resolved);
+                                emit(i, Picture::Vc3(&picture))?;
                             } else {
                                 let picture = prores::decode_prores_frame(&sample)?;
                                 if (picture.width, picture.height) != (self.width, self.height) {
@@ -1987,7 +2009,7 @@ impl Source {
                                 index += 1;
                             }
                         }
-                        "V_PRO_RES" | "V_QUICKTIME" => {
+                        "V_PRO_RES" | "V_QUICKTIME" | "V_MS/VFW/FOURCC" => {
                             if blk.data.get(4..8) == Some(b"icpf") {
                                 let picture = prores::decode_prores_frame(&blk.data)?;
                                 if (picture.width, picture.height) != (self.width, self.height) {
@@ -1996,12 +2018,22 @@ impl Source {
                                 emit(index, Picture::ProRes(&picture))?;
                                 index += 1;
                             } else {
-                                let picture = vc3::decode_frame(&blk.data)?;
-                                if (picture.width, picture.height) != (self.width, self.height) {
-                                    return Err("DNxHR picture size differs from track".into());
-                                }
-                                let (y, u, w_plane) = picture.to_yuv420p_8bit();
-                                emit(index, Picture::Planar(&y, &u, &w_plane))?;
+                                let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&blk.data)
+                                    .map(|info| {
+                                        let (p, t, m, f) = info.resolved_color_tags(None);
+                                        disc_library::time_remap::ColorMetadata {
+                                            primaries: p,
+                                            transfer_characteristics: t,
+                                            matrix_coefficients: m,
+                                            full_range: f,
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| disc_library::time_remap::ColorMetadata::bt709());
+                                let picture = disc_library::mezzanine_codecs::decode_vc3_planes(
+                                    &blk.data, self.width, self.height, resolved,
+                                )?
+                                .into_yuv_with_color(resolved);
+                                emit(index, Picture::Vc3(&picture))?;
                                 index += 1;
                             }
                         }
@@ -2445,6 +2477,10 @@ fn transcode(
             };
             let converted;
             let picture = match picture {
+                Picture::Vc3(f) if !p.codec.starts_with("prores") && !export => {
+                    converted = f.to_yuv420p8();
+                    Picture::Planar(&converted.0, &converted.1, &converted.2)
+                }
                 Picture::ProRes(f) if !p.codec.starts_with("prores") && !export => {
                     converted = f.to_yuv420p_8bit();
                     Picture::Planar(&converted.0, &converted.1, &converted.2)
@@ -2456,6 +2492,10 @@ fn transcode(
                 if let Some(sink) = &mut sink {
                     match picture {
                         Picture::Planar(y, u, v) => sink.push_yuv420p(y, u, v)?,
+                        Picture::Vc3(f) => {
+                            let planes = f.convert(10, disc_library::time_remap::ChromaSubsampling::Yuv422);
+                            sink.push_prores_422(planes.y(), planes.cb(), planes.cr())?;
+                        }
                         Picture::ProRes(f) => sink.push_prores_422(&f.y10, &f.cb10, &f.cr10)?,
                     }
                     if !two_pass {
@@ -2468,6 +2508,10 @@ fn transcode(
                 let luma;
                 let y = match picture {
                     Picture::Planar(y, _, _) => y,
+                    Picture::Vc3(f) => {
+                        luma = f.to_yuv420p8().0;
+                        &luma
+                    }
                     Picture::ProRes(f) => {
                         luma = f.y10.iter().map(|&v| (v >> 2) as u8).collect::<Vec<_>>();
                         &luma

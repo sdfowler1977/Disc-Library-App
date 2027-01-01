@@ -73,6 +73,7 @@ mod conversion_resources;
 pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;
+mod vc3_codec;
 mod conversion_profiles;
 mod recording_recovery_prompt;
 mod queue_widgets;

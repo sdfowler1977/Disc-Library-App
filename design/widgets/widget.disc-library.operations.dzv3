@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d3eacc611861a9d6b1f248bd9dac6d8ec08a4bc8cc994a0255a7eb9bd96673e8",
+  "content_digest": "sha256:f0f9bc36d2ffef8d3884c404d8bd6c03ecfad0b4206a57b13944a50eca997f8d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1532,6 +1532,48 @@
       "fields": [
         "stream:path",
         "commands:list:widget.text|command.text"
+      ]
+    },
+    "vc3_codec": {
+      "label": "SMPTE VC-3",
+      "actions": [
+        "profiles",
+        "settings",
+        "encode",
+        "decode",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "alpha_source:path",
+        "output:path",
+        "container:choice:mov|mkv|mp4|vc3",
+        "frames:uint",
+        "reference:path",
+        "raw_layout:choice:auto|u8|u16le",
+        "family:choice:vc3_hd|vc3_hr",
+        "profile:text",
+        "width:uint",
+        "height:uint",
+        "bitrate_mbps:uint",
+        "bit_depth:uint",
+        "chroma:choice:420|422|444|rgb",
+        "alpha:bool",
+        "interlaced:bool",
+        "frame_rate:uint",
+        "frame_rate_denominator:uint",
+        "quantisation_scale:uint",
+        "intra_quantisation_bias:int",
+        "slice_count:uint",
+        "workers:uint",
+        "rate_control:bool",
+        "max_slice_bytes:uint",
+        "alpha_bit_depth:uint",
+        "lossless_alpha:bool",
+        "color_primaries:text",
+        "color_transfer:text",
+        "color_matrix:text",
+        "full_range:bool"
       ]
     },
     "layout_scaling": {
