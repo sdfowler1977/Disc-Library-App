@@ -339,7 +339,14 @@ fn build_template(ch: char, prims: &[Prim], style: RenderStyle) -> Option<Templa
         HeightClass::X
     };
 
-    let features = extract_features(&cropped, cw, ch_px, class, Some((rel_top, rel_bottom)), None);
+    let features = extract_features(
+        &cropped,
+        cw,
+        ch_px,
+        class,
+        Some((rel_top, rel_bottom)),
+        None,
+    );
     Some(Template {
         ch,
         class,
@@ -419,10 +426,7 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             Line(0.60, 0.02, 0.10, 0.54),
             Line(0.24, 0.40, 0.62, 0.98),
         ],
-        'L' => vec![
-            Line(0.08, 0.02, 0.08, 0.98),
-            Line(0.08, 0.98, 0.56, 0.98),
-        ],
+        'L' => vec![Line(0.08, 0.02, 0.08, 0.98), Line(0.08, 0.98, 0.56, 0.98)],
         'M' => vec![
             Line(0.08, 0.98, 0.08, 0.02),
             Line(0.08, 0.02, 0.44, 0.88),
@@ -457,29 +461,20 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             Quad(0.18, 0.41, 0.34, 0.49, 0.52, 0.57),
             arc(0.34, 0.74, 0.26, 0.24, -50.0, 165.0),
         ],
-        'T' => vec![
-            Line(0.04, 0.02, 0.64, 0.02),
-            Line(0.34, 0.02, 0.34, 0.98),
-        ],
+        'T' => vec![Line(0.04, 0.02, 0.64, 0.02), Line(0.34, 0.02, 0.34, 0.98)],
         'U' => vec![
             Line(0.08, 0.02, 0.08, 0.66),
             Line(0.64, 0.02, 0.64, 0.66),
             arc(0.36, 0.66, 0.28, 0.32, 0.0, 180.0),
         ],
-        'V' => vec![
-            Line(0.04, 0.02, 0.35, 0.98),
-            Line(0.66, 0.02, 0.35, 0.98),
-        ],
+        'V' => vec![Line(0.04, 0.02, 0.35, 0.98), Line(0.66, 0.02, 0.35, 0.98)],
         'W' => vec![
             Line(0.04, 0.02, 0.24, 0.98),
             Line(0.24, 0.98, 0.48, 0.14),
             Line(0.48, 0.14, 0.72, 0.98),
             Line(0.72, 0.98, 0.92, 0.02),
         ],
-        'X' => vec![
-            Line(0.06, 0.02, 0.62, 0.98),
-            Line(0.62, 0.02, 0.06, 0.98),
-        ],
+        'X' => vec![Line(0.06, 0.02, 0.62, 0.98), Line(0.62, 0.02, 0.06, 0.98)],
         'Y' => vec![
             Line(0.04, 0.02, 0.35, 0.52),
             Line(0.66, 0.02, 0.35, 0.52),
@@ -579,24 +574,15 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             arc(0.30, 0.74, 0.22, 0.24, 0.0, 180.0),
             Line(0.52, 0.30, 0.52, 0.98),
         ],
-        'v' => vec![
-            Line(0.05, 0.30, 0.29, 0.98),
-            Line(0.53, 0.30, 0.29, 0.98),
-        ],
+        'v' => vec![Line(0.05, 0.30, 0.29, 0.98), Line(0.53, 0.30, 0.29, 0.98)],
         'w' => vec![
             Line(0.04, 0.30, 0.20, 0.98),
             Line(0.20, 0.98, 0.38, 0.38),
             Line(0.38, 0.38, 0.56, 0.98),
             Line(0.56, 0.98, 0.72, 0.30),
         ],
-        'x' => vec![
-            Line(0.06, 0.30, 0.48, 0.98),
-            Line(0.48, 0.30, 0.06, 0.98),
-        ],
-        'y' => vec![
-            Line(0.05, 0.30, 0.29, 0.96),
-            Line(0.53, 0.30, 0.16, 1.28),
-        ],
+        'x' => vec![Line(0.06, 0.30, 0.48, 0.98), Line(0.48, 0.30, 0.06, 0.98)],
+        'y' => vec![Line(0.05, 0.30, 0.29, 0.96), Line(0.53, 0.30, 0.16, 1.28)],
         'z' => vec![
             Line(0.06, 0.30, 0.48, 0.30),
             Line(0.48, 0.30, 0.06, 0.98),
@@ -605,10 +591,7 @@ fn latin_primary(ch: char) -> Vec<Prim> {
 
         // Digits
         '0' => vec![arc(0.31, 0.50, 0.25, 0.48, 0.0, 360.0)],
-        '1' => vec![
-            Line(0.10, 0.22, 0.28, 0.02),
-            Line(0.28, 0.02, 0.28, 0.98),
-        ],
+        '1' => vec![Line(0.10, 0.22, 0.28, 0.02), Line(0.28, 0.02, 0.28, 0.98)],
         '2' => vec![
             arc(0.30, 0.26, 0.23, 0.24, 190.0, 390.0),
             Quad(0.50, 0.38, 0.36, 0.62, 0.07, 0.98),
@@ -653,7 +636,10 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             Dot(0.28, 0.92, 0.068),
         ],
         '.' => vec![Dot(0.10, 0.92, 0.072)],
-        ',' => vec![Dot(0.12, 0.90, 0.068), Quad(0.16, 0.92, 0.16, 1.06, 0.07, 1.15)],
+        ',' => vec![
+            Dot(0.12, 0.90, 0.068),
+            Quad(0.16, 0.92, 0.16, 1.06, 0.07, 1.15),
+        ],
         ':' => vec![Dot(0.10, 0.40, 0.068), Dot(0.10, 0.90, 0.068)],
         ';' => vec![
             Dot(0.12, 0.40, 0.068),
@@ -662,10 +648,7 @@ fn latin_primary(ch: char) -> Vec<Prim> {
         ],
         '-' => vec![Line(0.04, 0.58, 0.38, 0.58)],
         '\'' => vec![Line(0.10, 0.02, 0.08, 0.28)],
-        '"' => vec![
-            Line(0.08, 0.02, 0.07, 0.28),
-            Line(0.26, 0.02, 0.25, 0.28),
-        ],
+        '"' => vec![Line(0.08, 0.02, 0.07, 0.28), Line(0.26, 0.02, 0.25, 0.28)],
         '(' => vec![arc(0.40, 0.54, 0.30, 0.56, 120.0, 240.0)],
         ')' => vec![arc(0.00, 0.54, 0.30, 0.56, -60.0, 60.0)],
         '[' => vec![
@@ -680,14 +663,8 @@ fn latin_primary(ch: char) -> Vec<Prim> {
         ],
         '/' => vec![Line(0.42, 0.00, 0.06, 1.06)],
         '\\' => vec![Line(0.06, 0.00, 0.42, 1.06)],
-        '+' => vec![
-            Line(0.06, 0.54, 0.56, 0.54),
-            Line(0.31, 0.28, 0.31, 0.80),
-        ],
-        '=' => vec![
-            Line(0.06, 0.42, 0.56, 0.42),
-            Line(0.06, 0.68, 0.56, 0.68),
-        ],
+        '+' => vec![Line(0.06, 0.54, 0.56, 0.54), Line(0.31, 0.28, 0.31, 0.80)],
+        '=' => vec![Line(0.06, 0.42, 0.56, 0.42), Line(0.06, 0.68, 0.56, 0.68)],
         '#' => vec![
             Line(0.22, 0.06, 0.14, 0.96),
             Line(0.48, 0.06, 0.40, 0.96),
@@ -716,14 +693,8 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             Line(0.08, 0.14, 0.40, 0.34),
             Line(0.40, 0.14, 0.08, 0.34),
         ],
-        '<' => vec![
-            Line(0.52, 0.24, 0.08, 0.54),
-            Line(0.08, 0.54, 0.52, 0.84),
-        ],
-        '>' => vec![
-            Line(0.08, 0.24, 0.52, 0.54),
-            Line(0.52, 0.54, 0.08, 0.84),
-        ],
+        '<' => vec![Line(0.52, 0.24, 0.08, 0.54), Line(0.08, 0.54, 0.52, 0.84)],
+        '>' => vec![Line(0.08, 0.24, 0.52, 0.54), Line(0.52, 0.54, 0.08, 0.84)],
         '@' => vec![
             arc(0.46, 0.54, 0.38, 0.44, 35.0, 360.0),
             arc(0.44, 0.54, 0.16, 0.20, 0.0, 360.0),
@@ -747,10 +718,7 @@ fn latin_primary(ch: char) -> Vec<Prim> {
             Quad(0.04, 0.56, 0.18, 0.42, 0.30, 0.54),
             Quad(0.30, 0.54, 0.42, 0.66, 0.56, 0.52),
         ],
-        '^' => vec![
-            Line(0.08, 0.36, 0.26, 0.04),
-            Line(0.26, 0.04, 0.44, 0.36),
-        ],
+        '^' => vec![Line(0.08, 0.36, 0.26, 0.04), Line(0.26, 0.04, 0.44, 0.36)],
 
         // Common Western accented Latin letters
         'é' | 'è' | 'ê' | 'ë' => {
@@ -1069,10 +1037,7 @@ fn cyrillic_primary(ch: char) -> Vec<Prim> {
             arc(0.38, 0.72, 0.22, 0.26, -90.0, 90.0),
         ],
         'В' => latin_primary('B'),
-        'Г' => vec![
-            Line(0.08, 0.02, 0.58, 0.02),
-            Line(0.08, 0.02, 0.08, 0.98),
-        ],
+        'Г' => vec![Line(0.08, 0.02, 0.58, 0.02), Line(0.08, 0.02, 0.08, 0.98)],
         'Д' => vec![
             Line(0.20, 0.02, 0.58, 0.02),
             Quad(0.20, 0.02, 0.20, 0.56, 0.12, 0.88),
@@ -1347,17 +1312,16 @@ fn resize(
             let first_row = top.floor() as usize;
             let last_row = (bottom.ceil() as usize).min(source_height);
             for source_y in first_row..last_row {
-                let overlap_y = ((source_y as f32 + 1.0).min(bottom) - (source_y as f32).max(top))
-                    .max(0.0);
+                let overlap_y =
+                    ((source_y as f32 + 1.0).min(bottom) - (source_y as f32).max(top)).max(0.0);
                 if overlap_y <= 0.0 {
                     continue;
                 }
                 let first_column = left.floor() as usize;
                 let last_column = (right.ceil() as usize).min(source_width);
                 for source_x in first_column..last_column {
-                    let overlap_x = ((source_x as f32 + 1.0).min(right)
-                        - (source_x as f32).max(left))
-                    .max(0.0);
+                    let overlap_x =
+                        ((source_x as f32 + 1.0).min(right) - (source_x as f32).max(left)).max(0.0);
                     if overlap_x <= 0.0 {
                         continue;
                     }
@@ -1476,52 +1440,61 @@ fn compute_hog(grid: &[f32; GRID_LEN]) -> [f32; HOG_LEN] {
     hog
 }
 
-/// Count enclosed background holes and connected ink components on the raw bitmap.
-fn analyze_topology(bitmap: &[f32], width: usize, height: usize) -> (u8, f32, u8) {
+/// Count enclosed background holes and (when requested) connected ink components on the raw bitmap.
+fn analyze_topology(
+    bitmap: &[f32],
+    width: usize,
+    height: usize,
+    need_components: bool,
+) -> (u8, f32, u8) {
     if width == 0 || height == 0 {
         return (0, -1.0, 0);
     }
     let ink_at = |x: usize, y: usize| -> bool { bitmap[y * width + x] > 0.38 };
+    let mut stack = Vec::new();
 
     // 1. Count 8-connected ink components (ignoring 1-pixel dust when larger ink exists).
-    let mut seen_ink = vec![false; width * height];
-    let mut comp_sizes = Vec::new();
-    let mut stack = Vec::new();
-    for y in 0..height {
-        for x in 0..width {
-            if seen_ink[y * width + x] || !ink_at(x, y) {
-                continue;
-            }
-            let mut count = 0usize;
-            seen_ink[y * width + x] = true;
-            stack.push((x, y));
-            while let Some((cx, cy)) = stack.pop() {
-                count += 1;
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        let nx = cx as i32 + dx;
-                        let ny = cy as i32 + dy;
-                        if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
-                            continue;
-                        }
-                        let (nx, ny) = (nx as usize, ny as usize);
-                        if !seen_ink[ny * width + nx] && ink_at(nx, ny) {
-                            seen_ink[ny * width + nx] = true;
-                            stack.push((nx, ny));
+    let components = if need_components {
+        let mut seen_ink = vec![false; width * height];
+        let mut comp_sizes = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                if seen_ink[y * width + x] || !ink_at(x, y) {
+                    continue;
+                }
+                let mut count = 0usize;
+                seen_ink[y * width + x] = true;
+                stack.push((x, y));
+                while let Some((cx, cy)) = stack.pop() {
+                    count += 1;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let nx = cx as i32 + dx;
+                            let ny = cy as i32 + dy;
+                            if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
+                                continue;
+                            }
+                            let (nx, ny) = (nx as usize, ny as usize);
+                            if !seen_ink[ny * width + nx] && ink_at(nx, ny) {
+                                seen_ink[ny * width + nx] = true;
+                                stack.push((nx, ny));
+                            }
                         }
                     }
                 }
+                comp_sizes.push(count);
             }
-            comp_sizes.push(count);
         }
-    }
-    let total_ink: usize = comp_sizes.iter().sum();
-    let min_comp = (total_ink / 40).max(1);
-    let components = comp_sizes
-        .iter()
-        .filter(|&&sz| sz >= min_comp)
-        .count()
-        .min(4) as u8;
+        let total_ink: usize = comp_sizes.iter().sum();
+        let min_comp = (total_ink / 40).max(1);
+        comp_sizes
+            .iter()
+            .filter(|&&sz| sz >= min_comp)
+            .count()
+            .min(4) as u8
+    } else {
+        0
+    };
 
     // 2. Flood-fill 4-connected exterior background on a 1-pixel padded canvas.
     let pw = width + 2;
@@ -1663,7 +1636,8 @@ pub fn extract_features(
         }
     }
 
-    let (holes, hole_y, measured_components) = analyze_topology(bitmap, width, height);
+    let (holes, hole_y, measured_components) =
+        analyze_topology(bitmap, width, height, override_components.is_none());
     let components = override_components.unwrap_or(measured_components).min(4);
     let density = ink_count as f32 / GRID_LEN as f32;
     let log_aspect = (width.max(1) as f32 / height.max(1) as f32).ln();

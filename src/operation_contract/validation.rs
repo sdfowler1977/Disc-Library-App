@@ -189,6 +189,16 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                     return Err(format!("Missing {key} ({path}.{key})"));
                 }
             }
+            if path.starts_with("live_private_data_redaction.regions[") {
+                if let Some(end_ms) = fields.get("end_ms").and_then(V::as_u64) {
+                    let start_ms = fields.get("start_ms").and_then(V::as_u64).unwrap_or(0);
+                    if end_ms <= start_ms {
+                        return Err(format!(
+                            "Invalid end_ms: end_ms ({end_ms}) must be greater than start_ms ({start_ms}) ({path}.end_ms)"
+                        ));
+                    }
+                }
+            }
         }
         Some("array") => {
             let array = value.as_array().ok_or_else(invalid)?;
