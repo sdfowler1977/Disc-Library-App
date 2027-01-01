@@ -2777,6 +2777,11 @@ pub(crate) fn validate_strict_operation_fields(
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
             }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
             if matches!(action.as_str(), "order_collections") {
                 validate_collection_text_list(fields.get("names"), "names")?;
             }
@@ -2804,6 +2809,11 @@ pub(crate) fn validate_strict_operation_fields(
             if let Some(digest) = fields.get("digest") {
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
                 }
             }
             if let Some(workers) = fields.get("workers") {
@@ -10968,6 +10978,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // The library search reads a different field set per action, so a saved
     // default is dropped for the fields the action does not read.
     let library_search_allowed = if name == "library_search" {
+        if !explicit.contains_key("include_nfo") {
+            if let Ok((saved, origin)) = settings.get_with_origin("library.credits.include_nfo") {
+                if origin != Origin::BuiltInDefault {
+                    fields.insert("include_nfo".into(), saved.to_json());
+                }
+            }
+        }
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
