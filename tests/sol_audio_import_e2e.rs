@@ -113,15 +113,24 @@ fn modern(version: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
 /// Read a published WAV back: sample rate, channel count and i16 samples.
 fn wav(path: &Path) -> (u32, u16, Vec<i16>) {
     let wave = fs::read(path).unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
-    assert_eq!(&wave[0..4], b"RIFF", "{} is not a RIFF file", path.display());
-    assert_eq!(&wave[8..12], b"WAVE", "{} is not a WAVE file", path.display());
+    assert_eq!(
+        &wave[0..4],
+        b"RIFF",
+        "{} is not a RIFF file",
+        path.display()
+    );
+    assert_eq!(
+        &wave[8..12],
+        b"WAVE",
+        "{} is not a WAVE file",
+        path.display()
+    );
     let mut fmt: Option<(u16, u32, u16)> = None;
     let mut data: &[u8] = &[];
     let mut pos = 12usize;
     while pos + 8 <= wave.len() {
         let id = &wave[pos..pos + 4];
-        let size =
-            u32::from_le_bytes(wave[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes(wave[pos + 4..pos + 8].try_into().unwrap()) as usize;
         match id {
             b"fmt " => {
                 fmt = Some((
@@ -174,7 +183,6 @@ fn analyze_reports_both_header_versions_and_every_documented_encoding() {
     assert_eq!(r["encoding"], "pcm_u8");
     assert_eq!(r["data_start"], 13);
     assert_eq!(r["data_size"], 64);
-    assert_eq!(r["trailing_bytes"], 0);
     assert_eq!(r["frames"], 64);
     assert_eq!(r["duration_ms"], 64 * 1000 / u64::from(RATE));
     assert_eq!(r["pcm_endianness"], "little_endian");
@@ -189,15 +197,17 @@ fn analyze_reports_both_header_versions_and_every_documented_encoding() {
     assert_eq!(r["header_version"], "classic");
     assert_eq!(r["version"], 0x8D);
     assert_eq!(r["encoding"], "dpcm8_old");
+    assert_eq!(r["channels"], 1);
     assert_eq!(r["data_size"], 32);
     assert_eq!(r["frames"], 64);
 
-    // Modern 0x0D signed 16-bit PCM, mono, little-endian reading.
+    // Modern 0x0D signed 16-bit PCM, mono (0x04 = 16-bit), little-endian reading.
     let s16_le = f.file("modern_s16_le.sol");
-    fs::write(&s16_le, modern(0x0D, 0x10, &s16_payload(64))).unwrap();
+    fs::write(&s16_le, modern(0x0D, 0x04, &s16_payload(64))).unwrap();
     let r = f.run(json!({"source": s16_le, "action": "analyze"}));
     assert_eq!(r["header_version"], "modern");
     assert_eq!(r["version"], 0x0D);
+    assert_eq!(r["channels"], 1);
     assert_eq!(r["encoding"], "pcm_s16_le");
     assert_eq!(r["data_start"], 11);
     assert_eq!(r["frames"], 64);
@@ -207,18 +217,35 @@ fn analyze_reports_both_header_versions_and_every_documented_encoding() {
         "source": s16_le, "action": "analyze", "pcm_endianness": "big_endian"
     }));
     assert_eq!(r["encoding"], "pcm_s16_be");
+    assert_eq!(r["channels"], 1);
     assert_eq!(r["pcm_endianness"], "big_endian");
 
-    // Modern 0x0D new-variant 8-bit DPCM, mono.
+    // Modern 0x0D new-variant 8-bit DPCM, mono (0x01 = DPCM) and stereo
+    // (0x11 = DPCM | stereo).
     let dpcm_new = f.file("modern_dpcm_new.sol");
     fs::write(&dpcm_new, modern(0x0D, 0x01, &vec![0x5Au8; 32])).unwrap();
     let r = f.run(json!({"source": dpcm_new, "action": "analyze"}));
     assert_eq!(r["header_version"], "modern");
+    assert_eq!(r["channels"], 1);
     assert_eq!(r["encoding"], "dpcm8_new");
     assert_eq!(r["frames"], 64);
 
-    // Modern 0x0D 16-bit SOL ADPCM, stereo (0x15 = DPCM | stereo | 16-bit):
-    // two payload bytes per frame.
+    let dpcm_new_stereo = f.file("modern_dpcm_new_stereo.sol");
+    fs::write(&dpcm_new_stereo, modern(0x0D, 0x11, &vec![0x5Au8; 32])).unwrap();
+    let r = f.run(json!({"source": dpcm_new_stereo, "action": "analyze"}));
+    assert_eq!(r["channels"], 2);
+    assert_eq!(r["encoding"], "dpcm8_new");
+    assert_eq!(r["frames"], 32);
+
+    // Modern 0x0D 16-bit SOL ADPCM, mono (0x05 = DPCM | 16-bit) and stereo
+    // (0x15 = DPCM | 16-bit | stereo).
+    let dpcm16_mono = f.file("modern_dpcm16_mono.sol");
+    fs::write(&dpcm16_mono, modern(0x0D, 0x05, &vec![0xA5u8; 128])).unwrap();
+    let r = f.run(json!({"source": dpcm16_mono, "action": "analyze"}));
+    assert_eq!(r["encoding"], "dpcm16");
+    assert_eq!(r["channels"], 1);
+    assert_eq!(r["frames"], 128);
+
     let dpcm16 = f.file("modern_dpcm16.sol");
     fs::write(&dpcm16, modern(0x0D, 0x15, &vec![0xA5u8; 128])).unwrap();
     let r = f.run(json!({"source": dpcm16, "action": "analyze"}));
@@ -226,76 +253,77 @@ fn analyze_reports_both_header_versions_and_every_documented_encoding() {
     assert_eq!(r["channels"], 2);
     assert_eq!(r["frames"], 64);
 
-    // A stereo unsigned 8-bit classic file reports two channels.
+    // A stereo unsigned 8-bit classic file (0x10 = stereo) reports two channels
+    // and pcm_u8, never mono 16-bit.
     let stereo_u8 = f.file("classic_stereo_u8.sol");
-    fs::write(&stereo_u8, classic(0x0D, 0x04, &vec![200u8; 128])).unwrap();
+    fs::write(&stereo_u8, classic(0x0D, 0x10, &vec![200u8; 128])).unwrap();
     let r = f.run(json!({"source": stereo_u8, "action": "analyze"}));
     assert_eq!(r["channels"], 2);
     assert_eq!(r["encoding"], "pcm_u8");
     assert_eq!(r["frames"], 64);
 
-    // Trailing bytes past the declared payload are reported honestly. The
-    // classic layout's documented file length is exact, so a classic header
-    // with a tail is not a well-formed classic file; the modern reading
-    // explains it and the remainder is reported.
-    let mut padded = classic(0x0D, 0x10, &s16_payload(16));
-    padded.extend_from_slice(b"le");
-    let padded_path = f.file("classic_trailing.sol");
-    fs::write(&padded_path, &padded).unwrap();
-    let r = f.run(json!({"source": padded_path, "action": "analyze"}));
-    assert_eq!(r["header_version"], "modern");
-    assert_eq!(r["data_start"], 11);
-    assert_eq!(r["trailing_bytes"], 4);
-    assert_eq!(r["frames"], 16);
-
-    // A classic file whose size field is decisive keeps the classic reading
-    // even when a tail follows it, and the tail is reported.
-    let mut decisive = classic(0x0D, 0x10, &vec![0x11u8; 70_000]);
-    decisive.extend_from_slice(b"le");
-    let decisive_path = f.file("classic_decisive_trailing.sol");
+    // A classic file larger than 64 KiB matches the exact 32-bit size
+    // relationship (dwDataSize + bShift + 2).
+    let decisive = classic(0x0D, 0x04, &vec![0x11u8; 70_000]);
+    let decisive_path = f.file("classic_decisive.sol");
     fs::write(&decisive_path, &decisive).unwrap();
     let r = f.run(json!({"source": decisive_path, "action": "analyze"}));
     assert_eq!(r["header_version"], "classic");
     assert_eq!(r["data_start"], 13);
     assert_eq!(r["data_size"], 70_000);
-    assert_eq!(r["trailing_bytes"], 2);
+    assert_eq!(r["channels"], 1);
+    assert_eq!(r["encoding"], "pcm_s16_le");
 
     assert!(f.staged_leftovers().is_empty());
 }
 
 #[test]
-fn a_modern_file_whose_payload_leads_with_zero_bytes_keeps_its_modern_reading() {
+fn trailing_bytes_past_documented_file_size_are_refused() {
     let f = Files::new();
-    // A modern file whose payload begins with two zero bytes reads the same
-    // size field as the classic layout, so both readings can explain the
-    // file. The modern reading wins, because it starts the payload at the
-    // end of its own header and discards nothing.
+    // Classic files carrying 1..=4 unexplained trailing bytes are refused.
+    for tail in 1usize..=4 {
+        let mut bytes = classic(0x0D, 0x04, &s16_payload(16));
+        bytes.extend(std::iter::repeat_n(0xEEu8, tail));
+        let path = f.file(&format!("classic_trailing_{tail}.sol"));
+        fs::write(&path, &bytes).unwrap();
+        let err = f.refusal(json!({"source": path, "action": "analyze"}));
+        assert!(
+            err.contains("Invalid SOL file length"),
+            "classic tail {tail}: {err}"
+        );
+    }
+
+    // Large classic files (> 64 KiB) with trailing bytes are also refused.
+    let mut large = classic(0x0D, 0x04, &vec![0x11u8; 70_000]);
+    large.extend_from_slice(b"le");
+    let large_path = f.file("classic_large_trailing.sol");
+    fs::write(&large_path, &large).unwrap();
+    let err = f.refusal(json!({"source": large_path, "action": "analyze"}));
+    assert!(err.contains("Invalid SOL file length"), "{err}");
+
+    // Modern files with an exact length match succeed even when their payload
+    // starts with two zero bytes; adding 1, 3, or 4 trailing bytes is refused.
     let mut payload = vec![0u8, 0];
     payload.extend_from_slice(&[0x11u8; 62]);
+    let exact = modern(0x0D, 0x00, &payload);
+    let exact_path = f.file("modern_zero_lead_exact.sol");
+    fs::write(&exact_path, &exact).unwrap();
+    let r = f.run(json!({"source": exact_path, "action": "analyze"}));
+    assert_eq!(r["header_version"], "modern");
+    assert_eq!(r["data_start"], 11);
+    assert_eq!(r["data_size"], 64);
+
     for tail in [1usize, 3, 4] {
         let mut bytes = modern(0x0D, 0x00, &payload);
         bytes.extend(std::iter::repeat_n(0xEEu8, tail));
-        let path = f.file(&format!("corner_zero_lead_{tail}.sol"));
+        let path = f.file(&format!("modern_zero_lead_tail_{tail}.sol"));
         fs::write(&path, &bytes).unwrap();
-        let r = f.run(json!({"source": path, "action": "analyze"}));
-        assert_eq!(r["header_version"], "modern", "tail {tail}");
-        assert_eq!(r["data_start"], 11, "tail {tail}");
-        assert_eq!(r["data_size"], 64, "tail {tail}");
-        assert_eq!(r["trailing_bytes"], tail, "tail {tail}");
-        assert_eq!(r["frames"], 64, "tail {tail}");
+        let err = f.refusal(json!({"source": path, "action": "analyze"}));
+        assert!(
+            err.contains("Invalid SOL file length"),
+            "modern tail {tail}: {err}"
+        );
     }
-
-    // A tail of exactly two bytes leaves a file that is byte-for-byte
-    // identical to a classic-layout file carrying the same payload, so the
-    // classic reading is adopted: it accounts for the file exactly.
-    let mut bytes = modern(0x0D, 0x00, &payload);
-    bytes.extend_from_slice(&[0xEE, 0xEE]);
-    let path = f.file("corner_zero_lead_2.sol");
-    fs::write(&path, &bytes).unwrap();
-    let r = f.run(json!({"source": path, "action": "analyze"}));
-    assert_eq!(r["header_version"], "classic");
-    assert_eq!(r["data_start"], 13);
-    assert_eq!(r["trailing_bytes"], 0);
 
     assert!(f.staged_leftovers().is_empty());
 }
@@ -304,7 +332,7 @@ fn a_modern_file_whose_payload_leads_with_zero_bytes_keeps_its_modern_reading() 
 fn the_low_pass_filter_is_off_by_default_and_follows_the_reference_formula() {
     let f = Files::new();
     let source = f.file("filter.sol");
-    fs::write(&source, modern(0x0D, 0x10, &s16_payload(64))).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &s16_payload(64))).unwrap();
 
     // The filter is off unless the caller asks for it, so the samples reach
     // the published copy untouched.
@@ -338,7 +366,7 @@ fn import_publishes_wav_flac_and_m4a_copies_and_leaves_the_source_alone() {
     let f = Files::new();
     let payload = s16_payload(256);
     let source = f.file("song.sol");
-    fs::write(&source, modern(0x0D, 0x10, &payload)).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &payload)).unwrap();
     let source_before = fs::read(&source).unwrap();
 
     // A .wav copy carries the decoded samples exactly and tags the title.
@@ -364,17 +392,33 @@ fn import_publishes_wav_flac_and_m4a_copies_and_leaves_the_source_alone() {
         fs::read(&wav_out).unwrap().windows(4).any(|w| w == b"song"),
         "the published WAV should carry the source stem as its title"
     );
-    assert_eq!(fs::read(&source).unwrap(), source_before, "the source is untouched");
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        source_before,
+        "the source is untouched"
+    );
 
-    // A .flac copy and a .m4a copy publish beside it; the M4A result reports
-    // the bitrate it encoded at (zero keeps the 256 kbps default).
+    // A .flac copy and a .m4a copy publish beside it; .m4a requires the user
+    // to choose a positive bitrate (per request or via saved defaults) instead
+    // of inventing an uncited fallback.
     let flac_out = f.file("song.flac");
     let r = f.run(json!({
         "source": source, "action": "import", "output": flac_out
     }));
     assert_eq!(r["format"], "flac");
     let flac = fs::read(&flac_out).unwrap();
-    assert_eq!(&flac[0..4], b"fLaC", "the FLAC copy must carry the fLaC magic");
+    assert_eq!(
+        &flac[0..4],
+        b"fLaC",
+        "the FLAC copy must carry the fLaC magic"
+    );
+
+    let m4a_missing_br = f.file("song_missing_br.m4a");
+    let err = f.refusal(json!({
+        "source": source, "action": "import", "output": &m4a_missing_br
+    }));
+    assert!(err.contains("bitrate_kbps"), "{err}");
+    assert!(!m4a_missing_br.exists());
 
     let m4a_out = f.file("song.m4a");
     let r = f.run(json!({
@@ -385,11 +429,16 @@ fn import_publishes_wav_flac_and_m4a_copies_and_leaves_the_source_alone() {
     let m4a = fs::read(&m4a_out).unwrap();
     assert_eq!(&m4a[4..8], b"ftyp", "the M4A copy must carry an ftyp box");
 
-    let m4a_default = f.file("song_default.m4a");
+    // A saved user bitrate preference applies when the request omits one.
+    let set_out = f.cli(&["--settings-set", r#"sol_audio_import={"bitrate_kbps":128}"#]);
+    assert!(set_out.status.success(), "{}", message(&set_out));
+    let m4a_saved = f.file("song_saved_default.m4a");
     let r = f.run(json!({
-        "source": source, "action": "import", "output": m4a_default
+        "source": source, "action": "import", "output": m4a_saved
     }));
-    assert_eq!(r["bitrate_kbps"], 256);
+    assert_eq!(r["format"], "m4a");
+    assert_eq!(r["bitrate_kbps"], 128);
+    assert_eq!(&fs::read(&m4a_saved).unwrap()[4..8], b"ftyp");
 
     assert_eq!(fs::read(&source).unwrap(), source_before);
     assert!(f.staged_leftovers().is_empty());
@@ -399,7 +448,7 @@ fn import_publishes_wav_flac_and_m4a_copies_and_leaves_the_source_alone() {
 fn import_never_replaces_an_existing_output_unless_overwrite_is_set() {
     let f = Files::new();
     let source = f.file("voice.sol");
-    fs::write(&source, modern(0x0D, 0x10, &s16_payload(64))).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &s16_payload(64))).unwrap();
     let out = f.file("voice.wav");
 
     f.run(json!({"source": source, "action": "import", "output": &out}));
@@ -447,7 +496,7 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
     let f = Files::new();
 
     // A modern header that declares more payload than the file carries.
-    let mut truncated = modern(0x0D, 0x10, &s16_payload(100));
+    let mut truncated = modern(0x0D, 0x04, &s16_payload(100));
     truncated.truncate(truncated.len() - 40);
     let truncated_path = f.file("truncated.sol");
     fs::write(&truncated_path, &truncated).unwrap();
@@ -483,7 +532,7 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
 
     // A file too short to carry even the modern header.
     let short_path = f.file("short.sol");
-    fs::write(&short_path, &modern(0x0D, 0x10, &s16_payload(4))[..9]).unwrap();
+    fs::write(&short_path, &modern(0x0D, 0x04, &s16_payload(4))[..9]).unwrap();
     let error = f.refusal(json!({"source": short_path, "action": "analyze"}));
     assert!(error.contains("too short"), "{error}");
 
@@ -494,7 +543,7 @@ fn truncated_and_malformed_files_report_scoped_errors_without_writing() {
     assert!(error.contains("Not a SOL audio file"), "{error}");
 
     // A header declaring a zero sample rate.
-    let mut zero_rate = modern(0x0D, 0x10, &s16_payload(8));
+    let mut zero_rate = modern(0x0D, 0x04, &s16_payload(8));
     zero_rate[6..8].copy_from_slice(&0u16.to_le_bytes());
     let zero_path = f.file("zero_rate.sol");
     fs::write(&zero_path, &zero_rate).unwrap();
@@ -561,13 +610,14 @@ fn explicit_workers_are_honored_and_parallel_decodes_match_sequential() {
     let f = Files::new();
     let source = f.file("choir.sol");
     let payload = s16_payload(8192);
-    fs::write(&source, modern(0x0D, 0x10, &payload)).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &payload)).unwrap();
 
     let one = f.file("choir_one.wav");
     let r = f.run(json!({
         "source": source, "action": "import", "output": &one, "workers": 1
     }));
     assert_eq!(r["workers"], 1);
+    assert_eq!(r["workers_used"], 1);
     assert_eq!(r["frames"], 8192);
     let one_bytes = fs::read(&one).unwrap();
 
@@ -576,9 +626,16 @@ fn explicit_workers_are_honored_and_parallel_decodes_match_sequential() {
         "source": source, "action": "import", "output": &four, "workers": 4
     }));
     assert_eq!(r["workers"], 4);
+    assert!(
+        r["workers_used"].as_u64().unwrap_or(0) >= 2,
+        "parallel PCM import should execute across multiple workers: {r}"
+    );
     let four_bytes = fs::read(&four).unwrap();
 
-    assert_eq!(one_bytes, four_bytes, "the worker count must not change the decode");
+    assert_eq!(
+        one_bytes, four_bytes,
+        "the worker count must not change the decode"
+    );
     let (_, channels, samples) = wav(&one);
     assert_eq!(channels, 1);
     assert_eq!(samples.len(), 8192);
@@ -592,6 +649,7 @@ fn explicit_workers_are_honored_and_parallel_decodes_match_sequential() {
         "source": dpcm, "action": "import", "output": &dpcm_out, "workers": 3
     }));
     assert_eq!(r["workers"], 3);
+    assert_eq!(r["workers_used"], 1);
     assert_eq!(r["frames"], 8192);
     let (_, _, dpcm_samples) = wav(&dpcm_out);
     assert_eq!(dpcm_samples.len(), 8192);
@@ -618,7 +676,7 @@ fn pcm_endianness_selects_the_16_bit_byte_order_end_to_end() {
         .flatten()
         .collect();
     let source = f.file("order.sol");
-    fs::write(&source, modern(0x0D, 0x10, &payload)).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &payload)).unwrap();
 
     let little = f.file("order_le.wav");
     f.run(json!({
@@ -628,7 +686,10 @@ fn pcm_endianness_selects_the_16_bit_byte_order_end_to_end() {
     let expected: Vec<i16> = (0..64i16)
         .map(|i| i.wrapping_mul(1301).wrapping_add(7))
         .collect();
-    assert_eq!(little_samples, expected, "the little-endian alias must decode as-is");
+    assert_eq!(
+        little_samples, expected,
+        "the little-endian alias must decode as-is"
+    );
 
     let big = f.file("order_be.wav");
     let r = f.run(json!({
@@ -636,11 +697,11 @@ fn pcm_endianness_selects_the_16_bit_byte_order_end_to_end() {
     }));
     assert_eq!(r["encoding"], "pcm_s16_be");
     let (_, _, big_samples) = wav(&big);
-    let swapped: Vec<i16> = expected
-        .iter()
-        .map(|s| s.swap_bytes())
-        .collect();
-    assert_eq!(big_samples, swapped, "the big-endian reading must swap each pair");
+    let swapped: Vec<i16> = expected.iter().map(|s| s.swap_bytes()).collect();
+    assert_eq!(
+        big_samples, swapped,
+        "the big-endian reading must swap each pair"
+    );
 
     // The default reading is the documented little-endian one.
     let default = f.file("order_default.wav");
@@ -657,7 +718,7 @@ fn served_rpc_analyzes_imports_and_refuses_malformed_files_over_mcp() {
     let f = Files::new();
     let source = f.file("theme.sol");
     let payload = s16_payload(128);
-    fs::write(&source, modern(0x0D, 0x10, &payload)).unwrap();
+    fs::write(&source, modern(0x0D, 0x04, &payload)).unwrap();
     let source_before = fs::read(&source).unwrap();
 
     movie_rpc::enable_mcp_settings(&f.0);
@@ -671,7 +732,10 @@ fn served_rpc_analyzes_imports_and_refuses_malformed_files_over_mcp() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(names.contains(&OP), "the operation must be published: {names:?}");
+    assert!(
+        names.contains(&OP),
+        "the operation must be published: {names:?}"
+    );
 
     // Analyze over the RPC reports the header geometry.
     let analysis = movie_rpc::tool_call(
@@ -683,6 +747,7 @@ fn served_rpc_analyzes_imports_and_refuses_malformed_files_over_mcp() {
     assert_eq!(analysis["action"], "analyze");
     assert_eq!(analysis["header_version"], "modern");
     assert_eq!(analysis["encoding"], "pcm_s16_le");
+    assert_eq!(analysis["channels"], 1);
     assert_eq!(analysis["sample_rate"], RATE);
     assert_eq!(analysis["frames"], 128);
 
@@ -706,7 +771,7 @@ fn served_rpc_analyzes_imports_and_refuses_malformed_files_over_mcp() {
 
     // A malformed file is refused as a tool error, and the server stays up.
     let broken = f.file("broken.sol");
-    let mut raw = modern(0x0D, 0x10, &s16_payload(64));
+    let mut raw = modern(0x0D, 0x04, &s16_payload(64));
     raw.truncate(raw.len() - 20);
     fs::write(&broken, &raw).unwrap();
     let reply = movie_rpc::rpc_reply(
@@ -733,4 +798,64 @@ fn served_rpc_analyzes_imports_and_refuses_malformed_files_over_mcp() {
     assert_eq!(after["frames"], 128, "the server must stay available");
 
     assert!(f.staged_leftovers().is_empty());
+}
+
+#[test]
+fn connected_convert_and_silence_splitting_decode_sol_pcm_with_correct_flags() {
+    let f = Files::new();
+
+    // Mono 16-bit PCM (0x04) through `--convert`.
+    let mono_payload = s16_payload(4096);
+    let mono_sol = f.file("connected_mono16.sol");
+    fs::write(&mono_sol, modern(0x0D, 0x04, &mono_payload)).unwrap();
+    let mono_wav = f.file("connected_mono16.wav");
+    let conv = f.cli(&[
+        "--convert",
+        mono_sol.to_str().unwrap(),
+        mono_wav.to_str().unwrap(),
+    ]);
+    assert!(conv.status.success(), "{}", message(&conv));
+    let (rate, channels, samples) = wav(&mono_wav);
+    assert_eq!(rate, u32::from(RATE));
+    assert_eq!(channels, 1);
+    assert_eq!(samples.len(), 4096);
+    for (i, &got) in samples.iter().enumerate() {
+        let want = i16::from_le_bytes([mono_payload[i * 2], mono_payload[i * 2 + 1]]);
+        assert_eq!(got, want, "mono16 sample {i}");
+    }
+
+    // Stereo 8-bit PCM (0x10) through `--convert` must preserve two channels.
+    let stereo_payload: Vec<u8> = (0..1024usize)
+        .flat_map(|i| [((i % 200) as u8).wrapping_add(28), 0x80u8])
+        .collect();
+    let stereo_sol = f.file("connected_stereo8.sol");
+    fs::write(&stereo_sol, classic(0x0D, 0x10, &stereo_payload)).unwrap();
+    let stereo_wav = f.file("connected_stereo8.wav");
+    let conv = f.cli(&[
+        "--convert",
+        stereo_sol.to_str().unwrap(),
+        stereo_wav.to_str().unwrap(),
+    ]);
+    assert!(conv.status.success(), "{}", message(&conv));
+    let (rate, channels, samples) = wav(&stereo_wav);
+    assert_eq!(rate, u32::from(RATE));
+    assert_eq!(channels, 2);
+    assert_eq!(samples.len(), stereo_payload.len());
+    assert_eq!(samples[1], 0); // 0x80 -> 0 in signed 16-bit PCM
+
+    // Connected `silence_splitting` path honors explicit workers on PCM SOL.
+    let split_out = f.cli(&[
+        "--silence_splitting",
+        &json!({
+            "source": mono_sol,
+            "action": "analyze",
+            "workers": 2
+        })
+        .to_string(),
+    ]);
+    assert!(split_out.status.success(), "{}", message(&split_out));
+    let split_json: Value = serde_json::from_slice(&split_out.stdout)
+        .unwrap_or_else(|_| panic!("{}", message(&split_out)));
+    assert_eq!(split_json["workers"], 2);
+    assert_eq!(split_json["sample_rate"], RATE);
 }

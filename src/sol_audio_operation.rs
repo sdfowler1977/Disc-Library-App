@@ -9,7 +9,8 @@
 //! to the decoded samples; it is off unless the caller asks for it.
 use crate::file_convert::{self, AudioTags};
 use crate::memory_budget::{self, BudgetLease};
-use disc_library::sol_audio::{self, PcmEndianness};
+use disc_library::audio_codecs::AudioFormat;
+use disc_library::sol_audio::{self, PcmEndianness, SolHeader};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -179,6 +180,96 @@ fn output_format(output: &Path) -> R<String> {
     }
 }
 
+/// Peak live host-memory bytes held across decode, widening (`Vec<i16>` ->
+/// `Vec<i32>`), and encoding for a SOL import.
+///
+/// Every component derives from exact buffer sizes and format standards:
+/// - Decode stage: raw file bytes + `Vec<i16>` (and parallel chunk buffers
+///   for multi-worker PCM decode).
+/// - Widen stage: co-resident `Vec<i16>` (`2 * S` bytes) + `Vec<i32>`
+///   (`4 * S` bytes) = `6 * S` bytes (`12 * N` bytes for 8-bit DPCM).
+/// - Encode stage (after dropping `Vec<i16>`):
+///   - WAV: `Vec<i32>` + `file_convert::write_wav_input`'s 4096-frame block
+///     buffer.
+///   - FLAC: `Vec<i32>` + RFC 9639 4096-frame block workspace.
+///   - M4A: `Vec<i32>` + `file_convert::write_m4a_from_pcm`'s `Vec<i16>`,
+///     resampled `Vec<i16>` (when sample rate is not 32/44.1/48 kHz, padded to
+///     ISO/IEC 14496-3 1024-sample AAC-LC frames), and encoded `Vec<Vec<u8>>`
+///     bounded by ISO/IEC 14496-3 max AAC-LC frame size (6144 bits = 768 bytes
+///     per channel) or the requested bitrate.
+fn estimate_import_peak_bytes(
+    header: &SolHeader,
+    file_len: u64,
+    workers: usize,
+    format: &str,
+    bitrate_kbps: u32,
+) -> u64 {
+    let decode_peak = sol_audio::decode_peak_bytes(header, file_len, workers);
+    let sample_count = header.decoded_sample_count();
+    let i16_bytes = header.decoded_i16_bytes();
+    let i32_bytes = sample_count.saturating_mul(std::mem::size_of::<i32>() as u64);
+    let widen_peak = i16_bytes.saturating_add(i32_bytes);
+    let channels = u64::from(header.channels.max(1));
+
+    let encode_peak = match format {
+        "wav" => {
+            // `file_convert::write_wav_input` writes 4096-frame 16-bit chunks
+            // plus a RIFF/fmt/LIST header.
+            let chunk_bytes = 4096u64
+                .saturating_mul(channels)
+                .saturating_mul(std::mem::size_of::<i16>() as u64);
+            i32_bytes.saturating_add(chunk_bytes)
+        }
+        "flac" => {
+            // RFC 9639 default 4096-sample FLAC block workspace in
+            // `file_convert::write_flac_input`.
+            let block_bytes = 4096u64
+                .saturating_mul(channels)
+                .saturating_mul(std::mem::size_of::<i32>() as u64)
+                .saturating_mul(2);
+            i32_bytes.saturating_add(block_bytes)
+        }
+        _ => {
+            // `file_convert::write_m4a_from_pcm` holds `pcm32`, converts to
+            // `pcm16`, resamples unsupported rates to 48 kHz padded to
+            // ISO/IEC 14496-3 1024-sample AAC-LC frames, and collects all
+            // encoded frames in `Vec<Vec<u8>>`.
+            let src_sr = u64::from(header.sample_rate.max(1));
+            let out_sr: u64 = if matches!(header.sample_rate, 32_000 | 44_100 | 48_000) {
+                src_sr
+            } else {
+                48_000
+            };
+            let out_frames = if out_sr == src_sr {
+                header.frames()
+            } else {
+                header.frames().saturating_mul(out_sr).div_ceil(src_sr)
+            };
+            let padded_frames = out_frames.div_ceil(1024).saturating_mul(1024);
+            let resampled_i16_bytes = padded_frames
+                .saturating_mul(channels)
+                .saturating_mul(std::mem::size_of::<i16>() as u64);
+            let aac_frame_count = padded_frames / 1024;
+            let target_frame_bytes = u64::from(bitrate_kbps)
+                .saturating_mul(1000)
+                .saturating_mul(1024)
+                .div_ceil(8u64.saturating_mul(out_sr));
+            // ISO/IEC 14496-3 maximum AAC-LC raw data block size: 6144 bits
+            // (768 bytes) per channel.
+            let max_frame_bytes = target_frame_bytes.max(channels.saturating_mul(768));
+            let encoded_bytes = aac_frame_count.saturating_mul(
+                max_frame_bytes.saturating_add(std::mem::size_of::<Vec<u8>>() as u64),
+            );
+            i32_bytes
+                .saturating_add(i16_bytes)
+                .saturating_add(resampled_i16_bytes)
+                .saturating_add(encoded_bytes)
+        }
+    };
+
+    decode_peak.max(widen_peak).max(encode_peak)
+}
+
 pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     let token = crate::net::operation_token();
     let local = AtomicBool::new(false);
@@ -199,8 +290,8 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     };
     let replace = input["overwrite"].as_bool().unwrap_or(false);
     let low_pass_filter = input["low_pass_filter"].as_bool().unwrap_or(false);
-    let bitrate =
-        u32::try_from(input["bitrate_kbps"].as_u64().unwrap_or(0)).map_err(|_| "Invalid bitrate_kbps")?;
+    let bitrate = u32::try_from(input["bitrate_kbps"].as_u64().unwrap_or(0))
+        .map_err(|_| "Invalid bitrate_kbps")?;
     let action = input["action"].as_str().unwrap_or("analyze");
     let source = path(input, "source")?;
     let output = match action {
@@ -231,7 +322,6 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         "encoding": header.encoding.label(),
         "data_start": header.data_start,
         "data_size": header.data_size,
-        "trailing_bytes": header.trailing_bytes,
         "frames": header.frames(),
         "duration_ms": header.duration_ms(),
         "pcm_endianness": endianness.label(),
@@ -243,13 +333,24 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     }
     let output = output.ok_or_else(|| "Provide an output path".to_string())?;
     let format = output_format(output)?;
+    if format == "m4a" {
+        if bitrate == 0 {
+            return Err(
+                "Provide a positive bitrate_kbps for .m4a output (or save a default bitrate_kbps for sol_audio_import)"
+                    .into(),
+            );
+        }
+        AudioFormat::M4a.validate_bitrate_kbps(
+            bitrate,
+            Some(usize::from(header.channels)),
+            false,
+        )?;
+    }
     validate_destination(source, output, replace)?;
-    // Decoded 8-bit DPCM payloads expand to four bytes per payload byte.
-    let _lease = BudgetLease::reserve(
-        "sol audio import",
-        header.data_size.saturating_mul(4).saturating_add(1 << 20),
-        memory_budget::effective_config().mode.is_yolo(),
-    )?;
+    let file_len = fs::metadata(source).map_err(io)?.len();
+    let yolo = memory_budget::effective_config().mode.is_yolo();
+    let peak_bytes = estimate_import_peak_bytes(&header, file_len, workers, &format, bitrate);
+    let mut lease = BudgetLease::reserve("sol audio import", peak_bytes, yolo)?;
     let mut track =
         sol_audio::decode_file(source, endianness, workers, limits.io_chunk_bytes, cancel)?;
     check(cancel)?;
@@ -259,7 +360,23 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         // apart is the same channel of the next frame.
         sol_audio::apply_low_pass_filter(&mut track.samples);
     }
-    let pcm: Vec<i32> = track.samples.iter().map(|&s| i32::from(s)).collect();
+    let actual_widen_bytes = (track.samples.capacity() as u64)
+        .saturating_mul(std::mem::size_of::<i16>() as u64)
+        .saturating_add(
+            (track.samples.len() as u64).saturating_mul(std::mem::size_of::<i32>() as u64),
+        );
+    if actual_widen_bytes > lease.reserved_bytes() {
+        lease.resize("sol audio import", actual_widen_bytes, yolo)?;
+    }
+    let mut pcm = Vec::with_capacity(track.samples.len());
+    pcm.extend(track.samples.iter().map(|&s| i32::from(s)));
+    let sample_rate = track.sample_rate();
+    let channels = track.channels();
+    let frames = track.frames();
+    let workers_used = track.workers_used;
+    // Release the decoded i16 buffer before encoding so it is not co-resident
+    // with the output writer's buffers.
+    drop(track);
     let mut tags = AudioTags::default();
     tags.title = source
         .file_stem()
@@ -270,8 +387,8 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         "wav" => {
             file_convert::write_wav_with_tags(
                 &stage.0,
-                track.sample_rate(),
-                track.channels(),
+                sample_rate,
+                channels,
                 16,
                 &pcm,
                 Some(&tags),
@@ -280,8 +397,8 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         "flac" => {
             file_convert::write_flac_with_tags(
                 &stage.0,
-                track.sample_rate(),
-                track.channels(),
+                sample_rate,
+                channels,
                 16,
                 &pcm,
                 Some(&tags),
@@ -289,29 +406,87 @@ pub(crate) fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
         }
         // The extension check above admits only .wav, .flac and .m4a.
         _ => {
-            let kbps = if bitrate == 0 { 256 } else { bitrate };
             file_convert::write_m4a_from_pcm(
                 &stage.0,
-                track.sample_rate(),
-                track.channels(),
+                sample_rate,
+                channels,
                 &pcm,
-                kbps,
+                bitrate,
                 None,
                 None,
                 &tags,
             )?;
-            result["bitrate_kbps"] = json!(kbps);
+            result["bitrate_kbps"] = json!(bitrate);
         }
     }
     result["output"] = json!(output);
     result["format"] = json!(format);
-    result["frames"] = json!(track.frames());
+    result["frames"] = json!(frames);
     result["samples"] = json!(pcm.len());
-    result["duration_ms"] = json!(u64::try_from(track.frames())
-        .unwrap_or(0)
-        .saturating_mul(1000)
-        / u64::from(track.sample_rate().max(1)));
+    result["workers_used"] = json!(workers_used);
+    result["duration_ms"] = json!(
+        u64::try_from(frames).unwrap_or(0).saturating_mul(1000) / u64::from(sample_rate.max(1))
+    );
     check(cancel)?;
     result["bytes"] = json!(stage.publish(source, output, replace, cancel)?);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disc_library::sol_audio::{SolEncoding, SolHeaderVersion};
+
+    #[test]
+    fn memory_reservation_covers_co_resident_dpcm8_i16_and_i32_buffers() {
+        // An 8-bit DPCM payload of N bytes yields 2N i16 samples (4N bytes)
+        // plus a co-resident Vec<i32> (8N bytes) = 12N bytes before encoding.
+        let payload = 100_000u64;
+        let header = SolHeader {
+            version: 0x8D,
+            header_version: SolHeaderVersion::Classic,
+            flags: 0x01,
+            sample_rate: 22_050,
+            channels: 1,
+            data_start: 13,
+            data_size: payload,
+            encoding: SolEncoding::Dpcm8Old,
+        };
+        let wav_peak = estimate_import_peak_bytes(&header, payload + 13, 1, "wav", 0);
+        assert!(
+            wav_peak >= payload * 12,
+            "8-bit DPCM WAV reservation {wav_peak} must cover co-resident i16 + i32 ({} bytes)",
+            payload * 12
+        );
+        // M4A resampling 22050 Hz -> 48000 Hz + encoded frames needs more
+        // headroom than WAV alone.
+        let m4a_peak = estimate_import_peak_bytes(&header, payload + 13, 1, "m4a", 192);
+        assert!(
+            m4a_peak > wav_peak,
+            "M4A reservation {m4a_peak} should exceed WAV reservation {wav_peak}"
+        );
+    }
+
+    #[test]
+    fn memory_reservation_covers_parallel_pcm_chunks_and_output_buffer() {
+        let payload = 200_000u64;
+        let file_len = payload + 13;
+        let header = SolHeader {
+            version: 0x0D,
+            header_version: SolHeaderVersion::Classic,
+            flags: 0x04,
+            sample_rate: 22_050,
+            channels: 1,
+            data_start: 13,
+            data_size: payload,
+            encoding: SolEncoding::PcmS16Le,
+        };
+        let decode_parallel = sol_audio::decode_peak_bytes(&header, file_len, 4);
+        let decode_serial = sol_audio::decode_peak_bytes(&header, file_len, 1);
+        assert!(decode_parallel > decode_serial);
+        let peak = estimate_import_peak_bytes(&header, file_len, 4, "wav", 0);
+        assert!(peak >= decode_parallel);
+        // Co-resident Vec<i16> (payload bytes) + Vec<i32> (2 * payload bytes).
+        assert!(peak >= payload * 3);
+    }
 }

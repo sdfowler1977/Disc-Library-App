@@ -146,7 +146,7 @@ fn open(source: &Path, options: &Options, cancel: &AtomicBool) -> R<Media> {
     file.rewind().map_err(io)?;
     file.read_to_end(&mut bytes).map_err(io)?;
     check(cancel)?;
-    let track = stream::decode_input(format, &bytes, source)?;
+    let track = stream::decode_input_with_workers(format, &bytes, source, options.workers)?;
     drop(bytes);
     lease.resize("silence audio", track.samples.capacity() as u64 * 4, false)?;
     Ok(Media::Audio(track, lease))

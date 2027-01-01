@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::memory_budget::{BudgetPolicy, ResourceMode, UNBOUNDED_CEILING};
 use audio_codecs::PcmTrack;
 use stream::{
-    detect_format, decode_input, render_output, resolve_output_format, InputFormat, OutputFormat,
-    R, READABLE_FORMATS, WRITABLE_FORMATS,
+    decode_input, decode_input_with_workers, detect_format, render_output, resolve_output_format,
+    InputFormat, OutputFormat, R, READABLE_FORMATS, WRITABLE_FORMATS,
 };
 use tags::{read_input_tags, tag_form, TrackTags};
 
@@ -581,7 +581,15 @@ fn load(path: &str, read_tags: bool, policy: &BudgetPolicy) -> R<Loaded> {
             };
             (codec, decode_input(InputFormat::Mp3, &bytes, Path::new(path))?)
         }
-        other => (None, decode_input(other, &bytes, Path::new(path))?),
+        other => (
+            None,
+            decode_input_with_workers(
+                other,
+                &bytes,
+                Path::new(path),
+                split_worker_count(policy, usize::MAX),
+            )?,
+        ),
     };
     // Release raw container bytes and their budget lease before accounting for
     // the decoded PCM buffer so we avoid double-counting both buffers.

@@ -1725,17 +1725,39 @@ fn extract_audio_track(
     }
     if disc_library::sol_audio::is_sol_head(&head) {
         let bytes = conversion_resources::read(path)?;
+        let endianness = disc_library::sol_audio::PcmEndianness::LittleEndian;
+        let header = disc_library::sol_audio::probe(&bytes, bytes.len() as u64, endianness)?;
+        if let Some(job) = job {
+            let decode_peak = disc_library::sol_audio::decode_peak_bytes(
+                &header,
+                bytes.len() as u64,
+                job.profile.workers,
+            );
+            let widen_peak = header.decoded_i16_bytes().saturating_add(
+                header
+                    .decoded_sample_count()
+                    .saturating_mul(std::mem::size_of::<i32>() as u64),
+            );
+            job.ensure(decode_peak.max(widen_peak))?;
+        }
         // The conversion path takes the native little-endian byte order; the
         // import operation exposes the runtime endianness parameter.
-        let track = disc_library::sol_audio::decode_bytes(
-            &bytes,
-            disc_library::sol_audio::PcmEndianness::LittleEndian,
-        )?;
+        let track = match job {
+            Some(job) => disc_library::sol_audio::decode_bytes_with_schedule(
+                &bytes,
+                endianness,
+                &job.schedule,
+                None,
+            )?,
+            None => disc_library::sol_audio::decode_bytes(&bytes, endianness)?,
+        };
+        let mut samples = Vec::with_capacity(track.samples.len());
+        samples.extend(track.samples.iter().map(|&s| i32::from(s)));
         return Ok(ExtractedAudio::Pcm {
             sample_rate: track.sample_rate(),
             channels: u16::try_from(track.channels()).unwrap_or(1),
             bit_depth: 16,
-            samples: track.samples.iter().map(|&s| i32::from(s)).collect(),
+            samples,
         });
     }
     if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {

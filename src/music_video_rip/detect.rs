@@ -283,10 +283,21 @@ pub(crate) fn detect_with_policy_and_workers(
     super::check_detect_settings(settings)?;
     let (configured_workers, _) = super::resolve_configured_workers(policy, requested_workers);
     let configured_workers = configured_workers.max(1);
-    let (sound, pictures, workers_used) = if configured_workers >= 2 {
+    let is_sol_audio = matches!(super::detect_file_format(path), Some(InputFormat::Sol));
+    let (sound, pictures, workers_used) = if is_sol_audio {
+        // SOL files are audio-only, so all configured workers are available
+        // for parallel PCM decoding (DPCM remains sequential).
+        let sound = analyse_sound_with_workers(path, settings, policy, configured_workers)?;
+        let pictures = PictureAnalysis {
+            workers_used: 1,
+            ..PictureAnalysis::default()
+        };
+        let used = sound.workers_used.max(1).min(configured_workers);
+        (sound, pictures, used)
+    } else if configured_workers >= 2 {
         let video_worker_cap = configured_workers.saturating_sub(1).max(1);
         std::thread::scope(|scope| {
-            let sound_handle = scope.spawn(|| analyse_sound(path, settings, policy));
+            let sound_handle = scope.spawn(|| analyse_sound_with_workers(path, settings, policy, 1));
             let picture_result = analyse_pictures(path, settings, policy, video_worker_cap);
             let sound_result = sound_handle
                 .join()
@@ -299,7 +310,7 @@ pub(crate) fn detect_with_policy_and_workers(
             Ok::<_, String>((sound, pictures, used))
         })?
     } else {
-        let sound = analyse_sound(path, settings, policy)?;
+        let sound = analyse_sound_with_workers(path, settings, policy, 1)?;
         let pictures = analyse_pictures(path, settings, policy, 1)?;
         (sound, pictures, 1)
     };
@@ -336,6 +347,7 @@ struct SoundAnalysis {
     onsets: Vec<u64>,
     repeat_events: Vec<(u64, f32)>,
     tempo_bpm: Option<f64>,
+    workers_used: usize,
 }
 
 /// One bin in the sparse log-period tempo histogram.
@@ -1059,6 +1071,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
             onsets: self.onsets,
             repeat_events: self.repeat_events,
             tempo_bpm,
+            workers_used: 1,
         })
     }
 }
@@ -1204,10 +1217,21 @@ fn peak_change_percent(previous: &[u8], current: &[u8], tolerance: u8) -> f64 {
 
 /// Stream and analyze the sound track of a recording without loading the full
 /// media file or full decoded PCM buffer into memory.
+#[cfg(test)]
 fn analyse_sound(
     path: &Path,
     settings: &DetectSettings,
     policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let (workers, _) = super::resolve_configured_workers(policy, None);
+    analyse_sound_with_workers(path, settings, policy, workers.max(1))
+}
+
+fn analyse_sound_with_workers(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+    workers: usize,
 ) -> R<SoundAnalysis> {
     let empty = || SoundAnalysis {
         level_hop_ms: settings.level_hop_ms.max(1),
@@ -1225,19 +1249,21 @@ fn analyse_sound(
         InputFormat::Flac => analyse_sound_flac_stream(path, settings, policy),
         InputFormat::Mp3 => analyse_sound_mp3_stream(path, settings, policy),
         InputFormat::Ogg => analyse_sound_ogg_stream(path, settings, policy),
-        InputFormat::Sol => analyse_sound_sol(path, settings, policy),
+        InputFormat::Sol => analyse_sound_sol(path, settings, policy, workers),
     }
 }
 
 /// Analyze the sound track of a SOL file with the in-house decoder.
 ///
-/// The decoder produces the whole track, so the working set is bounded by
-/// the declared payload size and the samples reach the analyzer in fixed
-/// chunks instead of one buffer holding the whole track.
+/// PCM payloads decode in parallel across `workers` threads (honoring explicit
+/// user worker counts and the multicore policy baseline); DPCM payloads decode
+/// sequentially. The decoded samples stream into the analyzer in chunks sized
+/// from the active policy's I/O chunk budget.
 fn analyse_sound_sol(
     path: &Path,
     settings: &DetectSettings,
     policy: &BudgetPolicy,
+    workers: usize,
 ) -> R<SoundAnalysis> {
     let empty = || SoundAnalysis {
         level_hop_ms: settings.level_hop_ms.max(1),
@@ -1245,18 +1271,25 @@ fn analyse_sound_sol(
         ..SoundAnalysis::default()
     };
     let endianness = crate::sol_audio::PcmEndianness::LittleEndian;
+    let file_len = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
+        .len();
     let header = crate::sol_audio::probe_file(path, endianness)?;
-    // Decoded DPCM payloads expand to four bytes per payload byte.
-    let work_bytes = header
-        .data_size
-        .saturating_mul(4)
-        .saturating_add(1 << 20);
+    let limits = policy.runtime_limits();
+    let workers = workers.max(1);
+    let ch = usize::from(header.channels).max(1);
+    let chunk_samples = (limits.io_chunk_bytes / std::mem::size_of::<f32>() / ch).max(1) * ch;
+    let decode_peak = crate::sol_audio::decode_peak_bytes(&header, file_len, workers);
+    let analyze_peak = header.decoded_i16_bytes().saturating_add(
+        (chunk_samples as u64).saturating_mul(std::mem::size_of::<f32>() as u64),
+    );
+    let work_bytes = decode_peak.max(analyze_peak);
     let _lease = super::acquire_budget(policy, "detect_audio_sol", work_bytes)?;
     let track = crate::sol_audio::decode_file(
         path,
         endianness,
-        1,
-        64 * 1024,
+        workers,
+        limits.io_chunk_bytes,
         &AtomicBool::new(false),
     )?;
     if track.samples.is_empty() {
@@ -1268,7 +1301,7 @@ fn analyse_sound_sol(
         settings,
         policy,
     )?;
-    let mut pcm = Vec::with_capacity(16_384);
+    let mut pcm = Vec::with_capacity(chunk_samples);
     for sample in &track.samples {
         pcm.push(f32::from(*sample) / 32768.0);
         if pcm.len() == pcm.capacity() {
@@ -1279,7 +1312,9 @@ fn analyse_sound_sol(
     if !pcm.is_empty() {
         analyzer.push_interleaved(&pcm)?;
     }
-    analyzer.finish()
+    let mut analysis = analyzer.finish()?;
+    analysis.workers_used = track.workers_used;
+    Ok(analysis)
 }
 
 /// Stream audio from an MP4 container sample by sample.
@@ -3349,6 +3384,7 @@ mod tests {
             onsets: Vec::new(),
             repeat_events: Vec::new(),
             tempo_bpm: None,
+            workers_used: 1,
         };
         assert_eq!(silence_at(&sound, 600), Some((500, 300)));
         assert_eq!(silence_at(&sound, 5_000), None);
@@ -3422,6 +3458,7 @@ mod tests {
             onsets: Vec::new(),
             repeat_events: Vec::new(),
             tempo_bpm: None,
+            workers_used: 1,
         };
         let pictures = PictureAnalysis {
             available: false,
@@ -3449,6 +3486,7 @@ mod tests {
             onsets: Vec::new(),
             repeat_events: Vec::new(),
             tempo_bpm: Some(120.0),
+            workers_used: 1,
         };
         let pictures = PictureAnalysis {
             available: false,
@@ -3568,6 +3606,16 @@ mod tests {
             "the silent second of the SOL track is found: {:?}",
             sound.silence_runs
         );
+
+        // Verify explicit worker count is honored and parallel PCM decode runs
+        // across multiple workers when requested.
+        let single = detect_with_policy_and_workers(&path, &settings(), &policy, Some(1))
+            .expect("single-worker SOL detection");
+        assert_eq!(single.workers_used, 1);
+        let parallel = detect_with_policy_and_workers(&path, &settings(), &policy, Some(2))
+            .expect("two-worker SOL detection");
+        assert_eq!(parallel.workers_used, 2);
+        assert_eq!(single.duration_ms, parallel.duration_ms);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

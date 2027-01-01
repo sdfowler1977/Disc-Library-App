@@ -216,8 +216,21 @@ pub fn detect_ogg_codec(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Decode already-read bytes of a recognized format.
+/// Decode already-read bytes of a recognized format using the default
+/// multicore worker count for parallelizable codecs.
 pub fn decode_input(format: InputFormat, bytes: &[u8], path: &Path) -> R<PcmTrack> {
+    decode_input_with_workers(format, bytes, path, 0)
+}
+
+/// Decode already-read bytes of a recognized format, honoring an explicit
+/// `workers` count (`0` selects the active conversion schedule or all
+/// available host CPU cores).
+pub fn decode_input_with_workers(
+    format: InputFormat,
+    bytes: &[u8],
+    path: &Path,
+    workers: usize,
+) -> R<PcmTrack> {
     let decoded = match format {
         InputFormat::Wav => read_wav(bytes)?,
         InputFormat::Flac => flac::decode_flac(bytes)?,
@@ -236,9 +249,12 @@ pub fn decode_input(format: InputFormat, bytes: &[u8], path: &Path) -> R<PcmTrac
         }
         InputFormat::Mkv => mkv_audio::read_mkv_audio(bytes)?.track,
         InputFormat::Sol => {
-            let sol = crate::sol_audio::decode_bytes(
+            let sol = crate::sol_audio::decode_bytes_with_workers(
                 bytes,
                 crate::sol_audio::PcmEndianness::LittleEndian,
+                workers,
+                0,
+                None,
             )?;
             let samples: Vec<f32> =
                 sol.samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
