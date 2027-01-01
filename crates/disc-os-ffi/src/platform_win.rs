@@ -1026,6 +1026,18 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     type Handle = *mut c_void;
+    // Exact Win32 ABI constants from the platform SDK headers:
+    // - `winnt.h`: `SE_PRIVILEGE_ENABLED = 0x0000_0002`,
+    //   `TOKEN_QUERY = 0x0008`, `TOKEN_ADJUST_PRIVILEGES = 0x0020`.
+    // - `winuser.h`: `EWX_POWEROFF = 0x0000_0008` (orderly, without `EWX_FORCE`).
+    // - `reason.h`: `SHTDN_REASON_MAJOR_APPLICATION = 0x0004_0000`,
+    //   `SHTDN_REASON_FLAG_PLANNED = 0x8000_0000`.
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const EWX_POWEROFF: u32 = 0x0000_0008;
+    const SHTDN_REASON_MAJOR_APPLICATION: u32 = 0x0004_0000;
+    const SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
     #[repr(C)]
     #[derive(Default)]
     struct Privileges {
@@ -1061,7 +1073,7 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     let name: Vec<u16> = "SeShutdownPrivilege".encode_utf16().chain([0]).collect();
     let mut grant = Privileges {
         count: 1,
-        attributes: 2,
+        attributes: SE_PRIVILEGE_ENABLED,
         ..Default::default()
     };
     let mut old = Privileges::default();
@@ -1071,7 +1083,11 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
     // are live across the calls, and only a successfully opened handle is closed.
     unsafe {
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut grant.luid) == 0
-            || OpenProcessToken(GetCurrentProcess(), 0x28, &mut token) == 0
+            || OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            ) == 0
         {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -1087,10 +1103,15 @@ pub fn request_power(sleep: bool) -> Result<(), String> {
         let result = if changed == 0 || err.raw_os_error() != Some(0) {
             Err(err.to_string())
         } else {
+            // `powrprof.h` `SetSuspendState(bHibernate = FALSE, bForce = FALSE,
+            // bWakeupEventsDisabled = FALSE)` requests orderly sleep.
             let ok = if sleep {
                 SetSuspendState(0, 0, 0) != 0
             } else {
-                ExitWindowsEx(0x8, 0x8004_0000) != 0
+                ExitWindowsEx(
+                    EWX_POWEROFF,
+                    SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION,
+                ) != 0
             };
             let result = if ok {
                 Ok(())

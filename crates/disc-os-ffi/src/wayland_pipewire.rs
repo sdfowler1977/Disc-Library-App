@@ -1980,9 +1980,12 @@ mod linux_impl {
         open_directory_portal(path)
     }
 
-    /// Ask logind over the system bus to suspend or power off the machine.
-    /// The `active` flag stays false so the request honours existing
-    /// inhibitors instead of waiting for client acknowledgements.
+    /// Ask the login manager over the D-Bus system bus
+    /// (`/run/dbus/system_bus_socket`) to suspend or power off the machine via
+    /// the `org.freedesktop.login1(5)` `org.freedesktop.login1.Manager`
+    /// interface (`Suspend(b interactive)` / `PowerOff(b interactive)`).
+    /// The `interactive` flag stays `false` so the request honours existing
+    /// inhibitors without blocking on interactive polkit prompts.
     pub fn request_power(sleep: bool) -> R<()> {
         let mut dbus = DbusClient::connect("unix:path=/run/dbus/system_bus_socket")?;
         let mut body = Writer::new();

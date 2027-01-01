@@ -44,10 +44,22 @@ const STATE_LOCK: &str = "state.lock";
 const OWNER_LOCK: &str = "owner.lock";
 const RECEIPTS_FILE: &str = "receipts.jsonl";
 
-const DEFAULT_COUNTDOWN_SECONDS: i64 = 60;
-const MAX_COUNTDOWN_SECONDS: i64 = 86_400;
+/// Default countdown before issuing an OS power request: 60 seconds, matching
+/// the `+1` minute default delay of the POSIX/Linux `shutdown(8)` manual
+/// specification ("If no time argument is specified, `+1` is implied") and the
+/// `conversion_queue_completion_actions` default in `src/settings_registry.rs`.
+/// This is a user-configurable default, not a bound.
+const DEFAULT_COUNTDOWN_SECONDS: u64 = 60;
+
+/// Polling slice while waiting out a countdown so cancellation notices and
+/// stop flags are observed promptly: 200 ms, matching the conversion queue's
+/// filesystem signal polling interval in `src/queue.rs` (`Job::check`,
+/// `Duration::from_millis(200)`) and `src/radio_catalog/scheduler.rs`.
 const COUNTDOWN_STEP: Duration = Duration::from_millis(200);
-const RECEIPT_HISTORY: usize = 20;
+
+/// Milliseconds per second per the International System of Units (BIPM SI
+/// Brochure, 1 s = 1,000 ms).
+const MILLIS_PER_SECOND: u64 = 1_000;
 
 const POLICY_FIELDS: [&str; 4] = ["power", "countdown_seconds", "failed_jobs", "backend"];
 
@@ -104,7 +116,7 @@ impl Backend {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy {
     pub power: Power,
-    pub countdown_seconds: i64,
+    pub countdown_seconds: u64,
     pub failed_jobs: FailedJobs,
     pub backend: Backend,
 }
@@ -150,14 +162,11 @@ fn parse_power(value: &Value) -> R<Power> {
     }
 }
 
-fn parse_countdown(value: &Value) -> R<i64> {
-    match value.as_i64() {
-        Some(seconds) if (0..=MAX_COUNTDOWN_SECONDS).contains(&seconds) => Ok(seconds),
-        Some(other) => Err(format!(
-            "The completion countdown must be a whole number of seconds from 0 to {MAX_COUNTDOWN_SECONDS}, not {other}"
-        )),
+fn parse_countdown(value: &Value) -> R<u64> {
+    match value.as_u64() {
+        Some(seconds) => Ok(seconds),
         None => Err(format!(
-            "The completion countdown must be a whole number of seconds, not {}",
+            "The completion countdown must be a non-negative whole number of seconds, not {}",
             describe(value)
         )),
     }
@@ -289,15 +298,21 @@ pub fn validate_request_fields(request: &Value) -> R<()> {
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Compute the epoch-millisecond deadline for a countdown, saturating only at
+/// the `u64::MAX` representational ceiling of millisecond timestamps.
+fn deadline_from(started_ms: u64, countdown_seconds: u64) -> u64 {
+    started_ms.saturating_add(countdown_seconds.saturating_mul(MILLIS_PER_SECOND))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Notice {
     id: u64,
     power: String,
-    countdown_seconds: i64,
+    countdown_seconds: u64,
     started_ms: u64,
     deadline_ms: u64,
     phase: String,
@@ -347,8 +362,7 @@ impl Store {
     }
 
     fn open_lock(&self, name: &str) -> R<fs::File> {
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("Create {}: {e}", self.dir.display()))?;
+        fs::create_dir_all(&self.dir).map_err(|e| format!("Create {}: {e}", self.dir.display()))?;
         let path = self.dir.join(name);
         fs::OpenOptions::new()
             .create(true)
@@ -393,8 +407,7 @@ impl Store {
     }
 
     fn append_receipt(&self, receipt: &Value) -> R<()> {
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("Create {}: {e}", self.dir.display()))?;
+        fs::create_dir_all(&self.dir).map_err(|e| format!("Create {}: {e}", self.dir.display()))?;
         let line = serde_json::to_string(receipt).map_err(|e| e.to_string())?;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -405,8 +418,8 @@ impl Store {
             .map_err(|e| format!("Append {}: {e}", self.receipts_path().display()))
     }
 
-    /// The newest receipts, newest first, at most `limit`.
-    fn receipts(&self, limit: usize) -> R<Vec<Value>> {
+    /// All recorded receipts, newest first, without truncation.
+    fn receipts(&self) -> R<Vec<Value>> {
         match fs::read_to_string(self.receipts_path()) {
             Ok(text) => {
                 let mut parsed = Vec::new();
@@ -417,9 +430,6 @@ impl Store {
                     let value: Value = serde_json::from_str(line)
                         .map_err(|e| format!("Read {}: {e}", self.receipts_path().display()))?;
                     parsed.push(value);
-                    if parsed.len() >= limit {
-                        break;
-                    }
                 }
                 Ok(parsed)
             }
@@ -496,8 +506,10 @@ impl Store {
                 cancelled = true;
                 break;
             }
-            let remaining = notice.deadline_ms.saturating_sub(now);
-            thread::sleep(COUNTDOWN_STEP.min(Duration::from_millis(remaining.max(1))));
+            // `now < notice.deadline_ms` is guaranteed above, so `remaining >= 1`.
+            // Sleep until the earlier of the next poll slice or the deadline.
+            let remaining = notice.deadline_ms - now;
+            thread::sleep(COUNTDOWN_STEP.min(Duration::from_millis(remaining)));
         }
 
         if cancelled {
@@ -709,12 +721,13 @@ pub fn after_queue(
         power: policy.power.name().to_owned(),
         countdown_seconds: policy.countdown_seconds,
         started_ms: started,
-        deadline_ms: started
-            .saturating_add(u64::try_from(policy.countdown_seconds).unwrap_or(0) * 1_000),
+        deadline_ms: deadline_from(started, policy.countdown_seconds),
         phase: PHASE_COUNTING.to_owned(),
         counts: counts_json(counts),
     };
-    store.start_countdown(&notice, policy.backend, cancel).map(Some)
+    store
+        .start_countdown(&notice, policy.backend, cancel)
+        .map(Some)
 }
 
 /// One operation request: status (the default), configure, start or cancel.
@@ -738,7 +751,7 @@ fn operation_in(
     match action {
         "" | "status" => {
             let pending = store.read_pending()?;
-            let receipts = store.receipts(RECEIPT_HISTORY)?;
+            let receipts = store.receipts()?;
             Ok(json!({
                 "action": "status",
                 "policy": saved.json(),
@@ -771,8 +784,7 @@ fn operation_in(
                 power: policy.power.name().to_owned(),
                 countdown_seconds: policy.countdown_seconds,
                 started_ms: started,
-                deadline_ms: started
-                    .saturating_add(u64::try_from(policy.countdown_seconds).unwrap_or(0) * 1_000),
+                deadline_ms: deadline_from(started, policy.countdown_seconds),
                 phase: PHASE_COUNTING.to_owned(),
                 counts: BTreeMap::new(),
             };
@@ -816,7 +828,7 @@ mod tests {
         (Store::at(dir.clone()), dir)
     }
 
-    fn start_request(power: &str, countdown: i64, backend: &str) -> Value {
+    fn start_request(power: &str, countdown: u64, backend: &str) -> Value {
         json!({
             "action": "start",
             "power": power,
@@ -870,12 +882,20 @@ mod tests {
             json!({"power": "hibernate"}),
             json!({"power": 3}),
             json!({"countdown_seconds": -1}),
-            json!({"countdown_seconds": 86_401}),
             json!({"countdown_seconds": "soon"}),
             json!({"failed_jobs": "retry"}),
-            json!({"backend": "systemd"}),
+            json!({"backend": "manual"}),
         ] {
             assert!(policy_from_request(&bad).is_err(), "{bad} must be refused");
+        }
+
+        // No artificial upper cap on countdown_seconds: values above 86,400
+        // and up to u64::MAX are accepted cleanly without overflow.
+        for accepted in [0u64, 60, 86_400, 86_401, 1_000_000, u64::MAX] {
+            let parsed = policy_from_request(&json!({"countdown_seconds": accepted})).unwrap();
+            assert_eq!(parsed.countdown_seconds, accepted);
+            let deadline = deadline_from(1_700_000_000_000, accepted);
+            assert!(deadline >= 1_700_000_000_000);
         }
     }
 
@@ -932,7 +952,7 @@ mod tests {
             !store.pending_path().exists(),
             "a finished countdown leaves no pending notice"
         );
-        let receipts = store.receipts(RECEIPT_HISTORY).unwrap();
+        let receipts = store.receipts().unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["receipt"], "issued");
         assert_eq!(receipts[0]["id"], id);
@@ -943,9 +963,13 @@ mod tests {
     #[test]
     fn start_refuses_while_the_power_action_is_none() {
         let (store, dir) = temp_store("none-start");
-        let error =
-            operation_in(&store, &json!({"action": "start"}), None, &Policy::default())
-                .unwrap_err();
+        let error = operation_in(
+            &store,
+            &json!({"action": "start"}),
+            None,
+            &Policy::default(),
+        )
+        .unwrap_err();
         assert!(
             error.contains("Configure a power action"),
             "the refusal must name the fix: {error}"
@@ -973,7 +997,7 @@ mod tests {
         assert_eq!(outcome["outcome"], "cancelled");
         assert_eq!(outcome["id"], cancelled["id"]);
         assert!(!store.pending_path().exists());
-        let receipts = store.receipts(RECEIPT_HISTORY).unwrap();
+        let receipts = store.receipts().unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["receipt"], "cancelled");
         assert_eq!(receipts[0]["by"], "owner");
@@ -994,16 +1018,14 @@ mod tests {
         flag.store(true, Ordering::Relaxed);
         let outcome = handle.join().unwrap();
         assert_eq!(outcome["outcome"], "cancelled");
-        let receipts = store.receipts(RECEIPT_HISTORY).unwrap();
+        let receipts = store.receipts().unwrap();
         assert_eq!(receipts[0]["receipt"], "cancelled");
         assert_eq!(receipts[0]["by"], "owner");
         // The cancel action must then find nothing pending.
-        assert!(
-            store
-                .cancel_notice(None)
-                .unwrap_err()
-                .contains("No completion countdown")
-        );
+        assert!(store
+            .cancel_notice(None)
+            .unwrap_err()
+            .contains("No completion countdown"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1024,7 +1046,7 @@ mod tests {
         let cancelled = store.cancel_notice(Some(7)).unwrap();
         assert_eq!(cancelled["outcome"], "cancelled");
         assert!(!store.pending_path().exists());
-        let receipts = store.receipts(RECEIPT_HISTORY).unwrap();
+        let receipts = store.receipts().unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0]["receipt"], "cancelled");
         assert_eq!(receipts[0]["by"], "request");
@@ -1086,7 +1108,13 @@ mod tests {
             failed_jobs: FailedJobs::Proceed,
             backend: Backend::Simulated,
         };
-        operation_in(&store, &start_request("sleep", 0, "simulated"), None, &saved).unwrap();
+        operation_in(
+            &store,
+            &start_request("sleep", 0, "simulated"),
+            None,
+            &saved,
+        )
+        .unwrap();
         let status = operation_in(&store, &json!({"action": "status"}), None, &saved).unwrap();
         assert_eq!(status["action"], "status");
         assert_eq!(status["policy"]["power"], "sleep");
@@ -1103,9 +1131,13 @@ mod tests {
     #[test]
     fn an_unknown_action_is_refused_by_name() {
         let (store, dir) = temp_store("unknown");
-        let error =
-            operation_in(&store, &json!({"action": "reboot"}), None, &Policy::default())
-                .unwrap_err();
+        let error = operation_in(
+            &store,
+            &json!({"action": "reboot"}),
+            None,
+            &Policy::default(),
+        )
+        .unwrap_err();
         assert!(
             error.contains("reboot") && error.contains("status, configure, start or cancel"),
             "the refusal must name the action and the valid ones: {error}"
@@ -1127,9 +1159,57 @@ mod tests {
             &Policy::default(),
         )
         .unwrap();
-        let receipts = store.receipts(RECEIPT_HISTORY).unwrap();
+        let receipts = store.receipts().unwrap();
         assert_eq!(receipts[0]["backend"], "simulated");
         assert_eq!(receipts[0]["receipt"], "issued");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn countdown_accepts_values_above_86400_without_overflow() {
+        for seconds in [86_401u64, u64::MAX] {
+            let (store, dir) = temp_store(&format!("large-{seconds}"));
+            let request = start_request("sleep", seconds, "simulated");
+            let store2 = Store::at(dir.clone());
+            let handle = thread::spawn(move || {
+                operation_in(&store2, &request, None, &Policy::default()).unwrap()
+            });
+            wait_for_notice(&store);
+            let pending = store.read_pending().unwrap().unwrap();
+            assert_eq!(pending.countdown_seconds, seconds);
+            assert!(pending.deadline_ms > pending.started_ms);
+            store.cancel_notice(Some(pending.id)).unwrap();
+            let outcome = handle.join().unwrap();
+            assert_eq!(outcome["outcome"], "cancelled");
+            assert_eq!(outcome["id"], pending.id);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn status_returns_all_receipts_without_truncation() {
+        let (store, dir) = temp_store("all-receipts");
+        let saved = Policy {
+            power: Power::Sleep,
+            countdown_seconds: 0,
+            failed_jobs: FailedJobs::Proceed,
+            backend: Backend::Simulated,
+        };
+        for _ in 0..25 {
+            let outcome = operation_in(
+                &store,
+                &start_request("sleep", 0, "simulated"),
+                None,
+                &saved,
+            )
+            .unwrap();
+            assert_eq!(outcome["outcome"], "issued");
+        }
+        let status = operation_in(&store, &json!({"action": "status"}), None, &saved).unwrap();
+        let receipts = status["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 25, "status must return every receipt");
+        assert_eq!(receipts[0]["id"], 25, "newest receipt comes first");
+        assert_eq!(receipts[24]["id"], 1, "oldest receipt is preserved");
         fs::remove_dir_all(&dir).ok();
     }
 }

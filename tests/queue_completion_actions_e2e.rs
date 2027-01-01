@@ -60,6 +60,7 @@ impl Scratch {
         command.env("DISC_LIBRARY_DATA", &self.data);
         command.env("XDG_DATA_HOME", &self.data);
         command.env("CUDA_VISIBLE_DEVICES", "");
+        command.env("LIBVA_DRIVERS_PATH", "/nonexistent");
         command
     }
 
@@ -73,7 +74,11 @@ impl Scratch {
 
     /// One invocation of the shipped binary; success, stdout text, stderr.
     fn run_raw(&self, args: &[&str]) -> (bool, String, String) {
-        let output = self.command().args(args).output().expect("the binary spawns");
+        let output = self
+            .command()
+            .args(args)
+            .output()
+            .expect("the binary spawns");
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -88,12 +93,9 @@ impl Scratch {
             &request.to_string(),
         ]);
         assert!(ok, "the operation must succeed: {stderr}");
-        let parsed: Value =
-            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("the result parses: {e}: {stdout}"));
-        assert!(
-            parsed.get("error").is_none(),
-            "the bridge failed: {parsed}"
-        );
+        let parsed: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("the result parses: {e}: {stdout}"));
+        assert!(parsed.get("error").is_none(), "the bridge failed: {parsed}");
         parsed
     }
 
@@ -151,7 +153,40 @@ impl Scratch {
 
 /// A file the queue must name but the converter cannot decode.
 fn garbage_video(path: &Path) {
-    fs::write(path, b"this is not really a video, but the queue must still name it").unwrap();
+    fs::write(
+        path,
+        b"this is not really a video, but the queue must still name it",
+    )
+    .unwrap();
+}
+
+/// One second of 440 Hz stereo 16-bit 44.1 kHz PCM audio as a genuine RIFF/WAVE file.
+fn write_tone_wav(path: &Path) {
+    let rate = 44_100u32;
+    let frames = rate as usize;
+    let mut data = Vec::with_capacity(frames * 4);
+    for i in 0..frames {
+        let phase = 2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32;
+        let value = (phase.sin() * i16::MAX as f32) as i16;
+        data.extend_from_slice(&value.to_le_bytes());
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut wav = Vec::with_capacity(data.len() + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    fs::write(path, wav).unwrap();
 }
 
 fn free_port() -> u16 {
@@ -180,6 +215,7 @@ impl Server {
             .env("DISC_LIBRARY_DATA", data)
             .env("XDG_DATA_HOME", data)
             .env("CUDA_VISIBLE_DEVICES", "")
+            .env("LIBVA_DRIVERS_PATH", "/nonexistent")
             .args(["--serve", &port.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -553,12 +589,211 @@ fn cancel_reaches_a_countdown_owned_by_another_process() {
 #[test]
 fn refusals_name_the_offending_field() {
     let scratch = Scratch::new("refusals");
-    scratch.operation_refused(json!({"action": "configure", "power": "hibernate"}), "hibernate");
+    scratch.operation_refused(
+        json!({"action": "configure", "power": "hibernate"}),
+        "hibernate",
+    );
     scratch.operation_refused(json!({"action": "reboot"}), "reboot");
-    scratch.operation_refused(json!({"action": "configure", "countdown_seconds": 86401}), "86401");
-    scratch.operation_refused(json!({"action": "configure", "countdown_seconds": "soon"}), "soon");
+    scratch.operation_refused(
+        json!({"action": "configure", "countdown_seconds": -1}),
+        "-1",
+    );
+    scratch.operation_refused(
+        json!({"action": "configure", "countdown_seconds": "soon"}),
+        "soon",
+    );
     scratch.operation_refused(json!({"action": "cancel", "id": "seven"}), "seven");
     scratch.operation_refused(json!({"action": "status", "queue": "/tmp/x"}), "'queue'");
+}
+
+/// Countdowns above 86,400 seconds are accepted without an artificial upper
+/// cap, persist cleanly, and cancel cleanly across processes.
+#[test]
+fn countdown_accepts_values_above_86400_and_cancels_cleanly() {
+    let scratch = Scratch::new("unbounded-countdown");
+    let configured = scratch.operation(json!({
+        "action": "configure",
+        "power": "sleep",
+        "countdown_seconds": 100_000,
+        "failed_jobs": "proceed",
+        "backend": "simulated",
+    }));
+    assert_eq!(configured["policy"]["countdown_seconds"], 100_000);
+
+    let status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(status["policy"]["countdown_seconds"], 100_000);
+
+    let owner = scratch
+        .command()
+        .arg("--conversion-queue-completion-actions")
+        .arg(json!({"action": "start"}).to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the countdown owner spawns");
+    scratch.wait_for_pending();
+
+    let live_status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(live_status["pending"]["countdown_seconds"], 100_000);
+    assert!(
+        live_status["pending"]["deadline_ms"].as_u64().unwrap()
+            > live_status["pending"]["started_ms"].as_u64().unwrap()
+    );
+
+    let cancelled = scratch.operation(json!({"action": "cancel"}));
+    assert_eq!(cancelled["outcome"], "cancelled");
+
+    let output = owner.wait_with_output().expect("the owner finishes");
+    assert!(
+        output.status.success(),
+        "the cancelled owner exits cleanly: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let owner_result: Value =
+        serde_json::from_slice(&output.stdout).expect("the owner reports JSON");
+    assert_eq!(owner_result["outcome"], "cancelled");
+    assert_eq!(owner_result["id"], cancelled["id"]);
+    assert!(!scratch.pending_path().exists());
+}
+
+/// Status returns the complete receipt log newest first without truncating
+/// at twenty entries.
+#[test]
+fn status_reports_more_than_twenty_receipts_without_truncation() {
+    let scratch = Scratch::new("untruncated-receipts");
+    scratch.operation(json!({
+        "action": "configure",
+        "power": "sleep",
+        "countdown_seconds": 0,
+        "failed_jobs": "proceed",
+        "backend": "simulated",
+    }));
+    for _ in 0..25 {
+        let started = scratch.operation(json!({"action": "start"}));
+        assert_eq!(started["outcome"], "issued");
+    }
+    let status = scratch.operation(json!({"action": "status"}));
+    let receipts = status["receipts"].as_array().expect("the receipts report");
+    assert_eq!(receipts.len(), 25, "all 25 receipts must be returned");
+    assert_eq!(receipts[0]["id"], 25);
+    assert_eq!(receipts[24]["id"], 1);
+}
+
+/// Real decodable audio converts through the watch-folder queue into a real
+/// encoded output file and triggers the configured completion action safely
+/// on the simulated backend without suspending or shutting down the host.
+#[test]
+fn real_decodable_audio_converts_and_triggers_completion_safely() {
+    let scratch = Scratch::new("real-audio-complete");
+    write_tone_wav(&scratch.inbox.join("tone.wav"));
+    scratch.operation(json!({
+        "action": "configure",
+        "power": "sleep",
+        "countdown_seconds": 0,
+        "failed_jobs": "skip",
+        "backend": "simulated",
+    }));
+
+    let response = scratch.watch_run(json!({}));
+    assert_eq!(response["counts"]["completed"], 1, "run: {response}");
+    assert_eq!(response["counts"]["failed"], 0, "run: {response}");
+    assert_eq!(response["counts"]["queued"], 0, "run: {response}");
+    assert_eq!(response["counts"]["running"], 0, "run: {response}");
+
+    let jobs = response["jobs"].as_array().expect("the converted jobs");
+    assert_eq!(jobs.len(), 1, "run: {response}");
+    assert_eq!(jobs[0]["state"], "completed", "job: {}", jobs[0]);
+    assert_eq!(jobs[0]["kind"], "audio", "job: {}", jobs[0]);
+
+    let delivered = PathBuf::from(
+        jobs[0]["output"]
+            .as_str()
+            .expect("the completed job names its output"),
+    );
+    assert_eq!(delivered, scratch.out.join("tone.m4a"));
+    let meta = fs::metadata(&delivered).expect("the converted audio file exists");
+    assert!(
+        meta.len() > 1_000,
+        "the converted audio file must hold real encoded audio, got {} bytes",
+        meta.len()
+    );
+
+    // Probe the delivered file through the product binary to confirm it is
+    // genuinely decodable output without invoking any external tool or playback.
+    let (probed_ok, probed_out, probed_err) =
+        scratch.run_raw(&["--probe", &delivered.display().to_string()]);
+    assert!(
+        probed_ok,
+        "--probe must accept the converted output: {probed_err} {probed_out}"
+    );
+
+    let completion = response
+        .get("completion")
+        .unwrap_or_else(|| panic!("the completed queue must report completion: {response}"));
+    assert_eq!(completion["outcome"], "issued");
+    assert_eq!(completion["power"], "sleep");
+    assert_eq!(completion["backend"], "simulated");
+    let id = completion["id"].as_u64().unwrap_or(0);
+    assert!(id >= 1);
+    assert!(!scratch.pending_path().exists());
+
+    let status = scratch.operation(json!({"action": "status"}));
+    assert!(status["pending"].is_null());
+    let receipts = status["receipts"].as_array().expect("the receipts report");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["receipt"], "issued");
+    assert_eq!(receipts[0]["id"], id);
+    assert_eq!(receipts[0]["power"], "sleep");
+    assert_eq!(receipts[0]["backend"], "simulated");
+    assert_eq!(receipts[0]["counts"]["completed"], 1);
+    assert_eq!(receipts[0]["counts"]["failed"], 0);
+}
+
+/// Real decodable audio paired with a terminal broken file converts the valid
+/// source while honouring the `failed_jobs` policy (`skip` then `proceed`) on
+/// the simulated backend.
+#[test]
+fn real_material_with_terminal_failure_honours_failed_jobs_policy() {
+    let scratch = Scratch::new("real-audio-and-failure");
+    write_tone_wav(&scratch.inbox.join("tone.wav"));
+    garbage_video(&scratch.inbox.join("broken.mp4"));
+    scratch.operation(json!({
+        "action": "configure",
+        "power": "shutdown",
+        "countdown_seconds": 0,
+        "failed_jobs": "skip",
+        "backend": "simulated",
+    }));
+
+    let skipped = scratch.watch_run(json!({"max_attempts": 1}));
+    assert_eq!(skipped["counts"]["completed"], 1, "run: {skipped}");
+    assert_eq!(skipped["counts"]["failed"], 1, "run: {skipped}");
+    assert!(
+        fs::metadata(scratch.out.join("tone.m4a"))
+            .map(|m| m.len() > 1_000)
+            .unwrap_or(false),
+        "the valid audio must still convert even when a sibling file fails"
+    );
+    assert_eq!(skipped["completion"]["outcome"], "skipped_failed_jobs");
+    assert_eq!(skipped["completion"]["failed"], 1);
+
+    // Switching to `proceed` issues the simulated shutdown with both counts recorded.
+    scratch.operation(json!({"action": "configure", "failed_jobs": "proceed"}));
+    let issued = scratch.watch_run(json!({"max_attempts": 1}));
+    assert_eq!(issued["completion"]["outcome"], "issued");
+    assert_eq!(issued["completion"]["power"], "shutdown");
+    assert_eq!(issued["completion"]["backend"], "simulated");
+
+    let status = scratch.operation(json!({"action": "status"}));
+    let receipts = status["receipts"].as_array().expect("the receipts report");
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["receipt"], "issued");
+    assert_eq!(receipts[0]["power"], "shutdown");
+    assert_eq!(receipts[0]["counts"]["completed"], 1);
+    assert_eq!(receipts[0]["counts"]["failed"], 1);
+    assert_eq!(receipts[1]["receipt"], "skipped_failed_jobs");
+    assert_eq!(receipts[1]["counts"]["completed"], 1);
+    assert_eq!(receipts[1]["counts"]["failed"], 1);
 }
 
 /// The served RPC surface publishes the declared schema and answers the same
@@ -594,16 +829,22 @@ fn the_served_rpc_surface_answers_like_the_command_line() {
         schema["properties"]["action"]["enum"],
         json!(["status", "configure", "start", "cancel"])
     );
-    assert_eq!(schema["properties"]["countdown_seconds"]["type"], json!("integer"));
+    assert_eq!(
+        schema["properties"]["countdown_seconds"]["type"],
+        json!("integer")
+    );
     assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
 
-    let configured = server.call(OPERATION, json!({
-        "action": "configure",
-        "power": "sleep",
-        "countdown_seconds": 0,
-        "failed_jobs": "proceed",
-        "backend": "simulated",
-    }));
+    let configured = server.call(
+        OPERATION,
+        json!({
+            "action": "configure",
+            "power": "sleep",
+            "countdown_seconds": 0,
+            "failed_jobs": "proceed",
+            "backend": "simulated",
+        }),
+    );
     assert_eq!(configured["action"], "configure");
     assert_eq!(configured["policy"]["power"], "sleep");
 
