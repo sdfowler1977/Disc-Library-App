@@ -31,11 +31,13 @@ pub mod studio_mixer_widgets;
 pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod teleprompter_overlay;
 pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod generation_loss;
 pub mod video_filters;
+pub mod faded_color_restoration;
 pub mod combing_detection;
 pub mod planar_video;
 pub mod video_stabilizer;
@@ -84,6 +86,7 @@ pub mod radio_song_history;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
 pub mod captions_engine;
+pub mod subtitle_search;
 pub mod teletext_subtitles;
 pub mod chroma_key;
 pub mod cd_rip;
@@ -153,6 +156,10 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
+    #[path = "vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "dnxhr_tables.rs"]
     pub(crate) mod dnxhr_tables;
     #[path = "dv.rs"]

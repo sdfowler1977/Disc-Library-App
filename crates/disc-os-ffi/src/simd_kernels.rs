@@ -9089,4 +9089,980 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn faded_color_simd_and_scalar_kernels_are_bit_equivalent() {
+        assert_eq!(faded_color_vector_backend(false), "cpu_scalar");
+        assert!(!faded_color_vector_backend(true).is_empty());
+
+        for (depth, full) in [(8u8, false), (8, true), (10, false), (10, true), (16, true)] {
+            let scale = f64::from(1u32 << (depth - 8));
+            let max_sample = f64::from((1u32 << depth) - 1);
+            let black = if full { 0.0 } else { 16.0 * scale };
+            let span = if full { max_sample } else { 219.0 * scale };
+            let center = 128.0 * scale;
+            let chroma_span = if full { max_sample } else { 224.0 * scale };
+
+            let n = 139usize;
+            let src_y: Vec<u16> = (0..n)
+                .map(|i| ((i as u32 * 503 + 7) % ((1u32 << depth))) as u16)
+                .collect();
+            let mut dst_simd = vec![0u16; n];
+            let mut dst_scalar = vec![0u16; n];
+            let b_simd = faded_color_restore_luma_u16(
+                &src_y,
+                &mut dst_simd,
+                black,
+                span,
+                max_sample,
+                0.15,
+                0.85,
+                0.12,
+                0.11,
+                true,
+            );
+            let b_scalar = faded_color_restore_luma_u16(
+                &src_y,
+                &mut dst_scalar,
+                black,
+                span,
+                max_sample,
+                0.15,
+                0.85,
+                0.12,
+                0.11,
+                false,
+            );
+            assert_eq!(b_scalar, "cpu_scalar");
+            assert!(!b_simd.is_empty());
+            assert_eq!(
+                dst_simd, dst_scalar,
+                "luma mismatch depth={depth} full={full}"
+            );
+
+            let cb_in: Vec<u16> = (0..n)
+                .map(|i| ((i as u32 * 317 + 19) % ((1u32 << depth))) as u16)
+                .collect();
+            let cr_in: Vec<u16> = (0..n)
+                .map(|i| ((i as u32 * 613 + 41) % ((1u32 << depth))) as u16)
+                .collect();
+            let t_in: Vec<f64> = (0..n).map(|i| (i as f64) / ((n - 1) as f64)).collect();
+            let cast = [[0.032, -0.025], [-0.018, 0.041]];
+            let mut cb_simd = vec![0u16; n];
+            let mut cr_simd = vec![0u16; n];
+            let mut cb_scalar = vec![0u16; n];
+            let mut cr_scalar = vec![0u16; n];
+            faded_color_restore_chroma_u16(
+                &cb_in,
+                &cr_in,
+                &t_in,
+                &mut cb_simd,
+                &mut cr_simd,
+                center,
+                chroma_span,
+                max_sample,
+                cast,
+                0.42,
+                None,
+                true,
+            );
+            faded_color_restore_chroma_u16(
+                &cb_in,
+                &cr_in,
+                &t_in,
+                &mut cb_scalar,
+                &mut cr_scalar,
+                center,
+                chroma_span,
+                max_sample,
+                cast,
+                0.42,
+                None,
+                false,
+            );
+            assert_eq!(cb_simd, cb_scalar, "cb mismatch depth={depth} full={full}");
+            assert_eq!(cr_simd, cr_scalar, "cr mismatch depth={depth} full={full}");
+        }
+    }
+}
+
+// ===========================================================================
+// Faded color restoration luma and chroma vector kernels
+// ===========================================================================
+
+/// Name of the active runtime-dispatched CPU vector kernel backend for
+/// faded-color restoration.
+pub fn faded_color_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return active_vector_backend(true);
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return active_vector_backend(true);
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+#[inline]
+// Scalar and vector bounds (docs/faded-color-restoration.md): nominal
+// black/white are 0/1. Preserve headroom outside that interval, then
+// saturate to 0..2^depth-1 and round nonnegative codes via floor(x+0.5).
+// Chroma headroom reaches zero at max(|Cb|,|Cr|)=0.5 (half range).
+// The common slice length prevents reads or writes beyond any plane.
+// Binary64 lanes per vector: 256/64=4 or 128/64=2. Tails are scalar.
+fn faded_color_luma_sample_scalar(
+    code: u16,
+    black: f64,
+    span: f64,
+    max_sample: f64,
+    shot_black: f64,
+    shot_white: f64,
+    low: f64,
+    high: f64,
+) -> u16 {
+    let c = f64::from(code);
+    let y = (c - black) / span;
+    let delta = if y <= 0.0 || y >= 1.0 || shot_white <= shot_black {
+        0.0
+    } else if y < shot_black {
+        -low * y / shot_black
+    } else if y > shot_white {
+        high * (1.0 - y) / (1.0 - shot_white)
+    } else {
+        (low + high) * (y - shot_black) / (shot_white - shot_black) - low
+    };
+    let clamped = (c + delta * span).clamp(0.0, max_sample);
+    (clamped + 0.5).floor() as u16
+}
+
+#[inline]
+fn faded_color_chroma_sample_scalar(
+    cb: u16,
+    cr: u16,
+    t: f64,
+    center: f64,
+    chroma_span: f64,
+    max_sample: f64,
+    cast: [[f64; 2]; 2],
+    chroma_boost: f64,
+    pre_uv: Option<(f32, f32)>,
+) -> (u16, u16) {
+    let (u, v) = if let Some((pu, pv)) = pre_uv {
+        (f64::from(pu), f64::from(pv))
+    } else {
+        let one_minus_t = 1.0 - t;
+        let cast_u = cast[0][0] * one_minus_t + cast[1][0] * t;
+        let cast_v = cast[0][1] * one_minus_t + cast[1][1] * t;
+        (
+            (f64::from(cb) - center) / chroma_span - cast_u,
+            (f64::from(cr) - center) / chroma_span - cast_v,
+        )
+    };
+    let room = (1.0 - 2.0 * u.abs().max(v.abs())).max(0.0);
+    let gain = 1.0 + chroma_boost * room;
+    let out_cb = ((center + u * gain * chroma_span).clamp(0.0, max_sample) + 0.5).floor() as u16;
+    let out_cr = ((center + v * gain * chroma_span).clamp(0.0, max_sample) + 0.5).floor() as u16;
+    (out_cb, out_cr)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_luma_avx2(
+    src: &[u16],
+    dst: &mut [u16],
+    black: f64,
+    span: f64,
+    max_sample: f64,
+    shot_black: f64,
+    shot_white: f64,
+    low: f64,
+    high: f64,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = src.len().min(dst.len());
+    if shot_white <= shot_black {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+
+    let v_zero = _mm256_setzero_pd();
+    let v_one = _mm256_set1_pd(1.0);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_black = _mm256_set1_pd(black);
+    let v_span = _mm256_set1_pd(span);
+    let v_max = _mm256_set1_pd(max_sample);
+    let v_sblack = _mm256_set1_pd(shot_black);
+    let v_swhite = _mm256_set1_pd(shot_white);
+    let v_srange = _mm256_set1_pd(shot_white - shot_black);
+    let v_one_minus_sw = _mm256_set1_pd(1.0 - shot_white);
+    let v_low = _mm256_set1_pd(low);
+    let v_neg_low = _mm256_set1_pd(-low);
+    let v_high = _mm256_set1_pd(high);
+    let v_low_plus_high = _mm256_set1_pd(low + high);
+
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let c = _mm256_set_pd(
+            f64::from(src[i + 3]),
+            f64::from(src[i + 2]),
+            f64::from(src[i + 1]),
+            f64::from(src[i]),
+        );
+        let y = _mm256_div_pd(_mm256_sub_pd(c, v_black), v_span);
+
+        let d_mid = _mm256_sub_pd(
+            _mm256_div_pd(
+                _mm256_mul_pd(v_low_plus_high, _mm256_sub_pd(y, v_sblack)),
+                v_srange,
+            ),
+            v_low,
+        );
+        let d_low = _mm256_div_pd(_mm256_mul_pd(v_neg_low, y), v_sblack);
+        let d_high = _mm256_div_pd(
+            _mm256_mul_pd(v_high, _mm256_sub_pd(v_one, y)),
+            v_one_minus_sw,
+        );
+
+        let m_low = _mm256_cmp_pd(y, v_sblack, _CMP_LT_OQ);
+        let m_high = _mm256_cmp_pd(y, v_swhite, _CMP_GT_OQ);
+        let m_oob = _mm256_or_pd(
+            _mm256_cmp_pd(y, v_zero, _CMP_LE_OQ),
+            _mm256_cmp_pd(y, v_one, _CMP_GE_OQ),
+        );
+
+        let mut delta = _mm256_blendv_pd(d_mid, d_low, m_low);
+        delta = _mm256_blendv_pd(delta, d_high, m_high);
+        delta = _mm256_blendv_pd(delta, v_zero, m_oob);
+
+        let mapped = _mm256_add_pd(c, _mm256_mul_pd(delta, v_span));
+        let clamped = _mm256_min_pd(_mm256_max_pd(mapped, v_zero), v_max);
+        let rounded = _mm256_floor_pd(_mm256_add_pd(clamped, v_half));
+        let mut out = [0.0f64; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), rounded);
+        dst[i] = out[0] as u16;
+        dst[i + 1] = out[1] as u16;
+        dst[i + 2] = out[2] as u16;
+        dst[i + 3] = out[3] as u16;
+        i += 4;
+    }
+    while i < len {
+        dst[i] = faded_color_luma_sample_scalar(
+            src[i],
+            black,
+            span,
+            max_sample,
+            shot_black,
+            shot_white,
+            low,
+            high,
+        );
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_luma_sse42(
+    src: &[u16],
+    dst: &mut [u16],
+    black: f64,
+    span: f64,
+    max_sample: f64,
+    shot_black: f64,
+    shot_white: f64,
+    low: f64,
+    high: f64,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = src.len().min(dst.len());
+    if shot_white <= shot_black {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+
+    let v_zero = _mm_setzero_pd();
+    let v_one = _mm_set1_pd(1.0);
+    let v_half = _mm_set1_pd(0.5);
+    let v_black = _mm_set1_pd(black);
+    let v_span = _mm_set1_pd(span);
+    let v_max = _mm_set1_pd(max_sample);
+    let v_sblack = _mm_set1_pd(shot_black);
+    let v_swhite = _mm_set1_pd(shot_white);
+    let v_srange = _mm_set1_pd(shot_white - shot_black);
+    let v_one_minus_sw = _mm_set1_pd(1.0 - shot_white);
+    let v_low = _mm_set1_pd(low);
+    let v_neg_low = _mm_set1_pd(-low);
+    let v_high = _mm_set1_pd(high);
+    let v_low_plus_high = _mm_set1_pd(low + high);
+
+    let mut i = 0usize;
+    while i + 2 <= len {
+        let c = _mm_set_pd(f64::from(src[i + 1]), f64::from(src[i]));
+        let y = _mm_div_pd(_mm_sub_pd(c, v_black), v_span);
+
+        let d_mid = _mm_sub_pd(
+            _mm_div_pd(
+                _mm_mul_pd(v_low_plus_high, _mm_sub_pd(y, v_sblack)),
+                v_srange,
+            ),
+            v_low,
+        );
+        let d_low = _mm_div_pd(_mm_mul_pd(v_neg_low, y), v_sblack);
+        let d_high = _mm_div_pd(_mm_mul_pd(v_high, _mm_sub_pd(v_one, y)), v_one_minus_sw);
+
+        let m_low = _mm_cmplt_pd(y, v_sblack);
+        let m_high = _mm_cmpgt_pd(y, v_swhite);
+        let m_oob = _mm_or_pd(_mm_cmple_pd(y, v_zero), _mm_cmpge_pd(y, v_one));
+
+        let mut delta = _mm_blendv_pd(d_mid, d_low, m_low);
+        delta = _mm_blendv_pd(delta, d_high, m_high);
+        delta = _mm_blendv_pd(delta, v_zero, m_oob);
+
+        let mapped = _mm_add_pd(c, _mm_mul_pd(delta, v_span));
+        let clamped = _mm_min_pd(_mm_max_pd(mapped, v_zero), v_max);
+        let rounded = _mm_floor_pd(_mm_add_pd(clamped, v_half));
+        let mut out = [0.0f64; 2];
+        _mm_storeu_pd(out.as_mut_ptr(), rounded);
+        dst[i] = out[0] as u16;
+        dst[i + 1] = out[1] as u16;
+        i += 2;
+    }
+    while i < len {
+        dst[i] = faded_color_luma_sample_scalar(
+            src[i],
+            black,
+            span,
+            max_sample,
+            shot_black,
+            shot_white,
+            low,
+            high,
+        );
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_luma_neon(
+    src: &[u16],
+    dst: &mut [u16],
+    black: f64,
+    span: f64,
+    max_sample: f64,
+    shot_black: f64,
+    shot_white: f64,
+    low: f64,
+    high: f64,
+) {
+    use std::arch::aarch64::*;
+
+    let len = src.len().min(dst.len());
+    if shot_white <= shot_black {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+
+    let v_zero = vdupq_n_f64(0.0);
+    let v_one = vdupq_n_f64(1.0);
+    let v_half = vdupq_n_f64(0.5);
+    let v_black = vdupq_n_f64(black);
+    let v_span = vdupq_n_f64(span);
+    let v_max = vdupq_n_f64(max_sample);
+    let v_sblack = vdupq_n_f64(shot_black);
+    let v_swhite = vdupq_n_f64(shot_white);
+    let v_srange = vdupq_n_f64(shot_white - shot_black);
+    let v_one_minus_sw = vdupq_n_f64(1.0 - shot_white);
+    let v_low = vdupq_n_f64(low);
+    let v_neg_low = vdupq_n_f64(-low);
+    let v_high = vdupq_n_f64(high);
+    let v_low_plus_high = vdupq_n_f64(low + high);
+
+    let mut i = 0usize;
+    while i + 2 <= len {
+        let pair = [f64::from(src[i]), f64::from(src[i + 1])];
+        let c = vld1q_f64(pair.as_ptr());
+        let y = vdivq_f64(vsubq_f64(c, v_black), v_span);
+
+        let d_mid = vsubq_f64(
+            vdivq_f64(vmulq_f64(v_low_plus_high, vsubq_f64(y, v_sblack)), v_srange),
+            v_low,
+        );
+        let d_low = vdivq_f64(vmulq_f64(v_neg_low, y), v_sblack);
+        let d_high = vdivq_f64(vmulq_f64(v_high, vsubq_f64(v_one, y)), v_one_minus_sw);
+
+        let m_low = vcltq_f64(y, v_sblack);
+        let m_high = vcgtq_f64(y, v_swhite);
+        let m_oob = vorrq_u64(vcleq_f64(y, v_zero), vcgeq_f64(y, v_one));
+
+        let mut delta = vbslq_f64(m_low, d_low, d_mid);
+        delta = vbslq_f64(m_high, d_high, delta);
+        delta = vbslq_f64(m_oob, v_zero, delta);
+
+        let mapped = vaddq_f64(c, vmulq_f64(delta, v_span));
+        let clamped = vminq_f64(vmaxq_f64(mapped, v_zero), v_max);
+        let rounded = vrndmq_f64(vaddq_f64(clamped, v_half));
+        let mut out = [0.0f64; 2];
+        vst1q_f64(out.as_mut_ptr(), rounded);
+        dst[i] = out[0] as u16;
+        dst[i + 1] = out[1] as u16;
+        i += 2;
+    }
+    while i < len {
+        dst[i] = faded_color_luma_sample_scalar(
+            src[i],
+            black,
+            span,
+            max_sample,
+            shot_black,
+            shot_white,
+            low,
+            high,
+        );
+        i += 1;
+    }
+}
+
+/// Apply the piecewise-linear faded-color luma restoration curve across a
+/// slice using runtime-dispatched CPU SIMD with bit-exact scalar fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn faded_color_restore_luma_u16(
+    src: &[u16],
+    dst: &mut [u16],
+    black: f64,
+    span: f64,
+    max_sample: f64,
+    shot_black: f64,
+    shot_white: f64,
+    low: f64,
+    high: f64,
+    allow_simd: bool,
+) -> &'static str {
+    let len = src.len().min(dst.len());
+    if allow_simd && len >= 2 {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if len >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_luma_avx2(
+                        &src[..len],
+                        &mut dst[..len],
+                        black,
+                        span,
+                        max_sample,
+                        shot_black,
+                        shot_white,
+                        low,
+                        high,
+                    );
+                }
+                return faded_color_vector_backend(true);
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_luma_sse42(
+                        &src[..len],
+                        &mut dst[..len],
+                        black,
+                        span,
+                        max_sample,
+                        shot_black,
+                        shot_white,
+                        low,
+                        high,
+                    );
+                }
+                return "cpu_sse42";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: Arm64 NEON availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_luma_neon(
+                        &src[..len],
+                        &mut dst[..len],
+                        black,
+                        span,
+                        max_sample,
+                        shot_black,
+                        shot_white,
+                        low,
+                        high,
+                    );
+                }
+                return faded_color_vector_backend(true);
+            }
+        }
+    }
+    for i in 0..len {
+        dst[i] = faded_color_luma_sample_scalar(
+            src[i],
+            black,
+            span,
+            max_sample,
+            shot_black,
+            shot_white,
+            low,
+            high,
+        );
+    }
+    "cpu_scalar"
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_chroma_avx2(
+    cb_in: &[u16],
+    cr_in: &[u16],
+    t_in: &[f64],
+    cb_out: &mut [u16],
+    cr_out: &mut [u16],
+    center: f64,
+    chroma_span: f64,
+    max_sample: f64,
+    cast: [[f64; 2]; 2],
+    chroma_boost: f64,
+    pre_balanced_uv: Option<(&[f32], &[f32])>,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = cb_in
+        .len()
+        .min(cr_in.len())
+        .min(t_in.len())
+        .min(cb_out.len())
+        .min(cr_out.len());
+    let v_zero = _mm256_setzero_pd();
+    let v_one = _mm256_set1_pd(1.0);
+    let v_two = _mm256_set1_pd(2.0);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_abs_mask = _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let v_center = _mm256_set1_pd(center);
+    let v_cspan = _mm256_set1_pd(chroma_span);
+    let v_max = _mm256_set1_pd(max_sample);
+    let v_c0u = _mm256_set1_pd(cast[0][0]);
+    let v_c0v = _mm256_set1_pd(cast[0][1]);
+    let v_c1u = _mm256_set1_pd(cast[1][0]);
+    let v_c1v = _mm256_set1_pd(cast[1][1]);
+    let v_boost = _mm256_set1_pd(chroma_boost);
+
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let (u, v) = if let Some((pu, pv)) = pre_balanced_uv {
+            (
+                _mm256_set_pd(
+                    f64::from(pu[i + 3]),
+                    f64::from(pu[i + 2]),
+                    f64::from(pu[i + 1]),
+                    f64::from(pu[i]),
+                ),
+                _mm256_set_pd(
+                    f64::from(pv[i + 3]),
+                    f64::from(pv[i + 2]),
+                    f64::from(pv[i + 1]),
+                    f64::from(pv[i]),
+                ),
+            )
+        } else {
+            let t = _mm256_loadu_pd(t_in.as_ptr().add(i));
+            let omt = _mm256_sub_pd(v_one, t);
+            let cast_u = _mm256_add_pd(_mm256_mul_pd(v_c0u, omt), _mm256_mul_pd(v_c1u, t));
+            let cast_v = _mm256_add_pd(_mm256_mul_pd(v_c0v, omt), _mm256_mul_pd(v_c1v, t));
+            let cb = _mm256_set_pd(
+                f64::from(cb_in[i + 3]),
+                f64::from(cb_in[i + 2]),
+                f64::from(cb_in[i + 1]),
+                f64::from(cb_in[i]),
+            );
+            let cr = _mm256_set_pd(
+                f64::from(cr_in[i + 3]),
+                f64::from(cr_in[i + 2]),
+                f64::from(cr_in[i + 1]),
+                f64::from(cr_in[i]),
+            );
+            (
+                _mm256_sub_pd(_mm256_div_pd(_mm256_sub_pd(cb, v_center), v_cspan), cast_u),
+                _mm256_sub_pd(_mm256_div_pd(_mm256_sub_pd(cr, v_center), v_cspan), cast_v),
+            )
+        };
+        let abs_u = _mm256_and_pd(u, v_abs_mask);
+        let abs_v = _mm256_and_pd(v, v_abs_mask);
+        let max_uv = _mm256_max_pd(abs_u, abs_v);
+        let room = _mm256_max_pd(_mm256_sub_pd(v_one, _mm256_mul_pd(v_two, max_uv)), v_zero);
+        let gain = _mm256_add_pd(v_one, _mm256_mul_pd(v_boost, room));
+
+        let raw_cb = _mm256_add_pd(v_center, _mm256_mul_pd(_mm256_mul_pd(u, gain), v_cspan));
+        let raw_cr = _mm256_add_pd(v_center, _mm256_mul_pd(_mm256_mul_pd(v, gain), v_cspan));
+        let res_cb = _mm256_floor_pd(_mm256_add_pd(
+            _mm256_min_pd(_mm256_max_pd(raw_cb, v_zero), v_max),
+            v_half,
+        ));
+        let res_cr = _mm256_floor_pd(_mm256_add_pd(
+            _mm256_min_pd(_mm256_max_pd(raw_cr, v_zero), v_max),
+            v_half,
+        ));
+        let mut ocb = [0.0f64; 4];
+        let mut ocr = [0.0f64; 4];
+        _mm256_storeu_pd(ocb.as_mut_ptr(), res_cb);
+        _mm256_storeu_pd(ocr.as_mut_ptr(), res_cr);
+        for k in 0..4 {
+            cb_out[i + k] = ocb[k] as u16;
+            cr_out[i + k] = ocr[k] as u16;
+        }
+        i += 4;
+    }
+    while i < len {
+        let pre = pre_balanced_uv.map(|(pu, pv)| (pu[i], pv[i]));
+        let (oc, or) = faded_color_chroma_sample_scalar(
+            cb_in[i],
+            cr_in[i],
+            t_in[i],
+            center,
+            chroma_span,
+            max_sample,
+            cast,
+            chroma_boost,
+            pre,
+        );
+        cb_out[i] = oc;
+        cr_out[i] = or;
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_chroma_sse42(
+    cb_in: &[u16],
+    cr_in: &[u16],
+    t_in: &[f64],
+    cb_out: &mut [u16],
+    cr_out: &mut [u16],
+    center: f64,
+    chroma_span: f64,
+    max_sample: f64,
+    cast: [[f64; 2]; 2],
+    chroma_boost: f64,
+    pre_balanced_uv: Option<(&[f32], &[f32])>,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = cb_in
+        .len()
+        .min(cr_in.len())
+        .min(t_in.len())
+        .min(cb_out.len())
+        .min(cr_out.len());
+    let v_zero = _mm_setzero_pd();
+    let v_one = _mm_set1_pd(1.0);
+    let v_two = _mm_set1_pd(2.0);
+    let v_half = _mm_set1_pd(0.5);
+    let v_abs_mask = _mm_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let v_center = _mm_set1_pd(center);
+    let v_cspan = _mm_set1_pd(chroma_span);
+    let v_max = _mm_set1_pd(max_sample);
+    let v_c0u = _mm_set1_pd(cast[0][0]);
+    let v_c0v = _mm_set1_pd(cast[0][1]);
+    let v_c1u = _mm_set1_pd(cast[1][0]);
+    let v_c1v = _mm_set1_pd(cast[1][1]);
+    let v_boost = _mm_set1_pd(chroma_boost);
+
+    let mut i = 0usize;
+    while i + 2 <= len {
+        let (u, v) = if let Some((pu, pv)) = pre_balanced_uv {
+            (
+                _mm_set_pd(f64::from(pu[i + 1]), f64::from(pu[i])),
+                _mm_set_pd(f64::from(pv[i + 1]), f64::from(pv[i])),
+            )
+        } else {
+            let t = _mm_loadu_pd(t_in.as_ptr().add(i));
+            let omt = _mm_sub_pd(v_one, t);
+            let cast_u = _mm_add_pd(_mm_mul_pd(v_c0u, omt), _mm_mul_pd(v_c1u, t));
+            let cast_v = _mm_add_pd(_mm_mul_pd(v_c0v, omt), _mm_mul_pd(v_c1v, t));
+            let cb = _mm_set_pd(f64::from(cb_in[i + 1]), f64::from(cb_in[i]));
+            let cr = _mm_set_pd(f64::from(cr_in[i + 1]), f64::from(cr_in[i]));
+            (
+                _mm_sub_pd(_mm_div_pd(_mm_sub_pd(cb, v_center), v_cspan), cast_u),
+                _mm_sub_pd(_mm_div_pd(_mm_sub_pd(cr, v_center), v_cspan), cast_v),
+            )
+        };
+        let abs_u = _mm_and_pd(u, v_abs_mask);
+        let abs_v = _mm_and_pd(v, v_abs_mask);
+        let max_uv = _mm_max_pd(abs_u, abs_v);
+        let room = _mm_max_pd(_mm_sub_pd(v_one, _mm_mul_pd(v_two, max_uv)), v_zero);
+        let gain = _mm_add_pd(v_one, _mm_mul_pd(v_boost, room));
+
+        let raw_cb = _mm_add_pd(v_center, _mm_mul_pd(_mm_mul_pd(u, gain), v_cspan));
+        let raw_cr = _mm_add_pd(v_center, _mm_mul_pd(_mm_mul_pd(v, gain), v_cspan));
+        let res_cb = _mm_floor_pd(_mm_add_pd(
+            _mm_min_pd(_mm_max_pd(raw_cb, v_zero), v_max),
+            v_half,
+        ));
+        let res_cr = _mm_floor_pd(_mm_add_pd(
+            _mm_min_pd(_mm_max_pd(raw_cr, v_zero), v_max),
+            v_half,
+        ));
+        let mut ocb = [0.0f64; 2];
+        let mut ocr = [0.0f64; 2];
+        _mm_storeu_pd(ocb.as_mut_ptr(), res_cb);
+        _mm_storeu_pd(ocr.as_mut_ptr(), res_cr);
+        cb_out[i] = ocb[0] as u16;
+        cb_out[i + 1] = ocb[1] as u16;
+        cr_out[i] = ocr[0] as u16;
+        cr_out[i + 1] = ocr[1] as u16;
+        i += 2;
+    }
+    while i < len {
+        let pre = pre_balanced_uv.map(|(pu, pv)| (pu[i], pv[i]));
+        let (oc, or) = faded_color_chroma_sample_scalar(
+            cb_in[i],
+            cr_in[i],
+            t_in[i],
+            center,
+            chroma_span,
+            max_sample,
+            cast,
+            chroma_boost,
+            pre,
+        );
+        cb_out[i] = oc;
+        cr_out[i] = or;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn faded_color_restore_chroma_neon(
+    cb_in: &[u16],
+    cr_in: &[u16],
+    t_in: &[f64],
+    cb_out: &mut [u16],
+    cr_out: &mut [u16],
+    center: f64,
+    chroma_span: f64,
+    max_sample: f64,
+    cast: [[f64; 2]; 2],
+    chroma_boost: f64,
+    pre_balanced_uv: Option<(&[f32], &[f32])>,
+) {
+    use std::arch::aarch64::*;
+
+    let len = cb_in
+        .len()
+        .min(cr_in.len())
+        .min(t_in.len())
+        .min(cb_out.len())
+        .min(cr_out.len());
+    let v_zero = vdupq_n_f64(0.0);
+    let v_one = vdupq_n_f64(1.0);
+    let v_two = vdupq_n_f64(2.0);
+    let v_half = vdupq_n_f64(0.5);
+    let v_center = vdupq_n_f64(center);
+    let v_cspan = vdupq_n_f64(chroma_span);
+    let v_max = vdupq_n_f64(max_sample);
+    let v_c0u = vdupq_n_f64(cast[0][0]);
+    let v_c0v = vdupq_n_f64(cast[0][1]);
+    let v_c1u = vdupq_n_f64(cast[1][0]);
+    let v_c1v = vdupq_n_f64(cast[1][1]);
+    let v_boost = vdupq_n_f64(chroma_boost);
+
+    let mut i = 0usize;
+    while i + 2 <= len {
+        let (u, v) = if let Some((pu, pv)) = pre_balanced_uv {
+            let ua = [f64::from(pu[i]), f64::from(pu[i + 1])];
+            let va = [f64::from(pv[i]), f64::from(pv[i + 1])];
+            (vld1q_f64(ua.as_ptr()), vld1q_f64(va.as_ptr()))
+        } else {
+            let t = vld1q_f64(t_in.as_ptr().add(i));
+            let omt = vsubq_f64(v_one, t);
+            let cast_u = vaddq_f64(vmulq_f64(v_c0u, omt), vmulq_f64(v_c1u, t));
+            let cast_v = vaddq_f64(vmulq_f64(v_c0v, omt), vmulq_f64(v_c1v, t));
+            let cba = [f64::from(cb_in[i]), f64::from(cb_in[i + 1])];
+            let cra = [f64::from(cr_in[i]), f64::from(cr_in[i + 1])];
+            let cb = vld1q_f64(cba.as_ptr());
+            let cr = vld1q_f64(cra.as_ptr());
+            (
+                vsubq_f64(vdivq_f64(vsubq_f64(cb, v_center), v_cspan), cast_u),
+                vsubq_f64(vdivq_f64(vsubq_f64(cr, v_center), v_cspan), cast_v),
+            )
+        };
+        let max_uv = vmaxq_f64(vabsq_f64(u), vabsq_f64(v));
+        let room = vmaxq_f64(vsubq_f64(v_one, vmulq_f64(v_two, max_uv)), v_zero);
+        let gain = vaddq_f64(v_one, vmulq_f64(v_boost, room));
+
+        let raw_cb = vaddq_f64(v_center, vmulq_f64(vmulq_f64(u, gain), v_cspan));
+        let raw_cr = vaddq_f64(v_center, vmulq_f64(vmulq_f64(v, gain), v_cspan));
+        let res_cb = vrndmq_f64(vaddq_f64(vminq_f64(vmaxq_f64(raw_cb, v_zero), v_max), v_half));
+        let res_cr = vrndmq_f64(vaddq_f64(vminq_f64(vmaxq_f64(raw_cr, v_zero), v_max), v_half));
+        let mut ocb = [0.0f64; 2];
+        let mut ocr = [0.0f64; 2];
+        vst1q_f64(ocb.as_mut_ptr(), res_cb);
+        vst1q_f64(ocr.as_mut_ptr(), res_cr);
+        cb_out[i] = ocb[0] as u16;
+        cb_out[i + 1] = ocb[1] as u16;
+        cr_out[i] = ocr[0] as u16;
+        cr_out[i + 1] = ocr[1] as u16;
+        i += 2;
+    }
+    while i < len {
+        let pre = pre_balanced_uv.map(|(pu, pv)| (pu[i], pv[i]));
+        let (oc, or) = faded_color_chroma_sample_scalar(
+            cb_in[i],
+            cr_in[i],
+            t_in[i],
+            center,
+            chroma_span,
+            max_sample,
+            cast,
+            chroma_boost,
+            pre,
+        );
+        cb_out[i] = oc;
+        cr_out[i] = or;
+        i += 1;
+    }
+}
+
+/// Apply faded-color chroma white balance and hue-preserving saturation recovery
+/// across a slice using runtime-dispatched CPU SIMD with bit-exact scalar fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn faded_color_restore_chroma_u16(
+    cb_in: &[u16],
+    cr_in: &[u16],
+    t_in: &[f64],
+    cb_out: &mut [u16],
+    cr_out: &mut [u16],
+    center: f64,
+    chroma_span: f64,
+    max_sample: f64,
+    cast: [[f64; 2]; 2],
+    chroma_boost: f64,
+    pre_balanced_uv: Option<(&[f32], &[f32])>,
+    allow_simd: bool,
+) -> &'static str {
+    let len = cb_in
+        .len()
+        .min(cr_in.len())
+        .min(t_in.len())
+        .min(cb_out.len())
+        .min(cr_out.len());
+    let pre = pre_balanced_uv.filter(|(pu, pv)| pu.len() >= len && pv.len() >= len);
+    if allow_simd && len >= 2 {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if len >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_chroma_avx2(
+                        &cb_in[..len],
+                        &cr_in[..len],
+                        &t_in[..len],
+                        &mut cb_out[..len],
+                        &mut cr_out[..len],
+                        center,
+                        chroma_span,
+                        max_sample,
+                        cast,
+                        chroma_boost,
+                        pre,
+                    );
+                }
+                return faded_color_vector_backend(true);
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_chroma_sse42(
+                        &cb_in[..len],
+                        &cr_in[..len],
+                        &t_in[..len],
+                        &mut cb_out[..len],
+                        &mut cr_out[..len],
+                        center,
+                        chroma_span,
+                        max_sample,
+                        cast,
+                        chroma_boost,
+                        pre,
+                    );
+                }
+                return "cpu_sse42";
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: Arm64 NEON availability verified via runtime feature detection.
+                unsafe {
+                    faded_color_restore_chroma_neon(
+                        &cb_in[..len],
+                        &cr_in[..len],
+                        &t_in[..len],
+                        &mut cb_out[..len],
+                        &mut cr_out[..len],
+                        center,
+                        chroma_span,
+                        max_sample,
+                        cast,
+                        chroma_boost,
+                        pre,
+                    );
+                }
+                return faded_color_vector_backend(true);
+            }
+        }
+    }
+    for i in 0..len {
+        let p = pre.map(|(pu, pv)| (pu[i], pv[i]));
+        let (oc, or) = faded_color_chroma_sample_scalar(
+            cb_in[i],
+            cr_in[i],
+            t_in[i],
+            center,
+            chroma_span,
+            max_sample,
+            cast,
+            chroma_boost,
+            p,
+        );
+        cb_out[i] = oc;
+        cr_out[i] = or;
+    }
+    "cpu_scalar"
 }

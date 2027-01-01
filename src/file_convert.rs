@@ -2274,14 +2274,55 @@ fn write_wav_input(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Header metadata read from a RIFF WAVE file, including full
+/// `WAVEFORMATEXTENSIBLE` fields (`wValidBitsPerSample`, `dwChannelMask`,
+/// and validated `SubFormat` GUID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbeInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bits: u16,
+    pub valid_bits: u16,
+    pub channel_mask: u32,
+    pub is_float: bool,
+    pub frames: u64,
+}
+
+/// Inspects a RIFF WAVE header (`WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE`)
+/// without decoding sample frames.
+pub fn probe_wav_info(path: &Path) -> R<WavProbeInfo> {
+    let wave = pcm::Wave::open(path)?;
+    Ok(WavProbeInfo {
+        sample_rate: wave.rate,
+        channels: wave.channels,
+        container_bits: wave.container_bits,
+        valid_bits: wave.valid_bits,
+        channel_mask: wave.channel_mask,
+        is_float: wave.is_float,
+        frames: (wave.samples / usize::from(wave.channels)) as u64,
+    })
+}
+
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM (`WAVEFORMATEX`),
+/// 16-bit PCM, 24-bit and 32-bit integer PCM, and 32-bit IEEE 754 float across
+/// both `WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE` headers.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
     let mut wave = pcm::Wave::open(path)?;
+    // Widen 8-bit unsigned PCM losslessly to signed 16-bit PCM (v << 8),
+    // matching the 16/24-bit signed PCM internal pipeline (RFC 9639 frame
+    // header sample-size codes 0x04 and 0x06).
+    let out_bits = if wave.bits < 16 {
+        16
+    } else if wave.valid_bits <= 16 && wave.bits == 24 {
+        16
+    } else {
+        wave.bits
+    };
     Ok((
         wave.rate,
         wave.channels,
-        wave.bits,
-        wave.read(wave.samples, wave.bits)?,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
     ))
 }
 

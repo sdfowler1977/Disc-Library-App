@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::actor_director_search_core;
+pub use disc_library::subtitle_search;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
@@ -39,6 +40,29 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn subtitle_search_settings_are_typed_and_offline_by_default() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_bool("subtitle_search.online"), Ok(false));
+    assert_eq!(registry.get_int("subtitle_search.workers"), Ok(0));
+    for (key, value) in [
+        ("subtitle_search.service", SettingValue::Text("subtitles.json".into())),
+        ("subtitle_search.language", SettingValue::Text("pt-BR".into())),
+        ("subtitle_search.workers", SettingValue::Int(513)),
+        ("subtitle_search.identity", SettingValue::Text("require".into())),
+        ("subtitle_search.delivery", SettingValue::Text("embed".into())),
+        ("subtitle_search.resource_mode", SettingValue::Text("yolo".into())),
+        ("subtitle_search.timeout_ms", SettingValue::Int(9000)),
+        ("subtitle_search.max_bytes", SettingValue::Int(1000000)),
+        ("subtitle_search.online", SettingValue::Bool(true)),
+    ] {
+        registry.set_user(key, value.clone()).unwrap();
+        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
+    }
+    assert!(registry.set_user("subtitle_search.timeout_ms", SettingValue::Int(0)).is_err());
+    assert!(registry.set_user("subtitle_search.delivery", SettingValue::Text("erase".into())).is_err());
+}
 
 #[test]
 fn b_frame_setting_matches_the_encoder_field_range() {
@@ -3774,6 +3798,34 @@ fn library_tag_naming_preferences_round_trip_without_the_library_folder() {
         "workers":4,
         "template":"{title}",
         "folder_template":"{title} ({year})"
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
+fn portable_device_transfer_preferences_round_trip_without_selections() {
+    let mut reg = SettingsRegistry::new();
+    let key = "portable_device_transfer";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["format"], "source");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["verify"], true);
+    assert!(defaults.get("items").is_none());
+    assert!(defaults.get("destination").is_none());
+    let options = json!({
+        "format": "mp4",
+        "height": 720,
+        "folder_template": "{show}/{title}",
+        "file_template": "{title}",
+        "include_subtitles": false,
+        "include_artwork": true,
+        "collision": "fail",
+        "verify": false,
+        "workers": 3,
+        "reserve_bytes": 1024
     });
     reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
     let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();

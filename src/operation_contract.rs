@@ -13,6 +13,16 @@ fn record(properties: Value) -> Value {
 }
 
 #[inline(never)]
+fn properties_subtitle_search(_name: &str, props: &mut Value) {
+    for key in ["source", "service", "title", "language", "match_id", "output"] {
+        props[key]["minLength"] = json!(1);
+    }
+    // Positive timeout (>= 1 ms) and u32 wire width for Request::year (0..=u32::MAX).
+    props["timeout_ms"]["minimum"] = json!(1);
+    props["year"]["maximum"] = json!(u32::MAX);
+}
+
+#[inline(never)]
 fn properties_library_playlists(_name: &str, props: &mut Value) {
     props["items"] = json!({"type":"array","items":{"oneOf":[
         {"type":"string","minLength":1},
@@ -69,6 +79,38 @@ fn properties_keyframe_restoration(_name: &str, props: &mut Value) {
     let mut cut = record(json!({"frame":positive}));
     cut["required"] = json!(["frame"]);
     props["cuts"] = json!({"type":"array","items":{"anyOf":[positive,cut]}});
+}
+
+#[inline(never)]
+fn properties_teleprompter_overlay(_name: &str, props: &mut Value) {
+    // 32-bit unsigned field representation (`0..=u32::MAX` = 4,294,967,295),
+    // matching Rust `u32` and ISO/IEC 14496-12 32-bit unsigned box fields.
+    for key in [
+        "margin_left",
+        "margin_right",
+        "margin_top",
+        "margin_bottom",
+        "fps",
+        "workers",
+    ] {
+        props[key] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    }
+    props["workers"]["description"] = json!("Worker count. Zero selects automatic scheduling.");
+    props["codec"]["description"] =
+        json!("Output video codec. Soundtracks keep their original encoding.");
+    props["container"]["description"] = json!("Output container, independent of the filename.");
+    // ITU-T H.264 §7.4.2.2 / ITU-T H.265 §7.4.3.3.1: 8-bit luma QP range `0..=51`.
+    props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+    // Strictly positive millisecond duration (`>= 1`).
+    props["duration_ms"] = json!({"type":"integer","minimum":1});
+    // Positive 32-bit unsigned field representation (`1..=u32::MAX`).
+    for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
+        props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    }
+    props["fps"]["description"] =
+        json!("Rate numerator. Zero keeps source timing or uses 30 fps for live display.");
+    props["fps_den"]["description"] = json!("Rate denominator, for example 1001 with fps 30000.");
+    props["session"]["description"] = json!("Named live overlay. Start and status publish the current transparent frame. Render and preview can use the session script and clock.");
 }
 
 #[inline(never)]
@@ -983,6 +1025,43 @@ fn properties_teletext_subtitles(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
+fn properties_faded_color_restoration(_name: &str, props: &mut Value) {
+    // Settings::validate defines unit fractions 0..1, percentiles 0..100,
+    // and nonnegative seconds. Zero selects automatic workers/cache or
+    // lossless coding. Encoder bitrate uses u32. A path needs one character.
+    // Positive chroma dimensions follow YuvPicture (u32). The previous minimum
+    // was 16 samples per axis at 486cf20d, src/faded_color_restoration.rs:827.
+    props["min_chroma_tile"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX,
+        "default":disc_library::faded_color_restoration::DEFAULT_MIN_CHROMA_TILE,
+        "description":"Minimum width and height in chroma samples for GPU/NPU color balancing"});
+    for key in [
+        "strength",
+        "balance_strength",
+        "contrast_strength",
+        "color_strength",
+        "target_black",
+        "target_white",
+        "target_chroma",
+        "neutral_radius",
+        "lighting_protection",
+        "cut_threshold",
+        "drift_tracking",
+    ] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":1});
+    }
+    for key in ["black_percentile", "white_percentile"] {
+        props[key] = json!({"type":"number","minimum":0,"maximum":100});
+    }
+    props["temporal_smoothing"] = json!({"type":"number","minimum":0,"description":"Time constant in seconds, zero disables smoothing"});
+    props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero selects automatic CPU scheduling; positive values request that many workers"});
+    props["read_cache_frames"] = json!({"type":"integer","minimum":0,"description":"Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"});
+    props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"],"description":"Compute accelerator policy (auto schedules compatible GPU/NPU/media/SIMD accelerators by default with deterministic CPU fallback)"});
+    props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Zero selects lossless video"});
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+}
+
+#[inline(never)]
 fn properties_rolling_shutter(_name: &str, props: &mut Value) {
     props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
@@ -1154,6 +1233,7 @@ fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("subtitle_search", properties_subtitle_search),
     ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
     (
@@ -1167,6 +1247,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
         properties_generation_loss_detection,
     ),
     ("keyframe_restoration", properties_keyframe_restoration),
+    ("teleprompter_overlay", properties_teleprompter_overlay),
     ("combing_detection", properties_combing_detection),
     ("save_locations", properties_save_locations),
     ("watch_state", properties_watch_state),
@@ -1229,6 +1310,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ),
     ("midi_control", properties_midi_control),
     ("render_queue", properties_render_queue),
+    ("faded_color_restoration", properties_faded_color_restoration),
     ("rolling_shutter", properties_rolling_shutter),
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
@@ -1250,6 +1332,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "faded_color_restoration" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     if name == "audio_tremolo" {
         schema["required"] = json!(["source", "output"]);
         schema["additionalProperties"] = json!(false);
@@ -1288,7 +1374,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "subtitle_search" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {

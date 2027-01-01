@@ -12514,6 +12514,34 @@ fn operation_tool_library_tag_naming(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_portable_device_transfer(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::portable_device_transfer::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "items":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+        "playlist":{"type":"string"},
+        "collection":{"type":"string"},
+        "profile":{"type":"string"},
+        "name":{"type":"string"},
+        "destination":{"type":"string","minLength":1},
+        "format":{"type":"string","enum":crate::portable_device_transfer::FORMATS},
+        // `file_convert::ConvertRequest::height` is `u32` (ISO/IEC 14496-12 / Matroska 32-bit picture height).
+        "height":{"type":"integer","minimum":0,"maximum":u32::MAX},
+        "folder_template":{"type":"string"},
+        "file_template":{"type":"string"},
+        "include_subtitles":{"type":"boolean"},
+        "include_artwork":{"type":"boolean"},
+        "collision":{"type":"string","enum":crate::portable_device_transfer::COLLISIONS},
+        "verify":{"type":"boolean"},
+        "restart":{"type":"boolean"},
+        "workers":{"type":"integer","minimum":0},
+        "reserve_bytes":{"type":"integer","minimum":0}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_library_export(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12897,6 +12925,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
     (crate::media_version_grouping::NAME, operation_tool_media_version_grouping),
     (crate::library_tag_naming::NAME, operation_tool_library_tag_naming),
+    (crate::portable_device_transfer::NAME, operation_tool_portable_device_transfer),
     ("library_export", operation_tool_library_export),
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
@@ -13043,8 +13072,17 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "faded_color_restoration" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::faded_color_media::operation(&merged, Some(cancel));
+        }
         if k == "keyframe_restoration" {
             return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+        }
+        if k == "teleprompter_overlay" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teleprompter_operation(&merged, Some(cancel));
         }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13060,6 +13098,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_declipping_media::operation(&merged, Some(cancel));
         }
+        if k == "vc3_codec" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::vc3_codec::operation_with_cancel(&merged, Some(cancel));
+        }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13073,6 +13116,16 @@ impl App for Desktop {
                 &crate::engine_cli::library_catalog_config(),
                 cancel,
             );
+        }
+        if k == crate::portable_device_transfer::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            let raw = crate::portable_device_transfer::operation_json(
+                &merged.to_string(),
+                Some(cancel),
+            )?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("portable_device_transfer response: {e}"));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
