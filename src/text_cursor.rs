@@ -368,8 +368,10 @@ impl App {
         }
     }
 
-    /// Whether the currently focused field holds a masked secret (`passphrase`
-    /// or `stream_key`) whose contents must not be published to external IMEs.
+    /// Whether the currently focused field holds a masked secret (`:secret`
+    /// widget field such as `passphrase`, `stream_key`, `backup_stream_key`,
+    /// or `source_auth_token`) whose contents must not be published to
+    /// external IMEs.
     #[allow(dead_code)]
     fn is_sensitive_text_field(&self) -> bool {
         if self.pb_open || self.hk_open || self.midi_open {
@@ -381,7 +383,7 @@ impl App {
             } else {
                 self.operation.dynamic_editing.as_str()
             };
-            return key == "passphrase" || key == "stream_key";
+            return crate::ui::is_secret_operation_field(self.operation.kind, key);
         }
         false
     }

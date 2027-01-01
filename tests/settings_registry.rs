@@ -5097,6 +5097,73 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         )
         .is_err());
 
+    // Plaintext credentials in library.credits.sources_json or operation defaults are refused
+    // and the rejected secret is never echoed in the error message.
+    let secret_probe = "secret_registry_probe_5512";
+    let plaintext_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "auth_header": "X-Catalog-Token",
+        "auth_token": secret_probe,
+        "enabled": true
+    }])
+    .to_string();
+    let err = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(plaintext_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret_probe), "settings error echoed secret: {err}");
+
+    let alias_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "source_auth_token": secret_probe
+    }])
+    .to_string();
+    let err_alias = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(alias_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err_alias.contains(secret_probe),
+        "settings error echoed source_auth_token: {err_alias}"
+    );
+
+    let default_secret_err = reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(json!({"source_auth_token": secret_probe}).to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !default_secret_err.contains(secret_probe),
+        "operation default error echoed secret: {default_secret_err}"
+    );
+
+    // Protected source metadata references round-trip cleanly without raw tokens.
+    let protected_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "format": "json",
+        "auth_header": "X-Catalog-Token",
+        "has_auth_token": true,
+        "auth_token_ref": "metadata_source:auth_feed",
+        "enabled": true
+    }])
+    .to_string();
+    reg.set_user(
+        "library.credits.sources_json",
+        SettingValue::Text(protected_sources),
+    )
+    .unwrap();
+
     // Round-trip serialization preserves user settings intact.
     let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
     assert_eq!(

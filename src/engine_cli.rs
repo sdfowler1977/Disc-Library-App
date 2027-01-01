@@ -8945,6 +8945,7 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             let mut document: Value =
                 serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
+            migrate_metadata_credentials_in_studio_document(&crate::queue::home(), &path, &mut document);
             let persisted = persisted_encode_devices(&document);
             let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
                 .or_else(|error| {
@@ -9045,6 +9046,73 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         }
     }
     Ok(reg)
+}
+
+/// Migrate any legacy plaintext `auth_token` fields in `library.credits.sources_json`
+/// inside `studio.json` into the encrypted credential vault without losing any
+/// configured metadata sources.
+///
+/// If vault persistence fails, `studio.json` on disk is left untouched (so no
+/// credentials are lost) while the in-memory document is still sanitized so
+/// plaintext tokens are never echoed through settings UI, CLI, or RPC.
+fn migrate_metadata_credentials_in_studio_document(
+    data_dir: &Path,
+    studio_path: &Path,
+    document: &mut Value,
+) {
+    let mut migrated_any = false;
+    let mut migration_failed = false;
+    for layer in ["profile", "overrides"] {
+        let Some(raw) = document
+            .get(layer)
+            .and_then(|v| v.get("library.credits.sources_json"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !disc_library::actor_director_search_core::has_legacy_plaintext_tokens(&raw) {
+            continue;
+        }
+        match disc_library::actor_director_search_core::migrate_sources_json_to_vault(&raw, data_dir)
+        {
+            Ok(Some(migrated)) => {
+                if let Some(map) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                    map.insert(
+                        "library.credits.sources_json".to_owned(),
+                        Value::String(migrated),
+                    );
+                    migrated_any = true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                migration_failed = true;
+                if let Some(map) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                    map.insert(
+                        "library.credits.sources_json".to_owned(),
+                        Value::String(
+                            disc_library::actor_director_search_core::sanitize_sources_json(&raw),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if migrated_any && !migration_failed {
+        let _ = crate::queue::save(studio_path, &document.to_string());
+    }
+}
+
+/// Prune orphaned metadata source credentials from the encrypted vault after a
+/// `library.credits.sources_json` write or reset.
+pub(crate) fn prune_metadata_credentials_for_sources_json(raw: &str) -> R<()> {
+    let sources = disc_library::actor_director_search_core::validate_sources_json(raw)?;
+    let _ = disc_library::actor_director_search_core::prune_metadata_credentials(
+        &crate::queue::home(),
+        &sources,
+    )?;
+    Ok(())
 }
 
 /// Persist the shared `studio.json` registry document under `studio.lock`,
@@ -15799,6 +15867,14 @@ pub fn settings_command(args: &[String]) -> R<String> {
                                     crate::streaming_outputs::sanitize_state_text(text),
                                 );
                             }
+                        } else if row.key == "library.credits.sources_json" {
+                            if let Some(text) = j.get("value").and_then(Value::as_str) {
+                                j["value"] = Value::String(
+                                    disc_library::actor_director_search_core::sanitize_sources_json(
+                                        text,
+                                    ),
+                                );
+                            }
                         }
                         j
                     })
@@ -15815,6 +15891,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if row.key == "streaming_outputs" {
                 if let Some(text) = j.get("value").and_then(Value::as_str) {
                     j["value"] = Value::String(crate::streaming_outputs::sanitize_state_text(text));
+                }
+            } else if row.key == "library.credits.sources_json" {
+                if let Some(text) = j.get("value").and_then(Value::as_str) {
+                    j["value"] = Value::String(
+                        disc_library::actor_director_search_core::sanitize_sources_json(text),
+                    );
                 }
             }
             j
@@ -15944,6 +16026,10 @@ pub fn settings_command(args: &[String]) -> R<String> {
                         let _ = prune_streaming_outputs_secrets(&parsed);
                     }
                 }
+            } else if final_row.key == "library.credits.sources_json" {
+                if let Some(raw) = final_row.value.as_text() {
+                    let _ = prune_metadata_credentials_for_sources_json(raw);
+                }
             }
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
@@ -15964,7 +16050,15 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if final_row.key.starts_with("hardware_decode.") {
                 sync_hardware_decode_settings()?;
             }
-            view_to_json(&final_row)
+            let mut out = view_to_json(&final_row);
+            if final_row.key == "library.credits.sources_json" {
+                if let Some(text) = out.get("value").and_then(Value::as_str) {
+                    out["value"] = Value::String(
+                        disc_library::actor_director_search_core::sanitize_sources_json(text),
+                    );
+                }
+            }
+            out
         }
     };
     Ok(value.to_string())
