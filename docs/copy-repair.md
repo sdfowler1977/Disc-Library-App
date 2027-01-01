@@ -21,8 +21,10 @@ Every repaired region carries one of three explicit proofs:
    A candidate's adjacent `<copy>.sha256` file is never trusted because an
    arbitrary corrupted file can carry a self-consistent checksum.
 2. `consensus` — Strict multi-copy majority voting where at least two distinct
-   physical candidate files (deduplicated by file identity so aliases or
-   symlinks cannot double-vote, and excluding the source itself) agree on the
+   physical candidate files (deduplicated by OS file identity — `(dev, ino)` on
+   Unix and `(volume_serial_number, file_index)` via
+   `GetFileInformationByHandle` on Windows — so hard links, symlinks, or path
+   aliases cannot double-vote, and excluding the source itself) agree on the
    replacement block's SHA-256 digest and strictly outvote both the source and
    every competing candidate value, with no ties (Triple/N-Modular Redundancy
    majority voting: von Neumann 1956; Lyons & Vanderkulk 1962, *IBM J. Res.
@@ -47,10 +49,13 @@ published standard or mathematical definition:
 
 | Constant / Bound | Value | Reference |
 | --- | --- | --- |
-| `DEFAULT_BLOCK_SIZE` | `2048` bytes | **ECMA-119 / ISO/IEC 9660 §6.2.1**, **ECMA-267 (DVD-ROM) §13.1**, **OSTA UDF 2.60 §2.1.4** (optical disc logical sector size) |
-| `MIN_BLOCK_SIZE`, `MIN_IO_CHUNK` | `512` bytes | **INCITS 529 (ATA/ATAPI ACS-3) §3.1.118**, **ISO/IEC 14776-324 (SCSI SBC-4) §4.2**, **POSIX.1-2017 `<sys/stat.h>`** (storage logical sector size) |
+| `DEFAULT_BLOCK_SIZE`, `SIDECAR_READ_CHUNK` | `2048` bytes | **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §6.2.1**, **ECMA-267 (DVD-ROM) §13.1**, **OSTA UDF 2.60 §2.1.4** (optical disc logical sector size) |
+| `MIN_BLOCK_SIZE` | `1` byte | Smallest positive integer byte count that partitions a file (`ceil(size / block_size)`; division by `0` is mathematically undefined). No upper cap. |
+| `MIN_IO_CHUNK` | `1` byte | Smallest non-zero byte buffer required for `Read::read` to make forward streaming progress (paired comparison buffers require `2` bytes so each half is `>= 1` byte). |
 | `MIN_MATCH_PERCENT`, `DEFAULT_MIN_MATCH_PERCENT` | `51`% | Smallest whole percentage strictly greater than `50%` (`> 1/2`), mathematical strict-majority quorum (von Neumann 1956, *Automata Studies*; Lyons & Vanderkulk 1962, *IBM J. Res. Dev.* 6(2), 200–209; Boyer & Moore 1991, *MJRTY*). Pre-filter only when no source SHA-256 digest matches. |
 | `MAX_MATCH_PERCENT` | `100`% | **ISO 80000-1 §6.5.5** (`100% = 1`, unity) |
+| `consensus` quorum | `>= 2` distinct physical copies | Strict majority over the source (`source_votes >= 1`) and every competing candidate value requires at least `2` agreeing distinct physical candidate copies (von Neumann 1956; Lyons & Vanderkulk 1962). |
+| `workers` | `0` (auto) or `>= 1` (uncapped) | `0` selects measured host parallelism per R4/R16: Standard `(cores / 2).max(2).min(cores)`, Performance `cores.saturating_sub(1).max(1)`, YOLO `cores`. Any explicit `workers >= 1` is honoured verbatim without an upper cap. |
 | `SHA256_BYTES` / `SHA256_HEX_CHARS` | `32` bytes / `64` hex chars | **NIST FIPS 180-4 §1, §6.2** (SHA-256 256-bit message digest) |
 | `MAX_UTF8_CHAR_BYTES` | `4` bytes | **RFC 3629 §3**, **The Unicode Standard §3.9** (maximum UTF-8 codepoint sequence length) |
 | `MAX_U64_DECIMAL_DIGITS` | `20` chars | Base-10 digit width of `u64::MAX` (`18446744073709551615`) |

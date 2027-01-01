@@ -9866,8 +9866,8 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "copy_repair.block_size", "Sector comparison size in bytes (default 2048 per ECMA-119/ISO 9660, ECMA-267 DVD-ROM, OSTA UDF 2.60; minimum 512 per INCITS 529 ACS-3, ISO/IEC 14776-324 SBC-4, POSIX.1-2017)", ValueType::Int, Unit::Bytes,
-        DefaultSpec::Int(2048), Rule::MinInt { min: 512 }, BOTH_MODES, 2,
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,

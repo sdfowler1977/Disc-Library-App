@@ -739,7 +739,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
     assert_eq!(properties["overwrite"]["type"], json!("boolean"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
     assert_eq!(properties["workers"]["minimum"], json!(0));
-    assert_eq!(properties["block_size"]["minimum"], json!(512));
+    assert_eq!(properties["block_size"]["minimum"], json!(1));
     assert!(
         properties["block_size"].get("maximum").is_none(),
         "block_size must not have an artificial 64 MiB cap"
@@ -1404,4 +1404,104 @@ fn unproven_candidates_and_self_asserted_sidecars_cannot_corrupt_over_cli_and_rp
     assert_eq!(rep["written"], json!(true));
     assert_eq!(rep["copies"][0]["sidecar_verified"], json!(true));
     assert_eq!(fs::read(&good_out).unwrap(), intact);
+}
+
+#[test]
+fn hard_link_alias_cannot_forge_consensus_and_sub_512_block_size_repairs_via_cli() {
+    let dir = Scratch::new("hard-link-and-small-block");
+    let root = dir.path();
+    let data = dir.data();
+
+    // 1. One candidate plus a hard-link alias of that same physical file must
+    // never produce a consensus proof or write an output file.
+    let mut intact = Vec::with_capacity(6 * 2048);
+    for idx in 0..(6 * 2048usize) {
+        intact.push((idx.wrapping_mul(37).wrapping_add(11)) as u8);
+    }
+    let mut corrupt = intact.clone();
+    corrupt[2 * 2048..3 * 2048].fill(0xee);
+    let source = write(&root.join("source.bin"), &intact);
+    let candidate = write(&root.join("cand.bin"), &corrupt);
+    let candidate_link = root.join("cand-hardlink.bin");
+    fs::hard_link(&candidate, &candidate_link).unwrap();
+    let forged_out = root.join("forged-output.bin");
+
+    let preview = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [candidate.to_string_lossy(), candidate_link.to_string_lossy()],
+            "output": forged_out.to_string_lossy(),
+            "action": "preview",
+        }),
+    );
+    assert_eq!(preview["blocks"]["repaired"], json!(0));
+    assert_eq!(preview["blocks"]["unrecoverable"], json!(1));
+    assert_eq!(preview["bytes_recovered"], json!(0));
+
+    let refused = cli_fails(
+        &data,
+        &[
+            "--copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [candidate.to_string_lossy(), candidate_link.to_string_lossy()],
+                "output": forged_out.to_string_lossy(),
+                "action": "repair",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refused.contains("can be verified and repaired"),
+        "{refused}"
+    );
+    assert!(!forged_out.exists());
+
+    // 2. Sub-512 block sizes (down to 1 byte) repair cleanly through the CLI,
+    // while block_size=0 is rejected.
+    let small_intact: Vec<u8> = (0u8..128)
+        .map(|i| i.wrapping_mul(29).wrapping_add(7))
+        .collect();
+    let mut small_damaged = small_intact.clone();
+    small_damaged[17] ^= 0xff;
+    small_damaged[93] ^= 0xaa;
+    let small_src = write(&root.join("small.bin"), &small_damaged);
+    let small_a = write(&root.join("small-a.bin"), &small_intact);
+    let small_b = write(&root.join("small-b.bin"), &small_intact);
+    let small_out = root.join("small-repaired.bin");
+
+    let repaired = repair_cli(
+        &data,
+        json!({
+            "source": small_src.to_string_lossy(),
+            "copies": [small_a.to_string_lossy(), small_b.to_string_lossy()],
+            "output": small_out.to_string_lossy(),
+            "action": "repair",
+            "block_size": 1,
+        }),
+    );
+    assert_eq!(repaired["block_size"], json!(1));
+    assert_eq!(repaired["written"], json!(true));
+    assert_eq!(repaired["blocks"]["repaired"], json!(2));
+    assert_eq!(repaired["bytes_recovered"], json!(2));
+    assert_eq!(fs::read(&small_out).unwrap(), small_intact);
+
+    let zero_block_err = cli_fails(
+        &data,
+        &[
+            "--copy-repair",
+            &json!({
+                "source": small_src.to_string_lossy(),
+                "copies": [small_a.to_string_lossy()],
+                "block_size": 0,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        zero_block_err.contains("block_size")
+            && (zero_block_err.contains("out of range") || zero_block_err.contains("at least 1")),
+        "{zero_block_err}"
+    );
 }

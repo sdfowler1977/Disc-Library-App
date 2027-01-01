@@ -739,7 +739,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
     assert_eq!(properties["overwrite"]["type"], json!("boolean"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
     assert_eq!(properties["workers"]["minimum"], json!(0));
-    assert_eq!(properties["block_size"]["minimum"], json!(512));
+    assert_eq!(properties["block_size"]["minimum"], json!(1));
     assert!(
         properties["block_size"].get("maximum").is_none(),
         "the operation does not publish an artificial block-size ceiling"
@@ -1034,4 +1034,71 @@ fn verified_route_refuses_unproven_corrupt_candidates_and_self_consistent_sideca
     assert_eq!(repaired["written"], json!(true));
     assert_eq!(repaired["media"]["playable"], json!(true));
     assert_eq!(fs::read(&mpg_out).unwrap(), intact);
+}
+
+#[test]
+fn verified_route_rejects_hard_link_consensus_and_supports_sub_512_block_sizes() {
+    let dir = Scratch::new("verified-hard-link-and-small-block");
+    let root = dir.path();
+    let data = dir.data();
+
+    // Hard link alias of one candidate copy cannot forge consensus.
+    let mut intact = Vec::with_capacity(6 * 2048);
+    for idx in 0..(6 * 2048usize) {
+        intact.push((idx.wrapping_mul(41).wrapping_add(13)) as u8);
+    }
+    let mut corrupt = intact.clone();
+    corrupt[2 * 2048..3 * 2048].fill(0xdd);
+    let source = write(&root.join("source.bin"), &intact);
+    let candidate = write(&root.join("cand.bin"), &corrupt);
+    let candidate_link = root.join("cand-hardlink.bin");
+    fs::hard_link(&candidate, &candidate_link).unwrap();
+    let forged_out = root.join("forged-output.bin");
+
+    let refused = cli_fails(
+        &data,
+        &[
+            "--verified-copy-repair",
+            &json!({
+                "source": source.to_string_lossy(),
+                "copies": [candidate.to_string_lossy(), candidate_link.to_string_lossy()],
+                "output": forged_out.to_string_lossy(),
+                "action": "repair",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refused.contains("can be verified and repaired"),
+        "{refused}"
+    );
+    assert!(!forged_out.exists());
+
+    // Sub-512 block size (64 bytes) repairs cleanly via verified_copy_repair.
+    let small_intact: Vec<u8> = (0..(8 * 64usize))
+        .map(|i| (i.wrapping_mul(19).wrapping_add(5)) as u8)
+        .collect();
+    let mut small_damaged = small_intact.clone();
+    small_damaged[64..128].fill(0);
+    let small_src = write(&root.join("small64.bin"), &small_damaged);
+    let small_a = write(&root.join("small64-a.bin"), &small_intact);
+    let small_b = write(&root.join("small64-b.bin"), &small_intact);
+    let small_out = root.join("small64-repaired.bin");
+
+    let repaired = repair_cli(
+        &data,
+        json!({
+            "source": small_src.to_string_lossy(),
+            "copies": [small_a.to_string_lossy(), small_b.to_string_lossy()],
+            "output": small_out.to_string_lossy(),
+            "action": "repair",
+            "block_size": 64,
+        }),
+    );
+    assert_eq!(repaired["operation"], json!("verified_copy_repair"));
+    assert_eq!(repaired["block_size"], json!(64));
+    assert_eq!(repaired["written"], json!(true));
+    assert_eq!(repaired["blocks"]["repaired"], json!(1));
+    assert_eq!(repaired["bytes_recovered"], json!(64));
+    assert_eq!(fs::read(&small_out).unwrap(), small_intact);
 }

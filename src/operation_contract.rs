@@ -1015,8 +1015,8 @@ fn properties_copy_repair(_name: &str, props: &mut Value) {
     });
     props["block_size"] = json!({
         "type": "integer",
-        "minimum": 512,
-        "description": "The measured sector size in bytes (default 2048 per ECMA-119/ISO 9660, ECMA-267 DVD-ROM, OSTA UDF 2.60; minimum 512 per INCITS 529 ACS-3, ISO/IEC 14776-324 SBC-4, POSIX.1-2017)."
+        "minimum": 1,
+        "description": "The comparison block size in bytes (minimum 1 byte, smallest positive integer partition size; default 2048 bytes per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, and OSTA UDF 2.60; no upper cap)."
     });
     props["min_match_percent"] = json!({
         "type": "integer",

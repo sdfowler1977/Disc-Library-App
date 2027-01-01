@@ -46,14 +46,14 @@ pub type R<T> = Result<T, String>;
 /// The registered operation name.
 pub const OPERATION: &str = "copy_repair";
 
-/// The default comparison and repair sector: 2048 bytes, the optical disc
-/// logical sector size defined by ECMA-119 / ISO/IEC 9660 §6.2.1,
-/// ECMA-267 (DVD-ROM) §13.1, and OSTA UDF 2.60 §2.1.4.
+/// The default comparison and repair block size: 2048 bytes, the optical disc
+/// logical sector size defined by ECMA-119 (5th ed.) / ISO/IEC 9660:2023
+/// §6.2.1, ECMA-267 (DVD-ROM) §13.1, and OSTA UDF 2.60 §2.1.4.
 pub const DEFAULT_BLOCK_SIZE: u64 = 2048;
-/// The smallest allowed comparison block: 512 bytes, the standard storage
-/// logical sector size defined by INCITS 529 (ATA/ATAPI ACS-3) §3.1.118,
-/// ISO/IEC 14776-324 (SCSI SBC-4) §4.2, and POSIX.1-2017 `<sys/stat.h>`.
-pub const MIN_BLOCK_SIZE: u64 = 512;
+/// The smallest allowed comparison block: 1 byte, the smallest positive
+/// integer byte count that partitions a file (`ceil(size / block_size)`; a
+/// zero-byte block size is mathematically undefined). There is no upper cap.
+pub const MIN_BLOCK_SIZE: u64 = 1;
 /// Minimum whole-number strict-majority overlap percentage (51%): the smallest
 /// integer percentage strictly greater than 50% (`> 1/2`), per strict-majority
 /// voting theory (von Neumann 1956; Lyons & Vanderkulk 1962, IBM J. Res. Dev.
@@ -66,9 +66,13 @@ pub const MAX_MATCH_PERCENT: u64 = 100;
 /// Default strict-majority overlap pre-filter (51%, smallest integer > 50%).
 pub const DEFAULT_MIN_MATCH_PERCENT: u64 = MIN_MATCH_PERCENT;
 
-/// One 512-byte storage logical sector (INCITS 529 ACS-3 / ISO/IEC 14776-324
-/// SBC-4 / POSIX.1-2017): minimum streaming I/O buffer size per worker.
+/// Minimum non-zero streaming I/O buffer size per worker: 1 byte (smallest
+/// positive byte buffer required for `Read::read` to make forward progress).
 const MIN_IO_CHUNK: usize = MIN_BLOCK_SIZE as usize;
+/// Fixed stack read chunk for `.sha256` sidecar streaming: one optical disc
+/// logical sector (`DEFAULT_BLOCK_SIZE` = 2048 bytes per ECMA-119 /
+/// ISO/IEC 9660:2023 §6.2.1, ECMA-267 §13.1, OSTA UDF 2.60 §2.1.4).
+const SIDECAR_READ_CHUNK: usize = DEFAULT_BLOCK_SIZE as usize;
 /// SHA-256 message digest width: 256 bits = 32 bytes = 64 hexadecimal digits
 /// (NIST FIPS 180-4 §1, §6.2).
 const SHA256_BYTES: usize = 32;
@@ -352,13 +356,19 @@ fn hex_to_digest(text: &str) -> Option<[u8; SHA256_BYTES]> {
 }
 
 /// Physical file identity used to prevent aliasing the source file or the same
-/// candidate file across multiple paths/symlinks to fabricate consensus votes.
+/// candidate file across multiple paths, hard links, or symlinks to fabricate
+/// consensus votes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum FileIdentity {
     #[cfg(unix)]
     Unix {
         dev: u64,
         ino: u64,
+    },
+    #[cfg(windows)]
+    Windows {
+        volume: u32,
+        index: u64,
     },
     Path(PathBuf),
 }
@@ -371,6 +381,28 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
                 dev: meta.dev(),
                 ino: meta.ino(),
             });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        // Win32 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (0x7)
+        // and FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) allow a metadata-only
+        // handle open (`access_mode(0)`) on both regular files and directories,
+        // resolving symlinks and identifying hard links by volume serial and
+        // 64-bit file index via `GetFileInformationByHandle`.
+        const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        if let Ok(file) = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            if let Some((volume, index)) = disc_os_ffi::fs::file_identity(&file) {
+                return Some(FileIdentity::Windows { volume, index });
+            }
         }
     }
     fs::canonicalize(path).ok().map(FileIdentity::Path)
@@ -395,17 +427,22 @@ fn preferred_io_chunk(policy: &BudgetPolicy) -> usize {
 }
 
 /// Size and reserve bounded host streaming buffers against the shared R16
-/// memory budget. In YOLO mode software caps are lifted; in Standard and
-/// Performance modes buffer sizes and worker counts stay within the active
-/// headroom, failing truthfully when even one minimum buffer does not fit.
+/// memory budget. `min_per_worker` is the minimum byte size per buffer
+/// (`MIN_IO_CHUNK` = 1 byte for single-buffer streaming; 2 bytes for paired
+/// comparison buffers split into two non-empty halves). In YOLO mode software
+/// caps are lifted; in Standard and Performance modes buffer sizes and worker
+/// counts stay within the active headroom, failing truthfully when even one
+/// minimum buffer does not fit.
 fn reserve_io_buffers(
     scope: &str,
     policy: &BudgetPolicy,
     requested_workers: usize,
     preferred_per_worker: usize,
+    min_per_worker: usize,
 ) -> R<(BudgetLease, usize, usize)> {
+    let min_chunk = min_per_worker.max(MIN_IO_CHUNK);
     let workers = requested_workers.max(1);
-    let preferred = preferred_per_worker.max(MIN_IO_CHUNK);
+    let preferred = preferred_per_worker.max(min_chunk);
     if policy.mode.is_yolo() {
         let total = (workers as u64).saturating_mul(preferred as u64);
         let lease = BudgetLease::reserve(scope, total, true)?;
@@ -433,28 +470,28 @@ fn reserve_io_buffers(
             };
             ceiling.saturating_sub(used)
         };
-        if max_total < MIN_IO_CHUNK as u64 {
-            BudgetLease::reserve(scope, MIN_IO_CHUNK as u64, false)?;
+        if max_total < min_chunk as u64 {
+            BudgetLease::reserve(scope, min_chunk as u64, false)?;
         }
-        let attempt_workers = ((max_total / MIN_IO_CHUNK as u64) as usize)
+        let attempt_workers = ((max_total / min_chunk as u64) as usize)
             .min(cap_workers)
             .max(1);
         let attempt_chunk = ((max_total / attempt_workers as u64) as usize)
             .min(cap_chunk)
-            .max(MIN_IO_CHUNK);
+            .max(min_chunk);
         let total = (attempt_workers as u64).saturating_mul(attempt_chunk as u64);
         match BudgetLease::reserve(scope, total, false) {
             Ok(lease) => return Ok((lease, attempt_workers, attempt_chunk)),
-            Err(err) if attempt_workers == 1 && attempt_chunk == MIN_IO_CHUNK => return Err(err),
+            Err(err) if attempt_workers == 1 && attempt_chunk == min_chunk => return Err(err),
             Err(_) => {
                 // Strictly shrink the attempted reservation so concurrent
-                // ledger contention always terminates at or before (1, MIN_IO_CHUNK).
-                if attempt_chunk > MIN_IO_CHUNK {
+                // ledger contention always terminates at or before (1, min_chunk).
+                if attempt_chunk > min_chunk {
                     cap_workers = attempt_workers;
-                    cap_chunk = (attempt_chunk / 2).max(MIN_IO_CHUNK);
+                    cap_chunk = (attempt_chunk / 2).max(min_chunk);
                 } else {
                     cap_workers = (attempt_workers / 2).max(1);
-                    cap_chunk = MIN_IO_CHUNK;
+                    cap_chunk = min_chunk;
                 }
             }
         }
@@ -468,8 +505,8 @@ enum ScanError {
 }
 
 struct FileScan {
-    hashes: Vec<[u8; 32]>,
-    whole: Option<[u8; 32]>,
+    hashes: Vec<[u8; SHA256_BYTES]>,
+    whole: Option<[u8; SHA256_BYTES]>,
     size: u64,
     _lease: BudgetLease,
     #[allow(dead_code)]
@@ -483,7 +520,7 @@ fn hash_block_range(
     file_size: u64,
     block_size: u64,
     start_block: usize,
-    out: &mut [[u8; 32]],
+    out: &mut [[u8; SHA256_BYTES]],
     chunk_bytes: usize,
     mut whole_hasher: Option<&mut Sha256>,
 ) -> Result<(), ScanError> {
@@ -545,7 +582,7 @@ fn hash_whole_file_streaming(
 ) -> Result<[u8; SHA256_BYTES], ScanError> {
     let preferred = preferred_io_chunk(policy);
     let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.whole_hash", policy, 1, preferred)
+        reserve_io_buffers("copy_repair.whole_hash", policy, 1, preferred, MIN_IO_CHUNK)
             .map_err(ScanError::Budget)?;
     let mut file = File::open(path).map_err(ScanError::Io)?;
     let mut buf = fallible_zero_vec(chunk_bytes, "copy repair whole-file hash buffer")
@@ -597,19 +634,19 @@ fn scan_file_parallel(
     let num_blocks = usize::try_from(num_blocks_u64)
         .map_err(|_| ScanError::Budget("file block count overflows addressable memory".into()))?;
     let hashes_bytes = num_blocks_u64
-        .checked_mul(32)
+        .checked_mul(SHA256_BYTES as u64)
         .ok_or_else(|| ScanError::Budget("block hash table size overflow".into()))?;
     let hashes_lease =
         BudgetLease::reserve("copy_repair.hashes", hashes_bytes, policy.mode.is_yolo())
             .map_err(ScanError::Budget)?;
 
-    let mut hashes: Vec<[u8; 32]> = Vec::new();
+    let mut hashes: Vec<[u8; SHA256_BYTES]> = Vec::new();
     hashes.try_reserve_exact(num_blocks).map_err(|_| {
         ScanError::Budget(format!(
             "cannot allocate {hashes_bytes} bytes for block hashes"
         ))
     })?;
-    hashes.resize(num_blocks, [0u8; 32]);
+    hashes.resize(num_blocks, [0u8; SHA256_BYTES]);
 
     let requested_workers = workers.max(1).min(num_blocks);
     let delivery = preferred_io_chunk(policy);
@@ -627,6 +664,7 @@ fn scan_file_parallel(
         policy,
         requested_workers,
         preferred_chunk,
+        MIN_IO_CHUNK,
     )
     .map_err(ScanError::Budget)?;
 
@@ -704,18 +742,19 @@ fn read_sidecar(path: &Path) -> Option<[u8; SHA256_BYTES]> {
     parse_sidecar_stream(file)
 }
 
-/// Parse the optional checksum with fixed storage (one 512-byte storage sector
-/// plus 4-byte UTF-8 maximum codepoint carry per INCITS 529 ACS-3 / SBC-4 and
-/// RFC 3629 §3) while validating UTF-8 to EOF.
+/// Parse the optional checksum with fixed storage (one optical-disc logical
+/// sector of 2048 bytes per ECMA-119 / ISO/IEC 9660:2023 §6.2.1 plus 4-byte
+/// UTF-8 maximum codepoint carry per RFC 3629 §3) while validating UTF-8 to
+/// EOF.
 fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; SHA256_BYTES]> {
-    let mut buffer = [0u8; MIN_IO_CHUNK + MAX_UTF8_CHAR_BYTES];
+    let mut buffer = [0u8; SIDECAR_READ_CHUNK + MAX_UTF8_CHAR_BYTES];
     let mut pending_bytes = 0usize;
     let mut digits = [0u8; SHA256_HEX_CHARS];
     let mut digit_count = 0usize;
 
     loop {
         let read = loop {
-            match reader.read(&mut buffer[pending_bytes..pending_bytes + MIN_IO_CHUNK]) {
+            match reader.read(&mut buffer[pending_bytes..pending_bytes + SIDECAR_READ_CHUNK]) {
                 Ok(read) => break read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
@@ -1555,34 +1594,51 @@ fn plan_verdicts(
     })
 }
 
-/// Compare `[offset, offset + len)` of two files on disk using a bounded
-/// stack buffer (`MIN_IO_CHUNK` = 512 B per INCITS 529 ACS-3 / SBC-4).
-/// Used only for the single partial boundary sector of a truncated candidate
+/// Compare `[offset, offset + len)` of two files on disk using bounded R16
+/// streaming buffers derived from `BudgetPolicy::runtime_limits().io_chunk_bytes`.
+/// Used only for the single partial boundary block of a truncated candidate
 /// copy (`offset < copy.size < block_end`) to check whether the covered prefix
 /// already matches the source verbatim.
-fn file_prefix_matches(source_path: &Path, copy_path: &Path, offset: u64, mut len: u64) -> bool {
+fn file_prefix_matches(
+    source_path: &Path,
+    copy_path: &Path,
+    offset: u64,
+    mut len: u64,
+    policy: &BudgetPolicy,
+) -> R<bool> {
     if len == 0 {
-        return true;
+        return Ok(true);
     }
     let (Ok(mut src), Ok(mut dst)) = (File::open(source_path), File::open(copy_path)) else {
-        return false;
+        return Ok(false);
     };
     if src.seek(SeekFrom::Start(offset)).is_err() || dst.seek(SeekFrom::Start(offset)).is_err() {
-        return false;
+        return Ok(false);
     }
-    let mut a = [0u8; MIN_IO_CHUNK];
-    let mut b = [0u8; MIN_IO_CHUNK];
+    let preferred = preferred_io_chunk(policy)
+        .min(usize::try_from(len).unwrap_or(usize::MAX))
+        .max(MIN_IO_CHUNK);
+    let (_lease, _, bytes) = reserve_io_buffers(
+        "copy_repair.prefix_compare",
+        policy,
+        1,
+        preferred.saturating_mul(2),
+        2,
+    )?;
+    let chunk_bytes = bytes / 2;
+    let mut a = fallible_zero_vec(chunk_bytes, "copy repair prefix compare buffer A")?;
+    let mut b = fallible_zero_vec(chunk_bytes, "copy repair prefix compare buffer B")?;
     while len > 0 {
-        let want = len.min(MIN_IO_CHUNK as u64) as usize;
+        let want = len.min(chunk_bytes as u64) as usize;
         if src.read_exact(&mut a[..want]).is_err() || dst.read_exact(&mut b[..want]).is_err() {
-            return false;
+            return Ok(false);
         }
         if a[..want] != b[..want] {
-            return false;
+            return Ok(false);
         }
         len -= want as u64;
     }
-    true
+    Ok(true)
 }
 
 /// For MPEG-2 streams, verify single-copy differing regions per-region through
@@ -1618,7 +1674,7 @@ fn verify_mpeg2_single_regions(
             if copy_size < end && copy_size > start {
                 let donor = options.copies[cand_idx].as_path();
                 let copy_path = plan.copy(cand_idx).resolved.as_deref().unwrap_or(donor);
-                if file_prefix_matches(source_path, copy_path, start, copy_size - start) {
+                if file_prefix_matches(source_path, copy_path, start, copy_size - start, policy)? {
                     plan.regions[idx].decision =
                         Decision::Unrecoverable(UnrecoverableKind::Uncovered);
                     reclassified = true;
@@ -1932,6 +1988,7 @@ fn output_matches_plan(
         policy,
         1,
         preferred.saturating_mul(2),
+        2,
     )?;
     let chunk_bytes = bytes / 2;
     let mut existing_buf = fallible_zero_vec(chunk_bytes, "copy repair comparison buffer")?;
@@ -2001,8 +2058,13 @@ fn stream_write_planned(
     policy: &BudgetPolicy,
 ) -> R<()> {
     let preferred = preferred_io_chunk(policy);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.write_buffer", policy, 1, preferred)?;
+    let (_lease, _, chunk_bytes) = reserve_io_buffers(
+        "copy_repair.write_buffer",
+        policy,
+        1,
+        preferred,
+        MIN_IO_CHUNK,
+    )?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -2311,12 +2373,18 @@ pub fn run(options: &Options) -> R<Value> {
         .output
         .clone()
         .unwrap_or_else(|| options.default_output());
+    let output_same_as_source = output == options.source
+        || matches!(
+            (source_id.as_ref(), file_identity(&output).as_ref()),
+            (Some(a), Some(b)) if a == b
+        );
 
     let mut report_lease = BudgetLease::empty();
     let mut report = if is_dir {
         run_folder(
             options,
             &output,
+            output_same_as_source,
             workers,
             block_size,
             budget_config,
@@ -2328,6 +2396,7 @@ pub fn run(options: &Options) -> R<Value> {
         run_file(
             options,
             &output,
+            output_same_as_source,
             workers,
             block_size,
             budget_config,
@@ -2346,7 +2415,7 @@ pub fn run(options: &Options) -> R<Value> {
     report["min_match_percent"] = json!(options.min_match_percent);
     report["workers"] = json!(workers);
     report["resource_mode"] = json!(options.resource_mode.key());
-    report["preserved_original"] = json!(output != options.source);
+    report["preserved_original"] = json!(!output_same_as_source);
     report["warnings"] = json!(warnings);
     Ok(report)
 }
@@ -2355,6 +2424,7 @@ pub fn run(options: &Options) -> R<Value> {
 fn run_file(
     options: &Options,
     output: &Path,
+    in_place: bool,
     workers: usize,
     block_size: u64,
     budget_config: BudgetConfig,
@@ -2457,7 +2527,7 @@ fn run_file(
             &options.source,
             &plan,
             options.overwrite,
-            output == &options.source,
+            in_place,
             policy,
         )?;
         let mut media = inspect_media_file(output, output, policy)?;
@@ -2500,6 +2570,7 @@ impl PlannedFolderFile {
 fn run_folder(
     options: &Options,
     output: &Path,
+    in_place: bool,
     workers: usize,
     block_size: u64,
     budget_config: BudgetConfig,
@@ -2626,7 +2697,6 @@ fn run_folder(
             ));
         }
 
-        let in_place = output == &options.source;
         for (file, planned) in files.iter().zip(planned_files.iter_mut()) {
             planned.needs_write = check_write_target(
                 &output.join(file),
@@ -2907,8 +2977,13 @@ fn inspect_media_file(ext_path: &Path, file_path: &Path, policy: &BudgetPolicy) 
         return Ok(non_mpeg2_report());
     }
     let preferred = preferred_io_chunk(policy);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
+    let (_lease, _, chunk_bytes) = reserve_io_buffers(
+        "copy_repair.inspect_buffer",
+        policy,
+        1,
+        preferred,
+        MIN_IO_CHUNK,
+    )?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
     if let Ok(mut file) = File::open(file_path) {
         let mut buf = fallible_zero_vec(chunk_bytes, "copy repair media inspection buffer")?;
@@ -2939,8 +3014,13 @@ fn inspect_media_planned(
         return Ok(non_mpeg2_report());
     }
     let preferred = preferred_io_chunk(policy);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
+    let (_lease, _, chunk_bytes) = reserve_io_buffers(
+        "copy_repair.inspect_buffer",
+        policy,
+        1,
+        preferred,
+        MIN_IO_CHUNK,
+    )?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
     stream_planned_bytes(source_path, plan, chunk_bytes, |slice| {
         inspector.push_chunk(slice)
@@ -2954,8 +3034,13 @@ fn inspect_media_metrics_planned(
     policy: &BudgetPolicy,
 ) -> R<Mpeg2Metrics> {
     let preferred = preferred_io_chunk(policy);
-    let (_lease, _, chunk_bytes) =
-        reserve_io_buffers("copy_repair.inspect_buffer", policy, 1, preferred)?;
+    let (_lease, _, chunk_bytes) = reserve_io_buffers(
+        "copy_repair.inspect_buffer",
+        policy,
+        1,
+        preferred,
+        MIN_IO_CHUNK,
+    )?;
     let mut inspector = Mpeg2Inspector::new(policy.mode.is_yolo());
     stream_planned_bytes(source_path, plan, chunk_bytes, |slice| {
         inspector.push_chunk(slice)

@@ -189,9 +189,19 @@ fn options_parse_and_validate() {
             .is_err()
     );
     assert!(Options::parse(&json!({
-        "source": "/tmp/x", "copies": ["/tmp/a"], "block_size": 64
+        "source": "/tmp/x", "copies": ["/tmp/a"], "block_size": 0
     }))
     .is_err());
+    let single_byte = Options::parse(&json!({
+        "source": "/tmp/x", "copies": ["/tmp/a"], "block_size": 1
+    }))
+    .unwrap();
+    assert_eq!(single_byte.block_size, 1);
+    let small_block = Options::parse(&json!({
+        "source": "/tmp/x", "copies": ["/tmp/a"], "block_size": 64
+    }))
+    .unwrap();
+    assert_eq!(small_block.block_size, 64);
     assert!(Options::parse(&json!({
         "source": "/tmp/x", "copies": ["/tmp/a"], "min_match_percent": 0
     }))
@@ -1256,9 +1266,9 @@ fn shared_memory_budget_bounds_standard_mode_and_yolo_lifts_cap() {
         assert_eq!(resident_bytes(), baseline);
     }
 
-    // 2. A 256-byte headroom ceiling cannot fit even the minimum 512-byte
-    // streaming buffer in Standard mode, so Standard mode refuses truthfully
-    // while YOLO lifts software budget caps and succeeds.
+    // 2. A 256-byte headroom ceiling cannot fit the block hash table in
+    // Standard mode, so Standard mode refuses truthfully while YOLO lifts
+    // software budget caps and succeeds.
     let output_yolo = scratch.path().join("out-yolo.bin");
     {
         let _guard = memory_budget::enter_local_config(BudgetConfig {
@@ -1751,12 +1761,124 @@ fn consensus_rejects_ties_and_duplicate_file_aliases() {
     assert_eq!(tied["blocks"]["unrecoverable"], json!(1));
 
     // Passing the exact same corrupt file twice via a hard link cannot forge
-    // a 2-copy consensus vote.
+    // a 2-copy consensus vote in preview or repair, on Unix or Windows.
     let alias = scratch.path().join("a1-link.bin");
     fs::hard_link(&a1, &alias).unwrap();
+    assert_eq!(
+        file_identity(&a1),
+        file_identity(&alias),
+        "hard link must resolve to the same physical file identity"
+    );
     let aliased = run(&options_for(&source, &[&a1, &alias])).unwrap();
     assert_eq!(aliased["blocks"]["repaired"], json!(0));
     assert_eq!(aliased["blocks"]["unrecoverable"], json!(1));
+
+    let out = scratch.path().join("aliased-out.bin");
+    let alias_err = run(&Options {
+        source: source.clone(),
+        copies: vec![a1.clone(), alias.clone()],
+        output: Some(out.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    })
+    .unwrap_err();
+    assert!(
+        alias_err.contains("can be verified and repaired"),
+        "{alias_err}"
+    );
+    assert!(
+        !out.exists(),
+        "forged hard-link consensus must not write output"
+    );
+
+    // Passing a hard link to the source itself must be rejected as a source
+    // alias rather than counted as an independent matching candidate.
+    let source_link = scratch.path().join("source-link.bin");
+    fs::hard_link(&source, &source_link).unwrap();
+    assert_eq!(
+        file_identity(&source),
+        file_identity(&source_link),
+        "hard link to source must share physical identity with source"
+    );
+    let self_aliased = run(&options_for(&source, &[&source_link])).unwrap();
+    assert_eq!(self_aliased["copies"][0]["same_content"], json!(false));
+    assert!(
+        self_aliased["copies"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("same file as the source"),
+        "expected source-alias rejection, got {}",
+        self_aliased["copies"][0]
+    );
+    assert!(self_aliased["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap_or_default().contains("source itself")));
+}
+
+#[test]
+fn small_block_sizes_below_512_repair_accurately() {
+    let scratch = Scratch::new("small-blocks");
+
+    // 1. Single-byte granularity (`block_size = 1`) via multi-copy consensus.
+    let intact = pattern(64, 173);
+    let mut damaged = intact.clone();
+    damaged[19] ^= 0xff;
+    damaged[42] ^= 0x55;
+    let source = scratch.write("tiny.bin", &damaged);
+    let copy_a = scratch.write("tiny-a.bin", &intact);
+    let copy_b = scratch.write("tiny-b.bin", &intact);
+    let out_one = scratch.path().join("tiny-repaired-1.bin");
+
+    let one_byte = operation(&json!({
+        "source": source.to_string_lossy(),
+        "copies": [copy_a.to_string_lossy(), copy_b.to_string_lossy()],
+        "output": out_one.to_string_lossy(),
+        "action": "repair",
+        "block_size": 1,
+    }))
+    .unwrap();
+    assert_eq!(one_byte["block_size"], json!(1));
+    assert_eq!(one_byte["written"], json!(true));
+    assert_eq!(one_byte["blocks"]["total"], json!(64));
+    assert_eq!(one_byte["blocks"]["repaired"], json!(2));
+    assert_eq!(one_byte["blocks"]["intact"], json!(62));
+    assert_eq!(one_byte["bytes_recovered"], json!(2));
+    assert_eq!(scratch.read(&out_one), intact);
+
+    // 2. 64-byte blocks with source-tied expected_sha256 digest.
+    let intact_64 = pattern(8 * 64, 191);
+    let mut damaged_64 = intact_64.clone();
+    damaged_64[128..192].fill(0);
+    let src_64 = scratch.write("small64.bin", &damaged_64);
+    let copy_64 = scratch.write("small64-copy.bin", &intact_64);
+    let out_64 = scratch.path().join("small64-repaired.bin");
+    let expected_hex = hex_digest(&sha256(&intact_64));
+
+    let rep_64 = operation(&json!({
+        "source": src_64.to_string_lossy(),
+        "copies": [copy_64.to_string_lossy()],
+        "output": out_64.to_string_lossy(),
+        "action": "repair",
+        "block_size": 64,
+        "expected_sha256": expected_hex,
+    }))
+    .unwrap();
+    assert_eq!(rep_64["block_size"], json!(64));
+    assert_eq!(rep_64["written"], json!(true));
+    assert_eq!(rep_64["blocks"]["repaired"], json!(1));
+    assert_eq!(rep_64["bytes_recovered"], json!(64));
+    assert_eq!(scratch.read(&out_64), intact_64);
+
+    // 3. Zero-byte block size remains rejected truthfully.
+    let zero_err = operation(&json!({
+        "source": src_64.to_string_lossy(),
+        "copies": [copy_64.to_string_lossy()],
+        "block_size": 0,
+    }))
+    .unwrap_err();
+    assert!(zero_err.contains("at least 1"), "{zero_err}");
 }
 
 #[test]
