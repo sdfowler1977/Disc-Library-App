@@ -57234,6 +57234,34 @@ mod operation_tests {
                 app.action(page_action).unwrap();
                 app.draw(&mut canvas);
                 assert_in_bounds_no_overlap(&app, &canvas, &format!("{label} {page_action}"));
+                if label == "compact 640x480" {
+                    let png = crate::snapshot_png::encode(
+                        canvas.w as usize,
+                        canvas.h as usize,
+                        canvas.data(),
+                        &[],
+                    );
+                    assert!(
+                        png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                        "compact popup headless render must produce a valid PNG"
+                    );
+                    if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                        let dir = std::path::PathBuf::from(dir);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let suffix = page_action
+                            .strip_prefix("lib:library-filters-page-")
+                            .unwrap_or("page");
+                        std::fs::write(
+                            dir.join(format!("library-search-compact-popup-{suffix}.png")),
+                            &png,
+                        )
+                        .unwrap();
+                        if page_action == "lib:library-filters-page-credits" {
+                            std::fs::write(dir.join("library-search-compact-popup.png"), &png)
+                                .unwrap();
+                        }
+                    }
+                }
                 for tab in page_actions {
                     assert!(
                         app.hits.iter().any(|hit| hit.action == tab),

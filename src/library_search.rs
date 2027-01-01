@@ -3091,8 +3091,8 @@ mod tests {
 
     #[test]
     fn saved_searches_round_trip_through_the_file() {
-        let dir = temp_dir("saved");
-        std::env::set_var("DISC_LIBRARY_DATA", &dir);
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("library-search-saved");
         let query = SearchQuery {
             text: Some("dune".to_owned()),
             format: Some("movie".to_owned()),
@@ -3107,7 +3107,43 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Dune films");
         assert_eq!(loaded[0].query.text.as_deref(), Some("dune"));
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saved_searches_env_lock_isolates_parallel_data_dirs() {
+        let handles: Vec<_> = (0..4)
+            .map(|idx| {
+                std::thread::spawn(move || {
+                    let _lock = crate::overrides::test_env_lock();
+                    let _data = crate::overrides::TestDataDir::new(&format!(
+                        "library-search-saved-parallel-{idx}"
+                    ));
+                    let name = format!("Parallel query {idx}");
+                    let term = format!("film-{idx}");
+                    let query = SearchQuery {
+                        text: Some(term.clone()),
+                        format: Some("movie".to_owned()),
+                        include_nfo: Some(idx % 2 == 0),
+                        ..SearchQuery::default()
+                    };
+                    save_saved_searches(&[SavedSearch {
+                        name: name.clone(),
+                        query,
+                    }])
+                    .unwrap();
+                    let loaded = load_saved_searches().unwrap();
+                    assert_eq!(loaded.len(), 1);
+                    assert_eq!(loaded[0].name, name);
+                    assert_eq!(loaded[0].query.text.as_deref(), Some(term.as_str()));
+                    assert_eq!(loaded[0].query.include_nfo, Some(idx % 2 == 0));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("parallel saved-search worker panicked");
+        }
     }
 
     #[test]
@@ -3152,8 +3188,9 @@ mod tests {
 
     #[test]
     fn operation_reports_the_index_without_a_query() {
-        let root = temp_dir("operation");
-        std::env::set_var("DISC_LIBRARY_DATA", &root);
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-operation");
+        let root = &data.path;
         let catalog_dir = root.join("catalog");
         let config = Config {
             catalog_dir: catalog_dir.clone(),
@@ -3176,7 +3213,6 @@ mod tests {
         .unwrap();
         assert_eq!(empty["matched"], 0);
         assert_eq!(empty["total_indexed"], 0);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     fn write_real_mp4(
