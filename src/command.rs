@@ -1115,7 +1115,16 @@ pub fn cli(a: &[String]) -> R<String> {
         let path=Path::new(arg(2)?);
         match media::probe(path){
             Ok(info)=>Ok(format!("{info:?}")),
-            Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)
+            Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|meta_err|{
+                if matches!(
+                    crate::media_pipeline::source::detect(path),
+                    Ok(crate::media_pipeline::source::SourceKind::Wav)
+                ) {
+                    meta_err
+                } else {
+                    e
+                }
+            })
         }
     },
     "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),

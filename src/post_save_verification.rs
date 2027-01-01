@@ -500,6 +500,7 @@ fn probe_generic(path: &Path, kind: SourceKind) -> MediaProbe {
         SourceKind::TransportStream => "transport_stream",
         SourceKind::Mpeg2Elementary => "mpeg2_elementary",
         SourceKind::Ac3Elementary => "ac3_elementary",
+        SourceKind::Wav => "wav",
         SourceKind::Legacy(_) => "legacy",
     };
     let mut probe = MediaProbe {

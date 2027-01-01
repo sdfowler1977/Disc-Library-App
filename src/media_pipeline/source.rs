@@ -30,6 +30,8 @@ pub enum SourceKind {
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
     Ac3Elementary,
+    /// A RIFF WAVE or RF64 WAVE audio file.
+    Wav,
     /// One of the older containers and codecs the library still holds.
     Legacy(super::legacy::Legacy),
 }
@@ -182,6 +184,12 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
         return Ok(SourceKind::Avi);
+    }
+    if bytes.len() >= 12
+        && (&bytes[0..4] == b"RIFF" || &bytes[0..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
+        return Ok(SourceKind::Wav);
     }
     if bytes.len() >= 16
         && bytes[..16]
@@ -430,6 +438,7 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
+        SourceKind::Wav => probe_wav(path),
         SourceKind::Legacy(kind) => match kind {
             super::legacy::Legacy::Bink1 | super::legacy::Legacy::Bink2 => {
                 super::legacy::probe_bink(path)
@@ -594,6 +603,26 @@ fn probe_ac3_elementary(path: &Path) -> R<Info> {
     })
 }
 
+/// Read the parameters of a RIFF WAVE or RF64 WAVE audio file.
+fn probe_wav(path: &Path) -> R<Info> {
+    let file = File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    let layout = super::containers::read_wav_layout(file)?;
+    // 100-nanosecond ticks per second: 1 s / 100 ns = 10_000_000.
+    const TICKS_PER_SECOND: u128 = 10_000_000;
+    let ticks = u64::try_from(
+        u128::from(layout.total_frames as u64) * TICKS_PER_SECOND / u128::from(layout.rate),
+    )
+    .map_err(|_| "The WAV duration exceeds the 100-nanosecond tick range")?;
+    Ok(Info {
+        size: (0, 0),
+        par: (1, 1),
+        fps: (25, 1),
+        ticks,
+        video: 0,
+        audio: AUDIO_PCM,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +672,116 @@ mod tests {
         let path = dir.join("notes.txt");
         std::fs::write(&path, b"just some text, nothing to decode").expect("write");
         assert!(detect(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_pcm_wav(sample_rate: u32, channels: u16, bits: u16, frames: usize, code: u16) -> Vec<u8> {
+        let block_align = channels * (bits / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let data_bytes = (frames * usize::from(block_align)) as u32;
+        let riff_size = 36u32 + data_bytes;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&code.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        bytes.resize(44 + data_bytes as usize, 0u8);
+        bytes
+    }
+
+    #[test]
+    fn a_pcm_wav_is_recognised_and_measured() {
+        let dir = scratch("wav");
+
+        let wav16 = dir.join("tone16.wav");
+        std::fs::write(&wav16, build_pcm_wav(48_000, 2, 16, 48_000, 1)).expect("write");
+        assert_eq!(detect(&wav16).expect("detect 16-bit"), SourceKind::Wav);
+        let info16 = probe(&wav16).expect("probe 16-bit");
+        assert_eq!(info16.size, (0, 0));
+        assert_eq!(info16.video, 0);
+        assert_eq!(info16.audio, AUDIO_PCM);
+        assert_eq!(info16.ticks, 10_000_000);
+        let prof16 = super::super::profile::profile(&wav16).expect("profile 16-bit");
+        assert_eq!(prof16.audio, "pcm_s16le");
+        assert_eq!(prof16.audio_tracks, 1);
+        assert_eq!(prof16.format, "s16");
+        assert_eq!(prof16.duration, Some(1.0));
+
+        let wav24 = dir.join("tone24.wav");
+        std::fs::write(&wav24, build_pcm_wav(48_000, 2, 24, 24_000, 1)).expect("write");
+        assert_eq!(detect(&wav24).expect("detect 24-bit"), SourceKind::Wav);
+        let info24 = probe(&wav24).expect("probe 24-bit");
+        assert_eq!(info24.audio, AUDIO_PCM);
+        assert_eq!(info24.ticks, 5_000_000);
+        let prof24 = super::super::profile::profile(&wav24).expect("profile 24-bit");
+        assert_eq!(prof24.audio, "pcm_s24le");
+        assert_eq!(prof24.format, "s24");
+        assert_eq!(prof24.duration, Some(0.5));
+
+        let wav32f = dir.join("tone32f.wav");
+        std::fs::write(&wav32f, build_pcm_wav(44_100, 1, 32, 44_100, 3)).expect("write");
+        let prof32f = super::super::profile::profile(&wav32f).expect("profile 32f");
+        assert_eq!(prof32f.audio, "pcm_f32le");
+        assert_eq!(prof32f.format, "flt");
+        assert_eq!(prof32f.duration, Some(1.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_and_truncated_wav_files_return_scoped_errors() {
+        let dir = scratch("wav-bad");
+
+        // Truncated data chunk: header claims 4000 bytes, file only carries 40 bytes.
+        let truncated = dir.join("truncated.wav");
+        let mut bytes = build_pcm_wav(48_000, 2, 16, 1_000, 1);
+        bytes.truncate(44 + 40);
+        std::fs::write(&truncated, &bytes).expect("write truncated");
+        assert_eq!(detect(&truncated).expect("detect truncated"), SourceKind::Wav);
+        let err = probe(&truncated).expect_err("truncated WAV must fail");
+        assert!(err.to_ascii_lowercase().contains("truncated"), "{err}");
+
+        // Missing fmt chunk.
+        let no_fmt = dir.join("no-fmt.wav");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&12u32.to_le_bytes());
+        raw.extend_from_slice(b"WAVEdata");
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&no_fmt, &raw).expect("write no-fmt");
+        assert_eq!(detect(&no_fmt).expect("detect no-fmt"), SourceKind::Wav);
+        let err = probe(&no_fmt).expect_err("missing fmt WAV must fail");
+        assert!(err.to_ascii_lowercase().contains("format"), "{err}");
+
+        // Misaligned sample data (odd byte count for 16-bit stereo).
+        let misaligned = dir.join("misaligned.wav");
+        let mut bad = build_pcm_wav(48_000, 2, 16, 10, 1);
+        bad[40..44].copy_from_slice(&39u32.to_le_bytes());
+        std::fs::write(&misaligned, &bad).expect("write misaligned");
+        let err = probe(&misaligned).expect_err("misaligned WAV must fail");
+        assert!(err.to_ascii_lowercase().contains("frame"), "{err}");
+
+        // Unsupported format tag (0x0002 MS ADPCM).
+        let adpcm = dir.join("adpcm.wav");
+        std::fs::write(&adpcm, build_pcm_wav(48_000, 2, 16, 10, 2)).expect("write adpcm");
+        let err = probe(&adpcm).expect_err("unsupported WAV encoding must fail");
+        assert!(err.to_ascii_lowercase().contains("unsupported"), "{err}");
+
+        // Existing formats remain unaffected after scoped WAV failures.
+        let ac3 = dir.join("valid.ac3");
+        std::fs::write(&ac3, generate_ac3_stream(2, Ac3Role::Main)).expect("write ac3");
+        assert_eq!(detect(&ac3).expect("detect ac3"), SourceKind::Ac3Elementary);
+        assert_eq!(probe(&ac3).expect("probe ac3").audio, AUDIO_AC3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
