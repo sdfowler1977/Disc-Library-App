@@ -867,12 +867,17 @@ fn import_stream(job: &Job, config: &Config, workers: usize, stop: &AtomicBool) 
         Some(format.extension()),
         config.bitrate_kbps,
     )?;
-    let verified = audio_io::verify_output_file(
+    // Verification confirms the container on disk and reports the audio stream
+    // count it found, so the size the receipt promises comes from the file.
+    audio_io::verify_output_file(
         &stage.0,
         receipt.format,
         receipt.video_preserved,
         receipt.audio_tracks,
     )?;
+    let bytes = fs::metadata(&stage.0)
+        .map_err(|e| format!("Cannot measure {}: {e}", stage.0.display()))?
+        .len();
     let imported = json!({
         "source": source,
         "output": output,
@@ -891,7 +896,7 @@ fn import_stream(job: &Job, config: &Config, workers: usize, stop: &AtomicBool) 
         "start_frame": start,
         "end_frame": end,
         "source_pcm_bits": 16,
-        "bytes": verified,
+        "bytes": bytes,
     });
     stage.publish(output, config.overwrite, stop)?;
     Ok(imported)

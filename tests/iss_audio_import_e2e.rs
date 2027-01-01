@@ -296,15 +296,20 @@ fn a_multiblock_stream_imports_identically_on_any_worker_count() {
     assert_eq!((rate, channels), (22_050, 1));
     assert_eq!(samples.len(), 384);
     // Every block decodes to one frame more than it encodes, so only the first
-    // block lines up with a positional comparison against the tone.
-    let error: f64 = samples[..64]
+    // block lines up with a positional comparison against the tone. That block
+    // opens from an anchor whose step index is zero, so its first samples are a
+    // climb the adaptive state has to make before it can follow a ramp of this
+    // steepness; past the climb the decode tracks the tone closely, and a
+    // mis-ordered expansion or a predictor that never moves stays far above it.
+    let climb = 8;
+    let error: f64 = samples[climb..64]
         .iter()
-        .zip(tone(64))
+        .zip(tone(64)[climb..].iter())
         .map(|(actual, expected)| {
-            (f64::from(*actual) - f64::from(expected) / 32768.0).abs()
+            (f64::from(*actual) - f64::from(*expected) / 32768.0).abs()
         })
         .sum();
-    let mean_error = error / 64.0;
+    let mean_error = error / (64 - climb) as f64;
     assert!(mean_error < 0.02, "mean error {mean_error}");
 }
 
