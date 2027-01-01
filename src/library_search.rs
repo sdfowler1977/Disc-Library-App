@@ -415,6 +415,9 @@ pub struct SearchQuery {
     pub max_duration_seconds: Option<u64>,
     /// Whether the matches must (or must not) be duplicates of another file.
     pub has_duplicate: Option<bool>,
+    /// Whether sibling NFO sidecar actor and director credits are included
+    /// when this query runs; `None` inherits `library.credits.include_nfo`.
+    pub include_nfo: Option<bool>,
     /// The sort instructions, applied in order.
     pub sort: Vec<SortSpec>,
     /// The first match the report carries.
@@ -545,6 +548,26 @@ impl SearchQuery {
                     .ok_or("The library search has_cover_art filter must be true or false")?,
             );
         }
+        if let Some(filters_obj) = &filters {
+            if let Some(value) = filters_obj
+                .get("include_nfo")
+                .filter(|value| !value.is_null())
+            {
+                query.include_nfo = Some(
+                    value
+                        .as_bool()
+                        .ok_or("The library search include_nfo must be true or false.")?,
+                );
+            }
+        }
+        if let Some(value) = input.get("include_nfo").filter(|value| !value.is_null()) {
+            let parsed = value
+                .as_bool()
+                .ok_or("The library search include_nfo must be true or false.")?;
+            if query.include_nfo.is_none() {
+                query.include_nfo = Some(parsed);
+            }
+        }
         if let Some(sort) = input
             .get("sort")
             .filter(|value| !value.is_null())
@@ -647,6 +670,9 @@ impl SearchQuery {
         if let Some(cover) = self.has_cover_art {
             object.insert("has_cover_art".into(), json!(cover));
         }
+        if let Some(include_nfo) = self.include_nfo {
+            object.insert("include_nfo".into(), json!(include_nfo));
+        }
         if !self.sort.is_empty() {
             object.insert(
                 "sort".into(),
@@ -662,10 +688,36 @@ impl SearchQuery {
         Value::Object(object)
     }
 
-    /// The query with the named request's sort and page applied over it, so
-    /// a saved search can still be re-sorted or re-paged per request.
+    /// The query with the named request's sort, page and NFO override applied
+    /// over it, so a saved search can still be re-sorted, re-paged or have its
+    /// NFO inclusion choice overridden per request.
     fn overridden_by(&self, input: &Value) -> R<Self> {
         let mut query = self.clone();
+        if let Some(filters_val) = input.get("filters").filter(|value| !value.is_null()) {
+            let filters_obj = filters_val.as_object().ok_or_else(|| {
+                format!(
+                    "The library search filters must be an object, not {}",
+                    kind_name(filters_val)
+                )
+            })?;
+            if let Some(value) = filters_obj
+                .get("include_nfo")
+                .filter(|value| !value.is_null())
+            {
+                query.include_nfo = Some(
+                    value
+                        .as_bool()
+                        .ok_or("The library search include_nfo must be true or false.")?,
+                );
+            }
+        }
+        if let Some(value) = input.get("include_nfo").filter(|value| !value.is_null()) {
+            query.include_nfo = Some(
+                value
+                    .as_bool()
+                    .ok_or("The library search include_nfo must be true or false.")?,
+            );
+        }
         if let Some(sort) = input.get("sort").filter(|value| !value.is_null()) {
             query.sort = match sort {
                 Value::Array(items) => items
@@ -2295,6 +2347,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "min_duration_seconds",
             "max_duration_seconds",
             "has_duplicate",
+            "include_nfo",
             "sort",
             "limit",
             "offset",
@@ -2468,6 +2521,7 @@ fn open_indexed_catalog(
     input: &Value,
     config: &Config,
     force_rebuild: bool,
+    include_nfo: bool,
 ) -> R<(
     Catalog,
     SearchIndex,
@@ -2492,7 +2546,6 @@ fn open_indexed_catalog(
                 .map(|n| (n > 0).then_some(n))?
         }
     };
-    let include_nfo = include_nfo_for(input)?;
     let refresh = refresh_mode_for(input)?;
     let selection = field_selection_for(input)?;
     let mut catalog = Catalog::open(&catalog_dir)?;
@@ -2614,8 +2667,6 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let (catalog, index, stats, catalog_dir, include_nfo, nfo_errors) =
-        open_indexed_catalog(input, config, false)?;
     let mut query = match saved_name {
         Some(name) => {
             let searches = load_saved_searches()?;
@@ -2627,6 +2678,9 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         }
         None => SearchQuery::from_request(input)?,
     };
+    let requested_include_nfo = query.include_nfo.unwrap_or_else(include_nfo_setting);
+    let (catalog, index, stats, catalog_dir, include_nfo, nfo_errors) =
+        open_indexed_catalog(input, config, false, requested_include_nfo)?;
     if query.sort.is_empty() {
         query.sort = default_sort();
     }
@@ -2723,8 +2777,9 @@ fn delete_saved_operation(input: &Value) -> R<Value> {
 /// Reports or rebuilds the index: how many files it carries and what one
 /// incremental sync re-probed.
 fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Value> {
+    let requested_include_nfo = include_nfo_for(input)?;
     let (_, index, stats, catalog_dir, include_nfo, nfo_errors) =
-        open_indexed_catalog(input, config, force_rebuild)?;
+        open_indexed_catalog(input, config, force_rebuild, requested_include_nfo)?;
     Ok(json!({
         "action": if force_rebuild {"reindex"} else {"index"},
         "root": resolve_root(input)?.display().to_string(),
@@ -3682,5 +3737,274 @@ mod tests {
         assert!(text.contains("apply_credits"), "{text}");
         assert!(text.contains("edit_credits"), "{text}");
         assert!(text.contains("library.credits.include_nfo"), "{text}");
+    }
+
+    #[test]
+    fn saved_searches_persist_and_restore_include_nfo_legacy_and_invalid_values() {
+        use crate::media_pipeline::mp4::encode_ilst_freeform;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nfo-saved-searches-unit");
+        let root = data.path.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Confirm `save` allows `include_nfo`.
+        let save_allowed = allowed_fields_for_action("save").unwrap();
+        assert!(
+            save_allowed.contains(&"include_nfo"),
+            "save action must allow include_nfo: {save_allowed:?}"
+        );
+
+        // Real container-tagged MP4 + NFO-only MKV + malformed NFO movie.
+        let container_movie = root.join("Container Film (2021).mp4");
+        let mut ilst = Vec::new();
+        ilst.extend_from_slice(&encode_ilst_freeform(
+            "com.apple.iTunes",
+            "ACTOR",
+            "Container Star",
+        ));
+        write_real_mp4(&container_movie, 320, 240, 10, 10, *b"eng", None, ilst);
+
+        let nfo_only = root.join("Sidecar Drama (2022).mkv");
+        std::fs::write(&nfo_only, b"untagged-sidecar-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><director>Sidecar Director</director><actor><name>Sidecar Actor</name></actor></movie>",
+        )
+        .unwrap();
+
+        let malformed = root.join("Malformed Sidecar (2023).mkv");
+        std::fs::write(&malformed, b"malformed-sidecar-bytes").unwrap();
+        std::fs::write(
+            malformed.with_extension("nfo"),
+            "<movie><actor><name>Broken</director></movie>",
+        )
+        .unwrap();
+
+        let catalog_dir = data.path.join("catalog");
+        let config = Config {
+            catalog_dir,
+            scan: ScanOptions::default(),
+            digest_content: false,
+            auto_group_franchises: false,
+        };
+
+        // Save both explicit true and explicit false, plus nested filters form and omitted form.
+        let saved_on = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO On",
+                "actor": "Sidecar Actor",
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_on["query"]["include_nfo"], true);
+
+        let saved_off = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO Off",
+                "actor": "Sidecar Actor",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_off["query"]["include_nfo"], false);
+
+        let saved_nested = operation(
+            &json!({
+                "action": "save",
+                "name": "Nested NFO Off",
+                "filters": { "actor": "Container Star", "include_nfo": false }
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(saved_nested["query"]["include_nfo"], false);
+
+        let saved_inherit = operation(
+            &json!({
+                "action": "save",
+                "name": "NFO Inherit",
+                "actor": "Sidecar Actor",
+                "include_nfo": null
+            }),
+            &config,
+        )
+        .unwrap();
+        assert!(saved_inherit["query"].get("include_nfo").is_none());
+
+        // Reload via list_saved and file loader; both true and false survive round-trip.
+        let listed = operation(&json!({"action": "list_saved"}), &config).unwrap();
+        let searches = listed["searches"].as_array().unwrap();
+        assert_eq!(searches.len(), 4);
+        assert_eq!(searches[0]["query"]["include_nfo"], true);
+        assert_eq!(searches[1]["query"]["include_nfo"], false);
+        assert_eq!(searches[2]["query"]["include_nfo"], false);
+        assert!(searches[3]["query"].get("include_nfo").is_none());
+
+        let reloaded = load_saved_searches().unwrap();
+        assert_eq!(reloaded[0].query.include_nfo, Some(true));
+        assert_eq!(reloaded[1].query.include_nfo, Some(false));
+        assert_eq!(reloaded[2].query.include_nfo, Some(false));
+        assert_eq!(reloaded[3].query.include_nfo, None);
+
+        // With default runtime setting (library.credits.include_nfo = true):
+        // - "NFO Off" excludes NFO-only credits and reports zero NFO errors.
+        let run_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Off",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_off["include_nfo"], false);
+        assert_eq!(run_off["query"]["include_nfo"], false);
+        assert_eq!(run_off["matched"], 0);
+        assert_eq!(run_off["nfo_errors"], json!([]));
+
+        // - "Nested NFO Off" still finds container-tagged actor with include_nfo=false.
+        let run_nested = operation(
+            &json!({
+                "action": "search",
+                "saved": "Nested NFO Off",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_nested["include_nfo"], false);
+        assert_eq!(run_nested["matched"], 1);
+        assert_eq!(
+            run_nested["results"][0]["path"],
+            container_movie.display().to_string()
+        );
+
+        // - Per-request include_nfo override beats the saved search choice for that run only.
+        let override_on = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Off",
+                "root": root.display().to_string(),
+                "include_nfo": true
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(override_on["include_nfo"], true);
+        assert_eq!(override_on["matched"], 1);
+        assert_eq!(override_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Now disable library.credits.include_nfo in settings:
+        // - "NFO On" still restores include_nfo=true and finds the NFO-only movie.
+        // - "NFO Inherit" follows the disabled runtime setting.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+
+        let run_on_while_setting_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO On",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_on_while_setting_off["include_nfo"], true);
+        assert_eq!(run_on_while_setting_off["query"]["include_nfo"], true);
+        assert_eq!(run_on_while_setting_off["matched"], 1);
+        assert_eq!(
+            run_on_while_setting_off["results"][0]["path"],
+            nfo_only.display().to_string()
+        );
+
+        let run_inherit_setting_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "NFO Inherit",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(run_inherit_setting_off["include_nfo"], false);
+        assert!(run_inherit_setting_off["query"].get("include_nfo").is_none());
+        assert_eq!(run_inherit_setting_off["matched"], 0);
+
+        // Invalid values are rejected without altering saved searches on disk.
+        for bad in [
+            json!({"action": "save", "name": "Bad1", "actor": "x", "include_nfo": "yes"}),
+            json!({"action": "save", "name": "Bad2", "actor": "x", "include_nfo": 1}),
+            json!({"action": "save", "name": "Bad3", "filters": {"include_nfo": "false"}}),
+            json!({"action": "search", "saved": "NFO On", "root": root.display().to_string(), "include_nfo": "nope"}),
+        ] {
+            let err = operation(&bad, &config).unwrap_err();
+            assert!(
+                err.contains("include_nfo must be true or false"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+        assert_eq!(load_saved_searches().unwrap().len(), 4);
+
+        // Legacy saved-search JSON omitting include_nfo (plus a corrupted entry beside it)
+        // loads cleanly, isolates the bad entry, and follows runtime library.credits.include_nfo.
+        let legacy_path = saved_searches_path();
+        std::fs::write(
+            &legacy_path,
+            json!({
+                "version": 1,
+                "searches": [
+                    { "name": "Legacy Search", "query": { "actor": "Sidecar Actor" } },
+                    { "name": "Corrupt NFO", "query": { "actor": "Sidecar Actor", "include_nfo": "not-bool" } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded_legacy = load_saved_searches().unwrap();
+        assert_eq!(loaded_legacy.len(), 1);
+        assert_eq!(loaded_legacy[0].name, "Legacy Search");
+        assert_eq!(loaded_legacy[0].query.include_nfo, None);
+
+        let legacy_when_off = operation(
+            &json!({
+                "action": "search",
+                "saved": "Legacy Search",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(legacy_when_off["include_nfo"], false);
+        assert_eq!(legacy_when_off["matched"], 0);
+
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=true".to_owned(),
+        ])
+        .unwrap();
+        let legacy_when_on = operation(
+            &json!({
+                "action": "search",
+                "saved": "Legacy Search",
+                "root": root.display().to_string()
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(legacy_when_on["include_nfo"], true);
+        assert_eq!(legacy_when_on["matched"], 1);
+        assert_eq!(
+            legacy_when_on["results"][0]["path"],
+            nfo_only.display().to_string()
+        );
     }
 }
