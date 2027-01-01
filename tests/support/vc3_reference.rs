@@ -242,28 +242,87 @@ pub const CHROMA_WEIGHT_1243: [u8; 64] = [
      45, 44, 45, 47, 47, 48, 49, 48,
      46, 45, 46, 47, 47, 48, 47, 47,
 ];
-// SMPTE ST 2019-1 Table D.7 quantisation weights for CID 1244, the
-// 1440x1080 8-bit interlaced LB profile. The standard shares this weight
-// pair with the 1440x1080 progressive CID 1260 profile.
+// SMPTE ST 2019-1:2026-07 ("VC-3 Video Compression — Picture Compression and
+// Data Stream Format", Approved July 8, 2026; revision of ST 2019-1:2016;
+// https://pub.smpte.org/pub/st2019-1/st2019-1-2026-07.pdf), Clause 10.3.7,
+// Figure 50 ("Zigzag ordering r -> (u,v)", page 62 of 124).
+// Indexed as `ZIGZAG_ORDER_MATRIX[v][u]` where `v` is the vertical DCT index
+// (0..8) and `u` is the horizontal DCT index (0..8).
 #[rustfmt::skip]
-pub const LUMA_WEIGHT_1244: [u8; 64] = [
-      0, 32, 33, 34, 36, 37, 37, 36,
-     34, 33, 34, 35, 37, 38, 40, 41,
-     40, 39, 38, 37, 34, 33, 34, 37,
-     40, 44, 48, 52, 53, 49, 47, 45,
-     42, 38, 36, 36, 38, 41, 43, 44,
-     46, 49, 52, 54, 54, 49, 44, 44,
-     44, 47, 51, 51, 52, 51, 48, 50,
-     52, 53, 53, 50, 50, 54, 54, 54,
+pub const ZIGZAG_ORDER_MATRIX: [[u8; 8]; 8] = [
+    [ 0,  1,  5,  6, 14, 15, 27, 28],
+    [ 2,  4,  7, 13, 16, 26, 29, 42],
+    [ 3,  8, 12, 17, 25, 30, 41, 43],
+    [ 9, 11, 18, 24, 31, 40, 44, 53],
+    [10, 19, 23, 32, 39, 45, 52, 54],
+    [20, 22, 33, 38, 46, 51, 55, 60],
+    [21, 34, 37, 47, 50, 56, 59, 61],
+    [35, 36, 48, 49, 57, 58, 62, 63],
 ];
+
+// Map an 8x8 spatial-frequency quantization weighting matrix `W(u, v)` from
+// SMPTE ST 2019-1:2026-07 Annex D (pages 76–79) into 64-entry bitstream zigzag
+// order `r = 0..64` using Clause 10.3.7, Figure 50 (page 62).
+const fn zigzag_weight_table(matrix: [[u8; 8]; 8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut seen = [false; 64];
+    let mut v = 0;
+    while v < 8 {
+        let mut u = 0;
+        while u < 8 {
+            let r = ZIGZAG_ORDER_MATRIX[v][u] as usize;
+            assert!(r < 64 && !seen[r]);
+            seen[r] = true;
+            out[r] = matrix[v][u];
+            u += 1;
+        }
+        v += 1;
+    }
+    let mut r = 0;
+    while r < 64 {
+        assert!(seen[r]);
+        r += 1;
+    }
+    out
+}
+
+// SMPTE ST 2019-1:2026-07 (Approved July 8, 2026), Annex D (Normative),
+// Table D.7 — Compression IDs 1244, (1260), page 78 of 124.
+// Per Annex C, Table C.1 (page 74) and Annex H, Table H.1 (page 122), CID 1244
+// is the 1440x1080 8-bit (QRID 1) 4:2:2 interlaced HD Profile Level TR (Thin
+// Raster) format (540 active lines per field), and deprecated CID (1260) is
+// the interlaced adaptive-macroblock frame-coded 1440x1080 format.
+// Entry `(0, 0)` is printed as `-` in Table D.7 because Clause 10.3.8 (page 63)
+// applies no inverse quantization to the DC coefficient (`X(0,0) = X_hat(0,0)`);
+// it is stored as `0` here.
 #[rustfmt::skip]
-pub const CHROMA_WEIGHT_1244: [u8; 64] = [
-      0, 32, 34, 38, 42, 40, 38, 36,
-     35, 35, 38, 42, 43, 43, 42, 40,
-     38, 39, 43, 43, 42, 41, 43, 43,
-     42, 44, 46, 45, 45, 46, 47, 46,
-     44, 44, 45, 46, 46, 46, 50, 50,
-     47, 47, 49, 49, 49, 49, 51, 53,
-     51, 49, 53, 57, 56, 52, 50, 52,
-     56, 56, 53, 53, 53, 54, 58, 58,
+pub const LUMA_WEIGHT_MATRIX_1244: [[u8; 8]; 8] = [
+    [ 0, 32, 37, 37, 40, 41, 52, 53],
+    [33, 36, 36, 38, 40, 48, 49, 52],
+    [34, 34, 37, 39, 44, 47, 49, 54],
+    [33, 35, 38, 40, 45, 46, 54, 51],
+    [34, 37, 37, 42, 44, 49, 52, 48],
+    [34, 34, 38, 43, 44, 51, 50, 50],
+    [33, 36, 41, 44, 51, 52, 50, 54],
+    [36, 38, 44, 47, 53, 53, 54, 54],
 ];
+
+// SMPTE ST 2019-1:2026-07 (Approved July 8, 2026), Annex D (Normative),
+// Table D.7 — Compression IDs 1244, (1260), Chroma Quantization Weighting
+// Table, page 78 of 124.
+#[rustfmt::skip]
+pub const CHROMA_WEIGHT_MATRIX_1244: [[u8; 8]; 8] = [
+    [ 0, 32, 40, 38, 42, 40, 45, 45],
+    [34, 42, 36, 43, 38, 46, 46, 49],
+    [38, 35, 43, 39, 44, 47, 47, 49],
+    [35, 42, 43, 42, 46, 47, 49, 52],
+    [38, 43, 43, 44, 50, 49, 56, 50],
+    [42, 43, 44, 50, 51, 57, 52, 53],
+    [41, 45, 46, 53, 53, 56, 53, 54],
+    [46, 46, 51, 49, 56, 53, 58, 58],
+];
+
+// Zigzag-ordered CID 1244 quantization weights derived at compile time from
+// Table D.7 (page 78) via Figure 50 (page 62) of SMPTE ST 2019-1:2026-07.
+pub const LUMA_WEIGHT_1244: [u8; 64] = zigzag_weight_table(LUMA_WEIGHT_MATRIX_1244);
+pub const CHROMA_WEIGHT_1244: [u8; 64] = zigzag_weight_table(CHROMA_WEIGHT_MATRIX_1244);
