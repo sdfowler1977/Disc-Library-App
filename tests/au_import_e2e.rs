@@ -5,7 +5,7 @@
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
 
-use disc_library::audio_codecs::flac;
+use disc_library::audio_codecs::{au, flac};
 use disc_library::media_pipeline::mp4;
 use serde_json::{json, Value};
 use std::fs;
@@ -103,31 +103,52 @@ fn be_f64(samples: &[f64]) -> Vec<u8> {
     samples.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
-/// Reference ITU-T G.711 expansion, written independently of the codec so the
-/// end-to-end samples can be checked against the published tables.
+/// Independent 256-entry ITU-T G.711 Table 1a/1b A-law to 16-bit signed linear
+/// PCM reference table (indexed by encoded byte 0x00..=0xFF). Stored as an
+/// explicit table rather than mirroring the decoder's bit formula so polarity
+/// or segment regressions are caught directly.
+const G711_ALAW_REFERENCE: [i16; 256] = [
+    -5504, -5248, -6016, -5760, -4480, -4224, -4992, -4736,
+    -7552, -7296, -8064, -7808, -6528, -6272, -7040, -6784,
+    -2752, -2624, -3008, -2880, -2240, -2112, -2496, -2368,
+    -3776, -3648, -4032, -3904, -3264, -3136, -3520, -3392,
+    -22016, -20992, -24064, -23040, -17920, -16896, -19968, -18944,
+    -30208, -29184, -32256, -31232, -26112, -25088, -28160, -27136,
+    -11008, -10496, -12032, -11520, -8960, -8448, -9984, -9472,
+    -15104, -14592, -16128, -15616, -13056, -12544, -14080, -13568,
+    -344, -328, -376, -360, -280, -264, -312, -296,
+    -472, -456, -504, -488, -408, -392, -440, -424,
+    -88, -72, -120, -104, -24, -8, -56, -40,
+    -216, -200, -248, -232, -152, -136, -184, -168,
+    -1376, -1312, -1504, -1440, -1120, -1056, -1248, -1184,
+    -1888, -1824, -2016, -1952, -1632, -1568, -1760, -1696,
+    -688, -656, -752, -720, -560, -528, -624, -592,
+    -944, -912, -1008, -976, -816, -784, -880, -848,
+    5504, 5248, 6016, 5760, 4480, 4224, 4992, 4736,
+    7552, 7296, 8064, 7808, 6528, 6272, 7040, 6784,
+    2752, 2624, 3008, 2880, 2240, 2112, 2496, 2368,
+    3776, 3648, 4032, 3904, 3264, 3136, 3520, 3392,
+    22016, 20992, 24064, 23040, 17920, 16896, 19968, 18944,
+    30208, 29184, 32256, 31232, 26112, 25088, 28160, 27136,
+    11008, 10496, 12032, 11520, 8960, 8448, 9984, 9472,
+    15104, 14592, 16128, 15616, 13056, 12544, 14080, 13568,
+    344, 328, 376, 360, 280, 264, 312, 296,
+    472, 456, 504, 488, 408, 392, 440, 424,
+    88, 72, 120, 104, 24, 8, 56, 40,
+    216, 200, 248, 232, 152, 136, 184, 168,
+    1376, 1312, 1504, 1440, 1120, 1056, 1248, 1184,
+    1888, 1824, 2016, 1952, 1632, 1568, 1760, 1696,
+    688, 656, 752, 720, 560, 528, 624, 592,
+    944, 912, 1008, 976, 816, 784, 880, 848,
+];
+
+/// Reference ITU-T G.711 mu-law expansion (Table 2a/2b).
 fn ref_ulaw(u: u8) -> i16 {
     let u = !u;
     let sign = (u & 0x80) != 0;
     let exponent = ((u >> 4) & 0x07) as i32;
     let mantissa = (u & 0x0F) as i32;
     let sample = (((mantissa << 3) + 0x84) << exponent) - 0x84;
-    let sample = sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-    if sign {
-        (sample as i16).wrapping_neg()
-    } else {
-        sample as i16
-    }
-}
-fn ref_alaw(a: u8) -> i16 {
-    let u = a ^ 0x55;
-    let sign = (u & 0x80) != 0;
-    let exponent = ((u >> 4) & 0x07) as i32;
-    let mantissa = (u & 0x0F) as i32;
-    let sample = if exponent == 0 {
-        (mantissa << 4) + 8
-    } else {
-        ((mantissa << 4) + 0x108) << (exponent - 1)
-    };
     let sample = sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
     if sign {
         (sample as i16).wrapping_neg()
@@ -170,17 +191,62 @@ fn wav_f32(wave: &[u8]) -> (u32, u16, Vec<f32>) {
     (rate, channels, samples)
 }
 
+/// Read back a WAV delivered by `--convert` (16-bit signed linear PCM or 32-bit
+/// IEEE float) and return integer 16-bit linear samples.
+fn wav_i16(wave: &[u8]) -> (u32, u16, Vec<i16>) {
+    assert_eq!(&wave[0..4], b"RIFF");
+    assert_eq!(&wave[8..12], b"WAVE");
+    let mut pos = 12;
+    let mut rate = 0;
+    let mut channels = 0;
+    let mut bits = 0;
+    let mut code = 0;
+    let mut data: &[u8] = &[];
+    while pos + 8 <= wave.len() {
+        let id = &wave[pos..pos + 4];
+        let len = u32::from_le_bytes(wave[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &wave[pos + 8..pos + 8 + len];
+        if id == b"fmt " {
+            code = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]);
+            rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+        } else if id == b"data" {
+            data = body;
+        }
+        pos += 8 + len + (len & 1);
+    }
+    let samples = match (code, bits) {
+        (1, 16) => data
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect(),
+        (3, 32) => data
+            .chunks_exact(4)
+            .map(|c| (f32::from_le_bytes(c.try_into().unwrap()) * 32768.0).round() as i16)
+            .collect(),
+        _ => panic!("unexpected WAV format code={code} bits={bits}"),
+    };
+    (rate, channels, samples)
+}
+
 #[test]
 fn every_encoding_imports_preserving_rate_channels_and_fidelity() {
     let f = Files::new();
-    // The reference expansion matches the documented G.711 values.
+    // Landmark G.711 values from ITU-T G.711 Tables 1a/1b (A-law) and 2a/2b (mu-law).
     assert_eq!(ref_ulaw(0xFF), 0);
     assert_eq!(ref_ulaw(0x80), 32124);
     assert_eq!(ref_ulaw(0x00), -32124);
-    assert_eq!(ref_alaw(0x55), 8);
-    assert_eq!(ref_alaw(0xD5), -8);
+    assert_eq!(G711_ALAW_REFERENCE[0x00], -5504);
+    assert_eq!(G711_ALAW_REFERENCE[0x80], 5504);
+    assert_eq!(G711_ALAW_REFERENCE[0x55], -8);
+    assert_eq!(G711_ALAW_REFERENCE[0xD5], 8);
+    assert_eq!(G711_ALAW_REFERENCE[0x2A], -32256);
+    assert_eq!(G711_ALAW_REFERENCE[0xAA], 32256);
+    assert_eq!(G711_ALAW_REFERENCE[0x7F], -848);
+    assert_eq!(G711_ALAW_REFERENCE[0xFF], 848);
 
-    let companded: Vec<u8> = vec![0xFF, 0x80, 0x00, 0x7F, 0x55, 0xAA, 0x01, 0xFE];
+    let companded: Vec<u8> = vec![0xFF, 0x80, 0x00, 0x7F, 0x55, 0xD5, 0xAA, 0x2A, 0x01, 0xFE];
     let pcm16: Vec<i16> = vec![-32768, 32767, 0, 12345, -1, 25343];
     let pcm24: Vec<i32> = vec![-8388608, 8388607, 0, 1234567, -1, 8388606];
     let pcm32: Vec<i32> = vec![i32::MIN, i32::MAX, 0, 123456789, -1, -2147483647];
@@ -210,7 +276,7 @@ fn every_encoding_imports_preserving_rate_channels_and_fidelity() {
             companded.clone(),
             companded
                 .iter()
-                .map(|&b| f32::from(ref_alaw(b)) / 32768.0)
+                .map(|&b| f32::from(G711_ALAW_REFERENCE[usize::from(b)]) / 32768.0)
                 .collect(),
             "8-bit ISDN A-law",
             16,
@@ -343,12 +409,12 @@ fn every_encoding_imports_preserving_rate_channels_and_fidelity() {
 fn annotation_titles_reach_the_output_and_detection_ignores_extensions() {
     let f = Files::new();
     let payload = be_i16(&[1000, -2000, 3000, 0]);
-    let bytes = au_file(3, RATE, 1, &payload, b"title=NeXT Demo\0artist=Shawn\0");
+    let bytes = au_file(3, RATE, 1, &payload, b"title=NeXT Demo\0artist=Demo Artist\0");
     for name in ["tone.au", "tone.snd", "misleading.wav"] {
         let src = f.write_au(name, &bytes);
         let out = f.file(&format!("{name}.out.wav"));
         let r = f.run(json!({"source": src, "output": out}));
-        assert_eq!(r["annotation"], "title=NeXT Demo artist=Shawn", "{name}");
+        assert_eq!(r["annotation"], "title=NeXT Demo artist=Demo Artist", "{name}");
         assert_eq!(r["frames"], 4, "{name}");
     }
     // The annotation title becomes the delivered track name in a container
@@ -638,4 +704,64 @@ fn operations_widget_declares_au_import() {
     for codec in ["wav", "flac", "mp3", "ogg"] {
         assert!(format.contains(codec), "missing format {codec}");
     }
+}
+
+#[test]
+fn a_law_all_256_bytes_match_g711_across_library_cli_convert_and_rpc() {
+    let f = Files::new();
+    let payload: Vec<u8> = (0u8..=255u8).collect();
+    let au_bytes = au_file(27, 8_000, 1, &payload, b"");
+    let expected_f32: Vec<f32> = G711_ALAW_REFERENCE
+        .iter()
+        .map(|&v| f32::from(v) / 32768.0)
+        .collect();
+
+    // 1. Library decoder path (used by src/audio_io.rs).
+    let track = au::decode(&au_bytes).unwrap();
+    assert_eq!(track.sample_rate, 8_000);
+    assert_eq!(track.channels, 1);
+    assert_eq!(track.samples, expected_f32);
+
+    let src = f.write_au("alaw-256.au", &au_bytes);
+
+    // 2. CLI `--au-import` path.
+    let cli_out = f.file("alaw-cli.wav");
+    let report = f.run(json!({"source": src, "output": cli_out}));
+    assert_eq!(report["encoding"], "8-bit ISDN A-law");
+    assert_eq!(report["bit_depth"], 16);
+    assert_eq!(report["frames"], 256);
+    let (rate, channels, samples) = wav_f32(&fs::read(&cli_out).unwrap());
+    assert_eq!(rate, 8_000);
+    assert_eq!(channels, 1);
+    assert_eq!(samples, expected_f32);
+
+    // 3. CLI `--convert` path.
+    let convert_out = f.file("alaw-convert.wav");
+    let conv = f.cli(&[
+        "--convert",
+        src.to_str().unwrap(),
+        convert_out.to_str().unwrap(),
+    ]);
+    assert!(conv.status.success(), "{}", message(&conv));
+    let (c_rate, c_channels, c_samples) = wav_i16(&fs::read(&convert_out).unwrap());
+    assert_eq!(c_rate, 8_000);
+    assert_eq!(c_channels, 1);
+    assert_eq!(c_samples, G711_ALAW_REFERENCE);
+
+    // 4. Served RPC `tools/call au_import` path.
+    movie_rpc::enable_mcp_settings(&f.0);
+    let (_guard, port, key) = movie_rpc::start_serve(&f.0);
+    let rpc_out = f.file("alaw-rpc.wav");
+    let rpc_report = movie_rpc::tool_call(
+        port,
+        &key,
+        OP,
+        json!({"source": src, "output": rpc_out}),
+    );
+    assert_eq!(rpc_report["encoding"], "8-bit ISDN A-law");
+    assert_eq!(rpc_report["frames"], 256);
+    let (r_rate, r_channels, r_samples) = wav_f32(&fs::read(&rpc_out).unwrap());
+    assert_eq!(r_rate, 8_000);
+    assert_eq!(r_channels, 1);
+    assert_eq!(r_samples, expected_f32);
 }

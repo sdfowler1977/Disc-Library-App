@@ -4,9 +4,8 @@
 //! big-endian header (magic, header size, data size, encoding, sample rate,
 //! channel count) followed by an optional NUL-terminated annotation block and
 //! interleaved sample data. The encoding codes, the big-endian sample order and
-//! the `0xFFFF_FFFF` "unknown length" sentinel follow the same table used by
-//! FFmpeg's `au` demuxer (`libavformat/au.c`), libsndfile's `au` reader and the
-//! original NeXT documentation. G.711 mu-law and A-law expansion follow
+//! the `0xFFFF_FFFF` "unknown length" sentinel follow the published AU
+//! container specification. G.711 mu-law and A-law expansion follow
 //! ITU-T G.711.
 //!
 //! Decoding preserves the declared channel count and sample rate exactly and
@@ -132,8 +131,8 @@ pub fn encoding_name(encoding: u32) -> &'static str {
 }
 
 /// Split the annotation block into a readable string and the recognized
-/// `key=value` records. Records are NUL-terminated; the first `=` separates a
-/// key from its value, exactly as FFmpeg's annotation state machine reads it.
+/// `key=value` records. Records are NUL-terminated or newline-delimited; the
+/// first `=` separates a key from its value.
 fn parse_annotation(block: &[u8]) -> (String, Vec<(String, String)>) {
     const RECOGNIZED: [&str; 5] = ["title", "artist", "album", "track", "genre"];
     let mut meta: Vec<(String, String)> = Vec::new();
@@ -270,8 +269,7 @@ pub fn parse(bytes: &[u8]) -> Result<AuHeader, String> {
 
 /// Expand one ITU-T G.711 mu-law sample to 16-bit linear PCM. The stored byte
 /// is complemented on receipt; the sign, 3-bit exponent and 4-bit mantissa then
-/// reassemble the companded magnitude. Matches the reference table used by
-/// FFmpeg and the existing capture path.
+/// reassemble the companded magnitude per ITU-T G.711 Table 2a/2b.
 fn ulaw_to_linear16(u: u8) -> i16 {
     let u = !u;
     let sign = (u & 0x80) != 0;
@@ -287,11 +285,12 @@ fn ulaw_to_linear16(u: u8) -> i16 {
 }
 
 /// Expand one ITU-T G.711 A-law sample to 16-bit linear PCM. The stored byte is
-/// scrambled with `0x55`; segment 0 is linear and the remaining segments are
-/// uniform with an exponent-driven shift.
+/// unscrambled with `0x55`; per ITU-T G.711 Table 1a/1b bit 7 is 1 for positive
+/// samples and 0 for negative samples. Segment 0 is linear and the remaining
+/// segments are uniform with an exponent-driven shift.
 fn alaw_to_linear16(a: u8) -> i16 {
     let u = a ^ 0x55;
-    let sign = (u & 0x80) != 0;
+    let positive = (u & 0x80) != 0;
     let exponent = ((u >> 4) & 0x07) as i32;
     let mantissa = (u & 0x0F) as i32;
     let sample = if exponent == 0 {
@@ -299,11 +298,11 @@ fn alaw_to_linear16(a: u8) -> i16 {
     } else {
         ((mantissa << 4) + 0x108) << (exponent - 1)
     };
-    let sample = sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-    if sign {
-        (sample as i16).wrapping_neg()
+    let sample = sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    if positive {
+        sample
     } else {
-        sample as i16
+        sample.wrapping_neg()
     }
 }
 
@@ -470,15 +469,83 @@ mod tests {
         assert_eq!(ulaw_to_linear16(0x7F), 0);
     }
 
+    /// Complete 256-entry ITU-T G.711 Table 1a/1b A-law to 16-bit signed linear
+    /// PCM expansion table (indexed by encoded octet 0x00..=0xFF).
+    const G711_ALAW_TABLE: [i16; 256] = [
+        -5504, -5248, -6016, -5760, -4480, -4224, -4992, -4736,
+        -7552, -7296, -8064, -7808, -6528, -6272, -7040, -6784,
+        -2752, -2624, -3008, -2880, -2240, -2112, -2496, -2368,
+        -3776, -3648, -4032, -3904, -3264, -3136, -3520, -3392,
+        -22016, -20992, -24064, -23040, -17920, -16896, -19968, -18944,
+        -30208, -29184, -32256, -31232, -26112, -25088, -28160, -27136,
+        -11008, -10496, -12032, -11520, -8960, -8448, -9984, -9472,
+        -15104, -14592, -16128, -15616, -13056, -12544, -14080, -13568,
+        -344, -328, -376, -360, -280, -264, -312, -296,
+        -472, -456, -504, -488, -408, -392, -440, -424,
+        -88, -72, -120, -104, -24, -8, -56, -40,
+        -216, -200, -248, -232, -152, -136, -184, -168,
+        -1376, -1312, -1504, -1440, -1120, -1056, -1248, -1184,
+        -1888, -1824, -2016, -1952, -1632, -1568, -1760, -1696,
+        -688, -656, -752, -720, -560, -528, -624, -592,
+        -944, -912, -1008, -976, -816, -784, -880, -848,
+        5504, 5248, 6016, 5760, 4480, 4224, 4992, 4736,
+        7552, 7296, 8064, 7808, 6528, 6272, 7040, 6784,
+        2752, 2624, 3008, 2880, 2240, 2112, 2496, 2368,
+        3776, 3648, 4032, 3904, 3264, 3136, 3520, 3392,
+        22016, 20992, 24064, 23040, 17920, 16896, 19968, 18944,
+        30208, 29184, 32256, 31232, 26112, 25088, 28160, 27136,
+        11008, 10496, 12032, 11520, 8960, 8448, 9984, 9472,
+        15104, 14592, 16128, 15616, 13056, 12544, 14080, 13568,
+        344, 328, 376, 360, 280, 264, 312, 296,
+        472, 456, 504, 488, 408, 392, 440, 424,
+        88, 72, 120, 104, 24, 8, 56, 40,
+        216, 200, 248, 232, 152, 136, 184, 168,
+        1376, 1312, 1504, 1440, 1120, 1056, 1248, 1184,
+        1888, 1824, 2016, 1952, 1632, 1568, 1760, 1696,
+        688, 656, 752, 720, 560, 528, 624, 592,
+        944, 912, 1008, 976, 816, 784, 880, 848,
+    ];
+
     #[test]
     fn a_law_matches_reference_table() {
-        // Verified against the reference A-law table: byte -> 16-bit linear.
-        assert_eq!(alaw_to_linear16(0x2A), 32256);
-        assert_eq!(alaw_to_linear16(0x55), 8);
-        assert_eq!(alaw_to_linear16(0xD5), -8);
-        assert_eq!(alaw_to_linear16(0x00), 5504);
-        assert_eq!(alaw_to_linear16(0xFF), -848);
-        assert_eq!(alaw_to_linear16(0x80), -5504);
+        // Landmark ITU-T G.711 Table 1a/1b values (bit 7 = 1 positive, 0 negative).
+        assert_eq!(alaw_to_linear16(0x00), -5504);
+        assert_eq!(alaw_to_linear16(0x80), 5504);
+        assert_eq!(alaw_to_linear16(0x2A), -32256);
+        assert_eq!(alaw_to_linear16(0xAA), 32256);
+        assert_eq!(alaw_to_linear16(0x55), -8);
+        assert_eq!(alaw_to_linear16(0xD5), 8);
+        assert_eq!(alaw_to_linear16(0x7F), -848);
+        assert_eq!(alaw_to_linear16(0xFF), 848);
+
+        // Exhaustive check across all 256 A-law codewords.
+        for byte in 0u8..=255u8 {
+            let got = alaw_to_linear16(byte);
+            let want = G711_ALAW_TABLE[usize::from(byte)];
+            assert_eq!(got, want, "A-law mismatch at byte 0x{byte:02X}");
+            if byte < 0x80 {
+                assert!(got < 0, "A-law byte 0x{byte:02X} must decode negative");
+            } else {
+                assert!(got > 0, "A-law byte 0x{byte:02X} must decode positive");
+            }
+            assert_eq!(alaw_to_linear16(byte ^ 0x80), -got);
+        }
+
+        // Full AU decode of all 256 A-law codewords matches the normalized table.
+        let payload: Vec<u8> = (0u8..=255u8).collect();
+        let bytes = au_file(ENCODING_ALAW, 8_000, 1, &payload, b"");
+        let track = decode(&bytes).unwrap();
+        assert_eq!(track.sample_rate, 8_000);
+        assert_eq!(track.channels, 1);
+        assert_eq!(track.samples.len(), 256);
+        for (i, (&got, &want_i16)) in track.samples.iter().zip(G711_ALAW_TABLE.iter()).enumerate() {
+            let want = f32::from(want_i16) / 32768.0;
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "decoded AU A-law sample mismatch at byte 0x{i:02X}: got {got}, want {want}"
+            );
+        }
     }
 
     #[test]
