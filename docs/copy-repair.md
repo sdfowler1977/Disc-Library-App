@@ -49,7 +49,7 @@ published standard or mathematical definition:
 
 | Constant / Bound | Value | Reference |
 | --- | --- | --- |
-| `DEFAULT_BLOCK_SIZE`, `SIDECAR_READ_CHUNK` | `2048` bytes | **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §6.2.1**, **ECMA-267 (DVD-ROM) §13.1**, **OSTA UDF 2.60 §2.1.4** (optical disc logical sector size) |
+| `DEFAULT_BLOCK_SIZE` | `2048` bytes | **ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2** (optical disc logical sector size) |
 | `MIN_BLOCK_SIZE` | `1` byte | Smallest positive integer byte count that partitions a file (`ceil(size / block_size)`; division by `0` is mathematically undefined). No upper cap. |
 | `MIN_IO_CHUNK` | `1` byte | Smallest non-zero byte buffer required for `Read::read` to make forward streaming progress (paired comparison buffers require `2` bytes so each half is `>= 1` byte). |
 | `MIN_MATCH_PERCENT`, `DEFAULT_MIN_MATCH_PERCENT` | `51`% | Smallest whole percentage strictly greater than `50%` (`> 1/2`), mathematical strict-majority quorum (von Neumann 1956, *Automata Studies*; Lyons & Vanderkulk 1962, *IBM J. Res. Dev.* 6(2), 200–209; Boyer & Moore 1991, *MJRTY*). Pre-filter only when no source SHA-256 digest matches. |
@@ -62,9 +62,11 @@ published standard or mathematical definition:
 | `REPORT_OBJECT` (`11` entries) | `11` entries/node | Rust standard library `alloc::collections::btree::node::CAPACITY` (`2 * B - 1 = 11` for `B = 6`) used by `serde_json::Map` (`BTreeMap`) |
 
 Streaming I/O buffer sizes follow `BudgetPolicy::runtime_limits().io_chunk_bytes`
-from `src/memory_budget.rs`, and explicit `block_size` and `workers` values
-carry no arbitrary upper caps. `agreement_percent` is reported at full `f64`
-precision without decimal rounding.
+from `src/memory_budget.rs`, `.sha256` sidecar streaming uses Rust's standard
+library `std::io::BufReader` (with no custom fixed chunk constant), and
+explicit `block_size` and `workers` values carry no arbitrary upper caps.
+`agreement_percent` is reported at full `f64` precision without decimal
+rounding.
 
 ## Operations Panel Display
 

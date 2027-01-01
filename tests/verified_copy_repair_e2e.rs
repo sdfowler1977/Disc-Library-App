@@ -744,6 +744,19 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         properties["block_size"].get("maximum").is_none(),
         "the operation does not publish an artificial block-size ceiling"
     );
+    let block_size_desc = properties["block_size"]["description"]
+        .as_str()
+        .expect("block_size description is published");
+    assert!(
+        block_size_desc.contains("ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2"),
+        "published block_size description must cite ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2: {block_size_desc}"
+    );
+    for stale in ["§6.2.1", "ECMA-267", "UDF 2.60"] {
+        assert!(
+            !block_size_desc.contains(stale),
+            "published block_size description must not cite '{stale}': {block_size_desc}"
+        );
+    }
     assert_eq!(properties["min_match_percent"]["minimum"], json!(51));
     assert_eq!(properties["min_match_percent"]["maximum"], json!(100));
     assert_eq!(properties["expected_sha256"]["type"], json!("string"));
@@ -1111,6 +1124,44 @@ fn operations_panel_documentation_describes_block_size() {
         doc.contains("optical disc logical sector size"),
         "constants table must keep the optical disc logical sector size reference"
     );
+    let default_block_row = doc
+        .lines()
+        .find(|line| line.starts_with("| `DEFAULT_BLOCK_SIZE`"))
+        .expect("constants table includes a DEFAULT_BLOCK_SIZE row");
+    assert!(
+        default_block_row.contains("ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2"),
+        "DEFAULT_BLOCK_SIZE row must cite ECMA-119 (5th ed.) / ISO/IEC 9660:2023 §7.1.2: {default_block_row}"
+    );
+    assert!(
+        !default_block_row.contains("SIDECAR_READ_CHUNK"),
+        "DEFAULT_BLOCK_SIZE row must not group SIDECAR_READ_CHUNK with the logical sector reference: {default_block_row}"
+    );
+    for stale in ["§6.2.1", "ECMA-267", "§13.1", "UDF 2.60", "§2.1.4"] {
+        assert!(
+            !doc.contains(stale),
+            "copy-repair documentation must not contain inaccurate reference '{stale}'"
+        );
+    }
+
+    let settings_descriptor = disc_library::settings_registry::built_in_descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.key == "copy_repair.block_size")
+        .expect("copy_repair.block_size setting descriptor exists");
+    assert!(
+        settings_descriptor
+            .label
+            .contains("ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2"),
+        "settings registry descriptor must cite ECMA-119 5th ed. / ISO/IEC 9660:2023 §7.1.2: {}",
+        settings_descriptor.label
+    );
+    for stale in ["§6.2.1", "ECMA-267", "UDF 2.60"] {
+        assert!(
+            !settings_descriptor.label.contains(stale),
+            "settings registry descriptor must not contain inaccurate reference '{stale}': {}",
+            settings_descriptor.label
+        );
+    }
+
     let (_, operations_section) = doc
         .split_once("## Operations Panel Display")
         .expect("copy-repair documentation includes Operations Panel Display section");

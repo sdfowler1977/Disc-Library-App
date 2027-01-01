@@ -650,6 +650,57 @@ fn sidecar_digest_parsing_streams_past_large_valid_trailing_content() {
 }
 
 #[test]
+fn sidecar_digest_parsing_validates_split_multibyte_utf8_and_rejects_invalid_utf8() {
+    struct OneByteReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl std::io::Read for OneByteReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.bytes.len() || output.is_empty() {
+                return Ok(0);
+            }
+            output[0] = self.bytes[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    let expected = sha256(b"multibyte utf8 sidecar");
+    let hex = hex_digest(&expected);
+
+    // Place 2-, 3-, and 4-byte UTF-8 sequences directly across the 8192-byte
+    // std::io::BufReader boundary and verify both normal and 1-byte reads.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(hex.as_bytes());
+    payload.extend_from_slice(b"  ");
+    while payload.len() < 8190 {
+        payload.push(b'a');
+    }
+    payload.extend_from_slice("🎬日é\n".as_bytes());
+
+    assert_eq!(parse_sidecar_stream(payload.as_slice()), Some(expected));
+    assert_eq!(
+        parse_sidecar_stream(OneByteReader {
+            bytes: &payload,
+            pos: 0,
+        }),
+        Some(expected)
+    );
+
+    // Truncated multi-byte UTF-8 sequence at EOF must be rejected.
+    let mut truncated = payload.clone();
+    truncated.extend_from_slice(&[0xF0, 0x9F]);
+    assert_eq!(parse_sidecar_stream(truncated.as_slice()), None);
+
+    // Invalid UTF-8 byte after the digest and past 8192 bytes must be rejected.
+    let mut invalid = payload;
+    invalid.push(0xFF);
+    assert_eq!(parse_sidecar_stream(invalid.as_slice()), None);
+}
+
+#[test]
 fn an_existing_different_output_requires_an_explicit_choice() {
     let scratch = Scratch::new("overwrite");
     let intact = pattern(4 * 2048, 29);

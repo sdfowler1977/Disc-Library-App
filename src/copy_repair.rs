@@ -25,7 +25,7 @@
 //! no candidate copy can prove.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ pub const OPERATION: &str = "copy_repair";
 
 /// The default comparison and repair block size: 2048 bytes, the optical disc
 /// logical sector size defined by ECMA-119 (5th ed.) / ISO/IEC 9660:2023
-/// §6.2.1, ECMA-267 (DVD-ROM) §13.1, and OSTA UDF 2.60 §2.1.4.
+/// §7.1.2.
 pub const DEFAULT_BLOCK_SIZE: u64 = 2048;
 /// The smallest allowed comparison block: 1 byte, the smallest positive
 /// integer byte count that partitions a file (`ceil(size / block_size)`; a
@@ -69,10 +69,6 @@ pub const DEFAULT_MIN_MATCH_PERCENT: u64 = MIN_MATCH_PERCENT;
 /// Minimum non-zero streaming I/O buffer size per worker: 1 byte (smallest
 /// positive byte buffer required for `Read::read` to make forward progress).
 const MIN_IO_CHUNK: usize = MIN_BLOCK_SIZE as usize;
-/// Fixed stack read chunk for `.sha256` sidecar streaming: one optical disc
-/// logical sector (`DEFAULT_BLOCK_SIZE` = 2048 bytes per ECMA-119 /
-/// ISO/IEC 9660:2023 §6.2.1, ECMA-267 §13.1, OSTA UDF 2.60 §2.1.4).
-const SIDECAR_READ_CHUNK: usize = DEFAULT_BLOCK_SIZE as usize;
 /// SHA-256 message digest width: 256 bits = 32 bytes = 64 hexadecimal digits
 /// (NIST FIPS 180-4 §1, §6.2).
 const SHA256_BYTES: usize = 32;
@@ -742,51 +738,84 @@ fn read_sidecar(path: &Path) -> Option<[u8; SHA256_BYTES]> {
     parse_sidecar_stream(file)
 }
 
-/// Parse the optional checksum with fixed storage (one optical-disc logical
-/// sector of 2048 bytes per ECMA-119 / ISO/IEC 9660:2023 §6.2.1 plus 4-byte
-/// UTF-8 maximum codepoint carry per RFC 3629 §3) while validating UTF-8 to
-/// EOF.
-fn parse_sidecar_stream(mut reader: impl Read) -> Option<[u8; SHA256_BYTES]> {
-    let mut buffer = [0u8; SIDECAR_READ_CHUNK + MAX_UTF8_CHAR_BYTES];
-    let mut pending_bytes = 0usize;
+/// Parse the optional checksum with fixed storage (Rust standard library
+/// `BufReader` plus a 4-byte UTF-8 maximum codepoint carry per RFC 3629 §3 /
+/// The Unicode Standard §3.9) while validating UTF-8 to EOF.
+fn parse_sidecar_stream(reader: impl Read) -> Option<[u8; SHA256_BYTES]> {
+    let mut reader = BufReader::new(reader);
+    let mut carry = [0u8; MAX_UTF8_CHAR_BYTES];
+    let mut carry_len = 0usize;
     let mut digits = [0u8; SHA256_HEX_CHARS];
     let mut digit_count = 0usize;
 
     loop {
-        let read = loop {
-            match reader.read(&mut buffer[pending_bytes..pending_bytes + SIDECAR_READ_CHUNK]) {
-                Ok(read) => break read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         };
-        if read == 0 {
-            if pending_bytes != 0 || digit_count != digits.len() {
+        if chunk.is_empty() {
+            if carry_len != 0 || digit_count != digits.len() {
                 return None;
             }
             return hex_to_digest(std::str::from_utf8(&digits).ok()?);
         }
 
-        let available = pending_bytes + read;
-        match std::str::from_utf8(&buffer[..available]) {
+        let consumed = chunk.len();
+        let mut start = 0usize;
+        if carry_len > 0 {
+            let take = (MAX_UTF8_CHAR_BYTES - carry_len).min(chunk.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&chunk[..take]);
+            let combined_len = carry_len + take;
+            match std::str::from_utf8(&carry[..combined_len]) {
+                Ok(text) => {
+                    collect_sidecar_digits(text, &mut digits, &mut digit_count);
+                    carry_len = 0;
+                    start = take;
+                }
+                Err(error) => {
+                    let valid_bytes = error.valid_up_to();
+                    if valid_bytes > 0 {
+                        let valid_text = std::str::from_utf8(&carry[..valid_bytes]).ok()?;
+                        collect_sidecar_digits(valid_text, &mut digits, &mut digit_count);
+                        start = valid_bytes.checked_sub(carry_len)?;
+                        carry_len = 0;
+                    } else if error.error_len().is_some() {
+                        return None;
+                    } else {
+                        carry_len = combined_len;
+                        if carry_len >= MAX_UTF8_CHAR_BYTES {
+                            return None;
+                        }
+                        reader.consume(consumed);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let rest = &chunk[start..];
+        match std::str::from_utf8(rest) {
             Ok(text) => {
                 collect_sidecar_digits(text, &mut digits, &mut digit_count);
-                pending_bytes = 0;
             }
             Err(error) => {
                 let valid_bytes = error.valid_up_to();
-                let valid_text = std::str::from_utf8(&buffer[..valid_bytes]).ok()?;
+                let valid_text = std::str::from_utf8(&rest[..valid_bytes]).ok()?;
                 collect_sidecar_digits(valid_text, &mut digits, &mut digit_count);
                 if error.error_len().is_some() {
                     return None;
                 }
-                pending_bytes = available - valid_bytes;
-                if pending_bytes >= MAX_UTF8_CHAR_BYTES {
+                let trailing = rest.len() - valid_bytes;
+                if trailing >= MAX_UTF8_CHAR_BYTES {
                     return None;
                 }
-                buffer.copy_within(valid_bytes..available, 0);
+                carry[..trailing].copy_from_slice(&rest[valid_bytes..]);
+                carry_len = trailing;
             }
         }
+
+        reader.consume(consumed);
     }
 }
 
