@@ -1296,10 +1296,19 @@ fn properties_audio_bitcrusher(_name: &str, props: &mut Value) {
     }
 }
 
+#[inline(never)]
+fn properties_subtitle_translation(_name: &str, props: &mut Value) {
+    // A source path needs one character. The embedded track also accepts a
+    // language code, so it is published as a number or text.
+    props["source"]["minLength"] = json!(1);
+    props["track"] = json!({"type": ["integer", "string"], "minimum": 0});
+}
+
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("subtitle_search", properties_subtitle_search),
     ("audio_bitcrusher", properties_audio_bitcrusher),
     ("teletext_subtitles", properties_teletext_subtitles),
+    ("subtitle_translation", properties_subtitle_translation),
     (
         "live_private_data_redaction",
         properties_live_private_data_redaction,
@@ -1441,6 +1450,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
     if name == "subtitle_search" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "subtitle_translation" {
         schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "watch_state" {

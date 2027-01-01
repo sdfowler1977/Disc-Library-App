@@ -176,7 +176,7 @@ pub fn language_tag(tag: &str) -> R<String> {
     Ok(tag)
 }
 
-pub(super) fn iso_code(tag: &str) -> R<[u8; 3]> {
+pub fn iso_code(tag: &str) -> R<[u8; 3]> {
     let base = tag.split('-').next().unwrap_or_default();
     // The movie stores an ISO 639-2 terminology code. Catalogs also use
     // two-letter and bibliographic forms. Keep regions in the track label.

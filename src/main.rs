@@ -206,6 +206,7 @@ use disc_library::copy_repair;
 mod jpegxl;
 mod captions_operation;
 mod midi_control_operation;
+mod subtitle_translation;
 mod edit;
 mod sound;
 mod frame_interpolation;

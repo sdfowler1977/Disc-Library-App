@@ -7857,6 +7857,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "subtitle_translation",
+        "Translate subtitle tracks and subtitle files into another language offline. Inspect lists the embedded tracks, the detected language and the vocabulary coverage. Translate rewrites SRT, WebVTT or embedded text subtitles with a user-editable dictionary or glossary, or with the selected AI provider. Timing, formatting and markup are preserved, and untranslated words stay verbatim and flagged for review.",
+        r#"{"track":0,"source_language":"auto","target_language":"en","method":"dictionary","format":"srt","embed":false,"overwrite":false,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "watch_state",
         "Local anonymous Continue Watching and resume state. Continue lists unfinished items. Resume decodes the saved position. Clear removes one item or all saved entries. For a disc, specify a one-based title.",
         "{}",
@@ -10735,6 +10740,22 @@ static STUDIO_SPECS_9: &[DescriptorSpec] = &[
     ),
     DescriptorSpec::new(
         "subtitle_search.service", "Subtitle service URL or local catalog", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_translation.source_language", "Source subtitle language code (auto detects)", ValueType::Text, Unit::None,
+        DefaultSpec::Text("auto"), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_translation.target_language", "Target subtitle language code", ValueType::Text, Unit::None,
+        DefaultSpec::Text("en"), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_translation.dictionary_path", "Bilingual dictionary file (empty uses the built-in default)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_translation.glossary_path", "Glossary override file (empty uses the built-in default)", ValueType::Text, Unit::None,
         DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
     ),
     DescriptorSpec::new(
@@ -14931,6 +14952,9 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         ("subtitle_search.identity", "Subtitle file identity", "prefer", &["prefer", "require", "off"]),
         ("subtitle_search.delivery", "Subtitle destination", "sidecar", &["sidecar", "embed"]),
         ("subtitle_search.resource_mode", "Subtitle resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
+        ("subtitle_translation.method", "Subtitle translation method", "dictionary", &["dictionary", "ai"]),
+        ("subtitle_translation.format", "Translated subtitle format", "srt", &["srt", "vtt"]),
+        ("subtitle_translation.resource_mode", "Subtitle translation resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
         (
             "captions.format",
             "Caption output format",
@@ -15063,6 +15087,8 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
         ("subtitle_search.online", "Allow online subtitle lookup", false),
+        ("subtitle_translation.embed", "Embed the translated subtitle track in the movie", false),
+        ("subtitle_translation.overwrite", "Replace an existing translated subtitle file", false),
         (
             "disc.auto_damage_recovery",
             "Automatically repair damaged DVDs (extra time; marks unrecoverable gaps)",
@@ -15161,6 +15187,8 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("subtitle_search.workers", "Subtitle workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
         ("subtitle_search.timeout_ms", "Subtitle service timeout", crate::subtitle_search::DEFAULT_TIMEOUT_MS as i64, Unit::Milliseconds, Rule::Positive),
         ("subtitle_search.max_bytes", "Subtitle response size (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
+        ("subtitle_translation.track", "Embedded subtitle track (zero-based index among text tracks)", 0, Unit::Count, Rule::NonNegative),
+        ("subtitle_translation.workers", "Translation workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
         ("render_delay.delay_ms", "Render delay in milliseconds", 0, Unit::Milliseconds, Rule::NonNegative),
         ("render_delay.delay_frames", "Render delay in frames", 0, Unit::Count, Rule::NonNegative),
         ("render_delay.frame_rate_num", "Render delay frame rate numerator", 30, Unit::FramesPerSecond, Rule::Positive),
@@ -16172,6 +16200,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "watch_state"
         || key == "subtitle_search"
         || key.starts_with("subtitle_search.")
+        || key == "subtitle_translation"
+        || key.starts_with("subtitle_translation.")
         || key == "media_version_grouping"
         || key == "actor_director_tag_search"
         || key.starts_with("library.credits.")

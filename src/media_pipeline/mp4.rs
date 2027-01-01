@@ -23,7 +23,7 @@ type R<T> = Result<T, String>;
 
 #[path = "mp4/timed_text.rs"]
 mod timed_text;
-pub(crate) use timed_text::append_timed_text;
+pub use timed_text::append_timed_text;
 
 #[path = "mp4_soundtrack.rs"]
 pub mod soundtrack;

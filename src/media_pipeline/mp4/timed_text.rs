@@ -121,7 +121,7 @@ fn samples(
     Ok(())
 }
 
-pub(crate) fn append_timed_text(
+pub fn append_timed_text(
     source: &Path,
     output: &mut File,
     cues: &[Cue],

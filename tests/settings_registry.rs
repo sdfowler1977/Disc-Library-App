@@ -65,6 +65,70 @@ fn subtitle_search_settings_are_typed_and_offline_by_default() {
 }
 
 #[test]
+fn subtitle_translation_settings_are_typed_and_default_to_the_builtin_vocabulary() {
+    let mut registry = SettingsRegistry::new();
+
+    // The built-in defaults: an offline dictionary run over every core, the
+    // first text track, an automatically detected source and English out.
+    assert_eq!(registry.get_bool("subtitle_translation.embed"), Ok(false));
+    assert_eq!(registry.get_bool("subtitle_translation.overwrite"), Ok(false));
+    assert_eq!(registry.get_int("subtitle_translation.track"), Ok(0));
+    assert_eq!(registry.get_int("subtitle_translation.workers"), Ok(0));
+    assert_eq!(
+        registry.get_text("subtitle_translation.source_language"),
+        Ok("auto".into())
+    );
+    assert_eq!(
+        registry.get_text("subtitle_translation.target_language"),
+        Ok("en".into())
+    );
+    assert_eq!(
+        registry.get_text("subtitle_translation.dictionary_path"),
+        Ok(String::new())
+    );
+    assert_eq!(
+        registry.get_text("subtitle_translation.glossary_path"),
+        Ok(String::new())
+    );
+
+    for (key, value) in [
+        ("subtitle_translation.source_language", SettingValue::Text("fr".into())),
+        ("subtitle_translation.target_language", SettingValue::Text("de".into())),
+        ("subtitle_translation.dictionary_path", SettingValue::Text("vocabulary.json".into())),
+        ("subtitle_translation.glossary_path", SettingValue::Text("names.json".into())),
+        ("subtitle_translation.method", SettingValue::Text("ai".into())),
+        ("subtitle_translation.format", SettingValue::Text("vtt".into())),
+        ("subtitle_translation.resource_mode", SettingValue::Text("performance".into())),
+        ("subtitle_translation.embed", SettingValue::Bool(true)),
+        ("subtitle_translation.overwrite", SettingValue::Bool(true)),
+        ("subtitle_translation.track", SettingValue::Int(3)),
+        ("subtitle_translation.workers", SettingValue::Int(4)),
+    ] {
+        registry.set_user(key, value.clone()).unwrap();
+        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
+    }
+
+    // Every typed layer refuses a value its rule does not carry.
+    assert!(registry.set_user("subtitle_translation.method", SettingValue::Text("magic".into())).is_err());
+    assert!(registry.set_user("subtitle_translation.format", SettingValue::Text("ass".into())).is_err());
+    assert!(registry.set_user("subtitle_translation.resource_mode", SettingValue::Text("turbo".into())).is_err());
+    assert!(registry.set_user("subtitle_translation.embed", SettingValue::Text("yes".into())).is_err());
+    assert!(registry.set_user("subtitle_translation.overwrite", SettingValue::Text("1".into())).is_err());
+    assert!(registry.set_user("subtitle_translation.track", SettingValue::Int(-1)).is_err());
+    assert!(registry.set_user("subtitle_translation.workers", SettingValue::Int(-2)).is_err());
+
+    // The saved values survive a round trip through the document.
+    let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(saved.get_text("subtitle_translation.target_language").unwrap(), "de");
+    assert_eq!(saved.get_int("subtitle_translation.workers").unwrap(), 4);
+    assert_eq!(saved.get_bool("subtitle_translation.embed").unwrap(), true);
+    assert_eq!(
+        saved.get_with_origin("subtitle_translation.method").unwrap().1,
+        Origin::UserOverride
+    );
+}
+
+#[test]
 fn b_frame_setting_matches_the_encoder_field_range() {
     let mut registry = SettingsRegistry::new();
     registry

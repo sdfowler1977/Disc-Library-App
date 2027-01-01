@@ -13172,6 +13172,10 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::teletext_operation(&merged, cancel);
         }
+        if k == "subtitle_translation" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::subtitle_translation::operation(&merged, cancel);
+        }
         if k == "generation_loss_detection" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

@@ -14168,6 +14168,65 @@ fn operation_result_lines(
             }
             return Some((lines, "Text"));
         }
+        if kind == "subtitle_translation" {
+            let mut lines = Vec::new();
+            if resp["action"] == "inspect" {
+                for track in resp["tracks"].as_array().into_iter().flatten() {
+                    let selected = if track["selected"] == true { " · selected" } else { "" };
+                    lines.push(format!(
+                        "Track {}  ·  {}  ·  {}  ·  {} cues{selected}",
+                        track["index"],
+                        track["language"].as_str().unwrap_or("und"),
+                        track["codec"].as_str().unwrap_or("?"),
+                        track["cues"]
+                    ));
+                }
+                lines.push(format!(
+                    "{} cues  ·  language guess {}  ·  {} dictionary entries across {} languages",
+                    resp["cues"],
+                    resp["language_guess"].as_str().unwrap_or("und"),
+                    resp["dictionary"]["entries"],
+                    resp["languages"]
+                ));
+            } else {
+                if let Some(track) = resp["track"].as_object() {
+                    lines.push(format!(
+                        "Track {}  ·  {}  ·  {} cues",
+                        track["index"],
+                        track["language"].as_str().unwrap_or("und"),
+                        track["cues"]
+                    ));
+                }
+                lines.push(format!(
+                    "{}  ·  {} fully translated  ·  {} flagged  ·  {} workers ({})",
+                    resp["cues"],
+                    resp["translated"],
+                    resp["flagged"],
+                    resp["workers"],
+                    resp["resource_mode"].as_str().unwrap_or("auto")
+                ));
+                if let Some(output) = resp["output"].as_str() {
+                    lines.push(format!("Saved  ·  {output}"));
+                }
+                for flag in resp["flagged_segments"].as_array().into_iter().flatten() {
+                    let words: Vec<&str> = flag["untranslated"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row.as_str())
+                        .collect();
+                    lines.push(format!(
+                        "Cue {}  ·  untranslated: {}",
+                        flag["index"],
+                        words.join(", ")
+                    ));
+                }
+            }
+            if let Some(message) = resp["message"].as_str() {
+                push_wrapped(&mut lines, message);
+            }
+            return Some((lines, if resp["action"] == "inspect" { "Text" } else { "Delivery" }));
+        }
         if kind == "audio_track_splitter" {
             let lines = format_audio_track_splitter_lines(resp);
             if !lines.is_empty() {
@@ -14895,6 +14954,7 @@ fn operation_result_lines(
                 | "ab_compare"
                 | "color_scopes"
                 | "teletext_subtitles"
+                | "subtitle_translation"
                 | "caption_burn_in"
                 | "teleprompter_overlay"
                 | "clip_color_match"
@@ -16378,6 +16438,15 @@ impl OperationPanel {
             fields.retain(|field| match field.split(":").next() {
                 Some("output" | "overwrite" | "bitrate_kbps") => self.action == "render",
                 Some("hardware") => self.action != "render",
+                _ => true,
+            });
+            return fields;
+        } else if self.kind == "subtitle_translation" {
+            // Inspect reports the source and the vocabulary coverage; only
+            // translate chooses a destination and a delivery method.
+            fields.retain(|spec| match spec.split(':').next() {
+                Some("output") | Some("format") | Some("embed") | Some("overwrite")
+                | Some("target_language") => self.action == "translate",
                 _ => true,
             });
             return fields;
@@ -17879,6 +17948,7 @@ impl OperationPanel {
                 | "dvd_remote"
                 | "watch_state"
                 | "subtitle_search"
+                | "subtitle_translation"
                 | "playback_loops"
                 | "library_playlists"
                 | "network_delivery"
@@ -20864,6 +20934,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 "inspect"
+            } else if value == "subtitle_translation" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                "inspect"
             } else if value == "preview_viewport" || value == "dvd_remote" {
                 "inspect"
             } else if value == "color_scopes" {
@@ -21037,6 +21111,15 @@ impl App {
                     | "teletext_subtitles"
             ) {
                 crate::engine_cli::operation_input(value, "{}", true)?
+            } else if value == "subtitle_translation" {
+                // The source is per-job, so the panel defaults are the built-in
+                // document without running the request contract against it.
+                let built_in = crate::settings_registry::OPERATIONS
+                    .iter()
+                    .find(|op| op.0 == value)
+                    .ok_or("Unknown operation")?
+                    .2;
+                serde_json::from_str(built_in).map_err(|e| e.to_string())?
             } else {
                 OperationValue::Null
             };
@@ -23382,6 +23465,15 @@ impl App {
                     });
                     let _ = tx.send(result);
                 });
+            } else if name == "subtitle_translation" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.subtitle_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&cancel, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
+                });
             } else if name == "audio_vibrato" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.vibrato_cancel = Some(cancel.clone());
@@ -23789,6 +23881,17 @@ impl App {
                 "output" if self.operation.action == "embed" => "New .ts recording".into(),
                 "output" => "Subtitle file path".into(),
                 "pid" | "page" | "output_pid" | "workers" if default == 0 => "Automatic (0)".into(),
+                _ if default.is_string() => default.as_str().unwrap().into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "subtitle_translation" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose a movie or subtitle file".into(),
+                "output" => "Translated subtitle file path".into(),
+                "dictionary_path" | "glossary_path" => "Built-in default (empty)".into(),
+                "track" if default == 0 => "First text track (0)".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
                 _ if default.is_string() => default.as_str().unwrap().into(),
                 _ => format!("Default   {default}"),
             }
@@ -26516,6 +26619,8 @@ impl App {
                 ("teletext_subtitles", "inspect") => "Subtitle pages",
                 ("teletext_subtitles", "extract") => "Subtitle file",
                 ("teletext_subtitles", "embed") => "Embedded track",
+                ("subtitle_translation", "inspect") => "Inspect",
+                ("subtitle_translation", "translate") => "Translate",
                 ("caption_burn_in", "report") => "Report",
                 ("caption_burn_in", "preview") => "Preview",
                 ("caption_burn_in", "burn") => "Burn",
@@ -27565,6 +27670,17 @@ impl App {
                             "yolo" => "YOLO",
                             other => other,
                         }
+                    } else if self.operation.kind == "subtitle_translation" {
+                        match *choice {
+                            "ai" => "AI provider",
+                            "srt" => "SRT",
+                            "vtt" => "WebVTT",
+                            "auto" => "Auto",
+                            "standard" => "Standard",
+                            "performance" => "Performance",
+                            "yolo" => "YOLO",
+                            other => other,
+                        }
                     } else if self.operation.kind == "audio_vibrato" {
                         match *choice {
                             "sine" => "Sine",
@@ -28016,6 +28132,19 @@ impl App {
                         "output_pid" => "New track PID",
                         "final_hold_ms" => "Final cue hold (ms)",
                         "workers" => "CPU workers",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "subtitle_translation" {
+                    match key {
+                        "source" => "Movie or subtitle file",
+                        "track" => "Track (0-based or language)",
+                        "source_language" => "Source language (auto detects)",
+                        "target_language" => "Target language",
+                        "method" => "Method",
+                        "dictionary_path" => "Dictionary file",
+                        "glossary_path" => "Glossary file",
+                        "output" => "Translated subtitle file",
+                        "workers" => "CPU workers (0 for auto)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "audio_vibrato" {

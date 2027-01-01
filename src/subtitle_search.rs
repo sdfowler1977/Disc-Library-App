@@ -2,7 +2,8 @@
 //! Delivery resolves the chosen service ID against a fresh filtered result.
 mod language;
 pub use language::language_tag;
-use language::{iso_code, same_language};
+pub use language::iso_code;
+use language::same_language;
 mod service;
 
 use crate::captions_engine::{self as captions, Cue};
