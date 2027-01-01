@@ -568,6 +568,10 @@ pub fn is_valid_compute_device_id(value: &str) -> bool {
 
 /// Enumerates live compute devices from the operating-system discovery layer
 /// without any artificial device-count or backend cap.
+///
+/// DSP probing runs through [`disc_os_ffi::signal::probe`] inside an isolated,
+/// time-bounded worker process so a wedged DSP driver reports DSP unavailable
+/// in bounded time without stalling CPU, GPU, or NPU discovery.
 pub fn discover_compute_devices() -> Vec<ComputeDevice> {
     let mut devices = vec![ComputeDevice {
         id: "cpu".to_owned(),
@@ -601,9 +605,19 @@ pub fn discover_compute_devices() -> Vec<ComputeDevice> {
     devices
 }
 
+/// Returns the scoped unavailable reason from the isolated DSP probe when the
+/// DSP is unavailable, or `None` when the DSP is healthy and available.
+pub fn dsp_unavailable_reason() -> Option<String> {
+    disc_os_ffi::signal::probe().unsigned.err()
+}
+
 /// Enumerates live compute devices needed to validate `requested` without
 /// opening an unnecessary QNN HTP session when `requested` is non-NPU or does
 /// not match any hardware NPU adapter ID on the host.
+///
+/// When `requested == "dsp"`, uses the isolated, time-bounded
+/// [`disc_os_ffi::signal::probe`] so a wedged driver returns promptly and
+/// leaves CPU and unrelated devices usable.
 pub fn discover_compute_devices_for(requested: &str) -> Vec<ComputeDevice> {
     if disc_os_ffi::compute::has_reusable_probe() {
         return discover_compute_devices();
@@ -5879,6 +5893,16 @@ impl SettingsRegistry {
                             let discovered = discover_compute_devices_for(requested);
                             validate_compute_device(requested, &discovered)
                         }
+                    };
+                    let result = if requested == "dsp" && result.is_err() {
+                        match disc_os_ffi::signal::cached_probe().and_then(|r| r.unsigned.err()) {
+                            Some(scoped) => Err(format!(
+                                "compute device \"dsp\" is unavailable: {scoped}"
+                            )),
+                            None => result,
+                        }
+                    } else {
+                        result
                     };
                     result.map_err(|reason| RegistryError::Refused {
                         key: descriptor.key.to_owned(),

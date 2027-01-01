@@ -246,7 +246,6 @@ struct App {
     cap_src_page: usize,
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
-    accel_probe_started: HashSet<String>,
     encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
@@ -636,7 +635,6 @@ impl App {
             cap_src_page: 0,
             accelerator_editing: None,
             adv_open: false,
-            accel_probe_started: HashSet::new(),
             encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),

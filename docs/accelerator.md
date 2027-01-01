@@ -27,8 +27,10 @@ Disc Library runs **one causal 0-lookahead pure-Rust VSR runtime** shared identi
   - DXCore + D3D12 + persistent DirectML execution resources (reused command queue, allocator, list, fence, descriptor heap, binding table, GPU buffers, and 64K FP16 LUT readback) eliminating per-frame D3D12 overhead on RTX 3090/4090/5090 and integrated GPUs.
 - **Linux x86_64 & ARM64 GPU (`crates/disc-os-ffi/src/compute/driver.rs`, `compute.rs`)**:
   - Runtime-loaded `libcuda.so.1` with forward-compatible `sm_50+` PTX kernels (`conv3x3_bias_prelu`, `gemm_f32`, `deformable_align_f32`) and per-device `HashMap<Device, Arc<Mutex<CachedCudaModel>>>` for zero-contention multi-GPU (dual RTX 3090 / 4090 / 5090) and **NVIDIA DGX Spark GB10 (128 GB UMA)** scaling.
-- **Non-Blocking UI Device Queries (`src/accelerator.rs`)**:
-  - Desktop GUI `WM_PAINT` and Settings clicks strictly use non-blocking `accelerator::cached_devices()` (never blocking on `Local\DiscLibraryHexagonHtpMutex` while a render holds the NPU).
+- **Passive vs. Live Device Queries & Isolated DSP Probing (`src/accelerator.rs`, `crates/disc-os-ffi/src/signal.rs`)**:
+  - Desktop GUI paint and Settings click paths use passive `accelerator::cached_devices()` and `accelerator::status()`, which read only already-published snapshots without initiating hardware probes, blocking on `Local\DiscLibraryNpuMutex`, or spawning a DSP probe worker.
+  - Live queries (`accelerator::probe()`, `accelerator::devices()`, `accelerator::refresh_signal()`, `settings_registry::discover_compute_devices()`) run DSP driver probing inside an isolated child worker process (`--disc-signal-probe-worker`) so a wedged Windows `LoadLibraryExW` on `libcdsprpc.dll` cannot hold the host process loader lock (`LdrpLoaderLock`).
+  - Each isolated DSP probe is time-bounded to `5,000 ms` (`disc_os_ffi::signal::PROBE_TIMEOUT`, matching Microsoft Win32 `HungAppTimeout` default `5000 ms` for `IsHungAppWindow`). On timeout, the worker process is terminated and reaped, DSP is reported unavailable with a scoped reason while CPU/GPU/NPU remain usable, single-flight deduplication prevents concurrent callers from spawning duplicate workers, and a `30 s` post-failure cooldown (`disc_os_ffi::signal::PROBE_FAILURE_COOLDOWN`, matching the Settings accelerator refresh interval and `NPU_WAIT_TIMEOUT_MS = 30,000 ms`) prevents repeated probes from accumulating blocked work while still recovering automatically when the driver changes, the cooldown elapses, or refresh runs.
 
 ## Memory and device selection
 

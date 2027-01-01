@@ -1444,6 +1444,7 @@ struct CachedAccelProbe {
     npu_devices: Vec<DiscoveredComputeDevice>,
     discovered_ids: Vec<String>,
     media_engines: Vec<String>,
+    cdsp_unavailable_reason: Option<String>,
 }
 
 fn discover_os_media_engines() -> Vec<String> {
@@ -1480,19 +1481,43 @@ fn preference_label(pref: disc_os_ffi::accel::ComputePreference) -> &'static str
 /// Discover compute topology strictly via OS-native interfaces and self-owned
 /// kernels (`disc_os_ffi::accel::accelerators`, `disc_os_ffi::compute::probe_gpu_only`,
 /// `disc_os_ffi::signal::probe`, `disc_os_ffi::fs::host_compute_topology`).
-/// Never loads external vendor SDK packages.
-fn discover_accelerators_cached() -> &'static CachedAccelProbe {
-    static PROBE: OnceLock<CachedAccelProbe> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        let host = disc_os_ffi::fs::host_compute_topology();
-        let os_accels = disc_os_ffi::accel::accelerators();
-        let gpu_report = disc_os_ffi::compute::probe_gpu_only();
-        let signal_report = disc_os_ffi::signal::probe();
-        let host_media_engines = discover_os_media_engines();
-        let default_numa = (host.numa_node_count <= 1).then_some(0u32);
-        let cdsp_self_owned_ok = signal_report.transport.is_ok() && signal_report.unsigned.is_ok();
+/// Never loads external vendor SDK packages. Re-evaluates automatically if the
+/// isolated DSP probe transitions between unavailable and healthy.
+fn discover_accelerators_cached() -> std::sync::Arc<CachedAccelProbe> {
+    static PROBE: OnceLock<
+        Mutex<Option<(Result<String, String>, std::sync::Arc<CachedAccelProbe>)>>,
+    > = OnceLock::new();
+    let signal_report = disc_os_ffi::signal::probe();
+    let signal_key = signal_report.unsigned.clone();
+    let cache = PROBE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_key, cached_probe)) = guard.as_ref() {
+            if *cached_key == signal_key {
+                return std::sync::Arc::clone(cached_probe);
+            }
+        }
+    }
+    let host = disc_os_ffi::fs::host_compute_topology();
+    let os_accels = disc_os_ffi::accel::accelerators();
+    let gpu_report = disc_os_ffi::compute::probe_gpu_only();
+    let host_media_engines = discover_os_media_engines();
+    let default_numa = (host.numa_node_count <= 1).then_some(0u32);
+    let cdsp_self_owned_ok = signal_report.transport.is_ok() && signal_report.unsigned.is_ok();
+    let cdsp_unavailable_reason = if cdsp_self_owned_ok {
+        None
+    } else {
+        signal_report
+            .unsigned
+            .as_ref()
+            .err()
+            .or_else(|| signal_report.transport.as_ref().err())
+            .cloned()
+    };
 
-        let mut devices: Vec<DiscoveredComputeDevice> = Vec::new();
+    let mut devices: Vec<DiscoveredComputeDevice> = Vec::new();
         let mut gpu_devices: Vec<DiscoveredComputeDevice> = Vec::new();
         let mut npu_devices: Vec<DiscoveredComputeDevice> = Vec::new();
 
@@ -1701,15 +1726,20 @@ fn discover_accelerators_cached() -> &'static CachedAccelProbe {
         }
 
         let discovered_ids: Vec<String> = devices.iter().map(|d| d.route_id.clone()).collect();
-        CachedAccelProbe {
+        let built = std::sync::Arc::new(CachedAccelProbe {
             host,
             devices,
             gpu_devices,
             npu_devices,
             discovered_ids,
             media_engines: host_media_engines,
-        }
-    })
+            cdsp_unavailable_reason,
+        });
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((signal_key, std::sync::Arc::clone(&built)));
+        built
 }
 
 /// Topology-aware concurrent multi-device schedule across all verified
@@ -1793,10 +1823,13 @@ fn resolve_hw_compute(choice: AcceleratorChoice) -> AccelRoutePlan {
                     discovered_ids,
                     min_pixels: MIN_PIXELS,
                     fallback_used: true,
-                    fallback_reason: Some(
-                        "self-owned NPU execution transport unavailable on this host; executed on multicore CPU"
+                    fallback_reason: Some(match probe.cdsp_unavailable_reason.as_deref() {
+                        Some(reason) => format!(
+                            "self-owned NPU execution transport unavailable ({reason}); executed on multicore CPU"
+                        ),
+                        None => "self-owned NPU execution transport unavailable on this host; executed on multicore CPU"
                             .into(),
-                    ),
+                    }),
                     rr_cursor: AtomicUsize::new(0),
                 }
             }
@@ -6861,5 +6894,97 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remap_dsp_sim_child_worker() {
+        let Ok(mode) = std::env::var("DISC_TEST_REMAP_DSP_MODE") else {
+            return;
+        };
+        let out_path = std::env::var("DISC_TEST_REMAP_DSP_OUT").expect("out path");
+        match mode.as_str() {
+            "hang" => loop {
+                std::thread::park();
+            },
+            "healthy" => {
+                let report = disc_os_ffi::signal::Report {
+                    request: disc_os_ffi::signal::CDSP_UNSIGNED_MODULE_REQUEST,
+                    file: Ok("simulated/libcdsprpc.dll".to_string()),
+                    library: Ok("simulated/libcdsprpc.dll".to_string()),
+                    shell: Ok("installed CDSP unsigned shell present".to_string()),
+                    session: Ok("OEM unsigned CDSP request accepted".to_string()),
+                    queue: Ok("DSP queue request and completion verified".to_string()),
+                    transport: Ok("queue".to_string()),
+                    unsigned: Ok("OEM CDSP skeleton returned verified probe output".to_string()),
+                };
+                std::fs::write(out_path, disc_os_ffi::signal::encode_report(&report)).unwrap();
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn dsp_probe_hang_preserves_cpu_fallback_and_recovers_when_healthy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let healthy_fp = Arc::clone(&healthy);
+        let healthy_cmd = Arc::clone(&healthy);
+
+        let _sim = disc_os_ffi::signal::install_probe_simulation(
+            disc_os_ffi::signal::ProbeSimulation {
+                config: disc_os_ffi::signal::ProbeConfig {
+                    timeout: Duration::from_millis(200),
+                    failure_cooldown: Duration::from_secs(10),
+                },
+                fingerprint: Arc::new(move || u64::from(healthy_fp.load(Ordering::SeqCst))),
+                build_command: Arc::new(move |out_path| {
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--exact")
+                        .arg("sound::remap::tests::remap_dsp_sim_child_worker")
+                        .arg("--nocapture")
+                        .env(
+                            "DISC_TEST_REMAP_DSP_MODE",
+                            if healthy_cmd.load(Ordering::SeqCst) {
+                                "healthy"
+                            } else {
+                                "hang"
+                            },
+                        )
+                        .env("DISC_TEST_REMAP_DSP_OUT", out_path);
+                    Ok(cmd)
+                }),
+                dispatch: None,
+                convolve: None,
+            },
+        );
+
+        let started = Instant::now();
+        let plan_wedged = resolve_hw_compute(AcceleratorChoice::Npu);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "remap discovery hung on wedged DSP loader"
+        );
+        assert!(plan_wedged.fallback_used);
+        assert!(
+            plan_wedged
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("timed out") && r.contains("DSP unavailable")),
+            "expected scoped DSP unavailable reason: {:?}",
+            plan_wedged.fallback_reason
+        );
+
+        // Once the simulated DSP driver recovers, remap discovery observes it.
+        healthy.store(true, Ordering::SeqCst);
+        let plan_recovered = resolve_hw_compute(AcceleratorChoice::Npu);
+        assert!(!plan_recovered.fallback_used);
+        assert!(
+            !plan_recovered.scheduled_devices.is_empty(),
+            "expected recovered CDSP device in scheduled_devices"
+        );
     }
 }

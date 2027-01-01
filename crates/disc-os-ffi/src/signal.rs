@@ -1,6 +1,53 @@
 //! Optional CDSP transport. All reported states come from the installed driver.
+//!
+//! Probing `libcdsprpc.dll` on Windows runs `LoadLibraryExW`, which acquires
+//! the process-wide Windows loader lock (`LdrpLoaderLock`). If the installed
+//! DSP driver wedges during library load, an in-process thread cannot be
+//! safely abandoned without deadlocking the entire process. Probing therefore
+//! runs in an isolated child worker process bounded by [`PROBE_TIMEOUT`],
+//! coordinated through single-flight deduplication and a post-failure cooldown
+//! ([`PROBE_FAILURE_COOLDOWN`]) so repeated probes never accumulate blocked
+//! work and recover automatically once the driver becomes healthy.
 
-#[derive(Clone, Debug)]
+#[cfg(any(windows, test))]
+use std::collections::hash_map::DefaultHasher;
+#[cfg(any(windows, test))]
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Published DSP RPC `remote.h` assigns unsigned-module control request 2.
+pub const CDSP_UNSIGNED_MODULE_REQUEST: u32 = 2;
+
+/// Bounded timeout for one isolated DSP probe worker process (`5,000` ms).
+///
+/// Reference: Microsoft Win32 `HungAppTimeout` default responsiveness threshold
+/// (`5000` ms, Microsoft Learn `IsHungAppWindow` / `HKCU\Control Panel\Desktop\HungAppTimeout`).
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// Cooldown after a timed-out or failing DSP probe before another automatic
+/// probe runs for the same driver fingerprint (`30` seconds).
+///
+/// Reference: Matches the 30-second Settings accelerator probe refresh interval
+/// (`src/ui_settings_tab.rs`) and `NPU_WAIT_TIMEOUT_MS` (`30_000` ms in
+/// `crates/disc-os-ffi/src/compute/npu_lock.rs`).
+pub const PROBE_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Internal CLI argument identifying an isolated DSP probe worker process.
+pub const PROBE_WORKER_ARG: &str = "--disc-signal-probe-worker";
+
+/// Optional sub-mode argument verifying only `libcdsprpc.dll` load health
+/// inside the isolated worker process without running the unsigned DSP skeleton.
+pub const PROBE_LIBRARY_ONLY_ARG: &str = "--library-only";
+
+const REPORT_HEADER: &str = "DISC_SIGNAL_PROBE_REPORT";
+const REPORT_FOOTER: &str = "END_DISC_SIGNAL_PROBE_REPORT";
+const NON_WINDOWS_REASON: &str = "CDSP RPC requires an installed Windows CDSP driver";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub request: u32,
     pub file: Result<String, String>,
@@ -12,33 +59,1196 @@ pub struct Report {
     pub unsigned: Result<String, String>,
 }
 
-#[cfg(not(windows))]
-pub fn probe() -> Report {
-    let reason = "CDSP RPC requires an installed Windows CDSP driver".to_string();
-    Report {
-        request: 2,
-        file: Err(reason.clone()),
-        library: Err(reason.clone()),
-        shell: Err(reason.clone()),
-        session: Err(reason.clone()),
-        queue: Err(reason.clone()),
-        transport: Err(reason.clone()),
-        unsigned: Err(reason),
+impl Report {
+    /// Construct a scoped unavailable report where every stage reports `reason`.
+    pub fn unavailable(reason: String) -> Self {
+        Self {
+            request: CDSP_UNSIGNED_MODULE_REQUEST,
+            file: Err(reason.clone()),
+            library: Err(reason.clone()),
+            shell: Err(reason.clone()),
+            session: Err(reason.clone()),
+            queue: Err(reason.clone()),
+            transport: Err(reason.clone()),
+            unsigned: Err(reason),
+        }
+    }
+
+    /// Construct a scoped unavailable report preserving pre-load `file` and
+    /// `shell` filesystem checks while reporting `reason` for library load and
+    /// downstream DSP execution stages.
+    pub fn load_unavailable(
+        file: Result<String, String>,
+        shell: Result<String, String>,
+        reason: String,
+    ) -> Self {
+        Self {
+            request: CDSP_UNSIGNED_MODULE_REQUEST,
+            file,
+            library: Err(reason.clone()),
+            shell,
+            session: Err(reason.clone()),
+            queue: Err(reason.clone()),
+            transport: Err(reason.clone()),
+            unsigned: Err(reason),
+        }
     }
 }
 
-#[cfg(not(windows))]
-pub fn dispatch(_: &[f32], _: usize, _: usize, _: usize) -> Result<Vec<f32>, String> {
-    Err("CDSP RPC requires an installed Windows CDSP driver".to_string())
+/// Passive snapshot of the latest published DSP probe state.
+#[derive(Clone, Debug)]
+pub struct ProbeSnapshot {
+    pub report: Option<Report>,
+    pub age: Option<Duration>,
+    pub source: &'static str,
+    pub refresh_error: Option<String>,
+    pub refreshing: bool,
+}
+
+/// Timing configuration for [`ProbeCoordinator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeConfig {
+    pub timeout: Duration,
+    pub failure_cooldown: Duration,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            timeout: PROBE_TIMEOUT,
+            failure_cooldown: PROBE_FAILURE_COOLDOWN,
+        }
+    }
+}
+
+struct ProbeState {
+    in_flight: bool,
+    generation: u64,
+    report: Option<Report>,
+    published_at: Option<Instant>,
+    retry_after: Option<Instant>,
+    refresh_error: Option<String>,
+    fingerprint: Option<u64>,
+}
+
+impl ProbeState {
+    const fn empty() -> Self {
+        Self {
+            in_flight: false,
+            generation: 0,
+            report: None,
+            published_at: None,
+            retry_after: None,
+            refresh_error: None,
+            fingerprint: None,
+        }
+    }
+}
+
+/// Single-flight, cooldown-bounded coordinator for isolated DSP probes.
+///
+/// Guarantees that concurrent callers share one in-flight isolated worker,
+/// sequential callers within `failure_cooldown` reuse the scoped failure
+/// report without accumulating blocked workers, and recovery runs automatically
+/// once the driver fingerprint changes, the cooldown expires, or an explicit
+/// refresh is requested.
+pub struct ProbeCoordinator {
+    state: Mutex<ProbeState>,
+    cvar: Condvar,
+}
+
+impl ProbeCoordinator {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(ProbeState::empty()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> ProbeSnapshot {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ProbeSnapshot {
+            report: guard.report.clone(),
+            age: guard.published_at.map(|at| at.elapsed()),
+            source: "signal probe",
+            refresh_error: guard.refresh_error.clone(),
+            refreshing: guard.in_flight,
+        }
+    }
+
+    pub fn cached_report(&self) -> Option<Report> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.report.clone()
+    }
+
+    pub fn reset(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = ProbeState::empty();
+        self.cvar.notify_all();
+    }
+
+    pub fn probe_with<F>(
+        &self,
+        config: ProbeConfig,
+        fingerprint: u64,
+        force_refresh: bool,
+        run: F,
+    ) -> Report
+    where
+        F: FnOnce(Duration) -> Report,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if !force_refresh {
+                if let Some(ref report) = guard.report {
+                    if guard.fingerprint == Some(fingerprint) {
+                        if report.unsigned.is_ok() {
+                            return report.clone();
+                        }
+                        if guard
+                            .retry_after
+                            .is_some_and(|until| Instant::now() < until)
+                        {
+                            return report.clone();
+                        }
+                    }
+                }
+            }
+
+            if guard.in_flight {
+                let start_gen = guard.generation;
+                while guard.in_flight && guard.generation == start_gen {
+                    guard = self
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                if let Some(ref report) = guard.report {
+                    return report.clone();
+                }
+                continue;
+            }
+
+            guard.in_flight = true;
+            drop(guard);
+
+            struct PanicCleanup<'a> {
+                coord: &'a ProbeCoordinator,
+                committed: bool,
+            }
+            impl Drop for PanicCleanup<'_> {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        let mut state = self
+                            .coord
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.in_flight = false;
+                        state.generation = state.generation.wrapping_add(1);
+                        state.refresh_error =
+                            Some("CDSP isolated probe panicked; DSP unavailable".to_string());
+                        self.coord.cvar.notify_all();
+                    }
+                }
+            }
+
+            let mut cleanup = PanicCleanup {
+                coord: self,
+                committed: false,
+            };
+            let report = run(config.timeout);
+
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.published_at = Some(now);
+            state.fingerprint = Some(fingerprint);
+            if report.unsigned.is_ok() {
+                state.retry_after = None;
+                state.refresh_error = None;
+            } else {
+                state.retry_after = Some(now + config.failure_cooldown);
+                state.refresh_error = report.unsigned.as_ref().err().cloned();
+            }
+            state.report = Some(report.clone());
+            cleanup.committed = true;
+            self.cvar.notify_all();
+            return report;
+        }
+    }
+}
+
+impl Default for ProbeCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(windows, test))]
+struct LibraryPreflightState {
+    in_flight: bool,
+    generation: u64,
+    result: Option<Result<(), String>>,
+    retry_after: Option<Instant>,
+    fingerprint: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl LibraryPreflightState {
+    const fn empty() -> Self {
+        Self {
+            in_flight: false,
+            generation: 0,
+            result: None,
+            retry_after: None,
+            fingerprint: None,
+        }
+    }
+}
+
+/// Single-flight, cooldown-bounded coordinator for verifying that
+/// `libcdsprpc.dll` loads cleanly in an isolated child worker before any
+/// in-process `LoadLibraryExW` call (including NPU provider loading).
+#[cfg(any(windows, test))]
+struct LibraryPreflightCoordinator {
+    state: Mutex<LibraryPreflightState>,
+    cvar: Condvar,
+}
+
+#[cfg(any(windows, test))]
+impl LibraryPreflightCoordinator {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(LibraryPreflightState::empty()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn record(&self, fingerprint: u64, result: Result<(), String>, cooldown: Duration) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        guard.fingerprint = Some(fingerprint);
+        guard.retry_after = if result.is_ok() {
+            None
+        } else {
+            Some(now + cooldown)
+        };
+        guard.result = Some(result);
+        guard.generation = guard.generation.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    fn reset(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = LibraryPreflightState::empty();
+        self.cvar.notify_all();
+    }
+
+    fn verify_with<F>(&self, config: ProbeConfig, fingerprint: u64, run: F) -> Result<(), String>
+    where
+        F: FnOnce(Duration) -> Result<(), String>,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(ref cached) = guard.result {
+                if guard.fingerprint == Some(fingerprint) {
+                    if cached.is_ok() {
+                        return Ok(());
+                    }
+                    if guard
+                        .retry_after
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        return cached.clone();
+                    }
+                }
+            }
+
+            if guard.in_flight {
+                let start_gen = guard.generation;
+                while guard.in_flight && guard.generation == start_gen {
+                    guard = self
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                if let Some(ref cached) = guard.result {
+                    return cached.clone();
+                }
+                continue;
+            }
+
+            guard.in_flight = true;
+            drop(guard);
+
+            struct PanicCleanup<'a> {
+                coord: &'a LibraryPreflightCoordinator,
+                committed: bool,
+            }
+            impl Drop for PanicCleanup<'_> {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        let mut state = self
+                            .coord
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.in_flight = false;
+                        state.generation = state.generation.wrapping_add(1);
+                        self.coord.cvar.notify_all();
+                    }
+                }
+            }
+
+            let mut cleanup = PanicCleanup {
+                coord: self,
+                committed: false,
+            };
+            let outcome = run(config.timeout);
+
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            state.in_flight = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.fingerprint = Some(fingerprint);
+            state.retry_after = if outcome.is_ok() {
+                None
+            } else {
+                Some(now + config.failure_cooldown)
+            };
+            state.result = Some(outcome.clone());
+            cleanup.committed = true;
+            self.cvar.notify_all();
+            return outcome;
+        }
+    }
+}
+
+static SIGNAL_PROBE: ProbeCoordinator = ProbeCoordinator::new();
+#[cfg(any(windows, test))]
+static LIBRARY_PREFLIGHT: LibraryPreflightCoordinator = LibraryPreflightCoordinator::new();
+static REFRESH_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Callback signature for a simulated healthy DSP `dispatch` implementation
+/// used exclusively by scoped test harnesses.
+pub type SimulatedDispatchFn =
+    dyn Fn(&[f32], usize, usize, usize) -> Result<Vec<f32>, String> + Send + Sync;
+
+/// Callback signature for a simulated healthy DSP `convolve` implementation
+/// used exclusively by scoped test harnesses.
+pub type SimulatedConvolveFn =
+    dyn Fn(&[f32], usize, usize, usize, usize, &[f32]) -> Result<Vec<f32>, String> + Send + Sync;
+
+/// Callback building a real OS child command for isolated probe tests.
+pub type SimulatedCommandBuilder = dyn Fn(&Path) -> Result<Command, String> + Send + Sync;
+
+/// Callback returning the current simulated driver fingerprint.
+pub type SimulatedFingerprintFn = dyn Fn() -> u64 + Send + Sync;
+
+/// Scoped simulation configuration for tests verifying process-isolated DSP
+/// probing, hanging loader timeouts, healthy DSP usage, and recovery without
+/// loading any real OEM driver library.
+#[derive(Clone)]
+pub struct ProbeSimulation {
+    pub config: ProbeConfig,
+    pub fingerprint: Arc<SimulatedFingerprintFn>,
+    pub build_command: Arc<SimulatedCommandBuilder>,
+    pub dispatch: Option<Arc<SimulatedDispatchFn>>,
+    pub convolve: Option<Arc<SimulatedConvolveFn>>,
+}
+
+static SIMULATION_SERIAL: Mutex<()> = Mutex::new(());
+static ACTIVE_SIMULATION: OnceLock<Mutex<Option<ProbeSimulation>>> = OnceLock::new();
+
+fn active_simulation_slot() -> &'static Mutex<Option<ProbeSimulation>> {
+    ACTIVE_SIMULATION.get_or_init(|| Mutex::new(None))
+}
+
+fn current_simulation() -> Option<ProbeSimulation> {
+    active_simulation_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// RAII guard that holds an active test-only DSP probe simulation and restores
+/// production probing cleanly on drop.
+pub struct ProbeSimulationGuard {
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Drop for ProbeSimulationGuard {
+    fn drop(&mut self) {
+        *active_simulation_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        SIGNAL_PROBE.reset();
+        #[cfg(any(windows, test))]
+        LIBRARY_PREFLIGHT.reset();
+    }
+}
+
+/// Install a scoped DSP probe simulation for tests. Serializes concurrent test
+/// installations in the same process and resets probe caches on install and drop.
+pub fn install_probe_simulation(simulation: ProbeSimulation) -> ProbeSimulationGuard {
+    let serial = SIMULATION_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *active_simulation_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(simulation);
+    SIGNAL_PROBE.reset();
+    #[cfg(any(windows, test))]
+    LIBRARY_PREFLIGHT.reset();
+    ProbeSimulationGuard { _serial: serial }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_nibble(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("invalid hex digit in isolated probe report".to_string()),
+    }
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("odd hex length in isolated probe report".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn encode_result_field(value: &Result<String, String>) -> String {
+    match value {
+        Ok(text) => format!("ok:{}", encode_hex(text.as_bytes())),
+        Err(text) => format!("err:{}", encode_hex(text.as_bytes())),
+    }
+}
+
+fn decode_result_field(raw: &str) -> Result<Result<String, String>, String> {
+    let (tag, payload) = raw
+        .split_once(':')
+        .ok_or_else(|| "missing result tag in isolated probe report".to_string())?;
+    let decoded = decode_hex(payload)?;
+    let text = String::from_utf8(decoded)
+        .map_err(|_| "invalid UTF-8 in isolated probe report".to_string())?;
+    match tag {
+        "ok" => Ok(Ok(text)),
+        "err" => Ok(Err(text)),
+        _ => Err("unknown result tag in isolated probe report".to_string()),
+    }
+}
+
+/// Encode a [`Report`] into the deterministic text wire format exchanged
+/// between the isolated probe worker and its parent process.
+pub fn encode_report(report: &Report) -> String {
+    format!(
+        "{REPORT_HEADER}\nrequest={}\nfile={}\nlibrary={}\nshell={}\nsession={}\nqueue={}\ntransport={}\nunsigned={}\n{REPORT_FOOTER}\n",
+        report.request,
+        encode_result_field(&report.file),
+        encode_result_field(&report.library),
+        encode_result_field(&report.shell),
+        encode_result_field(&report.session),
+        encode_result_field(&report.queue),
+        encode_result_field(&report.transport),
+        encode_result_field(&report.unsigned),
+    )
+}
+
+/// Decode a [`Report`] produced by [`encode_report`].
+pub fn decode_report(text: &str) -> Result<Report, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(REPORT_HEADER) {
+        return Err("missing header in isolated probe report".to_string());
+    }
+    let mut request: Option<u32> = None;
+    let mut file: Option<Result<String, String>> = None;
+    let mut library: Option<Result<String, String>> = None;
+    let mut shell: Option<Result<String, String>> = None;
+    let mut session: Option<Result<String, String>> = None;
+    let mut queue: Option<Result<String, String>> = None;
+    let mut transport: Option<Result<String, String>> = None;
+    let mut unsigned: Option<Result<String, String>> = None;
+    let mut saw_footer = false;
+    for line in lines {
+        if line == REPORT_FOOTER {
+            saw_footer = true;
+            break;
+        }
+        let (key, val) = line
+            .split_once('=')
+            .ok_or_else(|| "malformed line in isolated probe report".to_string())?;
+        match key {
+            "request" => {
+                request = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| "invalid request id in isolated probe report".to_string())?,
+                );
+            }
+            "file" => file = Some(decode_result_field(val)?),
+            "library" => library = Some(decode_result_field(val)?),
+            "shell" => shell = Some(decode_result_field(val)?),
+            "session" => session = Some(decode_result_field(val)?),
+            "queue" => queue = Some(decode_result_field(val)?),
+            "transport" => transport = Some(decode_result_field(val)?),
+            "unsigned" => unsigned = Some(decode_result_field(val)?),
+            _ => return Err(format!("unknown field {key:?} in isolated probe report")),
+        }
+    }
+    if !saw_footer {
+        return Err("truncated isolated probe report".to_string());
+    }
+    Ok(Report {
+        request: request.ok_or("missing request in isolated probe report")?,
+        file: file.ok_or("missing file in isolated probe report")?,
+        library: library.ok_or("missing library in isolated probe report")?,
+        shell: shell.ok_or("missing shell in isolated probe report")?,
+        session: session.ok_or("missing session in isolated probe report")?,
+        queue: queue.ok_or("missing queue in isolated probe report")?,
+        transport: transport.ok_or("missing transport in isolated probe report")?,
+        unsigned: unsigned.ok_or("missing unsigned in isolated probe report")?,
+    })
+}
+
+fn encode_library_result(res: &Result<(), String>) -> String {
+    match res {
+        Ok(()) => format!("{REPORT_HEADER}\nlibrary=ok\n{REPORT_FOOTER}\n"),
+        Err(err) => format!(
+            "{REPORT_HEADER}\nlibrary=err:{}\n{REPORT_FOOTER}\n",
+            encode_hex(err.as_bytes())
+        ),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_library_result(text: &str) -> Result<Result<(), String>, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(REPORT_HEADER) {
+        return Err("missing header in isolated library probe".to_string());
+    }
+    let line = lines
+        .next()
+        .ok_or_else(|| "missing library status in isolated library probe".to_string())?;
+    let footer = lines
+        .next()
+        .ok_or_else(|| "truncated isolated library probe".to_string())?;
+    if footer != REPORT_FOOTER {
+        return Err("invalid footer in isolated library probe".to_string());
+    }
+    if line == "library=ok" {
+        return Ok(Ok(()));
+    }
+    let payload = line
+        .strip_prefix("library=err:")
+        .ok_or_else(|| "malformed library status in isolated library probe".to_string())?;
+    let bytes = decode_hex(payload)?;
+    let reason = String::from_utf8(bytes)
+        .map_err(|_| "invalid UTF-8 in isolated library probe".to_string())?;
+    Ok(Err(reason))
+}
+
+struct TempResultFile {
+    path: PathBuf,
+}
+
+impl TempResultFile {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("disc-signal-{tag}-{pid}-{seq}.txt"));
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempResultFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(windows)]
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    // Published Microsoft Win32 WaitForSingleObject return values and INFINITE sentinel.
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const WIN32_MAX_FINITE_WAIT_MS: u32 = u32::MAX - 1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    }
+
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(WIN32_MAX_FINITE_WAIT_MS);
+    let wait_ms = if millis == u32::MAX {
+        WIN32_MAX_FINITE_WAIT_MS
+    } else {
+        millis
+    };
+    // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`
+    // for the duration of this call.
+    let code = unsafe { WaitForSingleObject(child.as_raw_handle().cast(), wait_ms) };
+    match code {
+        WAIT_OBJECT_0 => child
+            .wait()
+            .map(Some)
+            .map_err(|err| format!("failed to collect isolated DSP probe worker status: {err}")),
+        WAIT_TIMEOUT => Ok(None),
+        other => Err(format!(
+            "WaitForSingleObject on isolated DSP probe worker failed: {other:#x}"
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    // POSIX <poll.h> event masks.
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+
+    #[allow(clashing_extern_declarations)]
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        fn syscall(number: i64, ...) -> i64;
+        #[cfg(target_os = "linux")]
+        fn close(fd: i32) -> i32;
+    }
+
+    let deadline = Instant::now() + timeout;
+
+    #[cfg(target_os = "linux")]
+    {
+        // Linux generic syscall table (<asm-generic/unistd.h>): SYS_pidfd_open = 434.
+        const SYS_PIDFD_OPEN: i64 = 434;
+        let pid = child.id() as i64;
+        // SAFETY: `pidfd_open(pid, 0)` returns a new file descriptor or -1 on error.
+        let pidfd = unsafe { syscall(SYS_PIDFD_OPEN, pid, 0i64) };
+        if pidfd >= 0 {
+            struct FdGuard(i32);
+            impl Drop for FdGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `self.0` is an owned file descriptor returned by `pidfd_open`.
+                    unsafe {
+                        let _ = close(self.0);
+                    }
+                }
+            }
+            let _fd_guard = FdGuard(pidfd as i32);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return child.try_wait().map_err(|err| {
+                        format!("failed to check isolated DSP probe worker status: {err}")
+                    });
+                }
+                // POSIX `poll(2)` accepts `int` milliseconds (`0..=i32::MAX`);
+                // `1` is the smallest positive millisecond wait distinct from immediate poll `0`.
+                let wait_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+                let mut pfd = PollFd {
+                    fd: pidfd as i32,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `PollFd` entry.
+                let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
+                if rc > 0 {
+                    return child.wait().map(Some).map_err(|err| {
+                        format!("failed to collect isolated DSP probe worker status: {err}")
+                    });
+                }
+                if rc == 0 {
+                    return child.try_wait().map_err(|err| {
+                        format!("failed to check isolated DSP probe worker status: {err}")
+                    });
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("poll on isolated DSP probe worker failed: {err}"));
+            }
+        }
+    }
+
+    // Fallback for non-Linux Unix or kernels without pidfd_open: monitor the
+    // child's exit-sentinel stdout pipe via POSIX poll(2).
+    // Buffer size matches Linux/POSIX PIPE_BUF (4096 bytes, <linux/limits.h>).
+    const POSIX_PIPE_BUF: usize = 4096;
+    let mut sentinel = child.stdout.take();
+    if let Some(ref mut pipe) = sentinel {
+        let fd = pipe.as_raw_fd();
+        let mut drain = [0u8; POSIX_PIPE_BUF];
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| format!("failed to check isolated DSP probe worker status: {err}"))?
+            {
+                return Ok(Some(status));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            // POSIX `poll(2)` accepts `int` milliseconds (`0..=i32::MAX`);
+            // `1` is the smallest positive millisecond wait distinct from immediate poll `0`.
+            let wait_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `PollFd` entry for `pipe`.
+            let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
+            if rc == 0 {
+                return child.try_wait().map_err(|err| {
+                    format!("failed to check isolated DSP probe worker status: {err}")
+                });
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!(
+                    "poll on isolated DSP probe sentinel pipe failed: {err}"
+                ));
+            }
+            if (pfd.revents & POLLIN) != 0 {
+                match pipe.read(&mut drain) {
+                    Ok(0) => {
+                        if let Some(status) = child.try_wait().map_err(|err| {
+                            format!("failed to check isolated DSP probe worker status: {err}")
+                        })? {
+                            return Ok(Some(status));
+                        }
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                if let Some(status) = child.try_wait().map_err(|err| {
+                    format!("failed to check isolated DSP probe worker status: {err}")
+                })? {
+                    return Ok(Some(status));
+                }
+                break;
+            }
+        }
+    }
+    child
+        .try_wait()
+        .map_err(|err| format!("failed to check isolated DSP probe worker status: {err}"))
+}
+
+fn spawn_and_wait_isolated(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<ExitStatus, String> {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Microsoft Win32 Process Creation Flag CREATE_NO_WINDOW (0x08000000).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.stdout(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        cmd.stdout(Stdio::piped());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to launch isolated {label} worker: {err}"))?;
+    match wait_child_bounded(&mut child, timeout)? {
+        Some(status) => Ok(status),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!(
+                "CDSP {label} timed out after {} ms in isolated worker; DSP unavailable",
+                timeout.as_millis()
+            ))
+        }
+    }
+}
+
+/// Run an isolated child process that writes an encoded [`Report`] to
+/// `result_path`, terminating and reaping the child if `timeout` elapses.
+pub fn run_isolated_child_probe(
+    cmd: &mut Command,
+    result_path: &Path,
+    timeout: Duration,
+) -> Result<Report, String> {
+    let status = spawn_and_wait_isolated(cmd, timeout, "driver probe")?;
+    if !status.success() {
+        return Err(format!(
+            "CDSP isolated probe worker exited abnormally ({status}); DSP unavailable"
+        ));
+    }
+    let raw = std::fs::read_to_string(result_path).map_err(|err| {
+        format!("CDSP isolated probe worker produced no readable report ({err}); DSP unavailable")
+    })?;
+    decode_report(&raw).map_err(|err| {
+        format!("CDSP isolated probe worker produced an invalid report ({err}); DSP unavailable")
+    })
+}
+
+#[cfg(any(windows, test))]
+fn run_isolated_library_probe(
+    cmd: &mut Command,
+    result_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let status = spawn_and_wait_isolated(cmd, timeout, "driver library load")?;
+    if !status.success() {
+        return Err(format!(
+            "CDSP isolated library probe worker exited abnormally ({status}); DSP unavailable"
+        ));
+    }
+    let raw = std::fs::read_to_string(result_path).map_err(|err| {
+        format!(
+            "CDSP isolated library probe worker produced no readable status ({err}); DSP unavailable"
+        )
+    })?;
+    decode_library_result(&raw).map_err(|err| {
+        format!(
+            "CDSP isolated library probe worker produced an invalid status ({err}); DSP unavailable"
+        )
+    })?
+}
+
+#[cfg(windows)]
+fn is_worker_binary_name(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("disc-library") || stem.eq_ignore_ascii_case("disc-node")
+        })
+}
+
+#[cfg(windows)]
+fn find_probe_worker_exe() -> Result<PathBuf, String> {
+    let current = std::env::current_exe()
+        .map_err(|err| format!("CDSP isolated probe executable path unavailable: {err}"))?;
+    if is_worker_binary_name(&current) {
+        return Ok(current);
+    }
+    let dir = current
+        .parent()
+        .ok_or_else(|| "CDSP isolated probe executable directory unavailable".to_string())?;
+    let mut search_dirs = vec![dir];
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent);
+        }
+    }
+    for candidate_dir in search_dirs {
+        for exe_name in ["disc-library.exe", "disc-node.exe"] {
+            let candidate = candidate_dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("CDSP isolated probe worker executable unavailable beside current binary".to_string())
+}
+
+#[cfg(any(windows, test))]
+fn hash_path_metadata(path: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(path) {
+        meta.len().hash(&mut hasher);
+        if let Ok(modified) = meta.modified() {
+            if let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) {
+                since_epoch.as_secs().hash(&mut hasher);
+                since_epoch.subsec_nanos().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Entry point invoked near the top of `disc-library` and `disc-node` `main()`
+/// to service an isolated DSP probe worker request and exit immediately without
+/// initializing UI, audio, or unrelated runtime subsystems.
+pub fn maybe_run_probe_worker(args: &[String]) -> Option<i32> {
+    if args.get(1).map(String::as_str) != Some(PROBE_WORKER_ARG) {
+        return None;
+    }
+    if args.get(2).map(String::as_str) == Some(PROBE_LIBRARY_ONLY_ARG) {
+        let (Some(dll_path), Some(out_path)) = (args.get(3), args.get(4)) else {
+            return Some(2);
+        };
+        let outcome = {
+            #[cfg(windows)]
+            {
+                windows_driver::probe_library_direct(Path::new(dll_path))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = dll_path;
+                Err(NON_WINDOWS_REASON.to_string())
+            }
+        };
+        return match std::fs::write(out_path, encode_library_result(&outcome)) {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
+        };
+    }
+    let Some(out_path) = args.get(2) else {
+        return Some(2);
+    };
+    let report = {
+        #[cfg(windows)]
+        {
+            windows_driver::probe_direct()
+        }
+        #[cfg(not(windows))]
+        {
+            Report::unavailable(NON_WINDOWS_REASON.to_string())
+        }
+    };
+    match std::fs::write(out_path, encode_report(&report)) {
+        Ok(()) => Some(0),
+        Err(_) => Some(1),
+    }
+}
+
+fn probe_with_mode(force_refresh: bool) -> Report {
+    if let Some(sim) = current_simulation() {
+        let fingerprint = (sim.fingerprint)();
+        return SIGNAL_PROBE.probe_with(sim.config, fingerprint, force_refresh, |timeout| {
+            let result_file = TempResultFile::new("sim");
+            let mut cmd = match (sim.build_command)(result_file.path()) {
+                Ok(cmd) => cmd,
+                Err(err) => return Report::unavailable(err),
+            };
+            match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                Ok(report) => report,
+                Err(err) => Report::unavailable(err),
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        windows_driver::probe_isolated(force_refresh)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = force_refresh;
+        let report = Report::unavailable(NON_WINDOWS_REASON.to_string());
+        SIGNAL_PROBE.probe_with(ProbeConfig::default(), 0, false, |_| report)
+    }
+}
+
+/// Probe optional CDSP hardware in an isolated, time-bounded worker process.
+///
+/// Concurrent callers share one in-flight worker, repeated calls within the
+/// post-failure cooldown return the cached scoped error without spawning new
+/// blocked workers, and recovery runs automatically when the driver changes or
+/// the cooldown elapses.
+pub fn probe() -> Report {
+    probe_with_mode(false)
+}
+
+/// Force a fresh single-flight isolated DSP probe refresh, updating the
+/// published snapshot so callers observe recovery after a driver becomes healthy.
+pub fn refresh_probe() -> Report {
+    probe_with_mode(true)
+}
+
+/// Passive, non-blocking read of the most recently published DSP probe report.
+pub fn cached_probe() -> Option<Report> {
+    SIGNAL_PROBE.cached_report()
+}
+
+/// Passive, non-blocking snapshot of the latest DSP probe state.
+pub fn probe_snapshot() -> ProbeSnapshot {
+    SIGNAL_PROBE.snapshot()
+}
+
+/// Schedule at most one bounded background thread to refresh the DSP probe
+/// snapshot. Returns `Ok(false)` when a refresh is already active.
+pub fn request_probe_refresh() -> Result<bool, String> {
+    if REFRESH_THREAD_ACTIVE.swap(true, Ordering::AcqRel) {
+        return Ok(false);
+    }
+    match std::thread::Builder::new()
+        .name("signal-probe".into())
+        .spawn(|| {
+            let _ = std::panic::catch_unwind(refresh_probe);
+            REFRESH_THREAD_ACTIVE.store(false, Ordering::Release);
+        }) {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            REFRESH_THREAD_ACTIVE.store(false, Ordering::Release);
+            Err(err.to_string())
+        }
+    }
+}
+
+pub fn dispatch(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<Vec<f32>, String> {
+    if let Some(sim) = current_simulation() {
+        let report = probe();
+        if let Err(reason) = report.unsigned {
+            return Err(reason);
+        }
+        return match sim.dispatch {
+            Some(ref runner) => runner(pixels, width, height, scale),
+            None => Err("simulated DSP dispatch callback not configured".to_string()),
+        };
+    }
+    #[cfg(windows)]
+    {
+        windows_driver::dispatch(pixels, width, height, scale)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pixels, width, height, scale);
+        Err(NON_WINDOWS_REASON.to_string())
+    }
+}
+
+pub fn convolve(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    input_channels: usize,
+    output_channels: usize,
+    weights: &[f32],
+) -> Result<Vec<f32>, String> {
+    if let Some(sim) = current_simulation() {
+        let report = probe();
+        if let Err(reason) = report.unsigned {
+            return Err(reason);
+        }
+        return match sim.convolve {
+            Some(ref runner) => runner(
+                pixels,
+                width,
+                height,
+                input_channels,
+                output_channels,
+                weights,
+            ),
+            None => Err("simulated DSP convolve callback not configured".to_string()),
+        };
+    }
+    #[cfg(windows)]
+    {
+        windows_driver::convolve(
+            pixels,
+            width,
+            height,
+            input_channels,
+            output_channels,
+            weights,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            pixels,
+            width,
+            height,
+            input_channels,
+            output_channels,
+            weights,
+        );
+        Err(NON_WINDOWS_REASON.to_string())
+    }
 }
 
 #[cfg(windows)]
 mod windows_driver {
-    use super::Report;
+    use super::{
+        find_probe_worker_exe, hash_path_metadata, run_isolated_child_probe,
+        run_isolated_library_probe, ProbeConfig, Report, TempResultFile,
+        CDSP_UNSIGNED_MODULE_REQUEST, LIBRARY_PREFLIGHT, PROBE_LIBRARY_ONLY_ARG, PROBE_WORKER_ARG,
+        SIGNAL_PROBE,
+    };
     use std::cell::Cell;
     use std::ffi::{c_void, CStr};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
@@ -58,7 +1268,7 @@ mod windows_driver {
     const KEY_READ: u32 = 0x20019;
     // Published DSP RPC remote.h assigns unsigned-module control request 2.
     // Request 8 is PD dump in current headers; no verified OEM override exists.
-    const UNSIGNED_MODULE: u32 = 2;
+    const UNSIGNED_MODULE: u32 = CDSP_UNSIGNED_MODULE_REQUEST;
     const CDSP: i32 = 3;
     const FASTRPC_MAP_STATIC: i32 = 0;
 
@@ -247,10 +1457,10 @@ mod windows_driver {
                 continue;
             }
             let hardware = String::from_utf16_lossy(&ids).to_ascii_uppercase();
-            let cdsp_8380 = hardware.contains("ACPI\\QCOM0D0A")
-                || hardware.contains("ACPI\\VEN_QCOM&DEV_0D0A");
-            let other_device = hardware.contains("ACPI\\QCOM0C5C")
-                || hardware.contains("ACPI\\VEN_QCOM&DEV_0C5C");
+            let cdsp_8380 =
+                hardware.contains("ACPI\\QCOM0D0A") || hardware.contains("ACPI\\VEN_QCOM&DEV_0D0A");
+            let other_device =
+                hardware.contains("ACPI\\QCOM0C5C") || hardware.contains("ACPI\\VEN_QCOM&DEV_0C5C");
             if !cdsp_8380 && !other_device {
                 index = match index.checked_add(1) {
                     Some(n) => n,
@@ -328,7 +1538,9 @@ mod windows_driver {
             if !path.parent().is_some_and(|dir| {
                 dir.is_absolute()
                     && (!cdsp_8380
-                        || path.file_name().and_then(|name| name.to_str())
+                        || path
+                            .file_name()
+                            .and_then(|name| name.to_str())
                             .is_some_and(|name| name.eq_ignore_ascii_case("qcnspmcdm8380.inf")))
                     && dir.file_name().is_some_and(|name| {
                         let name = name.to_string_lossy().to_ascii_lowercase();
@@ -339,8 +1551,7 @@ mod windows_driver {
                         }
                     })
                     && dir.join("libcdsprpc.dll").is_file()
-            })
-            {
+            }) {
                 index = match index.checked_add(1) {
                     Some(n) => n,
                     None => break,
@@ -358,8 +1569,8 @@ mod windows_driver {
         unsafe {
             SetupDiDestroyDeviceInfoList(set);
         }
-        let dir =
-            found.ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
+        let dir = found
+            .ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
         let mut guard = CACHED_DRIVER_PACKAGE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -422,11 +1633,20 @@ mod windows_driver {
                         .filter(|_| dir.file_name().is_some_and(|n| n == "deps")),
                 )
                 .find(|p| {
-                    let Ok(parent) = p.canonicalize() else { return false };
-                    ["libdisc_signal.so", "libdisc_signal.cat"].iter().all(|name| {
-                        let file = p.join(name);
-                        file.is_file() && file.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf)) == Some(parent.clone())
-                    })
+                    let Ok(parent) = p.canonicalize() else {
+                        return false;
+                    };
+                    ["libdisc_signal.so", "libdisc_signal.cat"]
+                        .iter()
+                        .all(|name| {
+                            let file = p.join(name);
+                            file.is_file()
+                                && file
+                                    .canonicalize()
+                                    .ok()
+                                    .and_then(|path| path.parent().map(Path::to_path_buf))
+                                    == Some(parent.clone())
+                        })
                 })
                 .ok_or("signed CDSP module and catalog unavailable")?;
             let path = std::env::join_paths([
@@ -520,9 +1740,27 @@ mod windows_driver {
         let root = driver_package()?;
         Ok(root.join("libcdsprpc.dll"))
     }
+    pub(crate) fn probe_library_direct(dll_path: &Path) -> Result<(), String> {
+        Library::open(dll_path).map(|_| ())
+    }
+    fn verify_cdsp_library_isolated(dll_path: &Path) -> Result<(), String> {
+        let fingerprint = hash_path_metadata(dll_path);
+        let config = ProbeConfig::default();
+        LIBRARY_PREFLIGHT.verify_with(config, fingerprint, |timeout| {
+            let worker = find_probe_worker_exe()?;
+            let result_file = TempResultFile::new("lib");
+            let mut cmd = Command::new(&worker);
+            cmd.arg(PROBE_WORKER_ARG)
+                .arg(PROBE_LIBRARY_ONLY_ARG)
+                .arg(dll_path)
+                .arg(result_file.path());
+            run_isolated_library_probe(&mut cmd, result_file.path(), timeout)
+        })
+    }
     pub(crate) fn open_verified_cdsp_library(
         dll_path: &Path,
     ) -> Result<VerifiedCdspLibrary, String> {
+        verify_cdsp_library_isolated(dll_path)?;
         let _guard = DSP_LOCK
             .lock()
             .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
@@ -830,7 +2068,52 @@ mod windows_driver {
         }
         queue.finish()
     }
-    pub fn probe() -> Report {
+    pub(crate) fn probe_isolated(force_refresh: bool) -> Report {
+        let package = match driver_package() {
+            Ok(value) => value,
+            Err(err) => {
+                return SIGNAL_PROBE.probe_with(ProbeConfig::default(), 0, force_refresh, |_| {
+                    Report::unavailable(err.clone())
+                });
+            }
+        };
+        let path = package.join("libcdsprpc.dll");
+        let file = if path.is_file() {
+            Ok(path.display().to_string())
+        } else {
+            Err("installed CDSP library file missing".into())
+        };
+        let shell = if shell_path(&package).is_ok() {
+            Ok("installed CDSP unsigned shell present".into())
+        } else {
+            Err("installed CDSP unsigned shell unavailable".into())
+        };
+        let lib_fingerprint = hash_path_metadata(&path);
+        let config = ProbeConfig::default();
+        let report = SIGNAL_PROBE.probe_with(config, lib_fingerprint, force_refresh, |timeout| {
+            let worker = match find_probe_worker_exe() {
+                Ok(exe) => exe,
+                Err(err) => return Report::load_unavailable(file.clone(), shell.clone(), err),
+            };
+            let result_file = TempResultFile::new("probe");
+            let mut cmd = Command::new(&worker);
+            cmd.arg(PROBE_WORKER_ARG).arg(result_file.path());
+            match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                Ok(report) => report,
+                Err(err) => Report::load_unavailable(file.clone(), shell.clone(), err),
+            }
+        });
+        // Share library load health with `open_verified_cdsp_library` so a
+        // subsequent NPU check on the same wedged DLL fails immediately instead
+        // of incurring a second timeout, and a healthy DLL avoids a redundant spawn.
+        let lib_status = match &report.library {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.clone()),
+        };
+        LIBRARY_PREFLIGHT.record(lib_fingerprint, lib_status, config.failure_cooldown);
+        report
+    }
+    pub(crate) fn probe_direct() -> Report {
         let package = match driver_package() {
             Ok(value) => value,
             Err(err) => {
@@ -982,14 +2265,16 @@ mod windows_driver {
         {
             return Err("CDSP convolution buffer exceeds DSP RPC ABI".into());
         }
+        let package = driver_package()?;
+        shell_path(&package)?;
+        let dll_path = package.join("libcdsprpc.dll");
+        verify_cdsp_library_isolated(&dll_path)?;
         let _guard = DSP_LOCK
             .lock()
             .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
         if RETIRED.load(Ordering::Acquire) {
             return Err("CDSP mapping ownership unresolved; DSP submissions retired".into());
         }
-        let package = driver_package()?;
-        shell_path(&package)?;
         let own_dir = std::env::current_exe()
             .map_err(|err| format!("product executable path unavailable: {err}"))?
             .parent()
@@ -1105,7 +2390,6 @@ mod windows_driver {
         dispatch_inner(pixels, width, height, scale, None).map(|(values, _, _)| values)
     }
 
-
     fn bicubic_dispatch(pixels: &[f32], width: usize, height: usize) -> Result<Vec<f32>, String> {
         let area = width.checked_mul(height).ok_or("CDSP tile overflow")?;
         if width == 0
@@ -1171,14 +2455,6 @@ mod windows_driver {
         scale: usize,
         prepared: Option<&Library>,
     ) -> Result<(Vec<f32>, &'static str, Option<String>), String> {
-        let _guard = DSP_LOCK
-            .lock()
-            .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
-        if RETIRED.load(Ordering::Acquire) {
-            return Err(
-                "CDSP mapping or queue ownership unresolved; DSP submissions retired".into(),
-            );
-        }
         let count = width
             .checked_mul(height)
             .ok_or("CDSP input dimensions overflow")?;
@@ -1205,6 +2481,18 @@ mod windows_driver {
         }
         let package = driver_package()?;
         shell_path(&package)?;
+        let dll_path = package.join("libcdsprpc.dll");
+        if prepared.is_none() {
+            verify_cdsp_library_isolated(&dll_path)?;
+        }
+        let _guard = DSP_LOCK
+            .lock()
+            .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
+        if RETIRED.load(Ordering::Acquire) {
+            return Err(
+                "CDSP mapping or queue ownership unresolved; DSP submissions retired".into(),
+            );
+        }
         let own_dir = std::env::current_exe()
             .map_err(|err| format!("product executable path unavailable: {err}"))?
             .parent()
@@ -1364,21 +2652,315 @@ mod windows_driver {
     }
 }
 
-#[cfg(not(windows))]
-pub fn convolve(
-    _: &[f32],
-    _: usize,
-    _: usize,
-    _: usize,
-    _: usize,
-    _: &[f32],
-) -> Result<Vec<f32>, String> {
-    Err("CDSP RPC requires an installed Windows CDSP driver".into())
-}
-
-#[cfg(windows)]
-pub use windows_driver::{convolve, dispatch, probe};
 #[cfg(windows)]
 pub(crate) use windows_driver::{
     open_verified_cdsp_library, resolve_cdsp_dll_path, VerifiedCdspLibrary,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const WORKER_MODE_ENV: &str = "DISC_TEST_SIGNAL_WORKER_MODE";
+    const WORKER_OUT_ENV: &str = "DISC_TEST_SIGNAL_WORKER_OUT";
+    const WORKER_PID_ENV: &str = "DISC_TEST_SIGNAL_WORKER_PID";
+
+    fn healthy_simulated_report() -> Report {
+        Report {
+            request: CDSP_UNSIGNED_MODULE_REQUEST,
+            file: Ok("simulated/libcdsprpc.dll".to_string()),
+            library: Ok("simulated/libcdsprpc.dll".to_string()),
+            shell: Ok("installed CDSP unsigned shell present".to_string()),
+            session: Ok("OEM unsigned CDSP request accepted".to_string()),
+            queue: Ok("DSP queue request and completion verified".to_string()),
+            transport: Ok("queue".to_string()),
+            unsigned: Ok("OEM CDSP skeleton returned verified probe output".to_string()),
+        }
+    }
+
+    fn worker_command(mode: &str, out_path: &Path, pid_file: Option<&Path>) -> Command {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut cmd = Command::new(exe);
+        cmd.arg("--exact")
+            .arg("signal::tests::simulated_signal_worker_child_entry")
+            .arg("--nocapture")
+            .env(WORKER_MODE_ENV, mode)
+            .env(WORKER_OUT_ENV, out_path);
+        if let Some(pid_path) = pid_file {
+            cmd.env(WORKER_PID_ENV, pid_path);
+        } else {
+            cmd.env_remove(WORKER_PID_ENV);
+        }
+        cmd
+    }
+
+    #[test]
+    fn simulated_signal_worker_child_entry() {
+        let Ok(mode) = std::env::var(WORKER_MODE_ENV) else {
+            return;
+        };
+        if let Ok(pid_path) = std::env::var(WORKER_PID_ENV) {
+            let _ = std::fs::write(pid_path, std::process::id().to_string());
+        }
+        let out_path = std::env::var(WORKER_OUT_ENV).expect("worker output path");
+        match mode.as_str() {
+            "hang" | "lib_hang" => {
+                // Simulate a wedged LoadLibraryExW holding the loader lock forever.
+                loop {
+                    std::thread::park();
+                }
+            }
+            "healthy" => {
+                std::fs::write(out_path, encode_report(&healthy_simulated_report()))
+                    .expect("write simulated healthy report");
+            }
+            "lib_healthy" => {
+                std::fs::write(out_path, encode_library_result(&Ok(())))
+                    .expect("write simulated healthy library status");
+            }
+            "crash" => {
+                std::process::exit(99);
+            }
+            other => panic!("unexpected simulated worker mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn report_wire_format_round_trips_ok_and_err_payloads() {
+        let sample = Report {
+            request: CDSP_UNSIGNED_MODULE_REQUEST,
+            file: Ok("C:\\DriverStore\\libcdsprpc.dll".to_string()),
+            library: Err("timed out\nwith newline & unicode ✓".to_string()),
+            shell: Ok("shell:present=true".to_string()),
+            session: Err("session unavailable".to_string()),
+            queue: Err("queue unavailable".to_string()),
+            transport: Ok("synchronous".to_string()),
+            unsigned: Err("CDSP driver probe timed out".to_string()),
+        };
+        let encoded = encode_report(&sample);
+        assert_eq!(decode_report(&encoded).unwrap(), sample);
+    }
+
+    #[test]
+    fn library_wire_format_round_trips_ok_and_err() {
+        assert_eq!(
+            decode_library_result(&encode_library_result(&Ok(()))).unwrap(),
+            Ok(())
+        );
+        let err = Err("load failed: 0x7e\nline2".to_string());
+        assert_eq!(
+            decode_library_result(&encode_library_result(&err)).unwrap(),
+            err
+        );
+    }
+
+    #[test]
+    fn isolated_child_probe_times_out_kills_and_reaps_hanging_loader() {
+        let pid_file = TempResultFile::new("hang-pid");
+        let result_file = TempResultFile::new("hang-out");
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let mut cmd = worker_command("hang", result_file.path(), Some(pid_file.path()));
+        let err = run_isolated_child_probe(&mut cmd, result_file.path(), timeout)
+            .expect_err("hanging child loader must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "hanging loader probe did not return in bounded time: {elapsed:?}"
+        );
+        assert!(
+            err.contains("timed out") && err.contains("DSP unavailable"),
+            "unexpected timeout error: {err}"
+        );
+        // If the child had time to write its PID before kill, verify it is gone (reaped).
+        #[cfg(unix)]
+        if let Ok(text) = std::fs::read_to_string(pid_file.path()) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+                let rc = unsafe { kill(pid, 0) };
+                assert_ne!(
+                    rc, 0,
+                    "hung isolated worker pid {pid} survived timeout kill"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_and_repeated_probes_do_not_accumulate_blocked_workers() {
+        let coord = Arc::new(ProbeCoordinator::new());
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let config = ProbeConfig {
+            timeout: Duration::from_millis(200),
+            failure_cooldown: Duration::from_secs(10),
+        };
+
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let coord = Arc::clone(&coord);
+            let spawns = Arc::clone(&spawns);
+            handles.push(std::thread::spawn(move || {
+                coord.probe_with(config, 1, false, |timeout| {
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    let result_file = TempResultFile::new("conc-hang");
+                    let mut cmd = worker_command("hang", result_file.path(), None);
+                    match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                        Ok(report) => report,
+                        Err(err) => Report::unavailable(err),
+                    }
+                })
+            }));
+        }
+        for handle in handles {
+            let report = handle.join().expect("caller thread joined");
+            let reason = report
+                .unsigned
+                .expect_err("hung driver must be unavailable");
+            assert!(reason.contains("timed out"), "{reason}");
+        }
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "8 concurrent callers must share exactly one isolated worker"
+        );
+
+        // Repeated sequential probes during cooldown reuse the scoped failure
+        // immediately without spawning additional hanging workers.
+        let seq_started = Instant::now();
+        for _ in 0..10 {
+            let report = coord.probe_with(config, 1, false, |timeout| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                let result_file = TempResultFile::new("seq-hang");
+                let mut cmd = worker_command("hang", result_file.path(), None);
+                match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                    Ok(report) => report,
+                    Err(err) => Report::unavailable(err),
+                }
+            });
+            assert!(report.unsigned.is_err());
+        }
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "repeated sequential probes within cooldown must not spawn extra workers"
+        );
+        assert!(
+            seq_started.elapsed() < Duration::from_millis(100),
+            "cooldown cache hit should return immediately, took {:?}",
+            seq_started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "combined concurrent + repeated probes exceeded bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn isolated_child_probe_uses_healthy_simulated_driver_and_recovers_from_hang() {
+        let coord = ProbeCoordinator::new();
+        let spawns = AtomicUsize::new(0);
+        let config = ProbeConfig {
+            timeout: Duration::from_millis(200),
+            failure_cooldown: Duration::from_millis(80),
+        };
+
+        // 1. Driver initially hangs -> bounded scoped unavailable error.
+        let wedged = coord.probe_with(config, 10, false, |timeout| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            let result_file = TempResultFile::new("rec-hang");
+            let mut cmd = worker_command("hang", result_file.path(), None);
+            match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                Ok(report) => report,
+                Err(err) => Report::unavailable(err),
+            }
+        });
+        assert!(wedged
+            .unsigned
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("timed out")));
+        assert!(coord.snapshot().refresh_error.is_some());
+
+        // 2. Driver recovers and cooldown elapses -> next probe succeeds.
+        std::thread::sleep(Duration::from_millis(100));
+        let recovered = coord.probe_with(config, 10, false, |timeout| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            let result_file = TempResultFile::new("rec-healthy");
+            let mut cmd = worker_command("healthy", result_file.path(), None);
+            match run_isolated_child_probe(&mut cmd, result_file.path(), timeout) {
+                Ok(report) => report,
+                Err(err) => Report::unavailable(err),
+            }
+        });
+        assert!(recovered.unsigned.is_ok(), "{recovered:?}");
+        assert!(recovered.transport.is_ok(), "{recovered:?}");
+        assert!(coord.snapshot().refresh_error.is_none());
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        // 3. Subsequent probe with same healthy fingerprint reuses verified cache.
+        let cached = coord.probe_with(config, 10, false, |_| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            unreachable!("healthy cache should be reused")
+        });
+        assert_eq!(cached, recovered);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn isolated_child_probe_reports_abnormal_worker_exit_with_scoped_reason() {
+        let result_file = TempResultFile::new("crash-out");
+        let mut cmd = worker_command("crash", result_file.path(), None);
+        let err = run_isolated_child_probe(&mut cmd, result_file.path(), Duration::from_secs(5))
+            .expect_err("crashing worker must report scoped error");
+        assert!(
+            err.contains("exited abnormally") && err.contains("DSP unavailable"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn library_preflight_isolates_hanging_load_and_recovers_when_healthy() {
+        let preflight = LibraryPreflightCoordinator::new();
+        let config = ProbeConfig {
+            timeout: Duration::from_millis(200),
+            failure_cooldown: Duration::from_millis(80),
+        };
+        let err = preflight
+            .verify_with(config, 42, |timeout| {
+                let result_file = TempResultFile::new("lib-hang");
+                let mut cmd = worker_command("lib_hang", result_file.path(), None);
+                run_isolated_library_probe(&mut cmd, result_file.path(), timeout)
+            })
+            .expect_err("hanging library load must time out");
+        assert!(err.contains("timed out"), "{err}");
+
+        // Within cooldown, cached failure returns without re-spawning.
+        let cached_err = preflight
+            .verify_with(config, 42, |_| unreachable!("cooldown must hold"))
+            .expect_err("cached failure expected");
+        assert_eq!(cached_err, err);
+
+        // After fingerprint change (or cooldown), healthy library preflight succeeds.
+        preflight
+            .verify_with(config, 43, |timeout| {
+                let result_file = TempResultFile::new("lib-healthy");
+                let mut cmd = worker_command("lib_healthy", result_file.path(), None);
+                run_isolated_library_probe(&mut cmd, result_file.path(), timeout)
+            })
+            .expect("healthy library preflight must recover");
+
+        // Verify metadata hashing helper handles nonexistent and real files deterministically.
+        let temp = TempResultFile::new("hash-meta");
+        std::fs::write(temp.path(), b"stub").unwrap();
+        assert_eq!(
+            hash_path_metadata(temp.path()),
+            hash_path_metadata(temp.path())
+        );
+    }
+}

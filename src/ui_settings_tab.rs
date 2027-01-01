@@ -45,6 +45,7 @@ impl App {
             return;
         }
         let compute = disc_os_ffi::compute::probe_snapshot();
+        let signal = disc_os_ffi::signal::probe_snapshot();
         let memory = disc_os_ffi::accel::accelerator_snapshot();
         if memory.age.is_none_or(|age| age.as_secs() >= 2) && !memory.refreshing {
             let _ = disc_os_ffi::accel::request_accelerator_refresh();
@@ -56,14 +57,12 @@ impl App {
             let _ = disc_os_ffi::compute::request_probe_refresh();
         }
         if matches!(requested.as_str(), "auto" | "dsp")
-            && self.accel_probe_started.insert(requested.clone())
+            && !signal.refreshing
+            && signal
+                .age
+                .is_none_or(|age| age >= disc_os_ffi::signal::PROBE_FAILURE_COOLDOWN)
         {
-            if std::thread::Builder::new()
-                .spawn(crate::accelerator::refresh_signal)
-                .is_err()
-            {
-                self.accel_probe_started.remove(requested);
-            }
+            let _ = crate::accelerator::request_signal_refresh();
         }
     }
 

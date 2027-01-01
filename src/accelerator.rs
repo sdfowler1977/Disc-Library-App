@@ -47,7 +47,6 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static SIGNAL: OnceLock<disc_os_ffi::signal::Report> = OnceLock::new();
 fn compute_report() -> disc_os_ffi::compute::Report {
     disc_os_ffi::compute::probe()
 }
@@ -141,11 +140,28 @@ fn frame_candidates(
 fn cached_compute_report() -> Option<disc_os_ffi::compute::Report> {
     disc_os_ffi::compute::cached_probe()
 }
-fn signal_report() -> &'static disc_os_ffi::signal::Report {
-    SIGNAL.get_or_init(disc_os_ffi::signal::probe)
+fn cached_signal_report() -> Option<disc_os_ffi::signal::Report> {
+    disc_os_ffi::signal::cached_probe()
 }
+/// Runs or reuses the isolated, time-bounded DSP probe. May wait up to
+/// `disc_os_ffi::signal::PROBE_TIMEOUT` on a cold or wedged driver before
+/// returning a scoped unavailable report; never loads the DSP driver in-process
+/// during discovery.
+fn signal_report() -> disc_os_ffi::signal::Report {
+    disc_os_ffi::signal::probe()
+}
+/// Runs a single-flight, time-bounded, process-isolated DSP probe refresh so
+/// passive snapshot readers (`cached_devices`, `status`) observe recovery once
+/// a previously wedged DSP driver becomes healthy.
+#[allow(dead_code)]
 pub fn refresh_signal() {
-    let _ = signal_report();
+    let _ = disc_os_ffi::signal::refresh_probe();
+}
+/// Schedules at most one bounded background thread to refresh the isolated DSP
+/// probe snapshot for UI Settings paths.
+#[allow(dead_code)]
+pub fn request_signal_refresh() -> Result<bool, String> {
+    disc_os_ffi::signal::request_probe_refresh()
 }
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
@@ -476,27 +492,42 @@ fn selection(
     }
 }
 
+/// Live compute and (for `"dsp"` or `"auto"`) isolated, time-bounded DSP probe.
+///
+/// Unlike [`status`] and [`cached_devices`], this function actively probes
+/// hardware and may wait up to the bounded compute/DSP probe timeouts before
+/// reporting a scoped unavailable reason. UI paint and click paths must use
+/// [`status`] or [`cached_devices`] instead.
 pub fn probe() -> Value {
     let c = compute_report();
     let s = if matches!(backend_name(&options().accelerator), "dsp" | "auto") {
         Some(signal_report())
     } else {
-        SIGNAL.get()
+        cached_signal_report()
     };
-    report(Some(&c), s)
+    report(Some(&c), s.as_ref())
 }
 
+/// Live compute and isolated, time-bounded DSP device inventory.
+///
+/// Unlike [`cached_devices`], this function performs live bounded hardware and
+/// isolated DSP probes and may wait up to their bounded timeouts. UI paint and
+/// click paths must use [`cached_devices`].
 pub fn devices() -> Vec<Value> {
     let c = compute_report();
-    inventory(Some(&c), Some(signal_report()))
+    let s = signal_report();
+    inventory(Some(&c), Some(&s))
 }
 
-/// Non-blocking cached accelerator inventory for UI paint and click paths.
-/// Never initiates a hardware probe or blocks on `Local\DiscLibraryNpuMutex`
-/// while an active background render holds the NPU session.
+/// Passive cached accelerator inventory for UI paint and click paths.
+///
+/// Reads only the already-published compute and DSP snapshots without
+/// initiating a live hardware probe, blocking on `Local\DiscLibraryNpuMutex`,
+/// or spawning an isolated DSP probe worker.
 pub fn cached_devices() -> Vec<Value> {
     let c = cached_compute_report();
-    inventory(c.as_ref(), SIGNAL.get())
+    let s = cached_signal_report();
+    inventory(c.as_ref(), s.as_ref())
 }
 
 fn inventory(
@@ -547,14 +578,22 @@ fn inventory(
     listed
 }
 
+/// Passive accelerator status snapshot for UI and diagnostics paths.
+///
+/// Reads only the latest published compute, memory, and isolated DSP probe
+/// snapshots without initiating a live hardware or DSP driver probe.
 pub fn status() -> Value {
     let compute = disc_os_ffi::compute::probe_snapshot();
+    let signal = disc_os_ffi::signal::probe_snapshot();
     let memory = disc_os_ffi::accel::accelerator_snapshot();
-    let mut result = report(compute.report.as_ref(), SIGNAL.get());
+    let mut result = report(compute.report.as_ref(), signal.report.as_ref());
     result["discovery"] = json!({
         "age_ms": compute.age.map(|age| age.as_millis()),
-        "refreshing": compute.refreshing || memory.refreshing,
+        "refreshing": compute.refreshing || memory.refreshing || signal.refreshing,
         "error": compute.refresh_error.or(memory.refresh_error),
+        "signal_age_ms": signal.age.map(|age| age.as_millis()),
+        "signal_refreshing": signal.refreshing,
+        "signal_error": signal.refresh_error,
         "memory_age_ms": memory.age.map(|age| age.as_millis()),
         "pressure": memory.memory.iter().map(|item| json!({
             "device_id": item.device_id, "source": item.source, "headroom_bytes": item.available_bytes
@@ -1334,11 +1373,12 @@ fn process_plane_scoped(
         None => compute_report_for(&o.accelerator),
     };
     let c = pre_compute.or(c_owned.as_ref());
-    let s = if matches!(backend_name(&o.accelerator), "dsp" | "auto") {
+    let s_owned = if matches!(backend_name(&o.accelerator), "dsp" | "auto") {
         Some(signal_report())
     } else {
         None
     };
+    let s = s_owned.as_ref();
     let halo = o.halo.max(if scale == 2 { 2 } else { 1 });
     let tile = TileShape::new(
         o.tile
@@ -2078,5 +2118,160 @@ mod tests {
             reason.contains("NPU contended") && reason.contains("0x178f"),
             "auto fallback must report contention truthfully: {reason}"
         );
+    }
+
+    #[test]
+    fn accelerator_dsp_sim_child_worker() {
+        let Ok(mode) = std::env::var("DISC_TEST_ACCEL_DSP_MODE") else {
+            return;
+        };
+        let out_path = std::env::var("DISC_TEST_ACCEL_DSP_OUT").expect("out path");
+        match mode.as_str() {
+            "hang" => loop {
+                std::thread::park();
+            },
+            "healthy" => {
+                let report = disc_os_ffi::signal::Report {
+                    request: disc_os_ffi::signal::CDSP_UNSIGNED_MODULE_REQUEST,
+                    file: Ok("simulated/libcdsprpc.dll".to_string()),
+                    library: Ok("simulated/libcdsprpc.dll".to_string()),
+                    shell: Ok("installed CDSP unsigned shell present".to_string()),
+                    session: Ok("OEM unsigned CDSP request accepted".to_string()),
+                    queue: Ok("DSP queue request and completion verified".to_string()),
+                    transport: Ok("queue".to_string()),
+                    unsigned: Ok("OEM CDSP skeleton returned verified probe output".to_string()),
+                };
+                std::fs::write(out_path, disc_os_ffi::signal::encode_report(&report)).unwrap();
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn dsp_probe_hang_is_bounded_scoped_and_recovers_to_simulated_dsp() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let dsp_dispatches = Arc::new(AtomicUsize::new(0));
+
+        let healthy_fp = Arc::clone(&healthy);
+        let healthy_cmd = Arc::clone(&healthy);
+        let spawns_cmd = Arc::clone(&spawns);
+        let dsp_dispatches_cb = Arc::clone(&dsp_dispatches);
+
+        let _sim = disc_os_ffi::signal::install_probe_simulation(
+            disc_os_ffi::signal::ProbeSimulation {
+                config: disc_os_ffi::signal::ProbeConfig {
+                    timeout: Duration::from_millis(200),
+                    failure_cooldown: Duration::from_secs(10),
+                },
+                fingerprint: Arc::new(move || u64::from(healthy_fp.load(Ordering::SeqCst))),
+                build_command: Arc::new(move |out_path| {
+                    spawns_cmd.fetch_add(1, Ordering::SeqCst);
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--exact")
+                        .arg("accelerator::tests::accelerator_dsp_sim_child_worker")
+                        .arg("--nocapture")
+                        .env(
+                            "DISC_TEST_ACCEL_DSP_MODE",
+                            if healthy_cmd.load(Ordering::SeqCst) {
+                                "healthy"
+                            } else {
+                                "hang"
+                            },
+                        )
+                        .env("DISC_TEST_ACCEL_DSP_OUT", out_path);
+                    Ok(cmd)
+                }),
+                dispatch: Some(Arc::new(move |pixels, width, height, scale| {
+                    dsp_dispatches_cb.fetch_add(1, Ordering::SeqCst);
+                    cpu_tiled(pixels, width, height, scale, width, false)
+                })),
+                convolve: None,
+            },
+        );
+
+        // 1. Passive cached_devices() does not spawn a probe worker before probing.
+        let initial_cached = cached_devices();
+        assert!(initial_cached.iter().any(|d| d["id"] == "cpu" && d["available"] == true));
+        assert!(!initial_cached.iter().any(|d| d["id"] == "dsp"));
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 2. Live signal_report() and DSP selection return in bounded time with scoped
+        //    unavailable reason when the simulated loader hangs, preserving CPU fallback.
+        let started = Instant::now();
+        let wedged_signal = signal_report();
+        let listed = inventory(None, Some(&wedged_signal));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "signal_report() hung on wedged DSP loader"
+        );
+        assert!(listed.iter().any(|d| d["id"] == "cpu" && d["available"] == true));
+        assert!(!listed.iter().any(|d| d["id"] == "dsp"));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        let st = status();
+        assert!(
+            st["discovery"]["signal_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("timed out") && e.contains("DSP unavailable")),
+            "expected scoped signal_error in status(): {st}"
+        );
+        assert!(
+            st["unsigned"]
+                .as_str()
+                .is_some_and(|e| e.contains("timed out")),
+            "expected scoped unsigned error in status(): {st}"
+        );
+
+        let dsp_opts = Options {
+            accelerator: "dsp".into(),
+            tile: 16,
+            halo: 2,
+            budget_ms: 16.667,
+        };
+        let (sel, reason) = selection(&dsp_opts, None, cached_signal_report().as_ref(), None);
+        assert_eq!(sel, "cpu");
+        assert!(reason.contains("DSP:") && reason.contains("timed out"), "{reason}");
+
+        // Executing a frame with accelerator="dsp" while wedged falls back cleanly to CPU.
+        let pixels = vec![0.5f32; 8 * 8 * 3];
+        let (_, wedged_receipt) = benchmark(&pixels, 8, 8, 1, Some(&dsp_opts)).unwrap();
+        assert_eq!(wedged_receipt["backend"], "cpu");
+        assert_eq!(wedged_receipt["dsp_tiles"], 0);
+        assert!(wedged_receipt["cpu_tiles"].as_u64().unwrap() > 0);
+        assert_eq!(dsp_dispatches.load(Ordering::SeqCst), 0);
+        // Repeated probe within cooldown did not spawn another worker.
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 3. Simulated driver recovers -> refresh_signal() observes healthy DSP and
+        //    execution runs on the simulated DSP backend!
+        healthy.store(true, Ordering::SeqCst);
+        refresh_signal();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        let recovered_cached = cached_devices();
+        assert!(
+            recovered_cached
+                .iter()
+                .any(|d| d["id"] == "dsp" && d["available"] == true),
+            "cached_devices must show recovered DSP: {recovered_cached:?}"
+        );
+        let recovered_status = status();
+        assert!(recovered_status["discovery"]["signal_error"].is_null());
+        let (sel_ok, reason_ok) =
+            selection(&dsp_opts, None, cached_signal_report().as_ref(), None);
+        assert_eq!(sel_ok, "dsp");
+        assert_eq!(reason_ok, "DSP available");
+
+        let (_, healthy_receipt) = benchmark(&pixels, 8, 8, 1, Some(&dsp_opts)).unwrap();
+        assert_eq!(healthy_receipt["backend"], "dsp", "{healthy_receipt}");
+        assert_eq!(healthy_receipt["cpu_tiles"], 0, "{healthy_receipt}");
+        assert!(healthy_receipt["dsp_tiles"].as_u64().unwrap() > 0, "{healthy_receipt}");
+        assert!(dsp_dispatches.load(Ordering::SeqCst) > 0);
     }
 }

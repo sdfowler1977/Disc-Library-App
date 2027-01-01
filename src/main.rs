@@ -240,6 +240,10 @@ mod container_input;
 #[path = "../tests/support/teletext.rs"]
 mod teletext_recording;
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = disc_os_ffi::signal::maybe_run_probe_worker(&raw_args) {
+        std::process::exit(code);
+    }
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();

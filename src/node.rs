@@ -460,8 +460,11 @@ fn worker_roundtrip(){
     }
 }
 fn main() -> R<()> {
-    overrides::apply_env_aliases();
     let args: Vec<_> = env::args().collect();
+    if let Some(code) = disc_os_ffi::signal::maybe_run_probe_worker(&args) {
+        std::process::exit(code);
+    }
+    overrides::apply_env_aliases();
     if args.iter().any(|arg| matches!(arg.as_str(), "--accel-probe" | "--accel-bench")) {
         println!("{}", frame_bench::cli(&args)?);
         return Ok(());

@@ -3898,4 +3898,94 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn scheduler_dsp_sim_child_worker() {
+        let Ok(mode) = std::env::var("DISC_TEST_SCHED_DSP_MODE") else {
+            return;
+        };
+        let out_path = std::env::var("DISC_TEST_SCHED_DSP_OUT").expect("out path");
+        match mode.as_str() {
+            "hang" => loop {
+                std::thread::park();
+            },
+            "healthy" => {
+                let report = disc_os_ffi::signal::Report {
+                    request: disc_os_ffi::signal::CDSP_UNSIGNED_MODULE_REQUEST,
+                    file: Ok("simulated/libcdsprpc.dll".to_string()),
+                    library: Ok("simulated/libcdsprpc.dll".to_string()),
+                    shell: Ok("installed CDSP unsigned shell present".to_string()),
+                    session: Ok("OEM unsigned CDSP request accepted".to_string()),
+                    queue: Ok("DSP queue request and completion verified".to_string()),
+                    transport: Ok("queue".to_string()),
+                    unsigned: Ok("OEM CDSP skeleton returned verified probe output".to_string()),
+                };
+                std::fs::write(out_path, disc_os_ffi::signal::encode_report(&report)).unwrap();
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn workload_scheduler_isolates_hanging_dsp_probe_and_recovers_when_healthy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let healthy = Arc::new(AtomicBool::new(false));
+        let healthy_fp = Arc::clone(&healthy);
+        let healthy_cmd = Arc::clone(&healthy);
+
+        let _sim = disc_os_ffi::signal::install_probe_simulation(
+            disc_os_ffi::signal::ProbeSimulation {
+                config: disc_os_ffi::signal::ProbeConfig {
+                    timeout: Duration::from_millis(200),
+                    failure_cooldown: Duration::from_secs(10),
+                },
+                fingerprint: Arc::new(move || u64::from(healthy_fp.load(Ordering::SeqCst))),
+                build_command: Arc::new(move |out_path| {
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--exact")
+                        .arg("npu_scheduler::tests::scheduler_dsp_sim_child_worker")
+                        .arg("--nocapture")
+                        .env(
+                            "DISC_TEST_SCHED_DSP_MODE",
+                            if healthy_cmd.load(Ordering::SeqCst) {
+                                "healthy"
+                            } else {
+                                "hang"
+                            },
+                        )
+                        .env("DISC_TEST_SCHED_DSP_OUT", out_path);
+                    Ok(cmd)
+                }),
+                dispatch: None,
+                convolve: None,
+            },
+        );
+
+        let started = Instant::now();
+        let status = operation(&serde_json::json!({ "action": "status" }))
+            .expect("workload_scheduler status must remain usable when DSP hangs");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "workload_scheduler hung on wedged DSP loader"
+        );
+        assert!(
+            status["devices"]["dsp"]["unsigned"]
+                .as_str()
+                .is_some_and(|e| e.contains("timed out") && e.contains("DSP unavailable")),
+            "expected scoped DSP timeout in workload_scheduler: {status}"
+        );
+
+        // Recovery after driver becomes healthy.
+        healthy.store(true, Ordering::SeqCst);
+        let recovered = operation(&serde_json::json!({ "action": "status" }))
+            .expect("workload_scheduler status after DSP recovery");
+        assert!(
+            recovered["devices"]["dsp"]["unsigned"].is_null(),
+            "expected healthy DSP after recovery: {recovered}"
+        );
+    }
 }
