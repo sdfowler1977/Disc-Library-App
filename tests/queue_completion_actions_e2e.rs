@@ -1034,9 +1034,9 @@ fn status_streams_paginates_and_enforces_standard_memory_ceiling() {
 
     // Enforce a tight Standard-mode R16 memory ceiling (8,192 bytes) through
     // the product's settings registry and paginate with no `limit` field.
-    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode", "standard"]);
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode=standard"]);
     assert!(ok, "set standard mode: {err}");
-    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.ceiling_bytes", "8192"]);
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.ceiling_bytes=8192"]);
     assert!(ok, "set ceiling_bytes: {err}");
 
     let mut budgeted_ids = Vec::new();
@@ -1083,7 +1083,7 @@ fn status_streams_paginates_and_enforces_standard_memory_ceiling() {
     assert_eq!(budgeted_ids, expected);
 
     // YOLO mode lifts software memory ceiling caps and returns all 121 in one page.
-    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode", "yolo"]);
+    let (ok, _, err) = scratch.run_raw(&["--settings-set", "memory_budget.mode=yolo"]);
     assert!(ok, "set yolo mode: {err}");
     let yolo = scratch.operation(json!({"action": "status"}));
     assert_eq!(yolo["memory_limited"], false);
