@@ -17,14 +17,44 @@ fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
 
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
-    let win = start_scaled(
-        snapshot.is_some(),
-        startup_target.physical_width,
-        startup_target.physical_height,
-        startup_target.physical_margin,
-    );
-    let mut a = App::try_new(win)?;
-    let mut c = a.create_canvas();
+    let win = if snapshot.is_some() {
+        // Software snapshots render into an in-memory Canvas without mapping a
+        // window; on Linux reuse x11::create's existing headless handle (1)
+        // instead of opening an X11 connection just to build an unmapped window.
+        #[cfg(target_os = "linux")]
+        {
+            1
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            start_scaled(
+                true,
+                startup_target.physical_width,
+                startup_target.physical_height,
+                startup_target.physical_margin,
+            )
+        }
+    } else {
+        start_scaled(
+            false,
+            startup_target.physical_width,
+            startup_target.physical_height,
+            startup_target.physical_margin,
+        )
+    };
+    let (mut a, mut c) = if snapshot.is_some() {
+        let a = App::try_new_with_options(win, false)?;
+        let c = Canvas::new_scaled(
+            startup_target.physical_width as i32,
+            startup_target.physical_height as i32,
+            startup_target.scale,
+        );
+        (a, c)
+    } else {
+        let a = App::try_new(win)?;
+        let c = a.create_canvas();
+        (a, c)
+    };
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -115,7 +145,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             )
         {
             a.page = Page::Capture;
-            a.cap_sources = crate::capture::list_sources();
+            #[cfg(not(windows))]
+            {
+                a.cap_sources =
+                    crate::capture::sources_from_inventory(&a.cap_displays, &a.cap_windows);
+            }
+            #[cfg(windows)]
+            {
+                a.cap_sources = crate::capture::list_sources();
+            }
             if screen != "capture" {
                 a.edit.extra.capture_mode = "professional".into();
                 a.studio_settings.set_mode(crate::settings_registry::Mode::Professional);

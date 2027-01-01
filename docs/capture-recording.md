@@ -113,3 +113,30 @@ two. Its spawn count belongs to one process. Tests that change the settings
 directory or audio selection also use private processes. Each child runs
 the named check and must report exactly one pass with a successful exit.
 The parent suite and the pages within each refresh round remain concurrent.
+
+## Display probes, snapshots and widget test transport
+
+X11 synchronous request/reply round-trips in
+`crates/disc-os-ffi/src/platform_linux.rs` reuse the existing 5-second X11
+handshake socket timeout (`X11_SYNC_TIMEOUT = Duration::from_secs(5)`) and
+restore the socket's prior read/write timeout immediately afterward so
+blocking event loops (`XNextEvent`) stay unbounded while probes cannot stall
+indefinitely. The stalled-peer unit test probes with `X11_SYNC_TIMEOUT / 100`
+(50 ms).
+
+`open_display_resilient` in `crates/disc-os-ffi/src/capture_devices.rs`
+enforces its existing retry budget of 40 attempts spaced 15 ms apart
+(`40 * 15 = 600 ms`) as a wall-clock deadline so a slow 5-second handshake
+timeout never multiplies across 41 consecutive attempts. Display and window
+inventory share one X11 connection (`enumerate_monitors_and_windows`), and
+one-shot software snapshots on Linux reuse `x11::create`'s existing headless
+hidden handle (`1`) without spawning `StreamSchedulerWorker` or re-querying
+displays and windows for `Page::Capture`.
+
+Widget server harnesses pass `--serve 0` (port `0` for atomic kernel
+ephemeral TCP binding in `src/net.rs`) and drain piped stdout/stderr
+concurrently inside `bounded_output` while keeping the existing 30-second
+command deadline, 15-second startup deadline, 25 ms poll interval, and
+30-second / two-phase `srt.timeout_ms` RPC deadlines. The pipe-draining
+regression asserts `--settings-describe` exceeds Linux's 65,536-byte
+(`16 * 4,096` B) default pipe buffer capacity without stalling.

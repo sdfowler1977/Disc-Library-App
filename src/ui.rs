@@ -440,6 +440,10 @@ struct App {
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
+        Self::try_new_with_options(win, true)
+    }
+
+    fn try_new_with_options(win: H, start_schedulers: bool) -> R<Self> {
         let mut cfg = Config::load();
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -477,18 +481,18 @@ impl App {
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
         let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
-        let cap_displays = crate::capture_select::list_displays();
+        let (cap_displays, cap_windows) = crate::capture_select::list_displays_and_windows();
         let cap_picks = vec![false; cap_displays.len()];
-        let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
             .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
-        let stream_scheduler = if studio_settings
-            .get_bool("stream.scheduler_enabled")
-            .unwrap_or(true)
+        let stream_scheduler = if start_schedulers
+            && studio_settings
+                .get_bool("stream.scheduler_enabled")
+                .unwrap_or(true)
         {
             let poll_secs = studio_settings
                 .get_int("stream.scheduler_poll_secs")
@@ -8020,6 +8024,24 @@ mod ui_tests {
         );
         assert_eq!(a.edit.auto, !init_auto);
         assert_eq!(a.edit.eject, !init_eject);
+    }
+
+    #[test]
+    fn snapshot_app_construction_skips_background_scheduler_and_draws_capture_tab() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("snapshot-no-scheduler");
+        let mut a = App::try_new_with_options(start(true), false).unwrap();
+        assert!(
+            a.stream_scheduler.is_none(),
+            "one-shot snapshot construction must not spawn background stream scheduler threads"
+        );
+        a.page = Page::Capture;
+        let mut c = a.create_canvas();
+        a.draw(&mut c);
+        assert!(
+            a.hits.iter().any(|h| h.action == "cap_src_mgr_open"),
+            "capture tab must remain fully drawn in snapshot mode"
+        );
     }
 
     /// True when `text` is a standard three-part `full.lfe.height` surround
