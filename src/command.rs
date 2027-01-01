@@ -187,6 +187,9 @@ fn cli_widget_diagnostics() -> R<String> {
 
 #[inline(never)]
 fn cli_operation(name: &str, args: &[String]) -> R<String> {
+    if name == "library_search" && matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        return Ok(crate::library_search::cli_help());
+    }
     let input = crate::engine_cli::operation_arguments(name, args)?;
     let watch_start = name == "render_queue"
         && serde_json::from_str::<serde_json::Value>(&input)
@@ -1498,6 +1501,32 @@ mod ad_skip_cli_tests {
         assert!(cli_out.contains("--capture-ad-skip-resume-frames"));
         assert!(cli_out.contains("--capture-ad-skip-chroma-min"));
         assert!(cli_out.contains("--capture-ad-skip-audio-loud-dbfs-tenths"));
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn library_search_cli_help_flag_explains_include_nfo_and_preserves_scoped_failure() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        for flag in ["--help", "-h"] {
+            let args = vec![
+                "disc-library".to_owned(),
+                "--library-search".to_owned(),
+                flag.to_owned(),
+            ];
+            let out = cli(&args).expect("--library-search help succeeds");
+            assert!(out.contains("include_nfo"), "{out}");
+            assert!(out.contains("stops reading NFO files"), "{out}");
+            assert!(out.contains("apply_credits"), "{out}");
+            assert!(out.contains("edit_credits"), "{out}");
+        }
+        let bad = vec![
+            "disc-library".to_owned(),
+            "--library-search".to_owned(),
+            "bogus".to_owned(),
+        ];
+        let err = cli(&bad).expect_err("unknown library_search action must still fail");
+        assert!(err.contains("Unknown library_search action"), "{err}");
         crate::overrides::clear_cli_overrides();
     }
 

@@ -30,6 +30,9 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     }
     items
 }
+fn operation_field_description(kind: &str, key: &str) -> Option<&'static str> {
+    operation_widget()["controls"][kind]["field_descriptions"][key].as_str()
+}
 pub(crate) fn is_secret_operation_field(kind: &str, key: &str) -> bool {
     widget_list(kind, "fields")
         .iter()
@@ -26091,6 +26094,17 @@ impl App {
             ("save_locations", "configure") => "Set a separate folder for audio-only or video outputs. An emptied field clears that location and restores the existing default.",
             ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
             ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
+            ("library_search", _) => {
+                if width >= 1100 {
+                    operation_field_description("library_search", "include_nfo")
+                        .or_else(|| operation_widget()["controls"]["library_search"]["description"].as_str())
+                        .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.")
+                } else {
+                    operation_widget()["controls"]["library_search"]["description"]
+                        .as_str()
+                        .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.")
+                }
+            }
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -26785,6 +26799,34 @@ impl App {
                     &format!("op:list:{key}"),
                     &summary,
                     0,
+                );
+            } else if self.operation.kind == "library_search" && key == "include_nfo" {
+                let enabled = self.operation.effective_bool(key);
+                let saved = if self.operation.configured_bools.contains(key) {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                let caption = if col >= 260 {
+                    "Read NFO files (keeps applied)"
+                } else {
+                    "Read NFO files"
+                };
+                let state = if enabled {
+                    format!("On{saved}")
+                } else {
+                    format!("Off (keeps applied){saved}")
+                };
+                c.txt(fx, fy, col, caption, 13, true, SOFT);
+                self.btn(
+                    c,
+                    fx,
+                    fy + 22,
+                    col,
+                    35,
+                    "op:toggle:include_nfo",
+                    &state,
+                    if enabled { 2 } else { 0 },
                 );
             } else if self.operation.kind == "audio_declipping" && key == "overwrite" {
                 let enabled = self.operation.effective_bool(key);
@@ -56943,6 +56985,155 @@ mod operation_tests {
         app.action("lib:library-filters-apply").unwrap();
         assert_eq!(app.lib.search_json["matched"], 0);
         assert_eq!(app.lib.search_json["include_nfo"], false);
+
+        // 3. Credits already applied via apply_credits / edit_credits still match when NFO is skipped.
+        let applied_movie = lib_root.join("Applied Credits Film (2024).mkv");
+        std::fs::write(&applied_movie, b"untagged-applied-bytes").unwrap();
+        std::fs::write(
+            applied_movie.with_extension("nfo"),
+            "<movie><title>Applied Credits Film</title><director>Stale NFO Dir</director><actor><name>Stale NFO Actor</name></actor></movie>",
+        )
+        .unwrap();
+        crate::engine_cli::gui_operation(
+            "actor_director_tag_search",
+            &json!({
+                "action": "apply_credits",
+                "root": lib_root.display().to_string(),
+                "item": applied_movie.display().to_string(),
+                "actors": ["Applied Lead Actor"],
+                "directors": ["Applied Lead Director"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Operations UI with include_nfo=false still matches applied credits.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Applied Lead Actor".into();
+        let applied_op_payload = app.operation.payload().unwrap();
+        let applied_op_resp =
+            crate::engine_cli::gui_operation("library_search", &applied_op_payload).unwrap();
+        assert_eq!(applied_op_resp["include_nfo"], false);
+        assert_eq!(applied_op_resp["matched"], 1);
+        assert_eq!(
+            applied_op_resp["results"][0]["path"],
+            applied_movie.display().to_string()
+        );
+        assert_eq!(applied_op_resp["nfo_errors"], json!([]));
+
+        // Operations field_descriptions wiring and readability at 640x480 and 1440x900.
+        let field_desc = operation_field_description("library_search", "include_nfo")
+            .expect("include_nfo field description wired from operations.dzv3");
+        assert!(
+            field_desc.contains("stops reading NFO files")
+                && field_desc.contains("apply_credits")
+                && field_desc.contains("edit_credits"),
+            "{field_desc}"
+        );
+        let compact_desc = operation_widget()["controls"]["library_search"]["description"]
+            .as_str()
+            .expect("library_search description");
+        assert!(
+            disc_library::ui_font::measure_width(compact_desc, 14, false) <= 604 - 48,
+            "Operations compact hint must fit at 640x480: {compact_desc}"
+        );
+        let mut small_canvas = Canvas::new(640, 480);
+        app.draw(&mut small_canvas);
+        let mut unscaled_small_canvas = Canvas::new_scaled(640, 480, 1.0);
+        app.draw(&mut unscaled_small_canvas);
+
+        // Library popup renders cleanly at 640x480 (both auto-scaled and 1:1 logical)
+        // with zero overlap, in-bounds hits, readable NFO wording, and applied credits
+        // still found when Skip NFO is active.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        for (mode, c) in [
+            ("auto-scaled 640x480", &mut small_canvas),
+            ("unscaled 640x480", &mut unscaled_small_canvas),
+        ] {
+            app.draw(c);
+            for action in [
+                "lib:library-filter-nfo-default",
+                "lib:library-filter-nfo-on",
+                "lib:library-filter-nfo-off",
+                "lib:library-filters-apply",
+                "lib:library-filters-close",
+            ] {
+                let hit = app
+                    .hits
+                    .iter()
+                    .find(|h| h.action == action)
+                    .unwrap_or_else(|| panic!("{mode} Library filters popup missing {action}"));
+                assert!(
+                    hit.x >= 0
+                        && hit.y >= 0
+                        && c.px(hit.x + hit.w) <= 640
+                        && c.px(hit.y + hit.h) <= 480,
+                    "{mode} hit out of bounds for {action}: ({}, {}, {}, {})",
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+            }
+            for (i, a) in app.hits.iter().enumerate() {
+                assert!(
+                    a.x >= 0
+                        && a.y >= 0
+                        && c.px(a.x + a.w) <= 640
+                        && c.px(a.y + a.h) <= 480,
+                    "{mode} popup hit {} out of bounds: ({}, {}, {}, {})",
+                    a.action,
+                    a.x,
+                    a.y,
+                    a.w,
+                    a.h
+                );
+                for b in &app.hits[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y,
+                        "{mode} popup overlapping hits: {} vs {}",
+                        a.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        assert!(
+            disc_library::ui_font::measure_width(
+                crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT,
+                13,
+                false
+            ) <= 544,
+            "compact NFO clarification must fit within 640x480 popup span (544px)"
+        );
+        assert!(
+            disc_library::ui_font::measure_width(
+                crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                13,
+                false
+            ) <= 908,
+            "wide NFO clarification must fit within wide popup span (908px)"
+        );
+
+        app.lib.search_director.clear();
+        app.lib.search_actor = "Applied Lead Actor".into();
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], false);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(
+            app.lib.search_json["results"][0]["path"],
+            applied_movie.display().to_string()
+        );
     }
 
     #[test]

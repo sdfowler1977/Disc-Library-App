@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ba5c143ce1fd2f9ff46c33594f167fd717d5a1dd69e3f33678fdaaa6b4d1d73a",
+  "content_digest": "sha256:b331a6fa7feae44ea565e15c5a60345da75ab503f340c7a64f1d5009b0a32f9a",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4020,6 +4020,10 @@
     },
     "library_search": {
       "label": "Library search",
+      "description": "Turning off NFO stops reading NFO files; applied credits stay.",
+      "field_descriptions": {
+        "include_nfo": "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+      },
       "actions": [
         "search",
         "save",

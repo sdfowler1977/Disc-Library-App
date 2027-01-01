@@ -9178,7 +9178,13 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
-        ("include_nfo", json!({"type": ["boolean", "null"]})),
+        (
+            "include_nfo",
+            json!({
+                "type": ["boolean", "null"],
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),
@@ -9204,7 +9210,13 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
         ("refresh", json!({"type": ["string", "boolean"]})),
-        ("include_nfo", json!({"type": "boolean"})),
+        (
+            "include_nfo",
+            json!({
+                "type": "boolean",
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("write_nfo", json!({"type": "boolean"})),
         ("actor", json!({"type": "string"})),
         ("director", json!({"type": "string"})),

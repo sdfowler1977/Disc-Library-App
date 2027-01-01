@@ -3610,59 +3610,57 @@ impl App {
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
                 }
-                let nfo_label_x = dx + 18;
-                c.txt(nfo_label_x, t + 100, 92, "NFO credits", 13, true, CYAN);
+                let compact = span < 860 || sh < 640;
                 let default_nfo_label = if crate::library_search::include_nfo_setting() {
                     "Setting (On)"
                 } else {
                     "Setting (Off)"
                 };
-                let mut nx = nfo_label_x + 96;
-                for (val, label, action, width) in [
-                    (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
-                    (Some(true), "Include", "lib:library-filter-nfo-on", 78),
-                    (Some(false), "Exclude", "lib:library-filter-nfo-off", 78),
-                ] {
-                    let active = self.lib.search_include_nfo == val;
-                    self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
-                    nx += width + 8;
-                }
-                c.txt(x, t + 136, 96, "Sort by", 13, true, CYAN);
-                let active_sort = self.library_search_sort_field();
-                let mut sx = x + 100;
-                for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
-                    let row_y = t + 130 + 34 * i32::try_from(idx / 5).unwrap_or(0);
-                    if idx % 5 == 0 {
-                        sx = x + 100;
+                if compact {
+                    c.txt(x, t + 136, 96, "NFO files", 13, true, CYAN);
+                    let mut nx = x + 100;
+                    for (val, label, action, width) in [
+                        (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
+                        (Some(true), "Include", "lib:library-filter-nfo-on", 78),
+                        (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
+                    ] {
+                        let active = self.lib.search_include_nfo == val;
+                        self.btn(c, nx, t + 130, width, 30, action, label, if active { 2 } else { 0 });
+                        nx += width + 8;
                     }
-                    let btn_w = 104;
-                    let active = active_sort == *field;
-                    self.btn(
-                        c,
-                        sx,
-                        row_y,
-                        btn_w,
-                        28,
-                        &format!("lib:library-sort-field-{field}"),
-                        field,
-                        if active { 2 } else { 0 },
+                    c.txt(
+                        x,
+                        t + 166,
+                        span,
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT,
+                        13,
+                        false,
+                        SOFT,
                     );
-                    sx += btn_w + 8;
+                } else {
+                    let nfo_label_x = dx + 18;
+                    c.txt(nfo_label_x, t + 100, 82, "NFO files", 13, true, CYAN);
+                    let mut nx = nfo_label_x + 86;
+                    for (val, label, action, width) in [
+                        (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
+                        (Some(true), "Include", "lib:library-filter-nfo-on", 78),
+                        (Some(false), "Skip NFO", "lib:library-filter-nfo-off", 86),
+                    ] {
+                        let active = self.lib.search_include_nfo == val;
+                        self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
+                        nx += width + 8;
+                    }
+                    c.txt(
+                        x,
+                        t + 128,
+                        span,
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                        13,
+                        false,
+                        SOFT,
+                    );
                 }
-                self.btn(
-                    c,
-                    right - 132,
-                    t + 130,
-                    132,
-                    28,
-                    "lib:library-sort-dir",
-                    if self.lib.search_sort_desc {
-                        "Order: Desc"
-                    } else {
-                        "Order: Asc"
-                    },
-                    if self.lib.search_sort_desc { 2 } else { 0 },
-                );
+                let active_sort = self.library_search_sort_field();
                 let col_w = (span - 24) / 2;
                 let col2 = x + col_w + 24;
                 let half_w = (col_w - 10) / 2;
@@ -3686,46 +3684,133 @@ impl App {
                 let limit = self.lib.search_limit.clone();
                 let offset = self.lib.search_offset.clone();
                 let workers = self.lib.search_workers.clone();
-                self.disc_field(c, x, t + 248, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
-                self.disc_field(c, x, t + 290, col_w, "library-search-collection", &collection, "Collection / series / album");
-                self.disc_field(c, x, t + 332, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
-                self.disc_field(c, x, t + 374, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
-                self.disc_field(c, x, t + 416, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
-                self.disc_field(c, x, t + 458, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
-                self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
-                self.disc_field(c, x, t + 542, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
-                self.disc_field(c, col2, t + 248, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
-                self.disc_field(c, col2, t + 290, half_w, "library-search-year-min", &year_min, "Year min");
-                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-year-max", &year_max, "Year max");
-                self.disc_field(c, col2, t + 332, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
-                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
-                self.disc_field(c, col2, t + 374, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
-                self.disc_field(c, col2 + half_w + 10, t + 374, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
-                self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
-                self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
-                self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
-                self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
-                self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
-                c.txt(
-                    col2,
-                    t + 546,
-                    col_w,
-                    &format!(
-                        "{} active filter(s)   ·   effective probe workers: {effective_w}",
-                        self.library_search_filter_count()
-                    ),
-                    13,
-                    false,
-                    SOFT,
-                );
+                if compact {
+                    c.txt(x, t + 194, 72, "Sort by", 13, true, CYAN);
+                    self.btn(
+                        c,
+                        x + 76,
+                        t + 188,
+                        (span - 192).max(120),
+                        28,
+                        "lib:library-sort-field",
+                        &format!("Sort: {active_sort}"),
+                        2,
+                    );
+                    self.btn(
+                        c,
+                        right - 108,
+                        t + 188,
+                        108,
+                        28,
+                        "lib:library-sort-dir",
+                        if self.lib.search_sort_desc {
+                            "Order: Desc"
+                        } else {
+                            "Order: Asc"
+                        },
+                        if self.lib.search_sort_desc { 2 } else { 0 },
+                    );
+                    self.disc_field(c, x, t + 226, col_w, "library-search-actor", &actor, "Actor");
+                    self.disc_field(c, col2, t + 226, col_w, "library-search-director", &director, "Director");
+                    self.disc_field(c, x, t + 266, col_w, "library-search-person", &person, "Person");
+                    self.disc_field(c, col2, t + 266, col_w, "library-search-genre", &genre, "Genre");
+                    self.disc_field(c, x, t + 306, col_w, "library-search-collection", &collection, "Collection");
+                    self.disc_field(c, col2, t + 306, col_w, "library-search-workers", &workers, "Workers (0=auto)");
+                    self.disc_field(c, x, t + 346, half_w, "library-search-year-min", &year_min, "Year min");
+                    self.disc_field(c, x + half_w + 10, t + 346, half_w, "library-search-year-max", &year_max, "Year max");
+                    c.txt(
+                        col2,
+                        t + 352,
+                        col_w,
+                        &format!(
+                            "{} filter(s) · workers: {effective_w}",
+                            self.library_search_filter_count()
+                        ),
+                        12,
+                        false,
+                        SOFT,
+                    );
+                } else {
+                    c.txt(x, t + 154, 96, "Sort by", 13, true, CYAN);
+                    let mut sx = x + 100;
+                    for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
+                        let row_y = t + 148 + 34 * i32::try_from(idx / 5).unwrap_or(0);
+                        if idx % 5 == 0 {
+                            sx = x + 100;
+                        }
+                        let btn_w = 104;
+                        let active = active_sort == *field;
+                        self.btn(
+                            c,
+                            sx,
+                            row_y,
+                            btn_w,
+                            28,
+                            &format!("lib:library-sort-field-{field}"),
+                            field,
+                            if active { 2 } else { 0 },
+                        );
+                        sx += btn_w + 8;
+                    }
+                    self.btn(
+                        c,
+                        right - 132,
+                        t + 148,
+                        132,
+                        28,
+                        "lib:library-sort-dir",
+                        if self.lib.search_sort_desc {
+                            "Order: Desc"
+                        } else {
+                            "Order: Asc"
+                        },
+                        if self.lib.search_sort_desc { 2 } else { 0 },
+                    );
+                    self.disc_field(c, x, t + 254, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
+                    self.disc_field(c, x, t + 295, col_w, "library-search-collection", &collection, "Collection / series / album");
+                    self.disc_field(c, x, t + 336, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
+                    self.disc_field(c, x, t + 377, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
+                    self.disc_field(c, x, t + 418, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
+                    self.disc_field(c, x, t + 459, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
+                    self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
+                    self.disc_field(c, x, t + 541, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
+                    self.disc_field(c, col2, t + 254, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
+                    self.disc_field(c, col2, t + 295, half_w, "library-search-year-min", &year_min, "Year min");
+                    self.disc_field(c, col2 + half_w + 10, t + 295, half_w, "library-search-year-max", &year_max, "Year max");
+                    self.disc_field(c, col2, t + 336, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
+                    self.disc_field(c, col2 + half_w + 10, t + 336, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
+                    self.disc_field(c, col2, t + 377, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
+                    self.disc_field(c, col2 + half_w + 10, t + 377, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
+                    self.disc_field(c, col2, t + 418, half_w, "library-search-limit", &limit, "Limit");
+                    self.disc_field(c, col2 + half_w + 10, t + 418, half_w, "library-search-offset", &offset, "Offset");
+                    self.disc_field(c, col2, t + 459, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                    self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
+                    self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
+                    c.txt(
+                        col2,
+                        t + 545,
+                        col_w,
+                        &format!(
+                            "{} active filter(s)   ·   effective probe workers: {effective_w}",
+                            self.library_search_filter_count()
+                        ),
+                        13,
+                        false,
+                        SOFT,
+                    );
+                }
                 self.btn(c, x, bottom - 58, 136, 36, "lib:library-filters-apply", "Apply search", 1);
                 self.btn(c, x + 146, bottom - 58, 126, 36, "lib:library-filters-reset", "Reset filters", 0);
                 self.btn(c, x + 282, bottom - 58, 100, 36, "lib:library-reindex", "Reindex", 0);
                 self.btn(c, x + 392, bottom - 58, 92, 36, "lib:library-filters-close", "Close", 0);
-                c.txt(x + 496, bottom - 50, span - 496, &self.lib.note, 14, false, AMBER);
+                if span < 600 {
+                    c.txt(x, bottom - 20, span, &self.lib.note, 12, false, AMBER);
+                } else {
+                    c.txt(x + 496, bottom - 50, span - 496, &self.lib.note, 14, false, AMBER);
+                }
                 return;
             }
             if self.lib.search_saved_open {

@@ -5072,6 +5072,21 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         lib_search_desc.contains("include_nfo"),
         "library_search descriptor must mention include_nfo: {lib_search_desc}"
     );
+    assert!(
+        lib_search_desc.contains("stops reading NFO files")
+            && lib_search_desc.contains("apply_credits")
+            && lib_search_desc.contains("edit_credits"),
+        "library_search descriptor must explain include_nfo=false keeps applied credits: {lib_search_desc}"
+    );
+    let include_nfo_desc = reg
+        .view("library.credits.include_nfo")
+        .expect("library.credits.include_nfo view")
+        .label;
+    assert!(
+        include_nfo_desc.contains("stops reading NFO files")
+            && include_nfo_desc.contains("already applied"),
+        "library.credits.include_nfo description must clarify applied credits precedence: {include_nfo_desc}"
+    );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
     let op_defaults: Value =

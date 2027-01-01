@@ -799,6 +799,55 @@ pub fn field_selection_for(input: &Value) -> R<FieldSelection> {
     }
 }
 
+/// Concise description of `include_nfo` shared across CLI help, served RPC
+/// tool schemas, settings metadata, and Operations UI.
+pub const INCLUDE_NFO_DESCRIPTION: &str = "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits.";
+
+/// Short clarification shown in the Library search filters popup (fits cleanly at 640x480).
+pub const INCLUDE_NFO_POPUP_NOTE_COMPACT: &str =
+    "Skip NFO stops reading NFO files; credits already applied stay.";
+
+/// Full clarification shown in the Library search filters popup on wide windows.
+pub const INCLUDE_NFO_POPUP_NOTE_WIDE: &str =
+    "Skip NFO stops reading NFO files; credits already applied via apply_credits or edit_credits stay.";
+
+/// Usage text printed by `--library-search --help` and `--library-search -h`.
+pub fn cli_help() -> String {
+    format!(
+        "usage: --library-search [search|save|list_saved|delete_saved|index|reindex] JSON\n\
+\n\
+Search or index the local media library.\n\
+\n\
+Actions:\n\
+  search        Search the library index (default when action is omitted)\n\
+  save          Save a named search\n\
+  list_saved    List saved searches\n\
+  delete_saved  Delete a saved search by name\n\
+  index         Incrementally index the library root\n\
+  reindex       Rebuild the library index from scratch\n\
+\n\
+Key fields:\n\
+  root / directory     Library root folder (defaults to disc.movie_folder)\n\
+  query / text / q     Free-text search across indexed metadata\n\
+  actor / director     Role-specific credit filters (person matches any role)\n\
+  include_nfo          bool (default from library.credits.include_nfo, built-in true):\n\
+                       {INCLUDE_NFO_DESCRIPTION}\n\
+  workers              Worker count (0 = automatic multicore CPU; positive = explicit)\n\
+  digest               bool: compute content digests during catalog scan\n\
+  refresh              \"auto\" | \"force\" | \"never\"\n\
+  sort / limit / offset / fields / saved / name\n\
+\n\
+Settings:\n\
+  library.credits.include_nfo    Default for include_nfo (true). Setting false stops\n\
+                                 reading NFO files but keeps credits already applied.\n\
+\n\
+Examples:\n\
+  --library-search '{{\"root\":\"/media\",\"actor\":\"Greta Lee\"}}'\n\
+  --library-search '{{\"root\":\"/media\",\"actor\":\"Greta Lee\",\"include_nfo\":false}}'\n\
+  --library-search reindex '{{\"root\":\"/media\",\"workers\":4}}'\n"
+    )
+}
+
 /// Reads whether sibling NFO sidecar actor and director credits are included
 /// from the `library.credits.include_nfo` setting (defaulting to `true`).
 pub fn include_nfo_setting() -> bool {
@@ -3301,6 +3350,22 @@ mod tests {
         assert_eq!(declared, computed, "operations widget content_digest is stale");
 
         let control = &doc["controls"]["library_search"];
+        let op_desc = control["description"]
+            .as_str()
+            .expect("library_search description");
+        assert!(
+            op_desc.contains("NFO") && op_desc.contains("applied"),
+            "library_search description must clarify NFO vs applied credits: {op_desc}"
+        );
+        let include_nfo_desc = control["field_descriptions"]["include_nfo"]
+            .as_str()
+            .expect("library_search include_nfo field description");
+        assert!(
+            include_nfo_desc.contains("NFO")
+                && include_nfo_desc.contains("apply_credits")
+                && include_nfo_desc.contains("edit_credits"),
+            "include_nfo field description must clarify applied credits precedence: {include_nfo_desc}"
+        );
         let fields = control["fields"].as_array().expect("library_search fields");
         assert!(fields.iter().any(|f| f == "workers:uint"));
         assert!(fields.iter().any(|f| f == "genre:text"));
@@ -3574,5 +3639,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(container_when_disabled["matched"], 1);
+
+        // Credits already applied/edited still take precedence when include_nfo is false.
+        let edited_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Preferred User Actor",
+                "director": "Preferred User Director",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(edited_when_disabled["include_nfo"], false);
+        assert_eq!(edited_when_disabled["matched"], 1);
+        assert_eq!(
+            edited_when_disabled["results"][0]["path"],
+            edited_movie.display().to_string()
+        );
+        assert_eq!(edited_when_disabled["nfo_errors"], json!([]));
+
+        let stale_nfo_when_disabled = operation(
+            &json!({
+                "action": "search",
+                "root": root.display().to_string(),
+                "actor": "Stale NFO Actor",
+                "include_nfo": false
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(stale_nfo_when_disabled["matched"], 0);
+    }
+
+    #[test]
+    fn library_search_cli_help_explains_include_nfo_keeps_applied_credits() {
+        let text = cli_help();
+        assert!(text.contains("--library-search"), "{text}");
+        assert!(text.contains("include_nfo"), "{text}");
+        assert!(text.contains("stops reading NFO files"), "{text}");
+        assert!(text.contains("apply_credits"), "{text}");
+        assert!(text.contains("edit_credits"), "{text}");
+        assert!(text.contains("library.credits.include_nfo"), "{text}");
     }
 }
