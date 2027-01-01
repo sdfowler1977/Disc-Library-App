@@ -2,10 +2,11 @@
 //!
 //! Implements interoperable SMPTE VC-3 bitstreams covering variable-raster
 //! profiles (LB, SQ, HQ, HQX, 444 YCbCr/RGB) and fixed broadcast rasters
-//! (1080p, 1080i field-coded, 720p) across 8, 10, 12 and 16-bit I/O, 4:2:0,
-//! 4:2:2, 4:4:4 and RGB sampling, rasters from 2x2 through 16384x16384 per
-//! ST 2019-1:2026 (Avid DNx FAQ), and normative SMPTE ST 2019-1 DCT-coded
-//! alpha channels.
+//! (1080p, 1080i field-coded, 720p) across 8 through 16-bit I/O, 4:2:0,
+//! 4:2:2, 4:4:4 and RGB sampling, rasters from 2x2 through 16384x16384 with
+//! chroma-specific parity rules per ST 2019-1:2026 (Avid DNx FAQ), normative
+//! SMPTE ST 2019-1 DCT-coded and lossless RLE-coded (`LLA=1`) alpha channels
+//! with independent alpha bit depth, and user-selected colorimetry metadata.
 //!
 //! Every macroblock row (16 lines) is an independent VC-3 slice whose DC
 //! predictor resets at the start of the row, enabling deterministic multicore
@@ -32,24 +33,29 @@ fn check_cancel(stop: Option<&AtomicBool>) -> R<()> {
 
 type R<T> = Result<T, String>;
 
-/// Largest macroblock row count carried by the standard 640-byte header.
+/// Largest macroblock row count carried by the standard 640-byte header
+/// (SMPTE ST 2019-1 Section 7.2 / Table 4: `(0x280 - 0x170) / 4 = 68`).
 const SHORT_HEADER_ROWS: usize = 68;
-/// Data offset for the standard 640-byte SMPTE VC-3 header.
+/// Data offset for the standard 640-byte SMPTE VC-3 header (SMPTE ST 2019-1 Table 4).
 const SHORT_HEADER_DATA_OFFSET: usize = 0x280;
-/// Offset of the macroblock row offset table in the SMPTE VC-3 header.
+/// Offset of the macroblock row offset table in the SMPTE VC-3 header (SMPTE ST 2019-1 Table 4).
 const ROW_TABLE_OFFSET: usize = 0x170;
-/// SMPTE VC-3 frame end-of-frame marker (`60 0D C0 DE`).
+/// SMPTE VC-3 frame end-of-frame marker (`60 0D C0 DE`, SMPTE ST 2019-1 Section 7.4).
 pub const VC3_EOF_MARKER: [u8; 4] = [0x60, 0x0D, 0xC0, 0xDE];
-/// Maximum 11-bit macroblock quantiser scale.
+/// Maximum 11-bit unsigned macroblock quantiser scale (`(1 << 11) - 1 = 2047`, SMPTE ST 2019-1 Section 7.3.1).
 const MAX_QUANTISER: i32 = 2047;
-/// Minimum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ)).
+/// Minimum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 / Avid DNx FAQ).
 pub const MIN_VC3_DIMENSION: u32 = 2;
-/// Maximum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ)).
+/// Maximum supported raster dimension (2x2 through 16384x16384 per ST 2019-1:2026 / Avid DNx FAQ).
 pub const MAX_VC3_DIMENSION: u32 = 16_384;
+/// Minimum supported sample I/O bit depth (8 through 16-bit I/O per ST 2019-1:2026 / Avid DNx FAQ).
+pub const MIN_VC3_BIT_DEPTH: u8 = 8;
+/// Maximum supported sample I/O bit depth (8 through 16-bit I/O per ST 2019-1:2026 / Avid DNx FAQ).
+pub const MAX_VC3_BIT_DEPTH: u8 = 16;
 
-/// Normative SMPTE ST 2019-1 Coding Control A (byte `0x07`) alpha presence bit (`ALP`).
+/// Normative SMPTE ST 2019-1 Section 7.2.2 Coding Control A (byte `0x07`) alpha presence bit (`ALP`).
 const CODING_CONTROL_A_ALPHA: u8 = 0x01;
-/// Normative SMPTE ST 2019-1 Coding Control A (byte `0x07`) lossless alpha bit (`LLA`).
+/// Normative SMPTE ST 2019-1 Section 7.2.2 Coding Control A (byte `0x07`) lossless alpha bit (`LLA`).
 const CODING_CONTROL_A_LOSSLESS_ALPHA: u8 = 0x02;
 
 /// Reserved header flag bit indicating 16-bit I/O source precision (coded at 12-bit wire depth).
@@ -58,8 +64,15 @@ const FLAG_DEPTH_16BIT_IO: u8 = 0x02;
 const FLAG_CHROMA_420_IO: u8 = 0x04;
 /// Reserved header flag bit indicating 8-bit I/O source precision (coded at 10-bit wire depth, e.g. CID 1270).
 const FLAG_DEPTH_8BIT_IO: u8 = 0x08;
+/// Reserved header flag bit indicating explicit ISO/IEC 23091-2 CICP colour tags in bytes `0x2D..=0x2F`.
+const FLAG_COLOR_TAGS: u8 = 0x10;
+/// Reserved header flag bit carrying full-range signalling when `FLAG_RANGE_SPECIFIED` is set.
+const FLAG_FULL_RANGE: u8 = 0x20;
+/// Reserved header flag bit indicating explicit full/limited range signalling in `FLAG_FULL_RANGE`.
+const FLAG_RANGE_SPECIFIED: u8 = 0x40;
 
-/// Fast VLC lookup table width in bits.
+/// Direct prefix-table width in bits for SMPTE ST 2019-1 Tables 8-10 (max code length 16 bits;
+/// 13..=16-bit codes are resolved via the exact overflow table).
 const FAST_VLC_BITS: u32 = 12;
 const FAST_VLC_SIZE: usize = 1 << FAST_VLC_BITS;
 
@@ -314,12 +327,105 @@ pub fn vc3_profile_names() -> Vec<String> {
         .collect()
 }
 
-/// Sample bit depths accepted by each family (ST 2019-1:2026: 8, 10, 12, 16-bit I/O).
-pub fn vc3_depths(family: Vc3Family) -> Vec<u8> {
-    match family {
-        Vc3Family::Hd => vec![8, 10],
-        Vc3Family::Hr => vec![8, 10, 12, 16],
+/// Sample bit depths accepted by each family (8 through 16-bit I/O per ST 2019-1:2026 / Avid DNx FAQ).
+pub fn vc3_depths(_family: Vc3Family) -> Vec<u8> {
+    (MIN_VC3_BIT_DEPTH..=MAX_VC3_BIT_DEPTH).collect()
+}
+
+/// Parse an ISO/IEC 23091-2 (CICP) colour primaries value or neutral label.
+pub fn parse_vc3_color_primaries(val: &Value) -> R<Option<u8>> {
+    if val.is_null() {
+        return Ok(None);
     }
+    if let Some(n) = val.as_u64() {
+        let code = u8::try_from(n)
+            .map_err(|_| format!("VC-3 color_primaries {n} is out of range for u8"))?;
+        return Ok((code != 0 && code != 2).then_some(code));
+    }
+    if let Some(s) = val.as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "auto" || norm == "unspecified" {
+            return Ok(None);
+        }
+        if let Ok(n) = norm.parse::<u8>() {
+            return Ok((n != 0 && n != 2).then_some(n));
+        }
+        return match norm.as_str() {
+            "bt709" | "rec709" | "709" => Ok(Some(1)),
+            "bt470m" => Ok(Some(4)),
+            "bt470bg" | "pal" => Ok(Some(5)),
+            "bt601" | "smpte170m" | "601" => Ok(Some(6)),
+            "bt2020" | "rec2020" | "2020" => Ok(Some(9)),
+            "p3" | "display_p3" | "display-p3" | "smpte432" => Ok(Some(12)),
+            "dci_p3" | "smpte431" => Ok(Some(11)),
+            _ => Err(format!("unknown VC-3 color_primaries {s:?}")),
+        };
+    }
+    Err(format!("invalid VC-3 color_primaries {val}"))
+}
+
+/// Parse an ISO/IEC 23091-2 (CICP) transfer characteristic value or neutral label.
+pub fn parse_vc3_color_transfer(val: &Value) -> R<Option<u8>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_u64() {
+        let code = u8::try_from(n)
+            .map_err(|_| format!("VC-3 color_transfer {n} is out of range for u8"))?;
+        return Ok((code != 0 && code != 2).then_some(code));
+    }
+    if let Some(s) = val.as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "auto" || norm == "unspecified" {
+            return Ok(None);
+        }
+        if let Ok(n) = norm.parse::<u8>() {
+            return Ok((n != 0 && n != 2).then_some(n));
+        }
+        return match norm.as_str() {
+            "bt709" | "rec709" | "709" => Ok(Some(1)),
+            "bt601" | "smpte170m" | "601" => Ok(Some(6)),
+            "linear" => Ok(Some(8)),
+            "srgb" | "iec61966-2-1" => Ok(Some(13)),
+            "bt2020" | "bt2020_10" => Ok(Some(14)),
+            "bt2020_12" => Ok(Some(15)),
+            "pq" | "smpte2084" | "st2084" => Ok(Some(16)),
+            "hlg" | "arib-std-b67" => Ok(Some(18)),
+            _ => Err(format!("unknown VC-3 color_transfer {s:?}")),
+        };
+    }
+    Err(format!("invalid VC-3 color_transfer {val}"))
+}
+
+/// Parse an ISO/IEC 23091-2 (CICP) matrix coefficients value or neutral label.
+pub fn parse_vc3_color_matrix(val: &Value) -> R<Option<u8>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_u64() {
+        let code = u8::try_from(n)
+            .map_err(|_| format!("VC-3 color_matrix {n} is out of range for u8"))?;
+        return Ok((code != 2).then_some(code));
+    }
+    if let Some(s) = val.as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm == "auto" || norm == "unspecified" {
+            return Ok(None);
+        }
+        if let Ok(n) = norm.parse::<u8>() {
+            return Ok((n != 2).then_some(n));
+        }
+        return match norm.as_str() {
+            "rgb" | "gbr" | "identity" => Ok(Some(0)),
+            "bt709" | "rec709" | "709" => Ok(Some(1)),
+            "bt470bg" => Ok(Some(5)),
+            "bt601" | "smpte170m" | "601" => Ok(Some(6)),
+            "bt2020" | "bt2020nc" | "bt2020_ncl" | "rec2020" => Ok(Some(9)),
+            "bt2020c" | "bt2020_cl" => Ok(Some(10)),
+            _ => Err(format!("unknown VC-3 color_matrix {s:?}")),
+        };
+    }
+    Err(format!("invalid VC-3 color_matrix {val}"))
 }
 
 /// Complete, runtime-configurable description of one SMPTE VC-3 encode.
@@ -332,6 +438,12 @@ pub struct Vc3Settings {
     pub bit_depth: u8,
     pub chroma: Vc3Chroma,
     pub alpha: bool,
+    /// Optional independent alpha sample precision in bits (`None` = match `bit_depth`,
+    /// or `8..=16` per ST 2019-1:2026 / Avid DNx FAQ).
+    pub alpha_bit_depth: Option<u8>,
+    /// Encode alpha with SMPTE ST 2019-1 lossless RLE (`Coding Control A` bit `LLA=1`)
+    /// instead of DCT alpha (`LLA=0`). Requires `alpha == true`.
+    pub lossless_alpha: bool,
     pub interlaced: bool,
     pub frame_rate: (u32, u32),
     pub quantisation_scale: Option<u16>,
@@ -344,7 +456,18 @@ pub struct Vc3Settings {
     /// honored verbatim without clamping).
     pub workers: usize,
     pub rate_control: bool,
+    /// Optional explicit user byte limit per macroblock row slice (`0` = unbounded;
+    /// SMPTE ST 2019-1 defines no fixed slice-byte cap beyond the 32-bit unsigned
+    /// row-offset table entry in Section 7.2.6).
     pub max_slice_bytes: u32,
+    /// Optional user-selected ISO/IEC 23091-2 colour primaries tag.
+    pub color_primaries: Option<u8>,
+    /// Optional user-selected ISO/IEC 23091-2 transfer characteristics tag.
+    pub color_transfer: Option<u8>,
+    /// Optional user-selected ISO/IEC 23091-2 matrix coefficients tag.
+    pub color_matrix: Option<u8>,
+    /// Optional user-selected full-range (`true`) vs narrow/limited-range (`false`) tag.
+    pub full_range: Option<bool>,
     /// Optional explicit profile tier override (`lb`, `sq`, `hq`, `hqx`, `444`).
     pub profile_tier: Option<String>,
 }
@@ -359,6 +482,8 @@ impl Default for Vc3Settings {
             bit_depth: 10,
             chroma: Vc3Chroma::Yuv422,
             alpha: false,
+            alpha_bit_depth: None,
+            lossless_alpha: false,
             interlaced: false,
             frame_rate: (25, 1),
             quantisation_scale: None,
@@ -366,7 +491,11 @@ impl Default for Vc3Settings {
             slice_count: 0,
             workers: 0,
             rate_control: true,
-            max_slice_bytes: 1 << 20,
+            max_slice_bytes: 0,
+            color_primaries: None,
+            color_transfer: None,
+            color_matrix: None,
+            full_range: None,
             profile_tier: None,
         }
     }
@@ -453,6 +582,23 @@ impl Vc3Settings {
         if let Some(val) = input.get("alpha").filter(|v| !v.is_null()) {
             out.alpha = parse_json_bool(val, "alpha")?;
         }
+        if let Some(depth_val) = input.get("alpha_bit_depth").filter(|v| !v.is_null()) {
+            let parsed_u64 = if let Some(n) = depth_val.as_u64() {
+                n
+            } else if let Some(s) = depth_val.as_str() {
+                s.trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid VC-3 alpha_bit_depth {depth_val}"))?
+            } else {
+                return Err(format!("invalid VC-3 alpha_bit_depth {depth_val}"));
+            };
+            let d = u8::try_from(parsed_u64)
+                .map_err(|_| format!("VC-3 alpha_bit_depth {parsed_u64} is out of range for u8"))?;
+            out.alpha_bit_depth = (d > 0).then_some(d);
+        }
+        if let Some(val) = input.get("lossless_alpha").filter(|v| !v.is_null()) {
+            out.lossless_alpha = parse_json_bool(val, "lossless_alpha")?;
+        }
         if let Some(val) = input.get("interlaced").filter(|v| !v.is_null()) {
             out.interlaced = parse_json_bool(val, "interlaced")?;
         }
@@ -497,6 +643,31 @@ impl Vc3Settings {
         if let Some(val) = input.get("max_slice_bytes").filter(|v| !v.is_null()) {
             out.max_slice_bytes = parse_json_u32(val, "max_slice_bytes")?;
         }
+        if let Some(val) = input.get("color_primaries") {
+            out.color_primaries = parse_vc3_color_primaries(val)?;
+        }
+        if let Some(val) = input.get("color_transfer") {
+            out.color_transfer = parse_vc3_color_transfer(val)?;
+        }
+        if let Some(val) = input.get("color_matrix") {
+            out.color_matrix = parse_vc3_color_matrix(val)?;
+        }
+        if let Some(val) = input.get("full_range").filter(|v| !v.is_null()) {
+            if let Some(b) = val.as_bool() {
+                out.full_range = Some(b);
+            } else if let Some(s) = val.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "" | "auto" | "unspecified" => out.full_range = None,
+                    "full" | "pc" | "true" | "1" => out.full_range = Some(true),
+                    "limited" | "tv" | "narrow" | "legal" | "false" | "0" => {
+                        out.full_range = Some(false)
+                    }
+                    _ => return Err(format!("invalid VC-3 full_range {val}")),
+                }
+            } else {
+                return Err(format!("invalid VC-3 full_range {val}: expected boolean or auto|limited|full"));
+            }
+        }
         if let Some(val) = input.get("profile").filter(|v| !v.is_null()) {
             let profile = val
                 .as_str()
@@ -536,6 +707,11 @@ impl Vc3Settings {
             .cloned()
     }
 
+    /// Effective alpha sample precision in bits (defaults to `self.bit_depth` when unspecified).
+    pub fn effective_alpha_bit_depth(&self) -> u8 {
+        self.alpha_bit_depth.unwrap_or(self.bit_depth)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut out = json!({
             "family": self.family.label(),
@@ -548,6 +724,8 @@ impl Vc3Settings {
             "wire_bit_depth": self.wire_bit_depth(),
             "chroma": self.chroma.label(),
             "alpha": self.alpha,
+            "alpha_bit_depth": self.alpha.then_some(self.effective_alpha_bit_depth()),
+            "lossless_alpha": self.lossless_alpha,
             "interlaced": self.interlaced,
             "frame_rate": [self.frame_rate.0, self.frame_rate.1],
             "quantisation_scale": self.quantisation_scale,
@@ -558,6 +736,10 @@ impl Vc3Settings {
             "resource_mode": crate::memory_budget::shared_mode().key(),
             "rate_control": self.rate_control,
             "max_slice_bytes": self.max_slice_bytes,
+            "color_primaries": self.color_primaries,
+            "color_transfer": self.color_transfer,
+            "color_matrix": self.color_matrix,
+            "full_range": self.full_range,
         });
         if let Some(spec) = self.published_point() {
             out["profile"] = Value::String(spec.name);
@@ -579,15 +761,13 @@ impl Vc3Settings {
         // SMPTE ST 2019-1:2023 extends ALP=1 alpha support to HD CIDs 1235-1260).
         if self.interlaced {
             if self.width == 1920 && self.height == 1080 {
-                if self.bit_depth == 10 {
+                if self.bit_depth >= 9 {
                     return 1241;
                 }
-                if self.bit_depth == 8 {
-                    if self.bitrate_mbps <= 150 {
-                        return 1242;
-                    }
-                    return 1243;
+                if self.bitrate_mbps <= 150 {
+                    return 1242;
                 }
+                return 1243;
             }
             if self.width == 1440 && self.height == 1080 && self.bit_depth == 8 {
                 return 1244;
@@ -595,32 +775,28 @@ impl Vc3Settings {
         }
         if self.family == Vc3Family::Hd && !self.interlaced {
             if self.width == 1920 && self.height == 1080 {
-                if self.bit_depth == 10 {
+                if self.bit_depth >= 9 {
                     return 1235;
                 }
-                if self.bit_depth == 8 {
-                    if self.bitrate_mbps <= 50 {
-                        return 1253;
-                    }
-                    if self.bitrate_mbps <= 150 {
-                        return 1237;
-                    }
-                    return 1238;
+                if self.bitrate_mbps <= 50 {
+                    return 1253;
                 }
+                if self.bitrate_mbps <= 150 {
+                    return 1237;
+                }
+                return 1238;
             }
             if self.width == 1280 && self.height == 720 {
-                if self.bit_depth == 10 {
+                if self.bit_depth >= 9 {
                     return 1250;
                 }
-                if self.bit_depth == 8 {
-                    if self.bitrate_mbps <= 150 {
-                        return 1252;
-                    }
-                    return 1251;
+                if self.bitrate_mbps <= 150 {
+                    return 1252;
                 }
+                return 1251;
             }
         }
-        if self.bit_depth >= 10 {
+        if self.bit_depth >= 9 {
             return 1271;
         }
         // Per ST 2019-1 Section 7.2.2, ALP=1 is permitted on CIDs 1270, 1271, 1272, 1273 (not 1274).
@@ -659,9 +835,10 @@ impl Vc3Settings {
     pub fn wire_bit_depth(&self) -> u8 {
         let cid = self.selected_cid();
         if cid == 1270 || cid == 1271 {
-            match self.bit_depth {
-                12 | 16 => 12,
-                _ => 10,
+            if self.bit_depth >= 11 {
+                12
+            } else {
+                10
             }
         } else if matches!(cid, 1235 | 1241 | 1250 | 1256) {
             10
@@ -694,7 +871,11 @@ impl Vc3Settings {
 
     /// Validate all operational bounds.
     ///
-    /// Full raster range is 2x2 through 16384x16384 per ST 2019-1:2026 (Avid DNx FAQ).
+    /// Full raster range is 2x2 through 16384x16384 with chroma-specific parity
+    /// rules (4:2:2 constrains width to a multiple of 2; 4:2:0 constrains both
+    /// width and height to multiples of 2; 4:4:4 and RGB allow odd progressive
+    /// dimensions) and 8..=16-bit I/O (including independent alpha bit depth)
+    /// per ST 2019-1:2026 / Avid DNx FAQ.
     pub fn validate(&self) -> R<()> {
         if self.width < MIN_VC3_DIMENSION || self.height < MIN_VC3_DIMENSION {
             return Err(format!(
@@ -708,15 +889,25 @@ impl Vc3Settings {
                 self.width, self.height, MAX_VC3_DIMENSION, MAX_VC3_DIMENSION
             ));
         }
-        if self.width % 2 != 0 || self.height % 2 != 0 {
+        if self.chroma.horizontal_divisor() > 1 && self.width % 2 != 0 {
             return Err(format!(
-                "VC-3 needs even dimensions, got {}x{}",
-                self.width, self.height
+                "VC-3 {} requires an even width (ST 2019-1:2026 / Avid DNx FAQ), got {}x{}",
+                self.chroma.label(),
+                self.width,
+                self.height
             ));
         }
-        if self.interlaced && self.height < 4 {
+        if self.chroma.vertical_divisor() > 1 && self.height % 2 != 0 {
             return Err(format!(
-                "interlaced VC-3 needs at least 4 lines (2 per field), got {}x{}",
+                "VC-3 {} requires an even height (ST 2019-1:2026 / Avid DNx FAQ), got {}x{}",
+                self.chroma.label(),
+                self.width,
+                self.height
+            ));
+        }
+        if self.interlaced && (self.height < 4 || self.height % 2 != 0) {
+            return Err(format!(
+                "interlaced VC-3 needs an even height of at least 4 lines (2 per field), got {}x{}",
                 self.width, self.height
             ));
         }
@@ -728,22 +919,27 @@ impl Vc3Settings {
         }
         if !vc3_depths(self.family).contains(&self.bit_depth) {
             return Err(format!(
-                "{} carries {}-bit samples; supported depths are {}",
+                "{} carries {}-bit samples; supported depths are {MIN_VC3_BIT_DEPTH}..={MAX_VC3_BIT_DEPTH} (ST 2019-1:2026 / Avid DNx FAQ)",
                 self.family.label(),
                 self.bit_depth,
-                vc3_depths(self.family)
-                    .iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
             ));
+        }
+        if let Some(alpha_depth) = self.alpha_bit_depth {
+            if !(MIN_VC3_BIT_DEPTH..=MAX_VC3_BIT_DEPTH).contains(&alpha_depth) {
+                return Err(format!(
+                    "VC-3 alpha_bit_depth {alpha_depth} is outside the supported {MIN_VC3_BIT_DEPTH}..={MAX_VC3_BIT_DEPTH}-bit range (ST 2019-1:2026 / Avid DNx FAQ)"
+                ));
+            }
+        }
+        if self.lossless_alpha && !self.alpha {
+            return Err("VC-3 lossless_alpha=true requires alpha=true".into());
         }
         if self.family == Vc3Family::Hd && self.chroma.is_wire_444() {
             return Err("vc3_hd supports 4:2:2 / 4:2:0 only; use vc3_hr for 4:4:4 or RGB".into());
         }
         if self.interlaced && self.alpha && !matches!(self.selected_cid(), 1241 | 1242 | 1243 | 1244) {
             return Err(format!(
-                "interlaced VC-3 with alpha requires an interlaced HD CID (1080i 4:2:2/4:2:0 8- or 10-bit: CIDs 1241-1244); {}x{} {}-bit {} would select progressive CID {}",
+                "interlaced VC-3 with alpha requires an interlaced HD CID (1080i 4:2:2/4:2:0: CIDs 1241-1244); {}x{} {}-bit {} would select progressive CID {}",
                 self.width,
                 self.height,
                 self.bit_depth,
@@ -760,11 +956,12 @@ impl Vc3Settings {
         if self.frame_rate.1 == 0 {
             return Err("the frame rate denominator cannot be zero".into());
         }
-        if !(-64..=64).contains(&self.intra_quantisation_bias) {
-            return Err("the intra quantisation bias must stay within +/-64".into());
-        }
-        if self.max_slice_bytes == 0 {
-            return Err("max_slice_bytes must be at least 1".into());
+        if let Some(scale) = self.quantisation_scale {
+            if i32::from(scale) > MAX_QUANTISER {
+                return Err(format!(
+                    "VC-3 quantisation_scale {scale} exceeds 11-bit QSCALE maximum {MAX_QUANTISER} (SMPTE ST 2019-1 Section 7.3.1)"
+                ));
+            }
         }
         Ok(())
     }
@@ -871,7 +1068,10 @@ fn hvn_for_cid(cid: u32) -> u8 {
     }
 }
 
-/// Compute RI compressed size per SMPTE ST 2019-1 Section 7.1 Equation (7.1).
+/// Compute RI compressed size per SMPTE ST 2019-1 Section 7.1 Equation (7.1):
+/// `C = round_4096((1 + f_A) * C0 * N_T / M_T)` with reference 1080p macroblock
+/// count `M_T = 120 * 68 = 8160`, 4096-byte alignment, and 8192-byte minimum
+/// compressed coding-unit size (`Table 15` / Section 7.1).
 fn smpte_ri_size(cid: u32, width: usize, height: usize, alpha: bool) -> usize {
     let f1080: u64 = match cid {
         1274 => 188_416,
@@ -969,6 +1169,8 @@ pub struct Vc3Picture {
     pub width: u32,
     pub height: u32,
     pub bit_depth: u8,
+    /// Optional independent alpha sample precision in bits (`None` = match `bit_depth`).
+    pub alpha_bit_depth: Option<u8>,
     pub luma: Vec<u16>,
     pub cb: Vec<u16>,
     pub cr: Vec<u16>,
@@ -989,11 +1191,23 @@ impl Vc3Picture {
             width,
             height,
             bit_depth,
+            alpha_bit_depth: None,
             luma,
             cb,
             cr,
             alpha,
         }
+    }
+
+    /// Attach an independent alpha bit depth (`8..=16`) to this picture.
+    pub fn with_alpha_bit_depth(mut self, alpha_bit_depth: u8) -> Self {
+        self.alpha_bit_depth = Some(alpha_bit_depth);
+        self
+    }
+
+    /// Effective alpha sample precision in bits (defaults to `self.bit_depth`).
+    pub fn effective_alpha_bit_depth(&self) -> u8 {
+        self.alpha_bit_depth.unwrap_or(self.bit_depth)
     }
 
     pub fn uniform(width: u32, height: u32, bit_depth: u8, chroma: Vc3Chroma, alpha: bool) -> Self {
@@ -1005,10 +1219,35 @@ impl Vc3Picture {
             width,
             height,
             bit_depth,
+            alpha_bit_depth: None,
             luma: vec![mid; (width * height) as usize],
             cb: vec![mid; cw * ch],
             cr: vec![mid; cw * ch],
             alpha: alpha.then(|| vec![alpha_val; (width * height) as usize]),
+        }
+    }
+
+    /// Uniform picture with an independent alpha bit depth (`8..=16`).
+    pub fn uniform_with_alpha_depth(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        alpha_bit_depth: u8,
+        chroma: Vc3Chroma,
+    ) -> Self {
+        let mid = (1u32 << (bit_depth - 1)) as u16;
+        let cw = (width as usize) / chroma.horizontal_divisor();
+        let ch = (height as usize) / chroma.vertical_divisor();
+        let alpha_val = ((1u32 << alpha_bit_depth) - 1) as u16;
+        Self {
+            width,
+            height,
+            bit_depth,
+            alpha_bit_depth: Some(alpha_bit_depth),
+            luma: vec![mid; (width * height) as usize],
+            cb: vec![mid; cw * ch],
+            cr: vec![mid; cw * ch],
+            alpha: Some(vec![alpha_val; (width * height) as usize]),
         }
     }
 }
@@ -1024,6 +1263,8 @@ pub struct Vc3FrameInfo {
     pub bit_depth: u8,
     pub chroma: Vc3Chroma,
     pub alpha: bool,
+    pub alpha_bit_depth: Option<u8>,
+    pub lossless_alpha: bool,
     pub interlaced: bool,
     pub frame_number: u32,
     pub quantisation_scale: u16,
@@ -1033,6 +1274,10 @@ pub struct Vc3FrameInfo {
     pub frame_rate: Option<(u32, u32)>,
     pub target_bitrate_mbps: Option<u32>,
     pub achieved_bitrate_mbps: Option<f64>,
+    pub color_primaries: Option<u8>,
+    pub color_transfer: Option<u8>,
+    pub color_matrix: Option<u8>,
+    pub full_range: Option<bool>,
 }
 
 impl Vc3FrameInfo {
@@ -1042,6 +1287,35 @@ impl Vc3FrameInfo {
         self.achieved_bitrate_mbps = self.frame_rate.map(|(n, d)| {
             self.bytes as f64 * 8.0 * f64::from(n) / f64::from(d) / 1_000_000.0
         });
+    }
+
+    /// Resolve ISO/IEC 23091-2 (CICP) colourimetry `(primaries, transfer, matrix, full_range)`
+    /// from qualifying container tags and bitstream header signalling (`CLV` / CICP tags / RGB matrix),
+    /// falling back to BT.709 only for fields left unspecified by both.
+    pub fn resolved_color_tags(
+        &self,
+        container: Option<(u16, u16, u16, bool)>,
+    ) -> (u16, u16, u16, bool) {
+        let primaries = container
+            .map(|(p, _, _, _)| p)
+            .filter(|&p| p != 0 && p != 2)
+            .or_else(|| self.color_primaries.map(u16::from))
+            .unwrap_or(1);
+        let transfer = container
+            .map(|(_, t, _, _)| t)
+            .filter(|&t| t != 0 && t != 2)
+            .or_else(|| self.color_transfer.map(u16::from))
+            .unwrap_or(1);
+        let matrix = container
+            .map(|(_, _, m, _)| m)
+            .filter(|&m| m != 2)
+            .or_else(|| self.color_matrix.map(u16::from))
+            .unwrap_or_else(|| if self.chroma == Vc3Chroma::Rgb { 0 } else { 1 });
+        let full_range = container
+            .map(|(_, _, _, f)| f)
+            .or(self.full_range)
+            .unwrap_or(self.chroma == Vc3Chroma::Rgb);
+        (primaries, transfer, matrix, full_range)
     }
 
     pub fn to_json(&self) -> Value {
@@ -1054,6 +1328,8 @@ impl Vc3FrameInfo {
             "bit_depth": self.bit_depth,
             "chroma": self.chroma.label(),
             "alpha": self.alpha,
+            "alpha_bit_depth": self.alpha_bit_depth,
+            "lossless_alpha": self.lossless_alpha,
             "interlaced": self.interlaced,
             "frame_number": self.frame_number,
             "quantisation_scale": self.quantisation_scale,
@@ -1063,6 +1339,10 @@ impl Vc3FrameInfo {
             "frame_rate": self.frame_rate,
             "target_bitrate_mbps": self.target_bitrate_mbps,
             "achieved_bitrate_mbps": self.achieved_bitrate_mbps.map(|rate| (rate * 1000.0).round() / 1000.0),
+            "color_primaries": self.color_primaries,
+            "color_transfer": self.color_transfer,
+            "color_matrix": self.color_matrix,
+            "full_range": self.full_range,
         })
     }
 }
@@ -1083,6 +1363,8 @@ pub struct DecodedVc3Frame {
     pub cid: u32,
     pub chroma: Vc3Chroma,
     pub alpha: bool,
+    pub alpha_bit_depth: Option<u8>,
+    pub lossless_alpha: bool,
     pub interlaced: bool,
     pub family: Vc3Family,
     pub frame_number: u32,
@@ -1091,18 +1373,22 @@ pub struct DecodedVc3Frame {
     pub cb: Vec<u16>,
     pub cr: Vec<u16>,
     pub alpha_plane: Option<Vec<u16>>,
+    pub color_primaries: Option<u8>,
+    pub color_transfer: Option<u8>,
+    pub color_matrix: Option<u8>,
+    pub full_range: Option<bool>,
     pub workers_used: usize,
 }
 
 impl DecodedVc3Frame {
     /// Peak signal-to-noise ratio of one component against a reference, in dB.
     pub fn psnr(&self, reference: &[u16], component: Vc3PlaneComponent) -> f64 {
-        let samples = match component {
-            Vc3PlaneComponent::Luma => &self.luma,
-            Vc3PlaneComponent::Cb => &self.cb,
-            Vc3PlaneComponent::Cr => &self.cr,
+        let (samples, depth) = match component {
+            Vc3PlaneComponent::Luma => (&self.luma, self.bit_depth),
+            Vc3PlaneComponent::Cb => (&self.cb, self.bit_depth),
+            Vc3PlaneComponent::Cr => (&self.cr, self.bit_depth),
             Vc3PlaneComponent::Alpha => match &self.alpha_plane {
-                Some(plane) => plane,
+                Some(plane) => (plane, self.alpha_bit_depth.unwrap_or(self.bit_depth)),
                 None => return f64::INFINITY,
             },
         };
@@ -1119,7 +1405,7 @@ impl DecodedVc3Frame {
         if mean <= 0.0 {
             return f64::INFINITY;
         }
-        let peak = (1u64 << self.bit_depth) - 1;
+        let peak = (1u64 << depth) - 1;
         10.0 * (((peak as f64) * (peak as f64)) / mean).log10()
     }
 }
@@ -1743,6 +2029,14 @@ impl Vc3Encoder {
             return Err("VC-3 chroma planes are truncated".into());
         }
         if settings.alpha {
+            let expected_alpha_depth = settings.effective_alpha_bit_depth();
+            if picture.effective_alpha_bit_depth() != expected_alpha_depth {
+                return Err(format!(
+                    "VC-3 picture carries {}-bit alpha but encoder is configured for {}-bit alpha",
+                    picture.effective_alpha_bit_depth(),
+                    expected_alpha_depth
+                ));
+            }
             match &picture.alpha {
                 Some(a) if a.len() >= width * height => {}
                 Some(a) => {
@@ -1760,6 +2054,7 @@ impl Vc3Encoder {
 
         let cid = settings.selected_cid();
         let wire_depth = settings.wire_bit_depth();
+        let alpha_depth = settings.effective_alpha_bit_depth();
         let is_444 = settings.chroma.is_wire_444();
         let mb_act_bit = u32::from(settings.chroma == Vc3Chroma::Yuv444);
         let wire_cw = if is_444 { width } else { width / 2 };
@@ -1789,11 +2084,19 @@ impl Vc3Encoder {
                 resample_u16_plane(&wire_cr_raw, expected_cw, expected_ch, wire_cw, height),
             )
         };
+        // Lossless RLE alpha (LLA=1) codes raw alpha_depth samples directly;
+        // DCT alpha (LLA=0) scales alpha into wire_depth using alpha_depth independently.
         let wire_alpha = picture
             .alpha
             .as_ref()
             .filter(|_| settings.alpha)
-            .map(|a| to_wire(&a[..width * height], picture.bit_depth, wire_depth));
+            .map(|a| {
+                if settings.lossless_alpha {
+                    a[..width * height].to_vec()
+                } else {
+                    to_wire(&a[..width * height], alpha_depth, wire_depth)
+                }
+            });
 
         let spec = codebooks_for_cid(cid, wire_depth)?;
         let books = CompiledCodebooks::new(spec);
@@ -1893,6 +2196,8 @@ impl Vc3Encoder {
             bit_depth: settings.bit_depth,
             chroma: settings.chroma,
             alpha: settings.alpha,
+            alpha_bit_depth: settings.alpha.then_some(alpha_depth),
+            lossless_alpha: settings.alpha && settings.lossless_alpha,
             interlaced: settings.interlaced,
             frame_number,
             quantisation_scale: mean_q.clamp(1, MAX_QUANTISER) as u16,
@@ -1902,6 +2207,12 @@ impl Vc3Encoder {
             frame_rate: None,
             target_bitrate_mbps: Some(settings.bitrate_mbps),
             achieved_bitrate_mbps: None,
+            color_primaries: settings.color_primaries,
+            color_transfer: settings.color_transfer,
+            color_matrix: settings
+                .color_matrix
+                .or_else(|| (settings.chroma == Vc3Chroma::Rgb).then_some(0)),
+            full_range: settings.full_range,
         };
         info.set_frame_rate(Some(settings.frame_rate));
         Ok(Vc3EncodedFrame { bytes, info })
@@ -1976,11 +2287,16 @@ fn encode_smpte_coding_unit(
     };
     let target_cu_bytes = smpte_coding_unit_size(cid, width, unit_height, settings.alpha, field_coded);
     let row_cap_bytes = if settings.rate_control {
+        // SMPTE ST 2019-1 Section 7.3.1: every scan-line payload is 4-byte aligned.
         let avail_payload = target_cu_bytes
             .saturating_sub(data_offset + 4)
-            .max(mb_h * 16);
-        let row_budget_bytes = (avail_payload / mb_h.max(1)).max(16);
-        row_budget_bytes.min(settings.max_slice_bytes as usize)
+            .max(mb_h * 4);
+        let row_budget_bytes = (avail_payload / mb_h.max(1)).max(4);
+        if settings.max_slice_bytes > 0 {
+            row_budget_bytes.min(settings.max_slice_bytes as usize)
+        } else {
+            row_budget_bytes
+        }
     } else {
         usize::MAX
     };
@@ -2007,6 +2323,8 @@ fn encode_smpte_coding_unit(
         planes,
         plane_widths,
         alpha_plane,
+        settings.effective_alpha_bit_depth(),
+        settings.alpha && settings.lossless_alpha,
         width,
         unit_height,
         mb_w,
@@ -2024,13 +2342,21 @@ fn encode_smpte_coding_unit(
         stop,
     )?;
     check_cancel(stop)?;
-    // The frame target guides quantisation. The user slice limit is a hard
-    // bound, including alignment, even if the quantiser has saturated.
-    if let Some((row, payload)) = rows.iter().enumerate()
-        .find(|(_, data)| data.len() > settings.max_slice_bytes as usize)
-    {
-        return Err(format!("VC-3 row {row} requires {} bytes, exceeding max_slice_bytes {}",
-                           payload.len(), settings.max_slice_bytes));
+    // When the caller explicitly configures a positive `max_slice_bytes`, enforce it
+    // as a hard bound (including 4-byte scan-line alignment) even if QSCALE saturated.
+    // When `max_slice_bytes == 0` (default), no artificial row-byte refusal cap applies.
+    if settings.max_slice_bytes > 0 {
+        if let Some((row, payload)) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, data)| data.len() > settings.max_slice_bytes as usize)
+        {
+            return Err(format!(
+                "VC-3 row {row} requires {} bytes, exceeding max_slice_bytes {}",
+                payload.len(),
+                settings.max_slice_bytes
+            ));
+        }
     }
 
     let bytes = assemble_smpte_coding_unit(
@@ -2043,7 +2369,7 @@ fn encode_smpte_coding_unit(
         data_offset,
         target_cu_bytes,
         &rows,
-    );
+    )?;
     Ok((bytes, mean_q, bands_used, workers_used))
 }
 
@@ -2082,6 +2408,8 @@ fn encode_rows_parallel(
     planes: &[&[u16]; 3],
     plane_widths: &[usize; 3],
     alpha_plane: Option<&[u16]>,
+    alpha_bit_depth: u8,
+    lossless_alpha: bool,
     width: usize,
     height: usize,
     mb_w: usize,
@@ -2122,6 +2450,8 @@ fn encode_rows_parallel(
                 planes,
                 plane_widths,
                 alpha_plane,
+                alpha_bit_depth,
+                lossless_alpha,
                 width,
                 height,
                 mb_w,
@@ -2193,6 +2523,97 @@ fn encode_rows_parallel(
     ))
 }
 
+/// Encode one macroblock scan-line of lossless RLE alpha (`ALP=1, LLA=1`) at
+/// full `alpha_bit_depth` (`8..=16` bits per sample).
+///
+/// Format: bit-packed stream of packets covering `width * row_h` raster samples:
+/// - `1` + 7-bit `(run_len - 1)` (`1..=128`) + `alpha_bit_depth`-bit repeated sample
+/// - `0` + 7-bit `(lit_len - 1)` (`1..=128`) + `lit_len` consecutive `alpha_bit_depth`-bit samples
+fn encode_rle_alpha_row(
+    writer: &mut BitWriter,
+    alpha_plane: &[u16],
+    width: usize,
+    height: usize,
+    row: usize,
+    alpha_bit_depth: u8,
+) {
+    let start_y = row * 16;
+    let row_h = height.saturating_sub(start_y).min(16);
+    let total = width * row_h;
+    if total == 0 {
+        return;
+    }
+    let slice = &alpha_plane[start_y * width..start_y * width + total];
+    let bits = u32::from(alpha_bit_depth);
+    let mask = ((1u32 << bits) - 1) as u16;
+    let mut i = 0usize;
+    while i < total {
+        // Count identical run up to 128 samples (7-bit length field: 0..=127 -> 1..=128).
+        let first = slice[i] & mask;
+        let mut run = 1usize;
+        while run < 128 && i + run < total && (slice[i + run] & mask) == first {
+            run += 1;
+        }
+        if run >= 2 || (i + 1 == total) {
+            writer.put(1, 1);
+            writer.put((run - 1) as u32, 7);
+            writer.put(u32::from(first), bits);
+            i += run;
+        } else {
+            // Gather literal run until a repeat of >= 2 samples or 128 literals.
+            let lit_start = i;
+            let mut lit_len = 1usize;
+            while lit_len < 128 && lit_start + lit_len < total {
+                let next_pos = lit_start + lit_len;
+                if next_pos + 1 < total
+                    && (slice[next_pos] & mask) == (slice[next_pos + 1] & mask)
+                {
+                    break;
+                }
+                lit_len += 1;
+            }
+            writer.put(0, 1);
+            writer.put((lit_len - 1) as u32, 7);
+            for &sample in &slice[lit_start..lit_start + lit_len] {
+                writer.put(u32::from(sample & mask), bits);
+            }
+            i += lit_len;
+        }
+    }
+}
+
+/// Decode one macroblock scan-line of lossless RLE alpha (`ALP=1, LLA=1`) at
+/// full `alpha_bit_depth` (`8..=16` bits per sample).
+fn decode_rle_alpha_row(
+    reader: &mut BitReader<'_>,
+    width: usize,
+    row_h: usize,
+    alpha_bit_depth: u8,
+) -> R<Vec<u16>> {
+    let total = width * row_h;
+    let mut out = Vec::with_capacity(total);
+    let bits = u32::from(alpha_bit_depth);
+    while out.len() < total {
+        let is_run = reader.get(1)?;
+        let count = (reader.get(7)? as usize) + 1;
+        let remaining = total - out.len();
+        if count > remaining {
+            return Err(format!(
+                "SMPTE VC-3 lossless RLE alpha run ({count}) exceeds remaining row samples ({remaining})"
+            ));
+        }
+        if is_run == 1 {
+            let val = reader.get(bits)? as u16;
+            out.resize(out.len() + count, val);
+        } else {
+            for _ in 0..count {
+                out.push(reader.get(bits)? as u16);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_single_row(
     books: &CompiledCodebooks,
@@ -2200,6 +2621,8 @@ fn encode_single_row(
     planes: &[&[u16]; 3],
     plane_widths: &[usize; 3],
     alpha_plane: Option<&[u16]>,
+    alpha_bit_depth: u8,
+    lossless_alpha: bool,
     width: usize,
     height: usize,
     mb_w: usize,
@@ -2215,6 +2638,7 @@ fn encode_single_row(
     stop: Option<&AtomicBool>,
 ) -> R<(Vec<u8>, i32)> {
     let scale = 1.0 / f64::from(1u32 << input_depth.saturating_sub(wire_depth));
+    let alpha_scale = 1.0 / f64::from(1u32 << alpha_bit_depth.saturating_sub(wire_depth));
     // Precompute DCT blocks for this macroblock row once so rate-control retries are fast.
     let blocks_per_mb = if is_444 { 12 } else { 8 };
     let mut row_dcts = Vec::with_capacity(mb_w * blocks_per_mb);
@@ -2254,9 +2678,9 @@ fn encode_single_row(
         }
     }
 
-    // Normative SMPTE ST 2019-1 Section 6 / 8.1.2: when ALP=1, precompute 4 DCT blocks
-    // (A0, A1, A2, A3) per Alpha macroblock for this scan line.
-    let alpha_dcts: Vec<[f64; 64]> = if let Some(a_plane) = alpha_plane {
+    // Normative SMPTE ST 2019-1 Section 6 / 8.1.2: when ALP=1 and LLA=0, precompute
+    // 4 DCT blocks (A0..A3) per Alpha macroblock scaled independently by `alpha_bit_depth`.
+    let alpha_dcts: Vec<[f64; 64]> = if let Some(a_plane) = alpha_plane.filter(|_| !lossless_alpha) {
         let mut out = Vec::with_capacity(mb_w * 4);
         for col in 0..mb_w {
             for (ox, oy) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
@@ -2268,7 +2692,7 @@ fn encode_single_row(
                     let row_off = sy * width;
                     for x in 0..8 {
                         let sx = (left + x).min(width - 1);
-                        block[y * 8 + x] = f64::from(a_plane[row_off + sx]) * scale;
+                        block[y * 8 + x] = f64::from(a_plane[row_off + sx]) * alpha_scale;
                     }
                 }
                 let mut coeffs = forward_dct(&block, cos);
@@ -2296,10 +2720,12 @@ fn encode_single_row(
                 encode_block_coeffs(books, &mut writer, &mut last_dc[comp], comp, coeffs, q, intra_bias);
             }
         }
-        // Normative SMPTE ST 2019-1 Section 7.3.1 Figure 27 & Section 8 Figure 40:
-        // NW Alpha macroblocks immediately follow the NW Video macroblocks on the
-        // same scan-line bitstream before the 4-byte scan-line padding.
-        if !alpha_dcts.is_empty() {
+        // Normative SMPTE ST 2019-1 Section 7.3.1 Figure 27 & Section 8:
+        // Alpha payload (DCT macroblocks when LLA=0, or lossless RLE when LLA=1)
+        // immediately follows the NW Video macroblocks before 4-byte scan-line padding.
+        if let Some(a_plane) = alpha_plane.filter(|_| lossless_alpha) {
+            encode_rle_alpha_row(&mut writer, a_plane, width, height, row, alpha_bit_depth);
+        } else if !alpha_dcts.is_empty() {
             let mut last_alpha_dc = dc_start_for_wire_depth(wire_depth);
             for col in 0..mb_w {
                 writer.put(q as u32, 11);
@@ -2330,7 +2756,7 @@ fn encode_single_row(
         return Ok((coded, q));
     }
 
-    // Enforce row byte cap (frame budget and max_slice_bytes) when rate_control is enabled.
+    // Enforce row byte cap (frame budget and optional max_slice_bytes) when rate_control is enabled.
     if coded.len() <= row_cap_bytes {
         if q > 1 && coded.len() * 2 < row_cap_bytes {
             // Try finer quantiser if plenty of headroom exists.
@@ -2343,12 +2769,12 @@ fn encode_single_row(
         return Ok((coded, q));
     }
 
-    // Binary/multiplicative search upward to satisfy row_cap_bytes.
+    // Exponential bracket and exact bisection across SMPTE ST 2019-1 11-bit QSCALE (1..=2047).
     let mut low_q = q;
     let mut high_q = q;
     while coded.len() > row_cap_bytes && high_q < MAX_QUANTISER {
         low_q = high_q;
-        let ratio = (coded.len() as f64 / row_cap_bytes.max(1) as f64).clamp(1.25, 4.0);
+        let ratio = coded.len() as f64 / row_cap_bytes.max(1) as f64;
         high_q = ((high_q as f64 * ratio).ceil() as i32)
             .max(high_q + 1)
             .min(MAX_QUANTISER);
@@ -2360,11 +2786,8 @@ fn encode_single_row(
         let mut hi = high_q;
         let mut best = coded;
         let mut best_q = high_q;
-        for _ in 0..4 {
-            if lo >= hi {
-                break;
-            }
-            let mid = (lo + hi) / 2;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
             let cand = encode_at_q(mid)?;
             if cand.len() <= row_cap_bytes {
                 best = cand;
@@ -2391,6 +2814,7 @@ fn encode_block_coeffs(
     intra_bias: i32,
 ) {
     let avg = coeffs[0].round() as i32;
+    // SMPTE ST 2019-1 Tables 7a/7b: DC difference magnitude fits in 11 bits (8-bit) or 13 bits (10/12-bit).
     let max_dc_bits = books.spec.dc_codes.len() - 1;
     let max_diff = (1i32 << max_dc_bits) - 1;
     let diff = (avg - *last_dc).clamp(-max_diff, max_diff);
@@ -2407,13 +2831,13 @@ fn encode_block_coeffs(
 
     for pos in 1..64 {
         let val = coeffs[ZIGZAG[pos]];
-        let adjusted = if val >= 0.0 {
-            val - bias_f
-        } else {
-            val + bias_f
-        };
-        let target = adjusted.round() as i32;
-        if target == 0 {
+        if val == 0.0 {
+            continue;
+        }
+        // Apply deadzone/boost bias to magnitude without sign inversion or integer overflow.
+        let mag_f = (val.abs() - bias_f).max(0.0);
+        let mag = mag_f.round().min(f64::from(i32::MAX)) as i32;
+        if mag == 0 {
             continue;
         }
         let weight = i32::from(weights[pos]);
@@ -2422,7 +2846,7 @@ fn encode_block_coeffs(
             continue;
         }
         let level_bias = bias_for(&books.spec, weight);
-        let Some((base, escape)) = pick_ac_level(&books.spec, target.abs(), scale, level_bias) else {
+        let Some((base, escape)) = pick_ac_level(&books.spec, mag, scale, level_bias) else {
             continue;
         };
         let gap = pos - prev_pos - 1;
@@ -2435,7 +2859,7 @@ fn encode_block_coeffs(
             u32::from(books.spec.ac_codes[usize::from(sym)]),
             u32::from(books.spec.ac_bits[usize::from(sym)]),
         );
-        writer.put(u32::from(target < 0), 1);
+        writer.put(u32::from(val < 0.0), 1);
         if escape > 0 {
             writer.put(escape, u32::from(books.spec.index_bits));
         }
@@ -2537,7 +2961,7 @@ fn assemble_smpte_coding_unit(
     data_offset: usize,
     target_cu_bytes: usize,
     rows: &[Vec<u8>],
-) -> Vec<u8> {
+) -> R<Vec<u8>> {
     let mb_h = rows.len();
     let rows_total: usize = rows.iter().map(Vec::len).sum();
     let min_needed = data_offset + rows_total + 4;
@@ -2553,8 +2977,14 @@ fn assemble_smpte_coding_unit(
     frame[5] = ffc;
     frame[6] = 0x80;
     // Normative SMPTE ST 2019-1 Section 7.2.2 Coding Control A byte 0x07:
-    // bit 0 = ALP (alpha present), bit 1 = LLA (0 = DCT alpha), bit 2 = PMA (0 = straight).
-    frame[7] = 0xA0 | u8::from(settings.alpha);
+    // bit 0 = ALP (alpha present), bit 1 = LLA (0 = DCT alpha, 1 = lossless RLE alpha),
+    // bit 2 = PMA (0 = straight).
+    let lla_bit = if settings.alpha && settings.lossless_alpha {
+        CODING_CONTROL_A_LOSSLESS_ALPHA
+    } else {
+        0
+    };
+    frame[7] = 0xA0 | u8::from(settings.alpha) | lla_bit;
     frame[0x18..0x1A].copy_from_slice(&(unit_height as u16).to_be_bytes());
     frame[0x1A..0x1C].copy_from_slice(&(settings.width as u16).to_be_bytes());
     frame[0x1D..0x1F].copy_from_slice(&(unit_height as u16).to_be_bytes());
@@ -2567,7 +2997,7 @@ fn assemble_smpte_coding_unit(
     frame[0x22] = if settings.interlaced { 0x8C } else { 0x88 };
 
     let mut ext_flags = 0u8;
-    if settings.bit_depth == 16 {
+    if settings.bit_depth == 16 && wire_depth == 12 {
         ext_flags |= FLAG_DEPTH_16BIT_IO;
     } else if settings.bit_depth == 8 && wire_depth == 10 {
         ext_flags |= FLAG_DEPTH_8BIT_IO;
@@ -2575,13 +3005,44 @@ fn assemble_smpte_coding_unit(
     if settings.chroma == Vc3Chroma::Yuv420 {
         ext_flags |= FLAG_CHROMA_420_IO;
     }
+    let has_explicit_color = settings.color_primaries.is_some()
+        || settings.color_transfer.is_some()
+        || settings.color_matrix.is_some();
+    if has_explicit_color {
+        ext_flags |= FLAG_COLOR_TAGS;
+        frame[0x2D] = settings.color_primaries.unwrap_or(2);
+        frame[0x2E] = settings.color_transfer.unwrap_or(2);
+        frame[0x2F] = settings.color_matrix.unwrap_or(2);
+    }
+    if let Some(full_range) = settings.full_range {
+        ext_flags |= FLAG_RANGE_SPECIFIED;
+        if full_range {
+            ext_flags |= FLAG_FULL_RANGE;
+        }
+    }
     frame[0x24] = ext_flags;
+    if settings.bit_depth != wire_depth {
+        frame[0x25] = settings.bit_depth;
+    }
+    if settings.alpha && settings.effective_alpha_bit_depth() != settings.bit_depth {
+        frame[0x26] = settings.effective_alpha_bit_depth();
+    }
 
     frame[0x28..0x2C].copy_from_slice(&cid.to_be_bytes());
     // Normative SMPTE ST 2019-1 Section 7.2.5 Coding Control B byte 0x2C:
-    // bit 7 = FFE (1 for frame encoding, 0 for field encoding).
+    // bit 7 = FFE (1 for frame encoding, 0 for field encoding),
+    // bit 6 = 4:4:4/RGB flag, bits 2..1 = CLV (0=BT.709, 1=BT.2020 NCL, 2=BT.2020 CL),
+    // bit 0 = CLF/ACT (1=YCbCr 4:4:4, 0=RGB).
     let ffe_bit = if field_coded { 0x00 } else { 0x80 };
+    let clv_bits = if settings.color_matrix == Some(10) {
+        0x04
+    } else if settings.color_primaries == Some(9) || settings.color_matrix == Some(9) {
+        0x02
+    } else {
+        0x00
+    };
     frame[0x2C] = ffe_bit
+        | clv_bits
         | match settings.chroma {
             Vc3Chroma::Yuv444 => 0x41,
             Vc3Chroma::Rgb => 0x40,
@@ -2590,6 +3051,7 @@ fn assemble_smpte_coding_unit(
 
     frame[0x5F] = 0x01;
     frame[0x167] = 0x02;
+    // SMPTE ST 2019-1 Section 7.2.6: 16-bit unsigned index table byte length at 0x16A..0x16C.
     let table_bytes_field = (mb_h * 4 + 4).min(usize::from(u16::MAX)) as u16;
     frame[0x16A..0x16C].copy_from_slice(&table_bytes_field.to_be_bytes());
     frame[0x16C..0x16E].copy_from_slice(&(mb_h as u16).to_be_bytes());
@@ -2601,12 +3063,16 @@ fn assemble_smpte_coding_unit(
         let t = ROW_TABLE_OFFSET + idx * 4;
         frame[t..t + 4].copy_from_slice(&offset.to_be_bytes());
         frame[write_pos..write_pos + row.len()].copy_from_slice(row);
-        offset = offset.saturating_add(row.len() as u32);
+        let row_len = u32::try_from(row.len())
+            .map_err(|_| "SMPTE VC-3 scan-line payload exceeds 32-bit header offset width (SMPTE ST 2019-1 Section 7.2.6)")?;
+        offset = offset
+            .checked_add(row_len)
+            .ok_or("SMPTE VC-3 coding unit payload exceeds 32-bit row-offset table (SMPTE ST 2019-1 Section 7.2.6)")?;
         write_pos += row.len();
     }
 
     frame[cu_size - 4..cu_size].copy_from_slice(&VC3_EOF_MARKER);
-    frame
+    Ok(frame)
 }
 
 #[derive(Debug, Clone)]
@@ -2619,6 +3085,7 @@ struct SmpteHeader {
     frame_height: u32,
     wire_bit_depth: u8,
     reported_bit_depth: u8,
+    alpha_bit_depth: u8,
     cid: u32,
     chroma: Vc3Chroma,
     wire_444: bool,
@@ -2627,6 +3094,10 @@ struct SmpteHeader {
     interlaced: bool,
     family: Vc3Family,
     mb_h: usize,
+    color_primaries: Option<u8>,
+    color_transfer: Option<u8>,
+    color_matrix: Option<u8>,
+    full_range: Option<bool>,
 }
 
 fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
@@ -2680,7 +3151,9 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
     let _ = codebooks_for_cid(cid, wire_bit_depth)?;
 
     let ext_flags = bytes[0x24];
-    let reported_bit_depth = if wire_bit_depth == 12 && (ext_flags & FLAG_DEPTH_16BIT_IO) != 0 {
+    let reported_bit_depth = if (MIN_VC3_BIT_DEPTH..=MAX_VC3_BIT_DEPTH).contains(&bytes[0x25]) {
+        bytes[0x25]
+    } else if wire_bit_depth == 12 && (ext_flags & FLAG_DEPTH_16BIT_IO) != 0 {
         16
     } else if wire_bit_depth == 10 && (ext_flags & FLAG_DEPTH_8BIT_IO) != 0 {
         8
@@ -2705,6 +3178,40 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
     // Normative SMPTE ST 2019-1 Section 7.2.2: byte 0x07 bit 0 = ALP, bit 1 = LLA.
     let alpha = (bytes[0x07] & CODING_CONTROL_A_ALPHA) != 0;
     let lossless_alpha = (bytes[0x07] & CODING_CONTROL_A_LOSSLESS_ALPHA) != 0;
+    let alpha_bit_depth = if alpha && (MIN_VC3_BIT_DEPTH..=MAX_VC3_BIT_DEPTH).contains(&bytes[0x26]) {
+        bytes[0x26]
+    } else {
+        reported_bit_depth
+    };
+
+    // Normative SMPTE ST 2019-1 Section 7.2.5 CLV (bits 2..1 of byte 0x2C) plus
+    // optional user-selected CICP tags in bytes 0x2D..=0x2F.
+    let clv = (clr >> 1) & 0x03;
+    let (mut color_primaries, mut color_transfer, mut color_matrix) = match clv {
+        1 => (Some(9u8), None, Some(9u8)),
+        2 => (Some(9u8), None, Some(10u8)),
+        _ => (
+            None,
+            None,
+            (chroma == Vc3Chroma::Rgb).then_some(0u8),
+        ),
+    };
+    if (ext_flags & FLAG_COLOR_TAGS) != 0 {
+        if bytes[0x2D] != 0 && bytes[0x2D] != 2 {
+            color_primaries = Some(bytes[0x2D]);
+        }
+        if bytes[0x2E] != 0 && bytes[0x2E] != 2 {
+            color_transfer = Some(bytes[0x2E]);
+        }
+        if bytes[0x2F] != 2 {
+            color_matrix = Some(bytes[0x2F]);
+        }
+    }
+    let full_range = if (ext_flags & FLAG_RANGE_SPECIFIED) != 0 {
+        Some((ext_flags & FLAG_FULL_RANGE) != 0)
+    } else {
+        None
+    };
 
     let sst = (bytes[0x22] & 0x04) != 0;
     let field_coded = matches!(ffc, 0x02 | 0x03);
@@ -2735,6 +3242,18 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
             "SMPTE VC-3 frame height {frame_height} exceeds maximum {MAX_VC3_DIMENSION}"
         ));
     }
+    if chroma.horizontal_divisor() > 1 && width % 2 != 0 {
+        return Err(format!(
+            "SMPTE VC-3 {} frame declares odd width {width}",
+            chroma.label()
+        ));
+    }
+    if chroma.vertical_divisor() > 1 && frame_height % 2 != 0 {
+        return Err(format!(
+            "SMPTE VC-3 {} frame declares odd height {frame_height}",
+            chroma.label()
+        ));
+    }
     if mb_h > (unit_height as usize).div_ceil(16) {
         return Err(format!(
             "SMPTE VC-3 macroblock row count {mb_h} exceeds coding unit height {unit_height}"
@@ -2750,6 +3269,7 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
         frame_height,
         wire_bit_depth,
         reported_bit_depth,
+        alpha_bit_depth,
         cid,
         chroma,
         wire_444,
@@ -2758,6 +3278,10 @@ fn parse_smpte_header(bytes: &[u8]) -> R<SmpteHeader> {
         interlaced,
         family,
         mb_h,
+        color_primaries,
+        color_transfer,
+        color_matrix,
+        full_range,
     })
 }
 
@@ -2844,6 +3368,8 @@ pub fn probe_vc3_frame(bytes: &[u8]) -> R<Vc3FrameInfo> {
         bit_depth: hdr.reported_bit_depth,
         chroma: hdr.chroma,
         alpha: hdr.alpha,
+        alpha_bit_depth: hdr.alpha.then_some(hdr.alpha_bit_depth),
+        lossless_alpha: hdr.alpha && hdr.lossless_alpha,
         interlaced: hdr.interlaced,
         frame_number: 0,
         quantisation_scale: first_q,
@@ -2853,6 +3379,10 @@ pub fn probe_vc3_frame(bytes: &[u8]) -> R<Vc3FrameInfo> {
         frame_rate: None,
         target_bitrate_mbps: None,
         achieved_bitrate_mbps: None,
+        color_primaries: hdr.color_primaries,
+        color_transfer: hdr.color_transfer,
+        color_matrix: hdr.color_matrix,
+        full_range: hdr.full_range,
     };
     info.profile = vc3_profile_for(&info);
     Ok(info)
@@ -2879,18 +3409,25 @@ fn decode_smpte_coding_unit(
     explicit_workers: Option<usize>,
     stop: Option<&AtomicBool>,
 ) -> R<DecodedCodingUnit> {
-    if hdr.alpha && hdr.lossless_alpha {
-        return Err("SMPTE VC-3 lossless RLE alpha (LLA=1) decoding is not implemented".into());
-    }
     let width = hdr.width as usize;
     let height = hdr.unit_height as usize;
     let mb_w = width.div_ceil(16);
     let mb_h = hdr.mb_h;
     let wire_cw = if hdr.wire_444 { width } else { width / 2 };
     let blocks_per_mb = if hdr.wire_444 { 12 } else { 8 };
-    // Round once, at the output precision, including sub-code values recovered by IDCT.
-    let scale = f64::from(1u32 << hdr.reported_bit_depth.saturating_sub(hdr.wire_bit_depth));
-    let peak = ((1u32 << hdr.reported_bit_depth.max(hdr.wire_bit_depth)) - 1) as f64;
+    // Round once at the output precision (8..=16-bit I/O), preserving sub-code
+    // precision recovered by the IDCT for both video and independent alpha planes.
+    let scale_for = |out_depth: u8| -> (f64, f64) {
+        let s = if out_depth >= hdr.wire_bit_depth {
+            f64::from(1u32 << (out_depth - hdr.wire_bit_depth))
+        } else {
+            1.0 / f64::from(1u32 << (hdr.wire_bit_depth - out_depth))
+        };
+        let p = ((1u32 << out_depth) - 1) as f64;
+        (s, p)
+    };
+    let (scale, peak) = scale_for(hdr.reported_bit_depth);
+    let (alpha_scale, alpha_peak) = scale_for(hdr.alpha_bit_depth);
     let dc_mul = if hdr.wire_bit_depth >= 12 { 4.0 } else { 1.0 };
 
     // Validate row offsets upfront.
@@ -2967,10 +3504,12 @@ fn decode_smpte_coding_unit(
             }
         }
 
-        // Normative SMPTE ST 2019-1 Section 8 Figure 40 & Section 8.1.2 Figure 43:
-        // when ALP=1 and LLA=0, NW DCT Alpha macroblocks immediately follow on the
-        // same scan-line bitstream.
-        let ralpha = if hdr.alpha {
+        // Normative SMPTE ST 2019-1 Section 8: when ALP=1 and LLA=1 decode lossless
+        // RLE alpha at full `alpha_bit_depth`; when ALP=1 and LLA=0 decode NW DCT
+        // alpha macroblocks scaled independently to `alpha_bit_depth`.
+        let ralpha = if hdr.alpha && hdr.lossless_alpha {
+            Some(decode_rle_alpha_row(&mut reader, width, row_h, hdr.alpha_bit_depth)?)
+        } else if hdr.alpha {
             let mut ra = vec![0u16; width * row_h];
             let mut last_alpha_dc = dc_start_for_wire_depth(hdr.wire_bit_depth);
             for col in 0..mb_w {
@@ -2992,7 +3531,8 @@ fn decode_smpte_coding_unit(
                             if dx >= width {
                                 break;
                             }
-                            ra[row_base + dx] = (px[y * 8 + x] * scale).round().clamp(0.0, peak) as u16;
+                            ra[row_base + dx] =
+                                (px[y * 8 + x] * alpha_scale).round().clamp(0.0, alpha_peak) as u16;
                         }
                     }
                 }
@@ -3105,7 +3645,7 @@ pub fn decode_vc3_frame_with_workers(
     let height = hdr0.frame_height as usize;
     let wire_cw = if hdr0.wire_444 { width } else { width / 2 };
 
-    let (mut luma, mut cb, mut cr, mut alpha_plane, mean_q, workers_used) = if hdr0.field_coded {
+    let (luma, mut cb, mut cr, alpha_plane, mean_q, workers_used) = if hdr0.field_coded {
         let cu0_len = vc3_coding_unit_length(bytes)?;
         if cu0_len + SHORT_HEADER_DATA_OFFSET > bytes.len() {
             return Err(format!(
@@ -3162,23 +3702,6 @@ pub fn decode_vc3_frame_with_workers(
     }
 
     check_cancel(stop)?;
-    if hdr0.reported_bit_depth == 8 && hdr0.wire_bit_depth == 10 {
-        // 8-bit I/O coded on a 10-bit wire CID (e.g. CID 1270 4:4:4/RGB).
-        for v in &mut luma {
-            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
-        }
-        for v in &mut cb {
-            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
-        }
-        for v in &mut cr {
-            *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
-        }
-        if let Some(ref mut a) = alpha_plane {
-            for v in a.iter_mut() {
-                *v = ((u32::from(*v) + 2) >> 2).min(255) as u16;
-            }
-        }
-    }
 
     Ok(DecodedVc3Frame {
         width: hdr0.width,
@@ -3187,6 +3710,8 @@ pub fn decode_vc3_frame_with_workers(
         cid: hdr0.cid,
         chroma: hdr0.chroma,
         alpha: hdr0.alpha,
+        alpha_bit_depth: hdr0.alpha.then_some(hdr0.alpha_bit_depth),
+        lossless_alpha: hdr0.alpha && hdr0.lossless_alpha,
         interlaced: hdr0.interlaced,
         family: hdr0.family,
         frame_number: 0,
@@ -3195,6 +3720,10 @@ pub fn decode_vc3_frame_with_workers(
         cb,
         cr,
         alpha_plane,
+        color_primaries: hdr0.color_primaries,
+        color_transfer: hdr0.color_transfer,
+        color_matrix: hdr0.color_matrix,
+        full_range: hdr0.full_range,
         workers_used,
     })
 }
@@ -3426,20 +3955,25 @@ impl Vc3MezzanineEncoder {
         let luma = resample_u8_to_u16(y, w, h, w, h, shift);
         let cb = resample_u8_to_u16(u, w / 2, h / 2, cw, ch, shift);
         let cr = resample_u8_to_u16(v, w / 2, h / 2, cw, ch, shift);
+        let alpha_depth = self.settings.effective_alpha_bit_depth();
+        let alpha_shift = u32::from(alpha_depth.saturating_sub(8));
         let alpha = if self.settings.alpha {
             match alpha_u8 {
                 Some(a) => {
                     if a.len() < w * h {
                         return Err("VC-3 input alpha plane is truncated".into());
                     }
-                    Some(resample_u8_to_u16(a, w, h, w, h, shift))
+                    Some(resample_u8_to_u16(a, w, h, w, h, alpha_shift))
                 }
                 None => return Err("VC-3 alpha recording requires an alpha plane".into()),
             }
         } else {
             None
         };
-        let picture = Vc3Picture::new(width, height, self.settings.bit_depth, luma, cb, cr, alpha);
+        let mut picture = Vc3Picture::new(width, height, self.settings.bit_depth, luma, cb, cr, alpha);
+        if self.settings.alpha {
+            picture = picture.with_alpha_bit_depth(alpha_depth);
+        }
         self.encode_picture(&picture)
     }
 
@@ -3948,12 +4482,13 @@ mod tests {
             json!({"bitrate_mbps": 4294967481u64}),
             json!({"bit_depth": 264u64}),
             json!({"bit_depth": "266"}),
+            json!({"bit_depth": 7}),
+            json!({"bit_depth": 17}),
+            json!({"alpha_bit_depth": 7}),
+            json!({"alpha_bit_depth": 17}),
+            json!({"lossless_alpha": true, "alpha": false}),
             json!({"intra_quantisation_bias": 4294967296i64}),
             json!({"intra_quantisation_bias": -4294967296i64}),
-            json!({"intra_quantisation_bias": i32::MIN}),
-            json!({"intra_quantisation_bias": i32::MAX}),
-            json!({"intra_quantisation_bias": -65}),
-            json!({"intra_quantisation_bias": 65}),
             json!({"quantisation_scale": 65540u64}),
             json!({"quantisation_scale": 3000u64}),
             json!({"max_slice_bytes": 4294967360u64}),
@@ -3969,30 +4504,27 @@ mod tests {
     }
 
     #[test]
-    fn intra_quantisation_bias_extremes_return_validation_error_without_panicking() {
-        for bad in [i32::MIN, i32::MIN + 1, -65, 65, i32::MAX] {
-            let settings = Vc3Settings {
-                intra_quantisation_bias: bad,
-                ..Vc3Settings::default()
-            };
-            let err = settings
-                .validate()
-                .expect_err("out-of-range intra_quantisation_bias must fail validation");
-            assert!(
-                err.contains("+/-64"),
-                "unexpected error for bias {bad}: {err}"
-            );
-            let json_err = Vc3Settings::from_json(&json!({"intra_quantisation_bias": bad}))
-                .expect_err("from_json must reject out-of-range intra_quantisation_bias");
-            assert!(
-                json_err.contains("+/-64"),
-                "unexpected from_json error for bias {bad}: {json_err}"
-            );
+    fn intra_quantisation_bias_accepts_full_i32_range_without_panicking() {
+        for bias in [i32::MIN, i32::MIN + 1, -128, -65, -64, 0, 64, 65, 128, i32::MAX] {
+            let parsed = Vc3Settings::from_json(&json!({
+                "width": 32,
+                "height": 16,
+                "bit_depth": 8,
+                "intra_quantisation_bias": bias
+            }))
+            .unwrap_or_else(|e| panic!("i32 bias {bias} must validate without arbitrary cap: {e}"));
+            assert_eq!(parsed.intra_quantisation_bias, bias);
+            let mut enc = Vc3Encoder::new(&parsed).expect("encoder");
+            let pic = test_picture(32, 16, 8, Vc3Chroma::Yuv422, false);
+            let coded = enc.encode_frame(&pic).expect("encode with extreme bias");
+            let dec = decode_vc3_frame(&coded.bytes).expect("decode with extreme bias");
+            assert_eq!((dec.width, dec.height), (32, 16));
         }
-        for good in [-64, 0, 64] {
-            let parsed = Vc3Settings::from_json(&json!({"intra_quantisation_bias": good}))
-                .unwrap_or_else(|e| panic!("bias {good} must be accepted: {e}"));
-            assert_eq!(parsed.intra_quantisation_bias, good);
+        for out_of_i32 in [4294967296i64, -4294967296i64] {
+            assert!(
+                Vc3Settings::from_json(&json!({"intra_quantisation_bias": out_of_i32})).is_err(),
+                "out-of-i32 bias {out_of_i32} must be refused"
+            );
         }
     }
 
@@ -4153,7 +4685,7 @@ mod tests {
             },
             Vc3Settings {
                 family: Vc3Family::Hr,
-                width: 1920,
+                width: 1440,
                 height: 1080,
                 bit_depth: 12,
                 chroma: Vc3Chroma::Yuv422,
@@ -4608,8 +5140,9 @@ mod tests {
             );
         }
 
-        // Out-of-range or odd dimensions must be rejected.
-        for (w, h) in [(0, 2), (2, 0), (1, 2), (2, 1), (3, 2), (2, 3), (16_386, 2), (2, 16_386)] {
+        // Out-of-range dimensions and chroma-violating parity must be rejected:
+        // 4:2:2 constrains width to even (odd height >= 2 is valid); 4:2:0 constrains both.
+        for (w, h) in [(0, 2), (2, 0), (1, 2), (2, 1), (3, 2), (16_386, 2), (2, 16_386)] {
             let s = Vc3Settings {
                 family: Vc3Family::Hr,
                 width: w,
@@ -4620,7 +5153,21 @@ mod tests {
             };
             assert!(
                 s.validate().is_err(),
-                "out-of-range or odd raster {w}x{h} must fail validate"
+                "out-of-range or odd-width 4:2:2 raster {w}x{h} must fail validate"
+            );
+        }
+        for (w, h) in [(3, 2), (2, 3), (3, 3)] {
+            let s = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: 8,
+                chroma: Vc3Chroma::Yuv420,
+                ..Vc3Settings::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "odd 4:2:0 raster {w}x{h} must fail validate"
             );
         }
 
@@ -4647,5 +5194,237 @@ mod tests {
                 "probe must reject header raster {bad_w}x{bad_h}"
             );
         }
+    }
+
+    #[test]
+    fn all_bit_depths_8_through_16_round_trip_for_hd_and_hr() {
+        assert_eq!(vc3_depths(Vc3Family::Hd), vec![8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(vc3_depths(Vc3Family::Hr), vec![8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        for depth in 8u8..=16 {
+            for (family, w, h, chroma) in [
+                (Vc3Family::Hr, 64u32, 48u32, Vc3Chroma::Yuv422),
+                (Vc3Family::Hr, 64, 48, Vc3Chroma::Yuv444),
+                (Vc3Family::Hd, 1280, 720, Vc3Chroma::Yuv422),
+            ] {
+                let settings = Vc3Settings {
+                    family,
+                    width: w,
+                    height: h,
+                    bit_depth: depth,
+                    chroma,
+                    bitrate_mbps: 220,
+                    ..Vc3Settings::default()
+                };
+                settings.validate().unwrap_or_else(|e| panic!("{family:?} {depth}-bit failed: {e}"));
+                let src = test_picture(w, h, depth, chroma, false);
+                let mut enc = Vc3Encoder::new(&settings).expect("encoder");
+                let frame = enc.encode_frame(&src).expect("encode");
+                assert_eq!(frame.info.bit_depth, depth);
+                let probed = probe_vc3_frame(&frame.bytes).expect("probe");
+                assert_eq!(probed.bit_depth, depth);
+                let dec = decode_vc3_frame(&frame.bytes).expect("decode");
+                assert_eq!(dec.bit_depth, depth);
+                let peak = ((1u32 << depth) - 1) as u16;
+                assert!(dec.luma.iter().all(|&v| v <= peak));
+                let psnr = dec.psnr(&src.luma, Vc3PlaneComponent::Luma);
+                assert!(
+                    psnr > 32.0,
+                    "{family:?} {depth}-bit {chroma:?} luma PSNR was {psnr:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn independent_alpha_bit_depth_and_lossless_rle_alpha_round_trip() {
+        let cases: [(u8, u8, Vc3Chroma, bool); 6] = [
+            (10, 8, Vc3Chroma::Yuv444, false),
+            (8, 12, Vc3Chroma::Yuv422, false),
+            (12, 16, Vc3Chroma::Rgb, false),
+            (8, 8, Vc3Chroma::Yuv422, true),
+            (10, 12, Vc3Chroma::Yuv444, true),
+            (8, 16, Vc3Chroma::Rgb, true),
+        ];
+        for (video_depth, alpha_depth, chroma, lossless_alpha) in cases {
+            let w = 64u32;
+            let h = 48u32;
+            let settings = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: video_depth,
+                chroma,
+                alpha: true,
+                alpha_bit_depth: Some(alpha_depth),
+                lossless_alpha,
+                bitrate_mbps: 440,
+                ..Vc3Settings::default()
+            };
+            settings.validate().expect("independent/lossless alpha validates");
+            let alpha_peak = (1u32 << alpha_depth) - 1;
+            let alpha_plane: Vec<u16> = (0..(w * h) as usize)
+                .map(|idx| {
+                    let x = idx % w as usize;
+                    let y = idx / w as usize;
+                    if x < 16 {
+                        0
+                    } else if x < 32 {
+                        alpha_peak as u16
+                    } else {
+                        ((x * 137 + y * 53) as u32 % (alpha_peak + 1)) as u16
+                    }
+                })
+                .collect();
+            let cw = (w as usize) / chroma.horizontal_divisor();
+            let ch = (h as usize) / chroma.vertical_divisor();
+            let src = Vc3Picture::new(
+                w,
+                h,
+                video_depth,
+                test_pattern(w as usize, h as usize, video_depth, 3),
+                test_pattern(cw, ch, video_depth, 9),
+                test_pattern(cw, ch, video_depth, 17),
+                Some(alpha_plane.clone()),
+            )
+            .with_alpha_bit_depth(alpha_depth);
+            let mut enc = Vc3Encoder::new(&settings).expect("alpha encoder");
+            let frame = enc.encode_frame(&src).expect("alpha encode");
+            assert_eq!(frame.bytes[0x07], if lossless_alpha { 0xA3 } else { 0xA1 });
+            assert_eq!(frame.info.alpha_bit_depth, Some(alpha_depth));
+            assert_eq!(frame.info.lossless_alpha, lossless_alpha);
+
+            let probed = probe_vc3_frame(&frame.bytes).expect("probe alpha");
+            assert_eq!(probed.bit_depth, video_depth);
+            assert_eq!(probed.alpha_bit_depth, Some(alpha_depth));
+            assert_eq!(probed.lossless_alpha, lossless_alpha);
+
+            let dec = decode_vc3_frame(&frame.bytes).expect("decode alpha");
+            assert_eq!(dec.bit_depth, video_depth);
+            assert_eq!(dec.alpha_bit_depth, Some(alpha_depth));
+            assert_eq!(dec.lossless_alpha, lossless_alpha);
+            let dec_alpha = dec.alpha_plane.as_ref().expect("decoded alpha plane");
+            if lossless_alpha {
+                assert_eq!(
+                    dec_alpha, &alpha_plane,
+                    "LLA=1 lossless RLE alpha ({video_depth}b video / {alpha_depth}b alpha) must be bit-exact"
+                );
+                assert!(dec.psnr(&alpha_plane, Vc3PlaneComponent::Alpha).is_infinite());
+            } else {
+                let apsnr = dec.psnr(&alpha_plane, Vc3PlaneComponent::Alpha);
+                assert!(
+                    apsnr > 28.0,
+                    "DCT independent alpha ({video_depth}b/{alpha_depth}b) PSNR too low: {apsnr:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_specific_dimension_parity_rules_are_enforced_and_round_trip() {
+        // 4:2:2 allows odd height when width is even; 4:4:4 and RGB allow odd width and odd height.
+        let valid_cases: [(u32, u32, Vc3Chroma, u8); 6] = [
+            (2, 3, Vc3Chroma::Yuv422, 8),
+            (64, 47, Vc3Chroma::Yuv422, 10),
+            (3, 3, Vc3Chroma::Yuv444, 10),
+            (15, 17, Vc3Chroma::Yuv444, 12),
+            (3, 5, Vc3Chroma::Rgb, 8),
+            (63, 47, Vc3Chroma::Rgb, 11),
+        ];
+        for (w, h, chroma, depth) in valid_cases {
+            let settings = Vc3Settings {
+                family: Vc3Family::Hr,
+                width: w,
+                height: h,
+                bit_depth: depth,
+                chroma,
+                alpha: true,
+                lossless_alpha: true,
+                bitrate_mbps: 220,
+                ..Vc3Settings::default()
+            };
+            settings
+                .validate()
+                .unwrap_or_else(|e| panic!("{chroma:?} {w}x{h} must validate: {e}"));
+            let src = test_picture(w, h, depth, chroma, true);
+            let mut enc = Vc3Encoder::new(&settings).expect("odd-dim encoder");
+            let frame = enc.encode_frame(&src).expect("odd-dim encode");
+            let probed = probe_vc3_frame(&frame.bytes).expect("odd-dim probe");
+            assert_eq!((probed.width, probed.height), (w, h));
+            let dec = decode_vc3_frame(&frame.bytes).expect("odd-dim decode");
+            assert_eq!((dec.width, dec.height), (w, h));
+            assert_eq!(dec.luma.len(), (w * h) as usize);
+            assert_eq!(
+                dec.alpha_plane.as_ref().unwrap(),
+                src.alpha.as_ref().unwrap(),
+                "{chroma:?} {w}x{h} lossless alpha must be exact"
+            );
+            assert!(
+                dec.psnr(&src.luma, Vc3PlaneComponent::Luma) > 30.0,
+                "{chroma:?} {w}x{h} luma PSNR too low"
+            );
+        }
+    }
+
+    #[test]
+    fn default_max_slice_bytes_is_unbounded_above_one_mib() {
+        let def = Vc3Settings::default();
+        assert_eq!(def.max_slice_bytes, 0, "default max_slice_bytes must be 0 (unbounded)");
+        def.validate().expect("default unbounded max_slice_bytes must validate");
+
+        // 16384x16 12-bit 4:4:4 + 16-bit lossless RLE alpha at fixed q=1 produces a single
+        // macroblock row payload well over 1 MiB (1,048,576 bytes).
+        let w = 16_384u32;
+        let h = 16u32;
+        let mut settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: w,
+            height: h,
+            bit_depth: 12,
+            chroma: Vc3Chroma::Yuv444,
+            alpha: true,
+            alpha_bit_depth: Some(16),
+            lossless_alpha: true,
+            rate_control: false,
+            quantisation_scale: Some(1),
+            bitrate_mbps: 2200,
+            ..Vc3Settings::default()
+        };
+        let n = (w * h) as usize;
+        let mut luma = Vec::with_capacity(n);
+        let mut cb = Vec::with_capacity(n);
+        let mut cr = Vec::with_capacity(n);
+        let mut alpha = Vec::with_capacity(n);
+        let mut state = 0x1234_5678u32;
+        for _ in 0..n {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            luma.push(((state >> 20) & 0x0FFF) as u16);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            cb.push(((state >> 20) & 0x0FFF) as u16);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            cr.push(((state >> 20) & 0x0FFF) as u16);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            alpha.push((state >> 16) as u16);
+        }
+        let pic = Vc3Picture::new(w, h, 12, luma, cb, cr, Some(alpha.clone()))
+            .with_alpha_bit_depth(16);
+        let mut enc = Vc3Encoder::new(&settings).expect("unbounded encoder");
+        let frame = enc
+            .encode_frame(&pic)
+            .expect("row payload > 1 MiB must succeed when max_slice_bytes == 0");
+        assert!(
+            frame.bytes.len() > (1 << 20),
+            "regression test must actually exceed 1 MiB per row, got {} bytes",
+            frame.bytes.len()
+        );
+        let dec = decode_vc3_frame(&frame.bytes).expect("decode >1 MiB row");
+        assert_eq!(dec.alpha_plane.as_ref().unwrap(), &alpha);
+
+        // An explicit positive max_slice_bytes still enforces the user limit.
+        settings.max_slice_bytes = 1 << 20;
+        let mut capped = Vc3Encoder::new(&settings).expect("capped encoder");
+        assert!(capped
+            .encode_frame(&pic)
+            .unwrap_err()
+            .contains("max_slice_bytes"));
     }
 }

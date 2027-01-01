@@ -1489,15 +1489,53 @@ pub fn read_avi_frame(
         )?
     } else if matches!(&upper, b"AVDN" | b"AVDH") {
         let dec = mezzanine_codecs::decode_dnx_frame_within_budget(pkt, res_with_pkt)?;
+        let primaries = match dec.primaries {
+            9 => "bt2020",
+            12 => "display_p3",
+            5 | 6 => "bt601",
+            _ => "bt709",
+        };
+        let transfer = match dec.transfer {
+            16 => "pq",
+            18 => "hlg",
+            8 => "linear",
+            13 => "srgb",
+            6 => "bt601",
+            _ => "bt709",
+        };
+        let matrix = match dec.matrix {
+            9 => "bt2020nc",
+            10 => "bt2020c",
+            5 | 6 => "bt601",
+            0 => "rgb",
+            _ => "bt709",
+        };
+        let hdr = matches!(transfer, "pq" | "hlg") || primaries == "bt2020" || dec.bit_depth >= 10;
+        let resolved_color = ColorMetadata {
+            space: primaries.to_owned(),
+            transfer: transfer.to_owned(),
+            primaries: primaries.to_owned(),
+            matrix: matrix.to_owned(),
+            range: if dec.full_range { "full" } else { "limited" }.to_owned(),
+            hdr,
+            content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+            display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+            target_space: primaries.to_owned(),
+            target_transfer: transfer.to_owned(),
+            ..color
+        };
         FrameData::from_rgba16(
             dec.width,
             dec.height,
             dec.rgba16,
             dec.bit_depth,
-            false,
-            color,
+            dec.has_alpha,
+            resolved_color,
             MediaMetadata {
                 codec: dec.codec,
+                has_alpha: dec.has_alpha,
+                channels: if dec.has_alpha { 4 } else { 3 },
+                interlaced: dec.interlaced,
                 ..Default::default()
             },
         )?

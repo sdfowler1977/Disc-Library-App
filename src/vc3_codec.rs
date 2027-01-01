@@ -40,6 +40,8 @@ pub const VC3_OPERATION_FIELDS: &[&str] = &[
     "bit_depth",
     "chroma",
     "alpha",
+    "alpha_bit_depth",
+    "lossless_alpha",
     "interlaced",
     "frame_rate",
     "frame_rate_denominator",
@@ -49,6 +51,10 @@ pub const VC3_OPERATION_FIELDS: &[&str] = &[
     "workers",
     "rate_control",
     "max_slice_bytes",
+    "color_primaries",
+    "color_transfer",
+    "color_matrix",
+    "full_range",
 ];
 
 fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
@@ -62,6 +68,8 @@ fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
         "bit_depth",
         "chroma",
         "alpha",
+        "alpha_bit_depth",
+        "lossless_alpha",
         "interlaced",
         "quantisation_scale",
         "intra_quantisation_bias",
@@ -69,6 +77,10 @@ fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
         "workers",
         "rate_control",
         "max_slice_bytes",
+        "color_primaries",
+        "color_transfer",
+        "color_matrix",
+        "full_range",
     ] {
         if let Some(item) = map.get(key) {
             object.insert(key.to_owned(), item.clone());
@@ -164,6 +176,7 @@ struct PlanarSource {
     file: File,
     alpha: Option<File>,
     layout: RawLayout,
+    alpha_layout: RawLayout,
     geometry: PlanarFrameGeometry,
     count: usize,
     _lease: BudgetLease,
@@ -173,7 +186,7 @@ impl PlanarSource {
     fn open(
         path: &str,
         alpha_path: Option<&str>,
-        layout: RawLayout,
+        requested_layout: RawLayout,
         settings: &Vc3Settings,
         frames: usize,
         reference: bool,
@@ -187,13 +200,15 @@ impl PlanarSource {
             .map(open_source)
             .transpose()?;
         let embedded = settings.alpha && alpha.is_none();
+        let alpha_depth = settings.effective_alpha_bit_depth();
         let pixels = w * h;
         let native = pixels * (1 + usize::from(embedded))
             + 2 * (w / settings.chroma.horizontal_divisor())
                 * (h / settings.chroma.vertical_divisor());
-        let layout = match layout {
+        let needs_words = settings.bit_depth > 8 || (embedded && alpha_depth > 8);
+        let layout = match requested_layout {
             RawLayout::Auto
-                if settings.bit_depth > 8
+                if needs_words
                     && len >= frames.saturating_mul(native * 2)
                     && len % (native * 2) == 0 =>
             {
@@ -228,23 +243,44 @@ impl PlanarSource {
             return Err(format!("{path:?} holds no complete sequence of {w}x{h} frames ({len} bytes, {frame_size} per frame)"));
         }
         let count = frames.min(len / frame_size);
-        if let Some(a) = &alpha {
+        let alpha_layout = if let Some(a) = &alpha {
             let n = file_len(a)?;
-            let plane = pixels * step;
+            let a_layout = match requested_layout {
+                RawLayout::Auto
+                    if alpha_depth > 8
+                        && ((n >= count * pixels * 2 && n % (pixels * 2) == 0)
+                            || (n == pixels * 2 && (count == 1 || layout == RawLayout::Words))) =>
+                {
+                    RawLayout::Words
+                }
+                RawLayout::Auto => RawLayout::Bytes,
+                explicit => explicit,
+            };
+            let plane = pixels * a_layout.bytes();
             if n != plane && (n < count * plane || n % plane != 0) {
                 return Err(format!("VC-3 alpha_source needs one complete plane or one per frame ({plane} bytes each)"));
             }
-        }
+            a_layout
+        } else {
+            layout
+        };
         let yolo = disc_library::memory_budget::shared_mode().is_yolo();
         let lease = BudgetLease::reserve(
             "VC-3 planar input",
-            (frame_size + pixels * (8 + if alpha.is_some() { step } else { 0 })) as u64,
+            (frame_size
+                + pixels
+                    * (8 + if alpha.is_some() {
+                        alpha_layout.bytes()
+                    } else {
+                        0
+                    })) as u64,
             yolo,
         )?;
         Ok(Self {
             file,
             alpha,
             layout,
+            alpha_layout,
             geometry,
             count,
             _lease: lease,
@@ -255,27 +291,38 @@ impl PlanarSource {
         let w = settings.width as usize;
         let h = settings.height as usize;
         let depth = settings.bit_depth;
+        let alpha_depth = settings.effective_alpha_bit_depth();
         let step = self.layout.bytes();
+        let alpha_step = self.alpha_layout.bytes();
         let geom = self.geometry;
         let data = read_bytes(&mut self.file, step * geom.per_frame, stop)?;
-        let plane = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> R<Vec<u16>> {
+        let read_plane = |src: &[u8],
+                          sw: usize,
+                          sh: usize,
+                          dw: usize,
+                          dh: usize,
+                          sample_step: usize,
+                          sample_depth: u8|
+         -> R<Vec<u16>> {
             let mut out = Vec::new();
             out.try_reserve_exact(dw * dh).map_err(|e| e.to_string())?;
             for row in 0..dh {
                 check_cancel(stop)?;
                 let base = row * sh / dh * sw;
                 for col in 0..dw {
-                    let i = (base + col * sw / dw) * step;
-                    let sample = if step == 2 {
+                    let i = (base + col * sw / dw) * sample_step;
+                    let sample = if sample_step == 2 {
                         let value = u16::from_le_bytes([src[i], src[i + 1]]);
-                        if u32::from(value) >= 1u32 << depth {
-                            return Err(format!("VC-3 sample {value} exceeds {depth}-bit range"));
+                        if u32::from(value) >= 1u32 << sample_depth {
+                            return Err(format!(
+                                "VC-3 sample {value} exceeds {sample_depth}-bit range"
+                            ));
                         }
                         value
-                    } else if depth == 16 {
+                    } else if sample_depth == 16 {
                         u16::from(src[i]) * 257
                     } else {
-                        u16::from(src[i]) << (depth - 8)
+                        u16::from(src[i]) << (sample_depth - 8)
                     };
                     out.push(sample);
                 }
@@ -284,40 +331,55 @@ impl PlanarSource {
         };
         let y = w * h * step;
         let c = geom.chroma_bytes * step;
-        let luma = plane(&data[..y], w, h, w, h)?;
+        let luma = read_plane(&data[..y], w, h, w, h, step, depth)?;
         let chroma = |start| {
             if c == 0 {
                 return Ok(Vec::new());
             }
-            plane(
+            read_plane(
                 &data[start..start + c],
                 geom.chroma_w,
                 geom.chroma_h,
                 w / settings.chroma.horizontal_divisor(),
                 h / settings.chroma.vertical_divisor(),
+                step,
+                depth,
             )
         };
         let cb = chroma(y)?;
         let cr = chroma(y + c)?;
         let alpha = if let Some(file) = &mut self.alpha {
-            if file_len(file)? == y {
+            let a_bytes = w * h * alpha_step;
+            if file_len(file)? == a_bytes {
                 file.rewind().map_err(|e| e.to_string())?;
             }
-            Some(plane(&read_bytes(file, y, stop)?, w, h, w, h)?)
+            Some(read_plane(
+                &read_bytes(file, a_bytes, stop)?,
+                w,
+                h,
+                w,
+                h,
+                alpha_step,
+                alpha_depth,
+            )?)
         } else if geom.has_embedded_alpha {
-            Some(plane(&data[y + 2 * c..], w, h, w, h)?)
+            Some(read_plane(
+                &data[y + 2 * c..],
+                w,
+                h,
+                w,
+                h,
+                step,
+                alpha_depth,
+            )?)
         } else {
             None
         };
-        Ok(Vc3Picture::new(
-            settings.width,
-            settings.height,
-            depth,
-            luma,
-            cb,
-            cr,
-            alpha,
-        ))
+        let mut pic = Vc3Picture::new(settings.width, settings.height, depth, luma, cb, cr, alpha);
+        if settings.alpha {
+            pic = pic.with_alpha_bit_depth(alpha_depth);
+        }
+        Ok(pic)
     }
 }
 
@@ -328,12 +390,18 @@ fn write_planes(
     stop: Option<&AtomicBool>,
 ) -> R<()> {
     let mut buf = [0; 8192];
-    let shift = frame.bit_depth - 8;
-    let round = (1u32 << shift) / 2;
-    for plane in [&frame.luma, &frame.cb, &frame.cr]
-        .into_iter()
-        .chain(frame.alpha_plane.iter())
-    {
+    let alpha_depth = frame.alpha_bit_depth.unwrap_or(frame.bit_depth);
+    let planes: Vec<(&Vec<u16>, u8)> = [
+        (&frame.luma, frame.bit_depth),
+        (&frame.cb, frame.bit_depth),
+        (&frame.cr, frame.bit_depth),
+    ]
+    .into_iter()
+    .chain(frame.alpha_plane.iter().map(|p| (p, alpha_depth)))
+    .collect();
+    for (plane, depth) in planes {
+        let shift = depth.saturating_sub(8);
+        let round = if shift > 0 { 1u32 << (shift - 1) } else { 0 };
         for samples in plane.chunks(buf.len() / layout.bytes()) {
             check_cancel(stop)?;
             if layout == RawLayout::Words {
@@ -535,6 +603,18 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
             Vc3Family::Hd => RecordingVideoCodec::Vc3Hd,
             Vc3Family::Hr => RecordingVideoCodec::Vc3Hr,
         };
+        if let Some(p) = settings.color_primaries {
+            options.color_primaries = u16::from(p);
+        }
+        if let Some(t) = settings.color_transfer {
+            options.transfer_characteristics = u16::from(t);
+        }
+        if let Some(m) = settings.color_matrix {
+            options.matrix_coefficients = u16::from(m);
+        }
+        if let Some(fr) = settings.full_range {
+            options.full_range = fr;
+        }
         options.vc3 = Some(settings.clone());
         let mut sink = ContainerMediaSink::create_with_file(&stage.path, file, options)?;
         for _ in 0..input.count {
@@ -667,8 +747,7 @@ impl Stream {
             Index::Movie(tracks, i) => u64::from(tracks[*i].sizes[frame]),
             Index::Matroska(index) => index.track().packets[frame].byte_len.saturating_mul(2),
         };
-        self.packet_lease
-            .resize("VC-3 video packet", bytes, yolo)?;
+        self.packet_lease.resize("VC-3 video packet", bytes, yolo)?;
         match &self.index {
             Index::Raw(index) => index.sample(&mut self.file, frame),
             Index::Movie(tracks, i) => mp4::read_sample(&mut self.file, &tracks[*i], frame),
@@ -686,11 +765,11 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
     let explicit_workers = match map.get("workers") {
         None | Some(Value::Null) => None,
         Some(val) => {
-            let raw = val
-                .as_u64()
-                .ok_or_else(|| format!("invalid VC-3 workers {val}: expected non-negative integer"))?;
-            let count = usize::try_from(raw)
-                .map_err(|_| format!("VC-3 workers {raw} is out of range"))?;
+            let raw = val.as_u64().ok_or_else(|| {
+                format!("invalid VC-3 workers {val}: expected non-negative integer")
+            })?;
+            let count =
+                usize::try_from(raw).map_err(|_| format!("VC-3 workers {raw} is out of range"))?;
             (count > 0).then_some(count)
         }
     };
@@ -707,10 +786,14 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
         bit_depth: first.bit_depth,
         chroma: first.chroma,
         alpha: first.alpha,
+        alpha_bit_depth: first.alpha_bit_depth,
+        lossless_alpha: first.lossless_alpha,
         ..Vc3Settings::default()
     };
     let layout = match RawLayout::from_request(map)? {
-        RawLayout::Auto if first.bit_depth > 8 => RawLayout::Words,
+        RawLayout::Auto if first.bit_depth > 8 || first.alpha_bit_depth.unwrap_or(8) > 8 => {
+            RawLayout::Words
+        }
         RawLayout::Auto => RawLayout::Bytes,
         layout => layout,
     };
@@ -798,7 +881,10 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
         "frames": count, "width": first.width, "height": first.height,
         "bit_depth": first.bit_depth, "wire_bit_depth": first.wire_bit_depth,
         "raw_layout": layout.label(), "cid": first.cid, "chroma": first.chroma.label(),
-        "alpha": first.alpha, "interlaced": first.interlaced,
+        "alpha": first.alpha, "alpha_bit_depth": first.alpha_bit_depth,
+        "lossless_alpha": first.lossless_alpha, "interlaced": first.interlaced,
+        "color_primaries": first.color_primaries, "color_transfer": first.color_transfer,
+        "color_matrix": first.color_matrix, "full_range": first.full_range,
         "workers": active_workers,
         "resource_mode": disc_library::memory_budget::shared_mode().key(),
     });
@@ -928,11 +1014,19 @@ fn detect_reference_planar_geometry(
         Vc3Chroma::Yuv444 | Vc3Chroma::Rgb => g444a,
     };
 
+    let allow_420 = width % 2 == 0 && height % 2 == 0;
+    let allow_422 = width % 2 == 0;
     let mut candidates = Vec::with_capacity(8);
     let mut push_unique = |geom: PlanarFrameGeometry| {
-        if !candidates
-            .iter()
-            .any(|existing: &PlanarFrameGeometry| existing.layout == geom.layout)
+        let valid_parity = match geom.layout {
+            PlanarLayout::Yuv420 | PlanarLayout::Yuva420 => allow_420,
+            PlanarLayout::Yuv422 | PlanarLayout::Yuva422 => allow_422,
+            PlanarLayout::Yuv444 | PlanarLayout::Yuva444 => true,
+        };
+        if valid_parity
+            && !candidates
+                .iter()
+                .any(|existing: &PlanarFrameGeometry| existing.layout == geom.layout)
         {
             candidates.push(geom);
         }
@@ -986,6 +1080,8 @@ fn detect_reference_planar_geometry(
 }
 
 fn round3(value: f64) -> f64 {
+    // RFC 8259 Section 6 prohibits IEEE 754 Infinity in JSON numbers; report a
+    // finite lossless sentinel when MSE == 0 (PSNR == +inf) without clamping finite values.
     if !value.is_finite() {
         return 999.0;
     }

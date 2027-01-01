@@ -1918,9 +1918,32 @@ impl Source {
                                 )?;
                                 emit(i, Picture::Planar(&y, &u, &w_plane))?;
                             } else if matches!(v.codec.as_str(), "AVdh" | "AVdn") {
+                                let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                                    .map(|info| {
+                                        let (p, t, m, f) = info.resolved_color_tags(v.color_nclx);
+                                        disc_library::time_remap::ColorMetadata {
+                                            primaries: p,
+                                            transfer_characteristics: t,
+                                            matrix_coefficients: m,
+                                            full_range: f,
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        v.color_nclx
+                                            .map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+                                                primaries: p,
+                                                transfer_characteristics: t,
+                                                matrix_coefficients: m,
+                                                full_range: f,
+                                            })
+                                            .unwrap_or_else(
+                                                disc_library::time_remap::ColorMetadata::bt709,
+                                            )
+                                    });
                                 let picture = disc_library::mezzanine_codecs::decode_vc3_planes(
-                                    &sample, self.width, self.height, disc_library::time_remap::ColorMetadata::bt709(),
-                                )?.into_yuv();
+                                    &sample, self.width, self.height, resolved,
+                                )?
+                                .into_yuv_with_color(resolved);
                                 emit(i, Picture::Vc3(&picture))?;
                             } else {
                                 let picture = prores::decode_prores_frame(&sample)?;
@@ -1995,9 +2018,21 @@ impl Source {
                                 emit(index, Picture::ProRes(&picture))?;
                                 index += 1;
                             } else {
+                                let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&blk.data)
+                                    .map(|info| {
+                                        let (p, t, m, f) = info.resolved_color_tags(None);
+                                        disc_library::time_remap::ColorMetadata {
+                                            primaries: p,
+                                            transfer_characteristics: t,
+                                            matrix_coefficients: m,
+                                            full_range: f,
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| disc_library::time_remap::ColorMetadata::bt709());
                                 let picture = disc_library::mezzanine_codecs::decode_vc3_planes(
-                                    &blk.data, self.width, self.height, disc_library::time_remap::ColorMetadata::bt709(),
-                                )?.into_yuv();
+                                    &blk.data, self.width, self.height, resolved,
+                                )?
+                                .into_yuv_with_color(resolved);
                                 emit(index, Picture::Vc3(&picture))?;
                                 index += 1;
                             }

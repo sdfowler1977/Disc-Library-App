@@ -7576,8 +7576,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "vc3_codec",
-        "SMPTE ST 2019-1 (VC-3) intraframe mezzanine encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, workers, rate_control, max_slice_bytes, source, alpha_source, output, container, frames, reference)",
-        r#"{"family":"vc3_hr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"slice_count":0,"workers":0,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":1048576}"#,
+        "SMPTE ST 2019-1 (VC-3) intraframe mezzanine encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, alpha_bit_depth, lossless_alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, workers, rate_control, max_slice_bytes, color_primaries, color_transfer, color_matrix, full_range, source, alpha_source, output, container, frames, reference)",
+        r#"{"family":"vc3_hr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"alpha_bit_depth":0,"lossless_alpha":false,"slice_count":0,"workers":0,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":0}"#,
     ),
     (
         "audio_track_splitter",
@@ -14667,6 +14667,7 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
         ("vc3.alpha", "Carry a VC-3 alpha channel", false),
+        ("vc3.lossless_alpha", "Encode the VC-3 alpha channel with lossless RLE (LLA=1)", false),
         ("vc3.interlaced", "Code the VC-3 picture as interlaced", false),
         ("vc3.rate_control", "Run the VC-3 closed-loop bit rate search", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
@@ -14759,7 +14760,9 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
-        ("vc3.bit_depth", "VC-3 sample depth in bits (8, 10, 12, or 16)", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 16 }),
+        // 8..=16-bit I/O range per SMPTE ST 2019-1:2026 / Avid DNx FAQ.
+        ("vc3.bit_depth", "VC-3 sample depth in bits (8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 16 }),
+        ("vc3.alpha_bit_depth", "VC-3 independent alpha depth in bits (0 = match bit_depth, or 8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 0, Unit::Count, Rule::NonNegative),
         ("vc3.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
         ("vc3.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
         ("vc3.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
@@ -14769,7 +14772,7 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("vc3.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
         ("vc3.slice_count", "VC-3 parallel row-band slices, zero for automatic mode-based parallelism", 0, Unit::Count, Rule::NonNegative),
         ("vc3.workers", "VC-3 parallel worker threads, zero for automatic mode-based scaling", 0, Unit::Count, Rule::NonNegative),
-        ("vc3.max_slice_bytes", "VC-3 largest slice payload", 1048576, Unit::Bytes, Rule::Positive),
+        ("vc3.max_slice_bytes", "VC-3 optional maximum slice payload in bytes, zero for unbounded", 0, Unit::Bytes, Rule::NonNegative),
         ("web_page.width", "Web page source width", 1280, Unit::Pixels, Rule::Positive),
         ("web_page.height", "Web page source height", 720, Unit::Pixels, Rule::Positive),
         ("web_page.fps", "Web page source frame rate", 30, Unit::FramesPerSecond, Rule::Positive),

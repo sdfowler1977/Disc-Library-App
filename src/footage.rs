@@ -726,8 +726,19 @@ fn read_mp4_inner(
                 let mut rgba = keep_rgba.then(|| Vec::with_capacity(video.sizes.len()));
                 for index in 0..video.sizes.len() {
                     let sample = mp4::read_sample(&mut file, video, index)?;
+                    let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                        .map(|info| {
+                            let (p, t, m, f) = info.resolved_color_tags(video.color_nclx);
+                            disc_library::time_remap::ColorMetadata {
+                                primaries: p,
+                                transfer_characteristics: t,
+                                matrix_coefficients: m,
+                                full_range: f,
+                            }
+                        })
+                        .unwrap_or(color_meta);
                     let rgb = disc_library::mezzanine_codecs::decode_vc3_planes(
-                        &sample, video.width as usize, video.height as usize, color_meta,
+                        &sample, video.width as usize, video.height as usize, resolved,
                     )?.into_rgb();
                     if let Some(out) = &mut rgba {
                         let mut frame = Vec::with_capacity(rgb.pixels().len() * 4);
@@ -1165,16 +1176,31 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
         let (bit_depth, chroma, has_alpha, final_color, raw_frames) = if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
             let mut out = Vec::with_capacity(video.sizes.len());
             let mut format = None;
+            let mut resolved_color = fallback_color;
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
                 let current = vc3_format(&sample)?;
                 if format.replace(current).is_some_and(|old| old != current) {
                     return Err("VC-3 track changes picture format".into());
                 }
-                out.push(vc3_precision(&sample, video.width as usize, video.height as usize, fallback_color)?);
+                let frame_color = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                    .map(|info| {
+                        let (p, t, m, f) = info.resolved_color_tags(video.color_nclx);
+                        disc_library::time_remap::ColorMetadata {
+                            primaries: p,
+                            transfer_characteristics: t,
+                            matrix_coefficients: m,
+                            full_range: f,
+                        }
+                    })
+                    .unwrap_or(fallback_color);
+                if index == 0 {
+                    resolved_color = frame_color;
+                }
+                out.push(vc3_precision(&sample, video.width as usize, video.height as usize, frame_color)?);
             }
             let (depth, chroma, alpha, _) = format.ok_or("Empty VC-3 track")?;
-            (depth, chroma, alpha, fallback_color, out)
+            (depth, chroma, alpha, resolved_color, out)
         } else if video.codec == "v210" {
             let mut out = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {

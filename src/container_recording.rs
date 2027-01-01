@@ -402,7 +402,7 @@ fn vc3_settings_from_registry(
             continue;
         }
         let value = value.to_json();
-        if matches!(field, "width" | "height") && value == 0 {
+        if matches!(field, "width" | "height" | "alpha_bit_depth") && value == 0 {
             continue;
         }
         fields[field] = value;
@@ -433,26 +433,60 @@ fn vc3_rgba_picture(
     use crate::media_pipeline::vc3_mezzanine::Vc3Chroma;
     use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
     let (width, height, depth) = (settings.width, settings.height, settings.bit_depth);
+    let alpha_depth = settings.effective_alpha_bit_depth();
     let max = (1u32 << depth) - 1;
-    let plane = |c: usize| pixels.iter()
-        .map(|px| ((u32::from(px[c]) * max + 32767) / 65535) as u16).collect();
-    let alpha = settings.alpha.then(|| plane(3));
+    let alpha_max = (1u32 << alpha_depth) - 1;
+    let plane = |c: usize, m: u32| pixels.iter()
+        .map(|px| ((u32::from(px[c]) * m + 32767) / 65535) as u16).collect();
+    let alpha = settings.alpha.then(|| plane(3, alpha_max));
     let chroma = match settings.chroma {
-        Vc3Chroma::Rgb => return Ok(Vc3Picture::new(width, height, depth, plane(1), plane(2), plane(0), alpha)),
+        Vc3Chroma::Rgb => {
+            let mut pic = Vc3Picture::new(width, height, depth, plane(1, max), plane(2, max), plane(0, max), alpha);
+            if settings.alpha {
+                pic = pic.with_alpha_bit_depth(alpha_depth);
+            }
+            return Ok(pic);
+        }
         Vc3Chroma::Yuv444 => ChromaSubsampling::Yuv444,
         Vc3Chroma::Yuv422 => ChromaSubsampling::Yuv422,
         Vc3Chroma::Yuv420 => ChromaSubsampling::Yuv420,
     };
     let color = ColorMetadata {
-        primaries: options.color_primaries,
-        transfer_characteristics: options.transfer_characteristics,
-        matrix_coefficients: options.matrix_coefficients,
-        full_range: options.full_range,
+        primaries: settings.color_primaries.map_or(options.color_primaries, u16::from),
+        transfer_characteristics: settings.color_transfer.map_or(options.transfer_characteristics, u16::from),
+        matrix_coefficients: settings.color_matrix.map_or(options.matrix_coefficients, u16::from),
+        full_range: settings.full_range.unwrap_or(options.full_range),
     };
     let rgb = pixels.iter().map(|p| Colour::new(p[0], p[1], p[2])).collect();
     let picture = Picture::with_alpha(width, height, rgb, None).map_err(|e| e.to_string())?;
-    let yuv = YuvPicture::from_picture(&picture, depth, chroma, color);
-    Ok(Vc3Picture::new(width, height, depth, yuv.y().to_vec(), yuv.cb().to_vec(), yuv.cr().to_vec(), alpha))
+    let yuv_depth = match depth {
+        8 | 10 | 12 | 16 => depth,
+        _ => 16,
+    };
+    let yuv = YuvPicture::from_picture(&picture, yuv_depth, chroma, color);
+    let scale_plane = |samples: &[u16]| -> Vec<u16> {
+        if yuv_depth == depth {
+            samples.to_vec()
+        } else {
+            samples
+                .iter()
+                .map(|&v| ((u32::from(v) * max + 32767) / 65535) as u16)
+                .collect()
+        }
+    };
+    let mut pic = Vc3Picture::new(
+        width,
+        height,
+        depth,
+        scale_plane(yuv.y()),
+        scale_plane(yuv.cb()),
+        scale_plane(yuv.cr()),
+        alpha,
+    );
+    if settings.alpha {
+        pic = pic.with_alpha_bit_depth(alpha_depth);
+    }
+    Ok(pic)
 }
 
 /// Truthful summary returned by [`ContainerMediaSink::finish_with_report`].

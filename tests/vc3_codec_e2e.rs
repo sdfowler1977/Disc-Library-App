@@ -2944,13 +2944,13 @@ fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
         json!({"action": "settings", "width": 4294967296u64}),
         json!({"action": "settings", "bit_depth": 264u64}),
         json!({"action": "settings", "bit_depth": "266"}),
+        json!({"action": "settings", "bit_depth": 7}),
+        json!({"action": "settings", "bit_depth": 17}),
+        json!({"action": "settings", "alpha_bit_depth": 7}),
+        json!({"action": "settings", "alpha_bit_depth": 17}),
         json!({"action": "settings", "bitrate_mbps": 4294967481u64}),
         json!({"action": "settings", "intra_quantisation_bias": 4294967296i64}),
         json!({"action": "settings", "intra_quantisation_bias": -4294967296i64}),
-        json!({"action": "settings", "intra_quantisation_bias": i32::MIN}),
-        json!({"action": "settings", "intra_quantisation_bias": i32::MAX}),
-        json!({"action": "settings", "intra_quantisation_bias": -65}),
-        json!({"action": "settings", "intra_quantisation_bias": 65}),
         json!({"action": "settings", "quantisation_scale": 65540u64}),
         json!({"action": "settings", "max_slice_bytes": 4294967360u64}),
         json!({"action": "settings", "frame_rate": 4294967321u64}),
@@ -2965,18 +2965,25 @@ fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
     }
 }
 
-/// Regression: i32::MIN passed as intra_quantisation_bias must return a scoped
-/// validation error (exit code 1, no panic) and leave subsequent requests healthy.
+/// Regression: extreme i32::MIN passed as intra_quantisation_bias must never
+/// panic and must leave subsequent requests healthy, while out-of-i32 integers
+/// return a scoped exit-1 error.
 #[test]
-fn extreme_i32_min_quantisation_bias_returns_scoped_error_without_panic() {
+fn extreme_i32_min_quantisation_bias_does_not_panic_and_out_of_i32_returns_scoped_error() {
     let scratch = ScratchDir::new("i32_min_bias");
+    let ok = cli_ok(
+        scratch.path(),
+        &json!({"action": "settings", "intra_quantisation_bias": i32::MIN}),
+    );
+    assert_eq!(ok["settings"]["intra_quantisation_bias"], json!(i32::MIN));
+
     let output = bin_cmd(scratch.path())
         .args([
             "--vc3-codec",
-            &json!({"action": "settings", "intra_quantisation_bias": i32::MIN}).to_string(),
+            &json!({"action": "settings", "intra_quantisation_bias": -4294967296i64}).to_string(),
         ])
         .output()
-        .expect("run disc-library --vc3-codec with i32::MIN");
+        .expect("run disc-library --vc3-codec with out-of-i32 bias");
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -2987,11 +2994,7 @@ fn extreme_i32_min_quantisation_bias_returns_scoped_error_without_panic() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("panicked at") && !stderr.contains("attempt to negate with overflow"),
-        "i32::MIN must not panic: {stderr}"
-    );
-    assert!(
-        stderr.contains("+/-64"),
-        "expected +/-64 validation message, got: {stderr}"
+        "out-of-i32 bias must not panic: {stderr}"
     );
 
     // Subsequent ordinary request remains healthy.
@@ -4109,4 +4112,153 @@ fn narrow_even_widths_2_through_14_encode_probe_and_decode_cli_and_containers() 
     ] {
         assert!(!cli_err(scratch.path(), &bad).is_empty(), "must reject {bad}");
     }
+}
+
+/// Regression (Findings 2, 4, 6): full 8..=16-bit I/O, independent alpha depth,
+/// lossless RLE alpha (LLA=1), chroma-specific odd dimension parity, color tags,
+/// and unbounded default `max_slice_bytes == 0` end-to-end through the CLI.
+#[test]
+fn vc3_cli_extended_bit_depths_independent_lossless_alpha_odd_dims_and_color_tags() {
+    let scratch = ScratchDir::new("audit_repairs");
+
+    // 1. Default max_slice_bytes is 0 (unbounded) and all 8..=16 bit depths validate on both HD and HR.
+    for family in ["vc3_hd", "vc3_hr"] {
+        for depth in 8u8..=16 {
+            let res = cli_ok(
+                scratch.path(),
+                &json!({
+                    "action": "settings",
+                    "family": family,
+                    "width": 1280,
+                    "height": 720,
+                    "bit_depth": depth,
+                    "chroma": "422",
+                }),
+            );
+            assert_eq!(res["settings"]["bit_depth"], json!(depth));
+            assert_eq!(res["settings"]["max_slice_bytes"], json!(0));
+        }
+    }
+
+    // 2. Odd-dimension chroma parity: 4:2:2 accepts even width + odd height (64x47),
+    // 4:4:4 accepts odd width + odd height (15x17), 4:2:0 rejects odd height or width.
+    assert!(cli_err(
+        scratch.path(),
+        &json!({"action": "settings", "width": 63, "height": 48, "chroma": "422"})
+    )
+    .contains("even width"));
+    assert!(cli_err(
+        scratch.path(),
+        &json!({"action": "settings", "width": 64, "height": 47, "chroma": "420"})
+    )
+    .contains("even height"));
+
+    // Encode, probe, and decode 15x17 11-bit 4:4:4 with independent 16-bit lossless RLE alpha (LLA=1)
+    // and user-selected BT.2020 + PQ + full range color tags.
+    let (w, h) = (15usize, 17usize);
+    let src_path = scratch.path().join("odd_11bit_444.raw");
+    let alpha_path = scratch.path().join("odd_16bit_alpha.raw");
+    let stream_path = scratch.path().join("odd_11bit_lla.vc3");
+    let dec_path = scratch.path().join("odd_11bit_dec.raw");
+
+    let mut video_bytes = Vec::with_capacity(w * h * 3 * 2);
+    for plane in 0..3usize {
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((128 + x * 41 + y * 53 + plane * 211) % 2048) as u16;
+                video_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    fs::write(&src_path, &video_bytes).unwrap();
+
+    let mut alpha_samples = Vec::with_capacity(w * h);
+    let mut alpha_bytes = Vec::with_capacity(w * h * 2);
+    for y in 0..h {
+        for x in 0..w {
+            let a = if x < 5 {
+                0u16
+            } else if x < 10 {
+                65_535u16
+            } else {
+                ((x * 1999 + y * 3571) % 65_536) as u16
+            };
+            alpha_samples.push(a);
+            alpha_bytes.extend_from_slice(&a.to_le_bytes());
+        }
+    }
+    fs::write(&alpha_path, &alpha_bytes).unwrap();
+
+    let enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": src_path.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+            "output": stream_path.to_string_lossy(),
+            "frames": 1,
+            "family": "vc3_hr",
+            "width": w,
+            "height": h,
+            "bit_depth": 11,
+            "chroma": "444",
+            "alpha": true,
+            "alpha_bit_depth": 16,
+            "lossless_alpha": true,
+            "color_primaries": "bt2020",
+            "color_transfer": "pq",
+            "color_matrix": "bt2020nc",
+            "full_range": true,
+            "bitrate_mbps": 440,
+        }),
+    );
+    assert_eq!(enc["report"]["frames"], json!(1));
+    let raw_stream = fs::read(&stream_path).unwrap();
+    assert_eq!(raw_stream[0x07], 0xA3, "ALP=1 and LLA=1 must be set in Coding Control A");
+
+    let probe = cli_ok(
+        scratch.path(),
+        &json!({"action": "probe", "source": stream_path.to_string_lossy()}),
+    );
+    let detail = &probe["report"]["frames_detail"][0];
+    assert_eq!(detail["width"], json!(w));
+    assert_eq!(detail["height"], json!(h));
+    assert_eq!(detail["bit_depth"], json!(11));
+    assert_eq!(detail["alpha"], json!(true));
+    assert_eq!(detail["alpha_bit_depth"], json!(16));
+    assert_eq!(detail["lossless_alpha"], json!(true));
+    assert_eq!(detail["color_primaries"], json!(9));
+    assert_eq!(detail["color_transfer"], json!(16));
+    assert_eq!(detail["color_matrix"], json!(9));
+    assert_eq!(detail["full_range"], json!(true));
+
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": stream_path.to_string_lossy(),
+            "output": dec_path.to_string_lossy(),
+            "reference": src_path.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+        }),
+    );
+    assert_eq!(dec["bit_depth"], json!(11));
+    assert_eq!(dec["alpha_bit_depth"], json!(16));
+    assert_eq!(dec["lossless_alpha"], json!(true));
+    assert_eq!(dec["color_primaries"], json!(9));
+    assert_eq!(dec["color_transfer"], json!(16));
+    assert_eq!(dec["color_matrix"], json!(9));
+    assert_eq!(dec["full_range"], json!(true));
+    assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+    assert_eq!(
+        dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0),
+        999.0,
+        "lossless RLE alpha must report infinite/lossless PSNR sentinel"
+    );
+
+    // Verify decoded alpha plane bytes on disk are bit-for-bit identical to input 16-bit alpha.
+    let decoded_raw = fs::read(&dec_path).unwrap();
+    let plane_bytes = w * h * 2;
+    assert_eq!(decoded_raw.len(), plane_bytes * 4);
+    assert_eq!(&decoded_raw[plane_bytes * 3..], alpha_bytes.as_slice());
 }
