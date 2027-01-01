@@ -57633,6 +57633,24 @@ mod operation_tests {
             assert_eq!(label, "Regions");
             let joined = lines.join("\n");
             assert!(joined.contains("Preview (file)"), "{joined}");
+            let expected_block_size = response["block_size"]
+                .as_u64()
+                .expect("copy repair response reports block_size");
+            let expected_min_match = response["min_match_percent"]
+                .as_u64()
+                .expect("copy repair response reports min_match_percent");
+            let expected_workers = response["workers"]
+                .as_u64()
+                .expect("copy repair response reports workers");
+            let expected_mode = response["resource_mode"]
+                .as_str()
+                .expect("copy repair response reports resource_mode");
+            assert!(
+                joined.contains(&format!(
+                    "Settings: sector {expected_block_size} B  ·  min match {expected_min_match}%  ·  {expected_workers} worker(s)  ·  mode {expected_mode}"
+                )),
+                "Operations panel Settings line must report response block_size, min_match_percent, workers, and resource_mode: {joined}"
+            );
             assert!(joined.contains("proof: consensus"), "{joined}");
             assert!(
                 joined.contains(&format!("Region {} [unrecoverable]", regions.len())),

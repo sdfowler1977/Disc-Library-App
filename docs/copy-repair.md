@@ -72,9 +72,13 @@ Both `copy_repair` and `verified_copy_repair` render structured, paginated
 reports in the Operations panel (`src/ui_operation_tab.rs`):
 
 - Headline summary with action, target kind, write state, block totals
-  (`intact`, `repaired`, `unrecoverable`), bytes recovered, workers, sector
-  size, and resource mode.
-- Source and output paths, warnings, notes, and media verification metrics.
+  (`repaired`, `intact`, `unrecoverable` of `total`), bytes recovered, and
+  repaired file count (for folder repairs).
+- Source and output paths, plus a `Settings:` summary line reporting the
+  comparison block size (`block_size` in bytes, displayed with the `sector`
+  prefix in the panel), minimum match percentage, worker count, and resource
+  mode.
+- Warnings, notes, and media verification metrics.
 - Every scanned candidate copy with agreement percentage, coverage, source
   digest status, and reason.
 - Every region (and for folder repairs, every file and its regions) with byte

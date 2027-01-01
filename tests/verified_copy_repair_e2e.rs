@@ -1102,3 +1102,35 @@ fn verified_route_rejects_hard_link_consensus_and_supports_sub_512_block_sizes()
     assert_eq!(repaired["bytes_recovered"], json!(64));
     assert_eq!(fs::read(&small_out).unwrap(), small_intact);
 }
+
+#[test]
+fn operations_panel_documentation_describes_block_size() {
+    let doc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/copy-repair.md"))
+        .expect("copy-repair documentation exists");
+    assert!(
+        doc.contains("optical disc logical sector size"),
+        "constants table must keep the optical disc logical sector size reference"
+    );
+    let (_, operations_section) = doc
+        .split_once("## Operations Panel Display")
+        .expect("copy-repair documentation includes Operations Panel Display section");
+    let normalized: String = operations_section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !normalized.to_ascii_lowercase().contains("sector size"),
+        "Operations Panel Display section must not use stale 'sector size' wording: {normalized}"
+    );
+    assert!(
+        normalized.contains("block size") && normalized.contains("`block_size`"),
+        "Operations Panel Display section must document the reported block size: {normalized}"
+    );
+    assert!(
+        normalized.contains("Settings:")
+            && normalized.contains("minimum match percentage")
+            && normalized.contains("worker count")
+            && normalized.contains("resource mode"),
+        "Operations Panel Display section must describe the Settings summary fields: {normalized}"
+    );
+}
