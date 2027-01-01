@@ -2807,6 +2807,15 @@ fn library_search_finds_nfo_only_actor_and_director_credits_via_cli_and_served_r
         assert!(text.contains("stops reading NFO files"), "{text}");
         assert!(text.contains("apply_credits"), "{text}");
         assert!(text.contains("edit_credits"), "{text}");
+        assert!(
+            text.contains("\n  search        ")
+                && text.contains("\n  include_nfo          ")
+                && text.contains("\n                       Read sibling")
+                && text.contains("\n  library.credits.include_nfo    ")
+                && text.contains("\n                                 reading NFO files")
+                && text.contains("\n  --library-search '"),
+            "--library-search {flag} must preserve section indentation:\n{text}"
+        );
     }
     let global_help = bin_cmd(scratch.path())
         .arg("--help")

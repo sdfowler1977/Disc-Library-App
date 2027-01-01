@@ -175,6 +175,7 @@ struct Librarian {
     search_json: DiscPlan,
     search_view: bool,
     search_filters_open: bool,
+    search_filters_page: usize,
     search_saved_open: bool,
     search_format: String,
     search_year_min: String,
@@ -726,6 +727,7 @@ impl App {
         self.lib.search_offset.clear();
         self.lib.search_workers.clear();
         self.lib.search_active_saved = None;
+        self.lib.search_filters_page = 0;
     }
     fn parse_library_search_int(&self, raw: &str, key: &str) -> R<Option<i64>> {
         let trimmed = raw.trim();
@@ -1829,6 +1831,18 @@ impl App {
                 }
                 "library-filters-close" => {
                     self.lib.search_filters_open = false;
+                    self.lib.field.clear();
+                }
+                "library-filters-page-credits" => {
+                    self.lib.search_filters_page = 0;
+                    self.lib.field.clear();
+                }
+                "library-filters-page-media" => {
+                    self.lib.search_filters_page = 1;
+                    self.lib.field.clear();
+                }
+                "library-filters-page-ranges" => {
+                    self.lib.search_filters_page = 2;
                     self.lib.field.clear();
                 }
                 "library-filters-reset" => {
@@ -3618,7 +3632,16 @@ impl App {
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
                 }
-                let compact = span < 860 || sh < 640;
+                let wide_nfo_end_x = (dx - x) + 18 + 86 + 110 + 8 + 78 + 8 + 86;
+                let wide_note_w = disc_library::ui_font::measure_width(
+                    crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE,
+                    13,
+                    false,
+                );
+                // Wide layout places the final field row at y = t + 541 (disc_field height 34,
+                // wide row pitch 41 => 7 px vertical gap) above the footer buttons at y = bottom - 58.
+                let wide_fits_h = t + 541 + 34 + 7 <= bottom - 58;
+                let compact = span < wide_nfo_end_x || span < wide_note_w || !wide_fits_h;
                 let default_nfo_label = if crate::library_search::include_nfo_setting() {
                     "Setting (On)"
                 } else {
@@ -3636,15 +3659,12 @@ impl App {
                         self.btn(c, nx, t + 130, width, 30, action, label, if active { 2 } else { 0 });
                         nx += width + 8;
                     }
-                    c.txt(
-                        x,
-                        t + 166,
-                        span,
-                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT,
-                        13,
-                        false,
-                        SOFT,
-                    );
+                    let nfo_note = if wide_note_w <= span {
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_WIDE
+                    } else {
+                        crate::library_search::INCLUDE_NFO_POPUP_NOTE_COMPACT
+                    };
+                    c.txt(x, t + 165, span, nfo_note, 13, false, SOFT);
                 } else {
                     let nfo_label_x = dx + 18;
                     c.txt(nfo_label_x, t + 100, 82, "NFO files", 13, true, CYAN);
@@ -3696,13 +3716,14 @@ impl App {
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
                 if compact {
-                    c.txt(x, t + 194, 72, "Sort by", 13, true, CYAN);
+                    c.txt(x, t + 190, 72, "Sort by", 13, true, CYAN);
+                    let sort_btn_w = (right - 108 - 8) - (x + 76);
                     self.btn(
                         c,
                         x + 76,
-                        t + 188,
-                        (span - 192).max(120),
-                        28,
+                        t + 185,
+                        sort_btn_w,
+                        26,
                         "lib:library-sort-field",
                         &format!("Sort: {active_sort}"),
                         2,
@@ -3710,9 +3731,9 @@ impl App {
                     self.btn(
                         c,
                         right - 108,
-                        t + 188,
+                        t + 185,
                         108,
-                        28,
+                        26,
                         "lib:library-sort-dir",
                         if self.lib.search_sort_desc {
                             "Order: Desc"
@@ -3721,20 +3742,70 @@ impl App {
                         },
                         if self.lib.search_sort_desc { 2 } else { 0 },
                     );
-                    self.disc_field(c, x, t + 226, col_w, "library-search-actor", &actor, "Actor");
-                    self.disc_field(c, col2, t + 226, col_w, "library-search-director", &director, "Director");
-                    self.disc_field(c, x, t + 266, col_w, "library-search-person", &person, "Person");
-                    self.disc_field(c, col2, t + 266, col_w, "library-search-genre", &genre, "Genre");
-                    self.disc_field(c, x, t + 306, col_w, "library-search-collection", &collection, "Collection");
-                    self.disc_field(c, col2, t + 306, col_w, "library-search-workers", &workers, "Workers (0=auto)");
-                    self.disc_field(c, x, t + 346, half_w, "library-search-year-min", &year_min, "Year min");
-                    self.disc_field(c, x + half_w + 10, t + 346, half_w, "library-search-year-max", &year_max, "Year max");
+                    let active_page = match self.lib.search_filters_page {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2,
+                    };
+                    c.txt(x, t + 221, 72, "Fields", 13, true, CYAN);
+                    let seg_w = (span - 76 - 16) / 3;
+                    for (idx, (label, action)) in [
+                        ("Credits & Tags", "lib:library-filters-page-credits"),
+                        ("Media & Music", "lib:library-filters-page-media"),
+                        ("Ranges & Limits", "lib:library-filters-page-ranges"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let bx = x + 76 + (seg_w + 8) * idx as i32;
+                        self.btn(
+                            c,
+                            bx,
+                            t + 216,
+                            seg_w,
+                            26,
+                            action,
+                            label,
+                            if active_page == idx { 2 } else { 0 },
+                        );
+                    }
+                    let row1 = t + 248;
+                    let row2 = t + 288;
+                    let row3 = t + 328;
+                    match active_page {
+                        0 => {
+                            self.disc_field(c, x, row1, col_w, "library-search-actor", &actor, "Actor");
+                            self.disc_field(c, col2, row1, col_w, "library-search-director", &director, "Director");
+                            self.disc_field(c, x, row2, col_w, "library-search-person", &person, "Person");
+                            self.disc_field(c, col2, row2, col_w, "library-search-genre", &genre, "Genre");
+                            self.disc_field(c, x, row3, col_w, "library-search-collection", &collection, "Collection");
+                            self.disc_field(c, col2, row3, col_w, "library-search-workers", &workers, "Workers (0=auto)");
+                        }
+                        1 => {
+                            self.disc_field(c, x, row1, col_w, "library-search-audio-lang", &audio_lang, "Audio language");
+                            self.disc_field(c, col2, row1, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language");
+                            self.disc_field(c, x, row2, col_w, "library-search-codec", &codec, "Codec (hevc, avc1, opus)");
+                            self.disc_field(c, col2, row2, col_w, "library-search-resolution", &resolution, "Resolution (2160p, 1080p)");
+                            self.disc_field(c, x, row3, col_w, "library-search-artist", &artist, "Artist");
+                            self.disc_field(c, col2, row3, col_w, "library-search-album", &album, "Album");
+                        }
+                        _ => {
+                            self.disc_field(c, x, row1, half_w, "library-search-year-min", &year_min, "Year min");
+                            self.disc_field(c, x + half_w + 10, row1, half_w, "library-search-year-max", &year_max, "Year max");
+                            self.disc_field(c, col2, row1, half_w, "library-search-min-dur", &min_dur, "Min dur (s)");
+                            self.disc_field(c, col2 + half_w + 10, row1, half_w, "library-search-max-dur", &max_dur, "Max dur (s)");
+                            self.disc_field(c, x, row2, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate");
+                            self.disc_field(c, x + half_w + 10, row2, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate");
+                            self.disc_field(c, col2, row2, half_w, "library-search-limit", &limit, "Limit");
+                            self.disc_field(c, col2 + half_w + 10, row2, half_w, "library-search-offset", &offset, "Offset");
+                        }
+                    }
                     c.txt(
-                        col2,
-                        t + 352,
-                        col_w,
+                        x,
+                        t + 366,
+                        span,
                         &format!(
-                            "{} filter(s) · workers: {effective_w}",
+                            "{} active filter(s)  ·  effective probe workers: {effective_w}",
                             self.library_search_filter_count()
                         ),
                         12,
@@ -3814,10 +3885,23 @@ impl App {
                 self.btn(c, x + 146, bottom - 58, 126, 36, "lib:library-filters-reset", "Reset filters", 0);
                 self.btn(c, x + 282, bottom - 58, 100, 36, "lib:library-reindex", "Reindex", 0);
                 self.btn(c, x + 392, bottom - 58, 92, 36, "lib:library-filters-close", "Close", 0);
-                if span < 600 {
-                    c.txt(x, bottom - 20, span, &self.lib.note, 12, false, AMBER);
+                let footer_note_offset = 392 + 92 + 12;
+                let inline_note_w = span - footer_note_offset;
+                if inline_note_w > 0
+                    && disc_library::ui_font::measure_width(&self.lib.note, 14, false)
+                        <= inline_note_w
+                {
+                    c.txt(
+                        x + footer_note_offset,
+                        bottom - 50,
+                        inline_note_w,
+                        &self.lib.note,
+                        14,
+                        false,
+                        AMBER,
+                    );
                 } else {
-                    c.txt(x + 496, bottom - 50, span - 496, &self.lib.note, 14, false, AMBER);
+                    c.txt(x, bottom - 20, span, &self.lib.note, 12, false, AMBER);
                 }
                 return;
             }

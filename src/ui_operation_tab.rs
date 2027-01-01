@@ -26095,14 +26095,17 @@ impl App {
             ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
             ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
             ("library_search", _) => {
-                if width >= 1100 {
-                    operation_field_description("library_search", "include_nfo")
-                        .or_else(|| operation_widget()["controls"]["library_search"]["description"].as_str())
-                        .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.")
-                } else {
-                    operation_widget()["controls"]["library_search"]["description"]
-                        .as_str()
-                        .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.")
+                let full = operation_field_description("library_search", "include_nfo");
+                let compact = operation_widget()["controls"]["library_search"]["description"]
+                    .as_str()
+                    .unwrap_or("Turning off NFO stops reading NFO files; applied credits stay.");
+                match full {
+                    Some(text)
+                        if disc_library::ui_font::measure_width(text, 14, false) <= width - 48 =>
+                    {
+                        text
+                    }
+                    _ => compact,
                 }
             }
             _ => operation_widget()["controls"][self.operation.kind]["description"]
@@ -26807,8 +26810,10 @@ impl App {
                 } else {
                     ""
                 };
-                let caption = if col >= 260 {
-                    "Read NFO files (keeps applied)"
+                let full_caption = "Read NFO files (keeps applied)";
+                let caption = if disc_library::ui_font::measure_width(full_caption, 13, true) <= col
+                {
+                    full_caption
                 } else {
                     "Read NFO files"
                 };
@@ -57134,6 +57139,155 @@ mod operation_tests {
             app.lib.search_json["results"][0]["path"],
             applied_movie.display().to_string()
         );
+    }
+
+    #[test]
+    fn library_search_compact_popup_reaches_all_twenty_filter_fields_without_overlap() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-compact-twenty-fields");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let movie = lib_root.join("Stalker (1979).mkv");
+        std::fs::write(&movie, b"untagged-compact-filter-bytes").unwrap();
+        std::fs::write(
+            movie.with_extension("nfo"),
+            "<movie><title>Stalker</title><year>1979</year><genre>Science Fiction</genre><director>Andrei Tarkovsky</director><actor><name>Alexander Kaidanovsky</name></actor></movie>",
+        )
+        .unwrap();
+
+        let all_twenty_fields = [
+            "lib:edit:library-search-actor",
+            "lib:edit:library-search-director",
+            "lib:edit:library-search-person",
+            "lib:edit:library-search-genre",
+            "lib:edit:library-search-collection",
+            "lib:edit:library-search-workers",
+            "lib:edit:library-search-audio-lang",
+            "lib:edit:library-search-sub-lang",
+            "lib:edit:library-search-codec",
+            "lib:edit:library-search-resolution",
+            "lib:edit:library-search-artist",
+            "lib:edit:library-search-album",
+            "lib:edit:library-search-year-min",
+            "lib:edit:library-search-year-max",
+            "lib:edit:library-search-min-dur",
+            "lib:edit:library-search-max-dur",
+            "lib:edit:library-search-min-bitrate",
+            "lib:edit:library-search-max-bitrate",
+            "lib:edit:library-search-limit",
+            "lib:edit:library-search-offset",
+        ];
+        assert_eq!(all_twenty_fields.len(), 20);
+
+        let assert_in_bounds_no_overlap = |app: &App, c: &Canvas, label: &str| {
+            for (i, a) in app.hits.iter().enumerate() {
+                assert!(
+                    a.x >= 0
+                        && a.y >= 0
+                        && c.px(a.x + a.w) <= c.w
+                        && c.px(a.y + a.h) <= c.h,
+                    "{label}: hit {} out of bounds: ({}, {}, {}, {}) in {}x{}",
+                    a.action,
+                    a.x,
+                    a.y,
+                    a.w,
+                    a.h,
+                    c.w,
+                    c.h
+                );
+                for b in &app.hits[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y,
+                        "{label}: overlapping hits {} vs {}",
+                        a.action,
+                        b.action
+                    );
+                }
+            }
+        };
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+
+        // Compact popup across 640x480 (1:1), 800x600 (1:1), and 1200x480 (1:1):
+        // every page is non-overlapping and in bounds, and the 3 pages together expose all 20 fields.
+        let page_actions = [
+            "lib:library-filters-page-credits",
+            "lib:library-filters-page-media",
+            "lib:library-filters-page-ranges",
+        ];
+        for (label, w, h) in [
+            ("compact 640x480", 640, 480),
+            ("compact 800x600", 800, 600),
+            ("compact 1200x480", 1200, 480),
+        ] {
+            let mut canvas = Canvas::new_scaled(w, h, 1.0);
+            let mut reached = std::collections::BTreeSet::new();
+            for page_action in page_actions {
+                app.action(page_action).unwrap();
+                app.draw(&mut canvas);
+                assert_in_bounds_no_overlap(&app, &canvas, &format!("{label} {page_action}"));
+                for tab in page_actions {
+                    assert!(
+                        app.hits.iter().any(|hit| hit.action == tab),
+                        "{label}: missing page tab {tab}"
+                    );
+                }
+                for hit in &app.hits {
+                    if hit.action.starts_with("lib:edit:library-search-") {
+                        reached.insert(hit.action.clone());
+                    }
+                }
+            }
+            for field in all_twenty_fields {
+                assert!(
+                    reached.contains(field),
+                    "{label}: filter field {field} not reachable in compact popup"
+                );
+            }
+            assert_eq!(reached.len(), 20, "{label}: expected 20 filter fields");
+        }
+
+        // Verify wide layout (1440x900 and 1200x750) still shows all 20 fields directly without overlap.
+        for (label, w, h) in [("wide 1440x900", 1440, 900), ("wide 1200x750", 1200, 750)] {
+            let mut canvas = Canvas::new(w, h);
+            app.draw(&mut canvas);
+            assert_in_bounds_no_overlap(&app, &canvas, label);
+            for field in all_twenty_fields {
+                assert!(
+                    app.hits.iter().any(|hit| hit.action == field),
+                    "{label}: wide popup missing {field}"
+                );
+            }
+        }
+
+        // Edit fields across multiple compact pages (Credits & Tags + Ranges & Limits) and apply.
+        let mut small = Canvas::new_scaled(640, 480, 1.0);
+        app.action("lib:library-filters-page-credits").unwrap();
+        app.draw(&mut small);
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Andrei Tarkovsky");
+        app.action("lib:library-filters-page-ranges").unwrap();
+        app.draw(&mut small);
+        app.action("lib:edit:library-search-year-min").unwrap();
+        app.input("1975");
+        app.action("lib:edit:library-search-limit").unwrap();
+        app.input("5");
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(
+            app.lib.search_json["results"][0]["path"],
+            movie.display().to_string()
+        );
+        assert_eq!(app.lib.search_year_min, "1975");
+        assert_eq!(app.lib.search_limit, "5");
     }
 
     #[test]

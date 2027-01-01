@@ -1519,6 +1519,15 @@ mod ad_skip_cli_tests {
             assert!(out.contains("stops reading NFO files"), "{out}");
             assert!(out.contains("apply_credits"), "{out}");
             assert!(out.contains("edit_credits"), "{out}");
+            assert!(
+                out.contains("\n  search        ")
+                    && out.contains("\n  include_nfo          ")
+                    && out.contains("\n                       Read sibling")
+                    && out.contains("\n  library.credits.include_nfo    ")
+                    && out.contains("\n                                 reading NFO files")
+                    && out.contains("\n  --library-search '"),
+                "expected preserved indentation in --library-search {flag} output:\n{out}"
+            );
         }
         let bad = vec![
             "disc-library".to_owned(),

@@ -866,37 +866,38 @@ pub const INCLUDE_NFO_POPUP_NOTE_WIDE: &str =
 /// Usage text printed by `--library-search --help` and `--library-search -h`.
 pub fn cli_help() -> String {
     format!(
-        "usage: --library-search [search|save|list_saved|delete_saved|index|reindex] JSON\n\
-\n\
-Search or index the local media library.\n\
-\n\
-Actions:\n\
-  search        Search the library index (default when action is omitted)\n\
-  save          Save a named search\n\
-  list_saved    List saved searches\n\
-  delete_saved  Delete a saved search by name\n\
-  index         Incrementally index the library root\n\
-  reindex       Rebuild the library index from scratch\n\
-\n\
-Key fields:\n\
-  root / directory     Library root folder (defaults to disc.movie_folder)\n\
-  query / text / q     Free-text search across indexed metadata\n\
-  actor / director     Role-specific credit filters (person matches any role)\n\
-  include_nfo          bool (default from library.credits.include_nfo, built-in true):\n\
-                       {INCLUDE_NFO_DESCRIPTION}\n\
-  workers              Worker count (0 = automatic multicore CPU; positive = explicit)\n\
-  digest               bool: compute content digests during catalog scan\n\
-  refresh              \"auto\" | \"force\" | \"never\"\n\
-  sort / limit / offset / fields / saved / name\n\
-\n\
-Settings:\n\
-  library.credits.include_nfo    Default for include_nfo (true). Setting false stops\n\
-                                 reading NFO files but keeps credits already applied.\n\
-\n\
-Examples:\n\
-  --library-search '{{\"root\":\"/media\",\"actor\":\"Greta Lee\"}}'\n\
-  --library-search '{{\"root\":\"/media\",\"actor\":\"Greta Lee\",\"include_nfo\":false}}'\n\
-  --library-search reindex '{{\"root\":\"/media\",\"workers\":4}}'\n"
+        r#"usage: --library-search [search|save|list_saved|delete_saved|index|reindex] JSON
+
+Search or index the local media library.
+
+Actions:
+  search        Search the library index (default when action is omitted)
+  save          Save a named search
+  list_saved    List saved searches
+  delete_saved  Delete a saved search by name
+  index         Incrementally index the library root
+  reindex       Rebuild the library index from scratch
+
+Key fields:
+  root / directory     Library root folder (defaults to disc.movie_folder)
+  query / text / q     Free-text search across indexed metadata
+  actor / director     Role-specific credit filters (person matches any role)
+  include_nfo          bool (default from library.credits.include_nfo, built-in true):
+                       {INCLUDE_NFO_DESCRIPTION}
+  workers              Worker count (0 = automatic multicore CPU; positive = explicit)
+  digest               bool: compute content digests during catalog scan
+  refresh              "auto" | "force" | "never"
+  sort / limit / offset / fields / saved / name
+
+Settings:
+  library.credits.include_nfo    Default for include_nfo (true). Setting false stops
+                                 reading NFO files but keeps credits already applied.
+
+Examples:
+  --library-search '{{"root":"/media","actor":"Greta Lee"}}'
+  --library-search '{{"root":"/media","actor":"Greta Lee","include_nfo":false}}'
+  --library-search reindex '{{"root":"/media","workers":4}}'
+"#
     )
 }
 
@@ -4006,5 +4007,31 @@ mod tests {
             legacy_when_on["results"][0]["path"],
             nfo_only.display().to_string()
         );
+    }
+
+    #[test]
+    fn cli_help_preserves_indentation_and_documents_include_nfo() {
+        let help = cli_help();
+        assert!(help.starts_with("usage: --library-search "), "{help}");
+        for expected in [
+            "\nActions:\n  search        ",
+            "\n  save          ",
+            "\n  list_saved    ",
+            "\n  delete_saved  ",
+            "\n  index         ",
+            "\n  reindex       ",
+            "\nKey fields:\n  root / directory     ",
+            "\n  include_nfo          bool (default from library.credits.include_nfo, built-in true):\n                       ",
+            INCLUDE_NFO_DESCRIPTION,
+            "\nSettings:\n  library.credits.include_nfo    Default for include_nfo (true). Setting false stops\n                                 reading NFO files but keeps credits already applied.",
+            "\nExamples:\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\"}'",
+            "\n  --library-search '{\"root\":\"/media\",\"actor\":\"Greta Lee\",\"include_nfo\":false}'",
+            "\n  --library-search reindex '{\"root\":\"/media\",\"workers\":4}'",
+        ] {
+            assert!(
+                help.contains(expected),
+                "cli_help missing expected indented section {expected:?}:\n{help}"
+            );
+        }
     }
 }
