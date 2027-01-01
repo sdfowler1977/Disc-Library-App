@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a53bebbdb1742893df9e56292bbc86c0d63b3dab1a8fd1f9c593cb2bbdbf07da",
+  "content_digest": "sha256:d4e9d5561624f6377ef393c778b7799f8d178e2d6946cbbb88b4097bdb08aba0",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -2056,6 +2056,34 @@
         "buffer_frames:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "bitrate_kbps:uint"
+      ]
+    },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": [
+        "render",
+        "live",
+        "disable",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_stereo_widening": {

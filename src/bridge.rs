@@ -10785,6 +10785,13 @@ fn operation_tool_audio_declipping(entry: &mut V) {
                 });
 }
 
+#[inline(never)]
+fn operation_tool_audio_dereverberation(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::dereverberation::properties();
+}
+
+#[inline(never)]
 fn operation_tool_audio_vibrato(entry: &mut V) {
     entry["inputSchema"] = crate::vibrato::schema();
 }
@@ -10821,7 +10828,6 @@ fn operation_tool_audio_phaser(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_audio_reverb(entry: &mut V) {
-
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -12887,6 +12893,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_declipping", operation_tool_audio_declipping),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
+    ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),

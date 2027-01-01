@@ -894,6 +894,15 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
         })?;
         for (field, val) in obj {
             match field.as_str() {
+                "dereverberation" => {
+                    let settings: disc_library::audio_dereverberation::Settings =
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("source filter {source_key:?} dereverberation: {e}")
+                        })?;
+                    settings.validate().map_err(|e| {
+                        format!("source filter {source_key:?} dereverberation: {e}")
+                    })?;
+                }
                 "gain_db" => check_num(source_key, field, val, -60.0, 30.0, false)?,
                 "invert_polarity"
                 | "noise_suppression_enabled"
@@ -7606,6 +7615,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_declipping",
         "Audio declipping for recordings and video soundtracks. Analyze or render a source to output. Thresholds are full-scale magnitudes, sensitivity ranges from exact plateaus (0) to all samples over threshold (1), min_run is in samples and headroom_db reserves peak space. Blank track selects all soundtracks.",
         r#"{"threshold":0.99,"sensitivity":0.0,"min_run":2,"max_lift_db":12.0,"headroom_db":1.0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_dereverberation",
+        "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":50,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,
     ),
     (
         "audio_stereo_widening",
