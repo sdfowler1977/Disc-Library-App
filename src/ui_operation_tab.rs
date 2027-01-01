@@ -6758,6 +6758,71 @@ fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the subtitle alignment panel shows after a run.
+fn format_subtitle_alignment_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"]
+        .as_u64()
+        .map(|count| format!("  ·  {count} CPU worker(s)"))
+        .unwrap_or_default();
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Subtitle alignment: {action}  ·  {processed} file(s)  ·  mode {resource_mode}{workers}"
+        ),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let name = file["source"]
+            .as_str()
+            .or_else(|| file["subtitles"].as_str())
+            .unwrap_or("");
+        let cues = file["cues"].as_u64().unwrap_or(0);
+        let matched = file["matched"].as_u64().unwrap_or(0);
+        let unmatched = file["unmatched"].as_u64().unwrap_or(0);
+        let confidence = file["confidence"].as_str().unwrap_or("");
+        push_wrapped(
+            &mut lines,
+            format!("{name}  ·  {matched}/{cues} cue(s) matched  ·  {unmatched} unmatched  ·  {confidence} confidence"),
+        );
+        let offset = file["offset_ms"].as_f64().unwrap_or(0.0);
+        let scale = file["scale"].as_f64().unwrap_or(1.0);
+        let drift = if file["drift_detected"].as_bool().unwrap_or(false) {
+            "drift detected"
+        } else {
+            "no drift"
+        };
+        push_wrapped(
+            &mut lines,
+            format!("Offset {offset:+.0} ms  ·  scale {scale:.6}  ·  {drift}"),
+        );
+        let segments = file["segments"].as_array().map_or(0, Vec::len);
+        if segments > 1 {
+            push_wrapped(&mut lines, format!("{segments} alignment segment(s) for inserted or deleted material"));
+        }
+        let median = file["residual_ms"]["median"].as_f64().unwrap_or(0.0);
+        let mad = file["residual_ms"]["mad"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Residual median {median:.0} ms  ·  deviation {mad:.0} ms"),
+        );
+        if let Some(output) = file["output"].as_str() {
+            let bytes = file["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Aligned subtitles: {output}  ·  {bytes} byte(s)"));
+        }
+        if let Some(output) = file["media_output"].as_str() {
+            let samples = file["subtitle_samples"].as_u64().unwrap_or(0);
+            let bytes = file["media_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Media with subtitle track: {output}  ·  {samples} cue(s)  ·  {bytes} byte(s)"),
+            );
+        }
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -14291,6 +14356,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "subtitle_alignment" {
+            let lines = format_subtitle_alignment_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Alignment"));
+            }
+        }
         if kind == "flanger_effect" {
             let lines = format_flanger_effect_lines(resp);
             if !lines.is_empty() {
@@ -14932,6 +15003,7 @@ fn operation_result_lines(
                 | "audio_tremolo"
                 | "audio_vibrato"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -17973,6 +18045,7 @@ impl OperationPanel {
                 | "job_notifications"
                 | "save_locations"
                 | "target_quality_encoding"
+                | "subtitle_alignment"
                 | "post_save_verification"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -18978,7 +19051,9 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
-                } else if self.kind == "flanger_effect" && key == "sources" {
+                } else if (self.kind == "subtitle_alignment" || self.kind == "flanger_effect")
+                    && key == "sources"
+                {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -20918,6 +20993,8 @@ impl App {
                 "export"
             } else if value == "sgi_rgb_sequence" {
                 "export"
+            } else if value == "subtitle_alignment" {
+                "analyze"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -21681,6 +21758,28 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "subtitle_alignment" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("detect_drift", true),
+                    ("detect_segments", true),
+                    ("overwrite", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+                self.operation.remap_defaults = configured;
             }
             if value == "chroma_key" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -23952,6 +24051,10 @@ impl App {
                 _ if default.is_number() => format!("Default   {default}"),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "subtitle_alignment"
+            && self.operation.remap_defaults[key].is_number()
+        {
+            format!("Default   {}", self.operation.remap_defaults[key])
         } else if self.operation.kind == "live_voice_chain"
             && key == "voice_loudness_channel_positions"
         {
@@ -26639,6 +26742,9 @@ impl App {
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
                 ("web_page", "render") => "Render",
+                ("subtitle_alignment", "analyze") => "Analyze",
+                ("subtitle_alignment", "apply") => "Apply",
+                ("subtitle_alignment", "mux") => "Mux",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
@@ -27013,6 +27119,8 @@ impl App {
                     "Timing segments".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
+                } else if self.operation.kind == "subtitle_alignment" && key == "sources" {
+                    "Source files".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -28519,6 +28627,27 @@ impl App {
                         "keyframe_interval" => "Keyframe interval",
                         "split_ratio" => "Split ratio (0..1)",
                         "difference_gain" => "Difference gain",
+                        _ => key,
+                    }
+                    .replace('_', " ")
+                } else if self.operation.kind == "subtitle_alignment" {
+                    match key {
+                        "attack_ms" => "Speech attack (ms)",
+                        "max_offset_ms" => "Max offset (ms, 0=uncapped)",
+                        "search_window_ms" => "Search window (ms, 0=uncapped)",
+                        "min_drift_scale" => "Min drift scale (0=uncapped)",
+                        "max_drift_scale" => "Max drift scale (0=uncapped)",
+                        "drift_threshold" => "Drift threshold",
+                        "high_confidence_ratio" => "High confidence ratio",
+                        "high_confidence_mad_ms" => "High confidence MAD (ms)",
+                        "medium_confidence_ratio" => "Medium confidence ratio",
+                        "medium_confidence_mad_ms" => "Medium confidence MAD (ms)",
+                        "max_candidates_per_cue" => "Candidates per cue (0=uncapped)",
+                        "offset_pair_budget" => "Offset pair budget (0=uncapped)",
+                        "offset_sample_cues" => "Offset sample cues (0=uncapped)",
+                        "max_offset_peaks" => "Global offset peaks (0=uncapped)",
+                        "passage_offset_peaks" => "Passage offset peaks (0=uncapped)",
+                        "max_piecewise_peaks" => "Piecewise peaks (0=uncapped)",
                         _ => key,
                     }
                     .replace('_', " ")
@@ -44207,6 +44336,270 @@ mod operation_tests {
                 .any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_applies_attack_over_the_saved_default() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-attack");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"attack_ms":100000}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("no detectable speech"), "{}", app.operation.result);
+
+        let fields = app.operation.visible_fields();
+        let page = fields.iter().position(|spec| spec.starts_with("attack_ms:")).unwrap() / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:attack_ms"));
+        audio_panel_snapshot(&mut canvas, "subtitle-attack");
+        app.action("op:field:attack_ms").unwrap();
+        app.input("40");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["attack_ms"], 40.0);
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert_eq!(response["files"][0]["preview"][0]["new_start_ms"], 600);
+        let lines = format_subtitle_alignment_lines(response);
+        assert!(lines.iter().any(|line| line.contains("CPU worker")));
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "subtitle-result");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_resource_mode_auto_runs_and_overrides_saved_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-resource-mode-auto");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"resource_mode":"yolo"}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        // Navigate to the page holding resource_mode and verify its auto choice renders.
+        let fields = app.operation.visible_fields();
+        let page = fields
+            .iter()
+            .position(|spec| spec.starts_with("resource_mode:"))
+            .unwrap()
+            / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:resource_mode:auto"));
+
+        // Selecting standard runs in standard mode, then switching back to auto
+        // emits "resource_mode": "auto" and succeeds under the active global policy.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        execute(&mut app, &mut canvas);
+        let std_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(std_resp["resource_mode"], "standard");
+
+        app.action("op:choice:resource_mode:auto").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["resource_mode"], "auto");
+        execute(&mut app, &mut canvas);
+        let auto_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(auto_resp["resource_mode"], "standard");
+        assert_eq!(auto_resp["files"][0]["matched"], 1);
+        assert_eq!(auto_resp["files"][0]["confidence"], "low");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_exposes_configurable_search_parameters() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-search-params");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("max_candidates_per_cue", "0"),
+            ("offset_pair_budget", "0"),
+            ("offset_sample_cues", "0"),
+            ("max_offset_peaks", "24"),
+            ("passage_offset_peaks", "12"),
+            ("max_piecewise_peaks", "16"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["max_candidates_per_cue"], 0);
+        assert_eq!(payload["offset_pair_budget"], 0);
+        assert_eq!(payload["offset_sample_cues"], 0);
+        assert_eq!(payload["max_offset_peaks"], 24);
+        assert_eq!(payload["passage_offset_peaks"], 12);
+        assert_eq!(payload["max_piecewise_peaks"], 16);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert_eq!(response["files"][0]["confidence"], "low");
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_exposes_configurable_drift_and_confidence_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-drift-confidence");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(
+            &subtitles,
+            "1\n00:00:00,600 --> 00:00:01,200\nFirst line\n\n\
+             2\n00:00:04,800 --> 00:00:05,400\nSecond line\n\n\
+             3\n00:00:10,300 --> 00:00:11,000\nThird line\n\n\
+             4\n00:00:13,000 --> 00:00:13,800\nFourth line\n\n\
+             5\n00:00:16,500 --> 00:00:17,500\nFifth line\n\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("min_drift_scale", "0.5"),
+            ("max_drift_scale", "1.6"),
+            ("drift_threshold", "0.001"),
+            ("high_confidence_ratio", "0.5"),
+            ("high_confidence_mad_ms", "1000"),
+            ("medium_confidence_ratio", "0.25"),
+            ("medium_confidence_mad_ms", "2000"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["min_drift_scale"], 0.5);
+        assert_eq!(payload["max_drift_scale"], 1.6);
+        assert_eq!(payload["drift_threshold"], 0.001);
+        assert_eq!(payload["high_confidence_ratio"], 0.5);
+        assert_eq!(payload["high_confidence_mad_ms"], 1000.0);
+        assert_eq!(payload["medium_confidence_ratio"], 0.25);
+        assert_eq!(payload["medium_confidence_mad_ms"], 2000.0);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["confidence"], "high");
+        let speech_count = response["files"][0]["speech_segments"].as_u64().unwrap() as usize;
+        assert_eq!(
+            response["files"][0]["speech_segment_list"].as_array().unwrap().len(),
+            speech_count
+        );
+    }
+
+    #[test]
+    fn subtitle_alignment_panel_accepts_fractional_frame_speech_and_gap_durations() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-fractional-vad");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        let fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("frame_ms", "12.5"),
+            ("min_speech_ms", "62.5"),
+            ("min_gap_ms", "200.5"),
+        ] {
+            let page = fields
+                .iter()
+                .position(|spec| spec.starts_with(&format!("{field}:")))
+                .unwrap_or_else(|| panic!("subtitle_alignment UI missing field {field}"))
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:field:{field}")),
+                "missing hit target for {field}"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["frame_ms"], 12.5);
+        assert_eq!(payload["min_speech_ms"], 62.5);
+        assert_eq!(payload["min_gap_ms"], 200.5);
+
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["files"][0]["matched"], 1);
+        assert!(response["vector_kernel"].as_str().is_some());
     }
 
     #[test]

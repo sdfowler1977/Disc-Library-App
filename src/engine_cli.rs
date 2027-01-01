@@ -3700,6 +3700,14 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "subtitle_alignment" => {
+            let allowed = crate::subtitle_alignment::FIELDS;
+            for (key, _value) in fields {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown subtitle_alignment field {key:?}"));
+                }
+            }
+        }
         "flanger_effect" => {
             let allowed = crate::flanger_effect::FIELDS;
             for (key, _value) in fields {
@@ -9373,6 +9381,9 @@ fn operation_defaults_inner(
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
+    if name == "subtitle_alignment" {
+        crate::subtitle_alignment::validate_defaults(&values)?;
+    }
     if name == "flanger_effect" {
         crate::flanger_effect::validate_defaults(&values)?;
     }
@@ -11342,6 +11353,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "subtitle_alignment"
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
@@ -11415,6 +11427,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "flanger_effect"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -11450,6 +11463,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "subtitle_alignment" => crate::subtitle_alignment::SAVED_DEFAULT_FIELDS,
                 "flanger_effect" => crate::flanger_effect::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "audio_fingerprint" => crate::audio_fingerprint::SAVED_DEFAULT_FIELDS,
@@ -11483,6 +11497,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "subtitle_alignment" {
+                crate::subtitle_alignment::validate_defaults(&saved_map)?;
             }
             if name == "flanger_effect" {
                 crate::flanger_effect::validate_defaults(&saved_map)?;
@@ -12839,6 +12856,10 @@ fn run_operation_inner(
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)
+        }
+        "subtitle_alignment" => {
+            sync_memory_budget_settings()?;
+            crate::subtitle_alignment::operation(&x)
         }
         "flanger_effect" => {
             sync_memory_budget_settings()?;
