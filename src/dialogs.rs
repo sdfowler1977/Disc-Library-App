@@ -3413,6 +3413,13 @@ impl App {
                                     } else {
                                         crate::container_recording::RecordingContainer::Mp4
                                     });
+                            let effective_codec =
+                                settings.basic.effective_video_codec(resolved_container);
+                            crate::container_recording::RecordingVideoCodec::parse_for_container(
+                                &effective_codec,
+                                resolved_container,
+                            )?
+                            .validate_for_container(resolved_container)?;
                             let ext = resolved_container.extension();
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
@@ -4630,6 +4637,13 @@ impl App {
         &self,
         settings: &mut crate::screen_capture::config::EngineSettings,
     ) -> R<()> {
+        let widget_explicit = self
+            .studio_settings
+            .get_with_origin("capture_studio_widgets")
+            .is_ok_and(|(_, o)| o != crate::settings_registry::Origin::BuiltInDefault);
+        if !widget_explicit {
+            return Ok(());
+        }
         let fps = self.capture_studio.frame_rate();
         let kbps = u32::try_from(self.capture_studio.bitrate_kbps())
             .map_err(|_| "Bitrate exceeds the encoder field range".to_owned())?;
@@ -4644,8 +4658,14 @@ impl App {
         settings.studio.fps = fps;
         settings.basic.video_bitrate_kbps = kbps;
         settings.studio.video_bitrate_kbps = kbps;
-        settings.basic.video_codec = codec.clone();
-        settings.studio.video_codec = codec;
+        let codec_explicit = !self.edit.extra.capture_codec.trim().is_empty()
+            || self.capture_studio.codec() != crate::capture_studio_widgets::VideoCodec::Hevc;
+        if codec_explicit {
+            settings.basic.video_codec = codec.clone();
+            settings.basic.video_codec_explicit = true;
+            settings.studio.video_codec = codec;
+            settings.studio.video_codec_explicit = true;
+        }
         settings.basic.timing = timing.clone();
         settings.studio.timing = timing;
         if self.capture_studio.multi_track_audio() {
@@ -4748,7 +4768,13 @@ impl App {
         if !self.cap_region_text.trim().is_empty() || !self.cap_displays.is_empty() {
             self.try_apply_cap_selection()?;
         }
-        self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
+        let widget_explicit = self
+            .studio_settings
+            .get_with_origin("capture_studio_widgets")
+            .is_ok_and(|(_, o)| o != crate::settings_registry::Origin::BuiltInDefault);
+        if widget_explicit {
+            self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
+        }
         let src = self.capture_studio.selected_source().clone();
         let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
             .then(|| self.capture_studio.web_page_url())

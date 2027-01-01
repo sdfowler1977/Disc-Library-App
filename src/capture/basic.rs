@@ -1587,6 +1587,14 @@ pub fn start_basic_capture_with_pause(
     pause: Option<Arc<Mutex<PauseController>>>,
 ) -> R<BasicHandle> {
     settings.validate()?;
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let effective_codec = settings.basic.effective_video_codec(container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        container,
+    )?
+    .validate_for_container(container)?;
     use disc_os_ffi::capture_devices as cd;
     // Per-monitor DPI awareness turns the enumerated monitor bounds into
     // physical pixels, which is what removes the black box a scaled desktop
@@ -2177,6 +2185,14 @@ pub fn start_basic_capture_with_pause(
     pause: Option<Arc<Mutex<PauseController>>>,
 ) -> R<BasicHandle> {
     settings.validate()?;
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let effective_codec = settings.basic.effective_video_codec(container);
+    crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &effective_codec,
+        container,
+    )?
+    .validate_for_container(container)?;
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
     let linux_options = cd::WindowCaptureOptions {
@@ -2435,6 +2451,7 @@ pub fn start_basic_capture_with_pause(
                     container.key(),
                 );
                 let registry = crate::engine_cli::runtime_settings().ok();
+                let effective_codec = settings.basic.effective_video_codec(container);
                 let opts = build_basic_container_options(
                     container,
                     w,
@@ -2444,7 +2461,7 @@ pub fn start_basic_capture_with_pause(
                     Some((48_000, 2)),
                     cfr,
                     settings.studio.encoder,
-                    &settings.basic.video_codec,
+                    &effective_codec,
                     &settings.basic.rate_control,
                     settings.basic.keyframe_interval_frames,
                     registry.as_ref(),
