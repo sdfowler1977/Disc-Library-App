@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ba5c143ce1fd2f9ff46c33594f167fd717d5a1dd69e3f33678fdaaa6b4d1d73a",
+  "content_digest": "sha256:7b9c6b931bc168ef0196c881c5d542ecf7259ccd9096606454211e3966124bb3",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1682,6 +1682,42 @@
         "pressed:bool",
         "source:path",
         "test_pattern:bool"
+      ]
+    },
+    "composition_outputs": {
+      "label": "Composition outputs",
+      "actions": [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check"
+      ],
+      "fields": [
+        "id:text",
+        "name:text",
+        "scene:text",
+        "kind:choice:streaming|recording|preview",
+        "target:text",
+        "workers:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:uint",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "sample_rate:uint",
+        "buffer_frames:uint",
+        "shared_preview:choice:viewport|multiview|virtual_camera|monitor|program",
+        "shared_program:text"
       ]
     },
     "stream_health": {
