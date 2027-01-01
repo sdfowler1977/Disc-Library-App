@@ -7703,7 +7703,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "four_xa_audio_import",
         "Import the audio of a 4X movie container. Analyze or render a source to output. The importer walks the RIFF 4XMV chunk tree and decodes its four-bit adaptive differential pulse-code modulation segments. Track is zero-based; omit it for every audio stream. Output extension selects the format. Workers 0 uses all available cores.",
-        r#"{"action":"render","workers":0,"resource_mode":"auto"}"#,
+        r#"{"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_dereverberation",
