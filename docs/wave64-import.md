@@ -79,13 +79,16 @@ guessing, and the import reports the depth it read.
 
 ## Measurements
 
-A probe reports the geometry the container declares: the format tag, the
-encoding, the channel count, the sample clock, the average byte rate, the
-block alignment, the bit depth, the channel mask and the valid bit count.
-`frames` is the count the `data` chunk holds, `fact_frames` the count the
-`fact` chunk claims, and the two are reported together so a disagreement is
-visible rather than hidden. `data_offset` and `data_bytes` locate the samples
-inside the file, and `chunks` lists every optional chunk by name and size.
+A probe reports the geometry the container declares, under these keys:
+`format_tag`, `encoding`, `channels`, `sample_rate`, `byte_rate`,
+`block_align`, `bit_depth`, `channel_mask` and `valid_bits`. The channel mask
+and the valid bit count come from an EXTENSIBLE header and are reported only
+when the file carries one. `frames` is the count the `data` chunk holds,
+`fact_frames` the count the `fact` chunk claims, and the two are reported
+together so a disagreement is visible rather than hidden. `riff_size` and
+`file_size` record the container's own account of its length, `data_offset`
+and `data_bytes` locate the samples inside the file, and `chunks` lists every
+optional chunk by name and size.
 
 A conversion reports the decoded frame count, the channel count, the sample
 clock, the source bit depth, the worker count that ran, and the destination
@@ -94,12 +97,15 @@ path. The source is never modified.
 ## Failures
 
 Every failure names the chunk or the field that caused it. A file whose first
-marker is not the `riff` marker is not a Wave64 file. A declared size larger
-than the file is a truncated file. A chunk whose size is smaller than its own
-header cannot be walked. A frame that is not a whole number of samples wide
-cannot be split between workers. An unsupported format tag, a missing `fmt `
-chunk, a missing `data` chunk, a channel count of zero and a sample clock of
-zero are each reported on their own.
+marker is not the `riff` marker is not a Wave64 file. A `riff` size larger
+than the file is reported as a length overrun before the chunk walk begins, so
+a file chopped short is diagnosed by its declared length; a chunk that runs
+past the end of a file whose declared length does match is reported as a
+truncated chunk. A chunk whose size is smaller than its own header cannot be
+walked. A frame that is not a whole number of samples wide cannot be split
+between workers. An unsupported format tag, a missing `fmt ` chunk, a missing
+`data` chunk, a channel count of zero and a sample clock of zero are each
+reported on their own.
 
 ## Research references
 

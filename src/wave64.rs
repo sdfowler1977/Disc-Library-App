@@ -903,7 +903,35 @@ pub fn operation(x: &Value, cancel: &AtomicBool) -> Result<Value, String> {
             let track = decode_with_cancel(source_path, workers, Some(cancel))?;
             let encoding = probe(source_path).map(|facts| facts.format.encoding.name())?;
             let program = MediaProgram::audio_only(vec![track]);
-            let receipt = write_media(&output_path, &program, Some(out_fmt.extension()), 0)?;
+            // The shared writer refuses any destination that already exists, so
+            // an import that is allowed to replace one lands on a sibling
+            // temporary file carrying the output's own extension and is moved
+            // into place only after its bytes are verified on disk.
+            let stage = output_path.with_file_name(format!(
+                ".wave64-{}-{}.{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|n| n.subsec_nanos())
+                    .unwrap_or(0),
+                out_fmt.extension()
+            ));
+            let receipt = match write_media(&stage, &program, Some(out_fmt.extension()), 0) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&stage);
+                    return Err(error);
+                }
+            };
+            let moved: Result<(), String> = if overwrite {
+                std::fs::rename(&stage, &output_path).map_err(|e| e.to_string())
+            } else {
+                crate::queue::publish(&stage, &output_path)
+            };
+            if let Err(error) = moved {
+                let _ = std::fs::remove_file(&stage);
+                return Err(format!("{}: {error}", output_path.display()));
+            }
             Ok(json!({
                 "action": "convert",
                 "source": source,
@@ -943,7 +971,9 @@ mod tests {
         let padded = body + (8 - body % 8) % 8;
         let mut riff_size = 24 + 16 + padded;
         if let Some(_) = fact_frames {
-            riff_size += 24 + 8 + (8 - 8 % 8);
+            // A 24-byte header plus the 8-byte frame count is already a whole
+            // number of 8-byte chunks, so the fact chunk never needs padding.
+            riff_size += 24 + 8;
         }
         let data_chunk = 24 + data.len();
         riff_size += data_chunk + (8 - data_chunk % 8) % 8;
@@ -960,7 +990,6 @@ mod tests {
             out.extend_from_slice(&GUID_FACT);
             out.extend_from_slice(&32u64.to_le_bytes());
             out.extend_from_slice(&frames.to_le_bytes());
-            out.extend_from_slice(&[0u8; 24]);
             while out.len() % 8 != 0 {
                 out.push(0);
             }
@@ -981,7 +1010,7 @@ mod tests {
         body.extend_from_slice(&code.to_le_bytes());
         body.extend_from_slice(&channels.to_le_bytes());
         body.extend_from_slice(&rate.to_le_bytes());
-        body.extend_from_slice(&(rate as u64 * u64::from(block)).to_le_bytes());
+        body.extend_from_slice(&(rate * u32::from(block)).to_le_bytes());
         body.extend_from_slice(&block.to_le_bytes());
         body.extend_from_slice(&bits.to_le_bytes());
         body
@@ -1044,20 +1073,26 @@ mod tests {
         assert_eq!(track.frames(), 4);
         assert_eq!(track.source_pcm_bits, Some(16));
         assert!(!track.source_pcm_float);
+        // Interleaved stereo: frame n carries +n on the left and -n on the right.
         assert_eq!(track.samples[0], 0.0);
-        assert!((track.samples[1] - (-1.0 / 32768.0)).abs() < 1e-6);
-        assert!((track.samples[2] - (-1.0 / 32768.0)).abs() < 1e-6);
+        assert_eq!(track.samples[1], 0.0);
+        assert!((track.samples[2] - 1.0 / 32768.0).abs() < 1e-6);
+        assert!((track.samples[3] + 1.0 / 32768.0).abs() < 1e-6);
+        assert!((track.samples[6] - 3.0 / 32768.0).abs() < 1e-6);
+        assert!((track.samples[7] + 3.0 / 32768.0).abs() < 1e-6);
     }
 
     #[test]
     fn decodes_twentyfour_and_thirtytwo_bit_pcm_exactly() {
+        // A 24-bit sample sign-extends from bit 23, so 0x800000 is the most
+        // negative level and the exact fractions below are binary powers.
         let mut data24 = Vec::new();
-        data24.extend_from_slice(&[0x00, 0x00, 0x80]); // +8388608? no: 0x800000 = 8388608
-        data24.extend_from_slice(&[0xFF, 0xFF, 0x7F]); // -1
+        data24.extend_from_slice(&[0x00, 0x80, 0x00]); // 32768
+        data24.extend_from_slice(&[0x00, 0x00, 0x80]); // -8388608
         let path24 = write_temp("pcm24", &build_file(&pcm_fmt(1, 1, 44100, 24), &data24, None));
         let track = decode(&path24, 2).unwrap();
-        assert!((track.samples[0] - 1.0).abs() < 1e-6);
-        assert!((track.samples[1] - (-1.0 / 8388608.0)).abs() < 1e-6);
+        assert!((track.samples[0] - 32768.0 / 8388608.0).abs() < 1e-6);
+        assert!((track.samples[1] + 1.0).abs() < 1e-6);
 
         let mut data32 = Vec::new();
         data32.extend_from_slice(&i32::MAX.to_le_bytes());
@@ -1147,9 +1182,10 @@ mod tests {
         assert_eq!(track.channel_mask, Some(4));
         assert_eq!(track.frames(), 2);
 
+        // 0xFF expands to silence and 0x80 to the largest positive mu-law level.
         let path = write_temp(
             "ext-mulaw",
-            &build_file(&extensible_fmt(7, 1, 8000, 8, 4), &[0x80, 0x00], None),
+            &build_file(&extensible_fmt(7, 1, 8000, 8, 4), &[0xFF, 0x80], None),
         );
         let track = decode(&path, 0).unwrap();
         assert_eq!(track.frames(), 2);
@@ -1161,14 +1197,15 @@ mod tests {
     fn inventories_and_skips_optional_chunks() {
         let bytes = build_file(&pcm_fmt(1, 1, 48000, 16), &[0u8; 8], None);
         // Insert a junk chunk between fmt and data by rebuilding around it.
+        let fmt_end = 40 + usize::try_from(read_u64(&bytes[56..64], 0)).unwrap();
         let mut out = Vec::new();
         out.extend_from_slice(&bytes[..24 + 16]); // riff header + wave marker
-        let fmt_chunk = &bytes[40..40 + 24 + 18 + 6]; // fmt (18-byte body + pad)
-        out.extend_from_slice(fmt_chunk);
+        out.extend_from_slice(&bytes[40..fmt_end]); // the fmt chunk, padding included
         out.extend_from_slice(&GUID_JUNK);
-        out.extend_from_slice(&40u64.to_le_bytes());
+        // A chunk size counts its own 24-byte header, so 32 body bytes means 56.
+        out.extend_from_slice(&56u64.to_le_bytes());
         out.extend_from_slice(&[0xEE; 32]);
-        out.extend_from_slice(&bytes[40 + 24 + 24..]); // data chunk onward
+        out.extend_from_slice(&bytes[fmt_end..]); // data chunk onward
         let path = write_temp("junk", &out);
         let facts = probe(&path).unwrap();
         assert_eq!(facts.format.encoding.name(), "pcm_s16le");
@@ -1178,6 +1215,49 @@ mod tests {
             .any(|(name, _)| name == "junk"));
         let track = decode(&path, 0).unwrap();
         assert_eq!(track.frames(), 4);
+    }
+
+    #[test]
+    fn saved_controls_carry_every_format_choice_and_refuse_the_rest() {
+        // The registry stores an operation's defaults as one text document and
+        // carries every choice through, so the refusal lives here at the engine
+        // boundary every settings write passes through.
+        for choice in FORMAT_CHOICES {
+            let mut values = serde_json::Map::new();
+            values.insert("format".into(), json!(choice));
+            validate_defaults(&values)
+                .unwrap_or_else(|e| panic!("wave64_import format {choice} must be saved: {e}"));
+        }
+        let mut values = serde_json::Map::new();
+        values.insert("workers".into(), json!(513));
+        validate_defaults(&values).expect("an explicit worker count is honoured");
+
+        for bad in ["w64", "WAV", "", "pcm", "Wave"] {
+            let mut values = serde_json::Map::new();
+            values.insert("format".into(), json!(bad));
+            assert!(
+                validate_defaults(&values).is_err(),
+                "wave64_import format {bad:?} must be refused"
+            );
+        }
+        // A per-call field and an unknown key are both refused.
+        for (key, value) in [
+            ("source", json!("x")),
+            ("output", json!("y")),
+            ("action", json!("probe")),
+            ("overwrite", json!(true)),
+            ("colour", json!("blue")),
+        ] {
+            let mut values = serde_json::Map::new();
+            values.insert(key.into(), value);
+            assert!(
+                validate_defaults(&values).is_err(),
+                "wave64_import must refuse {key}"
+            );
+        }
+        let mut negative = serde_json::Map::new();
+        negative.insert("workers".into(), json!(-1));
+        assert!(validate_defaults(&negative).is_err());
     }
 
     #[test]
@@ -1216,9 +1296,12 @@ mod tests {
         let path = write_temp("adpcm", &build_file(&pcm_fmt(2, 1, 48000, 16), &[0u8; 8], None));
         assert!(probe(&path).unwrap_err().contains("Unsupported Wave64 encoding"));
 
-        // Truncated data chunk.
+        // Truncated data chunk. The riff header is corrected to the shortened
+        // length so the walker reaches the chunk that runs off the end.
         let mut bytes = build_file(&pcm_fmt(1, 1, 48000, 16), &[0u8; 16], None);
-        bytes.truncate(bytes.len() - 6);
+        let short_len = bytes.len() - 6;
+        bytes.truncate(short_len);
+        bytes[16..24].copy_from_slice(&(short_len as u64).to_le_bytes());
         let path = write_temp("truncated", &bytes);
         assert!(probe(&path).unwrap_err().contains("Truncated"));
 
@@ -1239,10 +1322,12 @@ mod tests {
         let path = write_temp("bad-align", &build_file(&fmt, &[0u8; 8], None));
         assert!(probe(&path).unwrap_err().contains("block align"));
 
-        // Missing data chunk.
+        // Missing data chunk. The riff size follows the shortened length so the
+        // walker completes instead of reporting a length overrun first.
         let mut bytes = build_file(&pcm_fmt(1, 1, 48000, 16), &[], None);
         let data_at = bytes.len() - 24;
         bytes.truncate(data_at);
+        bytes[16..24].copy_from_slice(&(data_at as u64).to_le_bytes());
         let path = write_temp("no-data", &bytes);
         assert!(probe(&path).unwrap_err().contains("data chunk"));
     }
@@ -1281,9 +1366,9 @@ mod tests {
         assert_eq!(result["workers"], 2);
         assert!(output.exists());
 
-        // An omitted action imports (converts), and an omitted output is
-        // derived from the source name and the automatic WAV target.
-        let derived = dir.join("op-source.wav");
+        // An omitted action imports (converts), and an omitted output is derived
+        // from the source's own name and the automatic WAV target, as a sibling.
+        let derived = source.with_extension("wav");
         assert!(!derived.exists());
         let derived_result = operation(&json!({"source": source.to_str().unwrap()}), &Default::default()).unwrap();
         assert_eq!(derived_result["action"], "convert");
@@ -1300,8 +1385,11 @@ mod tests {
         }), &Default::default())
         .unwrap();
         assert_eq!(flac["format"], "flac");
-        assert_eq!(flac["output"], dir.join("op-flac.flac").to_string_lossy().into_owned());
-        assert!(dir.join("op-flac.flac").exists());
+        assert_eq!(
+            flac["output"],
+            flac_source.with_extension("flac").to_string_lossy().into_owned()
+        );
+        assert!(flac_source.with_extension("flac").exists());
         let mismatched = operation(&json!({
             "action": "convert",
             "source": flac_source.to_str().unwrap(),
@@ -1342,8 +1430,11 @@ mod tests {
         assert!(cancelled.unwrap_err().contains("cancelled"));
         assert!(!dir.join("cancelled.wav").exists());
 
-        // Scoped failure for a malformed source.
-        let bad = write_temp("op-bad", b"RIFF....WAVEfmt ");
+        // Scoped failure for a malformed source. The header must be long enough
+        // to read, so this is a real RIFF WAVE lead-in rather than a fragment.
+        let mut bad = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+        bad.extend_from_slice(&[0u8; 8]);
+        let bad = write_temp("op-bad", &bad);
         let failed = operation(&json!({"action": "probe", "source": bad}), &Default::default());
         assert!(failed.unwrap_err().contains("Not a Wave64"));
 

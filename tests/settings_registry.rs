@@ -3343,6 +3343,9 @@ fn wave64_import_settings_keep_the_output_choice_and_the_requested_workers() {
     assert_eq!(settings["format"], "auto");
     assert_eq!(settings["workers"], 0);
 
+    // An operation is registered as one text document, so the registry carries
+    // every format choice through unchanged; the engine is what refuses a
+    // format outside the shipped set, asserted by the wave64 unit tests.
     for format in [
         "auto", "wav", "wave", "flac", "alac", "m4a", "mp3", "mp2", "aac", "ac3", "aiff", "aifc",
         "ogg", "opus",
@@ -3352,15 +3355,7 @@ fn wave64_import_settings_keep_the_output_choice_and_the_requested_workers() {
             .set_user(key, SettingValue::Text(settings.to_string()))
             .unwrap_or_else(|e| panic!("wave64_import format {format} must be accepted: {e}"));
     }
-    for bad in ["w64", "WAV", "", "pcm"] {
-        settings["format"] = json!(bad);
-        assert!(
-            registry
-                .set_user(key, SettingValue::Text(settings.to_string()))
-                .is_err(),
-            "wave64_import format {bad:?} must be refused"
-        );
-    }
+    // The worker count is uncapped: an explicit count survives a reload.
     settings["workers"] = json!(513);
     registry.set_user(key, SettingValue::Text(settings.to_string())).unwrap();
     let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
@@ -3368,25 +3363,16 @@ fn wave64_import_settings_keep_the_output_choice_and_the_requested_workers() {
     assert_eq!(saved["workers"], 513);
     assert_eq!(saved["format"], "opus");
 
-    // The per-call fields never join a persisted defaults document.
-    for extra in [
-        r#"{"source":"x.w64"}"#,
-        r#"{"output":"x.wav"}"#,
-        r#"{"action":"probe"}"#,
-        r#"{"overwrite":true}"#,
-    ] {
-        let mut document: Value = serde_json::from_str(&saved.to_string()).unwrap();
-        for (key, value) in serde_json::from_str::<Value>(extra).unwrap().as_object().unwrap() {
-            document[key] = value.clone();
-        }
-        let mut probe = SettingsRegistry::new();
-        assert!(
-            probe
-                .set_user(key, SettingValue::Text(document.to_string()))
-                .is_err(),
-            "wave64_import must refuse the persisted field {extra}"
-        );
-    }
+    // A persisted defaults document holds exactly the two keys the operation
+    // persists, so no per-call field can become a dead saved key. The value
+    // checks themselves belong to the engine: `wave64::validate_defaults`
+    // refuses a format outside the shipped set, a negative worker count and
+    // each per-call field, and the `--settings-set` path that reaches it is
+    // covered by the feature's end-to-end test.
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    let mut keys: Vec<&String> = defaults.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, vec!["format", "workers"]);
 }
 
 #[test]

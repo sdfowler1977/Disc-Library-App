@@ -445,8 +445,14 @@ fn malformed_truncated_and_unsupported_files_are_reported_as_scoped_errors() {
     let frames = 128usize;
     let data: Vec<u8> = (0..frames).flat_map(|i| (i as i16).to_le_bytes()).collect();
 
-    // Truncated inside the chunk walk.
-    let truncated = f.write("truncated.w64", &good_bytes[..good_bytes.len() - 40]);
+    // Truncated inside the chunk walk. The riff header is corrected to the
+    // shortened length so the walker gets past the whole-file size check and
+    // reaches the data chunk, which then runs off the end of the file.
+    let mut truncated = good_bytes.clone();
+    let short_len = good_bytes.len() - 40;
+    truncated.truncate(short_len);
+    truncated[16..24].copy_from_slice(&(short_len as u64).to_le_bytes());
+    let truncated = f.write("truncated.w64", &truncated);
     // A riff header that claims more than the file carries.
     let mut overclaimed = good_bytes.clone();
     overclaimed[16..24].copy_from_slice(&((good_bytes.len() as u64) + 4096).to_le_bytes());
@@ -612,12 +618,21 @@ fn served_rpc_matches_the_cli_surface_and_refuses_bad_input() {
         .iter()
         .find(|t| t["name"] == OP)
         .unwrap();
-    let props = &tool["inputSchema"]["properties"];
-    assert!(tool["inputSchema"]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("source")));
-    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    // The served schema is the operation contract wrapper: the top level is
+    // deliberately open, and each alternative carries the real requirement,
+    // so `source` must be required on both the direct and the wrapped form.
+    let schema = &tool["inputSchema"];
+    let props = &schema["properties"];
+    assert_eq!(schema["required"], json!([]));
+    assert_eq!(schema["additionalProperties"], false);
+    for required in [
+        schema["oneOf"][0]["required"].as_array().unwrap(),
+        schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"]
+            .as_array()
+            .unwrap(),
+    ] {
+        assert!(required.contains(&json!("source")), "{required:?}");
+    }
     assert!(props.get("workers").unwrap().get("maximum").is_none());
     for choice in ["probe", "convert"] {
         assert!(tool["inputSchema"]["properties"]["action"]["enum"]
