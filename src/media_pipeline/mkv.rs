@@ -286,7 +286,7 @@ impl MkvWriter {
         if tracks.is_empty() {
             return Err("Missing Matroska track entries".into());
         }
-        Self::with_file(output, "", &[], &[], &meta.attachments, false, "matroska", tracks)
+        Self::with_file(output, "", &[], &[], &[], &meta.attachments, false, "matroska", tracks)
     }
 
     /// Start a Matroska file that carries no tags.
@@ -319,26 +319,51 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, attachments, false, "matroska", Vec::new())
+        Self::with_file(file, title, tracks, &[], tags, attachments, false, "matroska", Vec::new())
     }
 
     /// Start a WebM file (`DocType = "webm"`).
     pub fn create_webm(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create WebM file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], &[], false, "webm", Vec::new())
+        Self::with_file(file, title, tracks, &[], &[], &[], false, "webm", Vec::new())
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], true, "matroska", Vec::new())
+        Self::with_file(file, title, tracks, &[], &[], &[], true, "matroska", Vec::new())
+    }
+
+    /// Create a Matroska or WebM writer over a caller-owned seekable file,
+    /// carrying explicit per-track audio bit depths, tags, and attachments.
+    pub fn create_with_options(
+        file: File,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
+        tags: &[(String, String)],
+        attachments: &[MkvAttachment],
+        doc_type: &str,
+    ) -> R<Self> {
+        Self::with_file(
+            file,
+            title,
+            tracks,
+            audio_bit_depths,
+            tags,
+            attachments,
+            false,
+            doc_type,
+            Vec::new(),
+        )
     }
 
     fn with_file(
         file: File,
         title: &str,
         tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
         tags: &[(String, String)],
         attachments: &[MkvAttachment],
         direct_blocks: bool,
@@ -468,7 +493,12 @@ impl MkvWriter {
                     let mut abody = Vec::new();
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
-                    if tr.codec_id == "A_PCM/FLOAT/IEEE" {
+                    if let Some(&(_, bits)) = audio_bit_depths
+                        .iter()
+                        .find(|&&(num, bits)| num == tr.track_number && bits > 0)
+                    {
+                        abody.extend_from_slice(&elem_uint(0x6264, u64::from(bits)));
+                    } else if tr.codec_id == "A_PCM/FLOAT/IEEE" {
                         abody.extend_from_slice(&elem_uint(0x6264, 32));
                     }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
@@ -3709,7 +3739,6 @@ fn build_simple_block(track_num: u64, rel_ts: i16, keyframe: bool, data: &[u8]) 
 
 /// Build an Xiph-laced `CodecPrivate` blob for Matroska `A_VORBIS` from the
 /// 3 Vorbis header packets (`\x01vorbis`, `\x03vorbis`, `\x05vorbis`).
-#[cfg(test)]
 pub fn xiph_lace_vorbis_headers(headers: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if headers.len() != 3 {
         return Err("Matroska A_VORBIS requires exactly 3 header packets".into());
@@ -4795,6 +4824,8 @@ pub struct MkvVideoStreamIndex {
 #[derive(Debug)]
 pub struct BudgetedMkvVideoStreamIndex {
     track: MkvVideoStreamIndex,
+    default_duration_ns: u64,
+    timestamp_span_ms: u64,
     _leases: Vec<crate::memory_budget::BudgetLease>,
 }
 
@@ -4802,6 +4833,23 @@ impl BudgetedMkvVideoStreamIndex {
     /// Shared view of the indexed track metadata and packet table.
     pub fn track(&self) -> &MkvVideoStreamIndex {
         &self.track
+    }
+
+    /// A rate derived from track timing, excluding the playback default for
+    /// a single untimed packet. Keep fractional rates for bitrate calculation.
+    pub fn measured_rate(&self) -> Option<(u32, u32)> {
+        let (n, d) = if self.default_duration_ns != 0 {
+            (1_000_000_000, self.default_duration_ns)
+        } else if self.timestamp_span_ms != 0 {
+            ((self.track.packets.len() as u64 - 1) * 1000, self.timestamp_span_ms)
+        } else {
+            return None;
+        };
+        let (mut a, mut b) = (n, d);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some((u32::try_from(n / a).ok()?, u32::try_from(d / a).ok()?))
     }
 
     /// Total bytes currently held in the R16 memory ledger for this index.
@@ -5987,6 +6035,8 @@ pub fn index_mkv_video_streaming_budgeted(
     }
 
     Ok(Some(BudgetedMkvVideoStreamIndex {
+        default_duration_ns: default_dur_ns,
+        timestamp_span_ms: max_ts.saturating_sub(min_ts),
         track: MkvVideoStreamIndex {
             codec_id,
             codec_private: codec_private_vec,

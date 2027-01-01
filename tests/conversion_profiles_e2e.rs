@@ -8,8 +8,11 @@ use disc_library::media_pipeline::{
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    time::Duration,
 };
 struct Scratch(PathBuf);
 impl Scratch {
@@ -849,6 +852,9 @@ fn conversion_profiles_exposes_all_operational_parameters_in_cli_and_dzv3() {
         "drift_ppm:",
         "stems:",
         "markers:",
+        "export_format:",
+        "csv_delimiter:",
+        "export_frame_rate:",
     ] {
         assert!(
             fields.iter().any(|f| f.starts_with(expected)),
@@ -929,6 +935,66 @@ fn conversion_profiles_exposes_all_operational_parameters_in_cli_and_dzv3() {
     let xml = fs::read_to_string(out.with_extension("xml")).unwrap();
     assert!(xml.contains("<displayformat>DF</displayformat>"));
     assert!(xml.contains("<frame>10</frame>"));
+
+    // 3. The marker export controls travel the same `--convert` CLI surface:
+    //    an EDL re-laid out on a nominal 25 fps clock, and a CSV streamed
+    //    with a semicolon delimiter.
+    let edl_out = d.0.join("cli_edl.mp4");
+    let r_edl = d.cli(&[
+        "--convert",
+        src.to_str().unwrap(),
+        edl_out.to_str().unwrap(),
+        "--profile",
+        "share",
+        "--sidecars",
+        "true",
+        "--export-format",
+        "edl",
+        "--export-frame-rate",
+        "25",
+    ]);
+    assert_eq!(r_edl["marker_export"]["format"], "edl", "{r_edl}");
+    assert_eq!(r_edl["marker_export"]["frame_rate"], json!([25, 1]), "{r_edl}");
+    assert_eq!(r_edl["marker_export"]["drop_frame"], false, "{r_edl}");
+    let edl = fs::read_to_string(edl_out.with_extension("edl")).unwrap();
+    // The sidecar names the media it travels with, which for a conversion is
+    // the converted movie.
+    assert!(
+        edl.starts_with("TITLE: cli_edl\nFCM: NON-DROP FRAME\n\n"),
+        "{edl}"
+    );
+    assert!(edl.contains("* FROM CLIP NAME: Opening\n"), "{edl}");
+    assert!(edl.contains("* MARKER: Opening @ 00:00:00:00 yellow\n"), "{edl}");
+    // The embedded chapter tiles to the end of the 9-frame media, which
+    // measures 7.5 frames on the 25 fps grid and rounds to 8.
+    assert!(
+        edl.contains("01:00:00:00 01:00:00:08 00:00:00:00 00:00:00:08"),
+        "{edl}"
+    );
+
+    let csv_out = d.0.join("cli_csv.mp4");
+    let r_csv = d.cli(&[
+        "--convert",
+        src.to_str().unwrap(),
+        csv_out.to_str().unwrap(),
+        "--profile",
+        "share",
+        "--sidecars",
+        "true",
+        "--export-format",
+        "csv",
+        "--csv-delimiter",
+        "semicolon",
+    ]);
+    assert_eq!(r_csv["marker_export"]["format"], "csv", "{r_csv}");
+    assert_eq!(r_csv["marker_export"]["frame_rate"], json!([30000, 1001]), "{r_csv}");
+    assert_eq!(r_csv["marker_export"]["drop_frame"], true, "{r_csv}");
+    let csv = fs::read_to_string(csv_out.with_extension("csv")).unwrap();
+    assert!(
+        csv.starts_with("kind;label;start_frame;end_frame;start_timecode;end_timecode;start_ms;end_ms\n"),
+        "{csv}"
+    );
+    assert!(csv.contains("chapter;Opening;0;;\"00:00:00;00\";;0;\n"), "{csv}");
 }
 
 #[test]
@@ -1331,4 +1397,595 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
     );
     assert!(!overflow_mov.exists());
     assert!(!overflow_mov.with_extension("xml").exists());
+}
+
+/// The markers a CSV, EDL and JSON export share: the movie's embedded
+/// "Opening" chapter plus one explicit marker of every kind, carrying a
+/// comma, a quote, Unicode text and a range.
+fn export_markers() -> Value {
+    json!([
+        {"kind": "chapter", "frame": 1, "label": "Act, \"One\""},
+        {"kind": "scene", "frame": 4, "end_frame": 6, "label": "héllo"},
+        {"kind": "cut", "frame": 7, "label": "ad"}
+    ])
+}
+
+#[test]
+fn conversion_profiles_csv_export_streams_every_marker_verbatim() {
+    let d = Scratch::new("csv-export");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+    let out = d.0.join("export.csv");
+    let r = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": out,
+        "export_format": "csv",
+        "csv_delimiter": "semicolon",
+        "overrides": {"detect_scenes": false},
+        "markers": export_markers()
+    }));
+    assert_eq!(r["media"], json!(src), "{r}");
+    assert_eq!(r["frames"], 9, "{r}");
+    assert_eq!(r["marker_count"], 4, "{r}");
+    assert_eq!(r["marker_export"]["format"], "csv", "{r}");
+    assert_eq!(r["marker_export"]["file"], json!(out), "{r}");
+    assert_eq!(r["marker_export"]["markers"], 4, "{r}");
+    assert_eq!(r["marker_export"]["frame_rate"], json!([30000, 1001]), "{r}");
+    assert_eq!(r["marker_export"]["drop_frame"], true, "{r}");
+    // The export publishes the sidecar alone: no converted movie beside it.
+    assert!(out.exists());
+    assert!(!out.with_extension("mp4").exists());
+    let csv = fs::read_to_string(&out).unwrap();
+    assert!(csv.ends_with('\n'));
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 5, "{csv}");
+    assert_eq!(
+        lines[0],
+        "kind;label;start_frame;end_frame;start_timecode;end_timecode;start_ms;end_ms"
+    );
+    // Absolute frames on the 30000/1001 drop-frame clock. The semicolon
+    // delimiter quotes every timecode, and the label's own quotes are doubled.
+    assert_eq!(lines[1], "chapter;Opening;0;;\"00:00:00;00\";;0;");
+    assert_eq!(lines[2], "chapter;\"Act, \"\"One\"\"\";1;;\"00:00:00;01\";;33;");
+    assert_eq!(lines[3], "scene;héllo;4;6;\"00:00:00;04\";\"00:00:00;06\";133;200");
+    assert_eq!(lines[4], "cut;ad;7;;\"00:00:00;07\";;234;");
+}
+
+#[test]
+fn conversion_profiles_edl_export_writes_chapter_events_and_marker_lines() {
+    let d = Scratch::new("edl-export");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+    let out = d.0.join("export.edl");
+    let r = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": out,
+        "export_format": "edl",
+        "overrides": {"detect_scenes": false},
+        "markers": export_markers()
+    }));
+    assert_eq!(r["media"], json!(src), "{r}");
+    assert_eq!(r["marker_count"], 4, "{r}");
+    assert_eq!(r["marker_export"]["format"], "edl", "{r}");
+    assert_eq!(r["marker_export"]["file"], json!(out), "{r}");
+    assert_eq!(r["marker_export"]["markers"], 4, "{r}");
+    // The conversion clock is 29.97, which defaults to drop-frame EDL timecode.
+    assert_eq!(r["marker_export"]["frame_rate"], json!([30000, 1001]), "{r}");
+    assert_eq!(r["marker_export"]["drop_frame"], true, "{r}");
+    let edl = fs::read_to_string(&out).unwrap();
+    assert!(edl.starts_with("TITLE: movie\nFCM: DROP FRAME\n\n"), "{edl}");
+    // The bare chapters tile: Opening covers frame 0, the next chapter cuts
+    // from frame 1 to the end of the 9-frame media. The source reads from
+    // the hour; the record runs on from zero.
+    assert!(edl.contains("01:00:00;00 01:00:00;01 00:00:00;00 00:00:00;01"), "{edl}");
+    assert!(edl.contains("01:00:00;01 01:00:00;09 00:00:00;01 00:00:00;09"), "{edl}");
+    assert!(edl.contains("* FROM CLIP NAME: Opening\n"), "{edl}");
+    assert!(edl.contains("* FROM CLIP NAME: Act, \"One\"\n"), "{edl}");
+    assert_eq!(edl.matches("V     C").count(), 2, "{edl}");
+    // Every marker travels as a marker line: raw label, kind colour, exact
+    // seconds span for the range.
+    assert!(edl.contains("* MARKER: Opening @ 00:00:00;00 yellow\n"), "{edl}");
+    assert!(edl.contains("* MARKER: Act, \"One\" @ 00:00:00;01 yellow\n"), "{edl}");
+    assert!(
+        edl.contains("* MARKER: héllo @ 00:00:00;04 blue 1001/7500..1001/5000\n"),
+        "{edl}"
+    );
+    assert!(edl.contains("* MARKER: ad @ 00:00:00;07 red\n"), "{edl}");
+}
+
+#[test]
+fn conversion_profiles_edl_export_frame_rate_relays_on_its_own_clock() {
+    let d = Scratch::new("edl-rate");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+    let out = d.0.join("export.edl");
+    let r = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": out,
+        "export_format": "edl",
+        "export_frame_rate": [25, 1],
+        "overrides": {"detect_scenes": false},
+        "markers": [
+            {"kind": "chapter", "frame": 1, "label": "Act"},
+            {"kind": "scene", "frame": 4, "end_frame": 6, "label": "héllo"}
+        ]
+    }));
+    assert_eq!(r["marker_export"]["format"], "edl", "{r}");
+    assert_eq!(r["marker_export"]["frame_rate"], json!([25, 1]), "{r}");
+    assert_eq!(r["marker_export"]["drop_frame"], false, "{r}");
+    let edl = fs::read_to_string(&out).unwrap();
+    assert!(edl.starts_with("TITLE: movie\nFCM: NON-DROP FRAME\n\n"), "{edl}");
+    // Opening (frame 0) tiles to Act (frame 1), which is 1001/30000 s of
+    // 25 fps material: one frame. Act tiles to the media end: 9009/30000 s
+    // measures 7.5 frames on the 25 fps grid and rounds to 8.
+    assert!(edl.contains("01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01"), "{edl}");
+    assert!(edl.contains("01:00:00:01 01:00:00:08 00:00:00:01 00:00:00:08"), "{edl}");
+    // Marker positions are exact seconds re-laid out on the 25 fps grid.
+    assert!(edl.contains("* MARKER: Opening @ 00:00:00:00 yellow\n"), "{edl}");
+    assert!(edl.contains("* MARKER: Act @ 00:00:00:01 yellow\n"), "{edl}");
+    assert!(
+        edl.contains("* MARKER: héllo @ 00:00:00:03 blue 1001/7500..1001/5000\n"),
+        "{edl}"
+    );
+}
+
+#[test]
+fn conversion_profiles_json_export_publishes_the_manifest_alone() {
+    let d = Scratch::new("json-export");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+    let out = d.0.join("export");
+    let r = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": out,
+        "export_format": "json",
+        "overrides": {"detect_scenes": false},
+        "markers": export_markers()
+    }));
+    let manifest_path = d.0.join("export.ingest.json");
+    assert_eq!(r["manifest"], json!(manifest_path), "{r}");
+    assert!(r["xml"].is_null(), "{r}");
+    assert!(!d.0.join("export.xml").exists());
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["rate"], json!([30000, 1001]), "{manifest}");
+    assert_eq!(manifest["ntsc"], true, "{manifest}");
+    assert_eq!(manifest["display_format"], "DF", "{manifest}");
+    assert_eq!(manifest["duration_frames"], 9, "{manifest}");
+    let markers = manifest["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 4, "{manifest}");
+    let opening = markers
+        .iter()
+        .find(|m| m["label"] == "Opening")
+        .expect("embedded chapter");
+    assert_eq!(opening["kind"], "chapter");
+    assert_eq!(opening["frame"], 0);
+    assert_eq!(opening["timecode"], "00:00:00;00");
+    let hello = markers
+        .iter()
+        .find(|m| m["label"] == "héllo")
+        .expect("scene marker");
+    assert_eq!(hello["kind"], "scene");
+    assert_eq!(hello["frame"], 4);
+    assert_eq!(hello["end_frame"], 6);
+    assert_eq!(hello["timecode"], "00:00:00;04");
+}
+
+#[test]
+fn conversion_profiles_folder_export_publishes_one_sidecar_per_movie() {
+    let d = Scratch::new("folder-export");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+    movie(&incoming.join("alpha.mp4"));
+    movie(&incoming.join("beta.mp4"));
+    let sidecars = d.0.join("sidecars");
+    let r = d.action(json!({
+        "action": "export",
+        "source": incoming,
+        "output": sidecars,
+        "export_format": "edl",
+        "workers": 2,
+        "overrides": {"detect_scenes": false}
+    }));
+    assert_eq!(r["exported"], 2, "{r}");
+    assert_eq!(r["failed"], 0, "{r}");
+    // The explicit worker count is honored for the export batch.
+    assert_eq!(r["workers"], 2, "{r}");
+    let outputs = r["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2, "{r}");
+    for output in outputs {
+        assert_eq!(output["marker_export"]["format"], "edl", "{output}");
+        assert_eq!(output["marker_export"]["markers"], 1, "{output}");
+    }
+    for (name, title) in [("alpha", "alpha"), ("beta", "beta")] {
+        let edl = fs::read_to_string(sidecars.join(format!("{name}.edl"))).unwrap();
+        assert!(
+            edl.starts_with(&format!("TITLE: {title}\nFCM: DROP FRAME\n\n")),
+            "{edl}"
+        );
+        assert!(edl.contains("* MARKER: Opening @ 00:00:00;00 yellow\n"), "{edl}");
+        // The embedded chapter tiles across the 9-frame media.
+        assert!(
+            edl.contains("01:00:00;00 01:00:00;09 00:00:00;00 00:00:00;09"),
+            "{edl}"
+        );
+    }
+}
+
+#[test]
+fn conversion_profiles_folder_json_export_publishes_one_manifest_per_movie() {
+    let d = Scratch::new("folder-json-export");
+    let incoming = d.0.join("incoming");
+    fs::create_dir(&incoming).unwrap();
+    movie(&incoming.join("alpha.mp4"));
+    movie(&incoming.join("beta.mp4"));
+    let sidecars = d.0.join("sidecars");
+    let r = d.action(json!({
+        "action": "export",
+        "source": incoming,
+        "output": sidecars,
+        "export_format": "json",
+        "overrides": {"detect_scenes": false}
+    }));
+    assert_eq!(r["exported"], 2, "{r}");
+    assert_eq!(r["failed"], 0, "{r}");
+    // The manifest keeps the long-standing `.ingest.json` name, once.
+    for name in ["alpha", "beta"] {
+        let manifest_path = sidecars.join(format!("{name}.ingest.json"));
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["duration_frames"], 9, "{manifest}");
+        assert_eq!(manifest["markers"].as_array().unwrap().len(), 1, "{manifest}");
+        assert!(
+            !sidecars.join(format!("{name}.ingest.ingest.json")).exists(),
+            "the manifest name is doubled"
+        );
+        assert!(!sidecars.join(format!("{name}.xml")).exists());
+    }
+}
+
+#[test]
+fn conversion_profiles_export_controls_validate_before_any_media_work() {
+    let d = Scratch::new("export-validation");
+    let run = |req: Value| {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &d.0)
+            .args(["--conversion-profiles", &req.to_string()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{req}");
+        String::from_utf8_lossy(&out.stderr).to_ascii_lowercase()
+    };
+    assert!(run(json!({"action": "export", "export_format": "yaml"}))
+        .contains("use xml, json, csv or edl"));
+    assert!(run(json!({"action": "export", "csv_delimiter": "||"}))
+        .contains("comma, semicolon, tab or pipe"));
+    assert!(run(json!({"action": "list", "export_format": "csv"}))
+        .contains("unexpected conversion fields"));
+    // A rate without a nominal clock is refused by the name of its control.
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+    let error = run(json!({
+        "action": "export",
+        "source": src,
+        "output": d.0.join("export.edl"),
+        "export_format": "edl",
+        "export_frame_rate": [25, 2],
+        "overrides": {"detect_scenes": false}
+    }));
+    assert!(error.contains("carries no clock"), "{error}");
+    assert!(error.contains("export_frame_rate"), "{error}");
+}
+
+/// A served bridge that keeps a child process from outliving the test.
+struct Serve(Child);
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Post one JSON-RPC call to the served MCP endpoint and read the reply.
+fn served_rpc(port: u16, key: &str, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the served bridge accepts");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .expect("the read timeout sets");
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the request writes");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("the reply reads");
+    let (_, payload) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("bad served reply: {response}"));
+    serde_json::from_str(payload)
+        .unwrap_or_else(|e| panic!("bad served JSON: {e} (raw={payload:?})"))
+}
+
+/// The served bridge carries the marker export controls in its tool schema,
+/// and a served export publishes the sidecar the request asked for.
+#[test]
+fn conversion_profiles_served_bridge_publishes_the_marker_export_controls() {
+    let scratch = Scratch::new("served-export");
+    let data = scratch.0.join("data");
+    fs::create_dir_all(&data).unwrap();
+    // The tenth settings row switches the MCP endpoint on.
+    let mut rows = [""; 16];
+    rows[9] = "true";
+    fs::write(data.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("a free port is found")
+        .local_addr()
+        .expect("the port reads")
+        .port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .args(["--serve", &port.to_string()])
+        .env("DISC_LIBRARY_DATA", &data)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the bridge starts");
+    let stdout = child.stdout.take().expect("stdout");
+    // The guard keeps the bridge alive until the test ends.
+    let _serve = Serve(child);
+    // The banner line means the listener is up.
+    {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("the banner reads");
+        assert!(
+            line.trim().starts_with("http://127.0.0.1:"),
+            "unexpected serve banner: {line:?}"
+        );
+    }
+    let key = fs::read_to_string(data.join("server.key")).expect("server.key writes");
+    let key = key.trim().to_owned();
+
+    // The served tool schema names every marker export control.
+    let listed = served_rpc(port, &key, "tools/list", json!({}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("tools/list returns tools");
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "conversion_profiles")
+        .expect("the bridge advertises conversion_profiles");
+    let properties = &tool["inputSchema"]["properties"];
+    for control in ["export_format", "csv_delimiter", "export_frame_rate"] {
+        assert!(
+            properties.get(control).is_some(),
+            "the served schema is missing {control}: {tool}"
+        );
+    }
+
+    // A served export publishes the sidecar the request asked for.
+    let movie_path = scratch.0.join("movie.mp4");
+    movie(&movie_path);
+    let sidecar = scratch.0.join("sidecars.csv");
+    let called = served_rpc(
+        port,
+        &key,
+        "tools/call",
+        json!({
+            "name": "conversion_profiles",
+            "arguments": {
+                "action": "export",
+                "source": movie_path,
+                "output": sidecar,
+                "export_format": "csv",
+                "csv_delimiter": "comma",
+                "overrides": {"detect_scenes": false}
+            }
+        }),
+    );
+    assert_eq!(called["result"]["isError"], false, "{called}");
+    let text = fs::read_to_string(&sidecar).expect("the served export writes the sidecar");
+    assert!(text.starts_with("kind,label,start_frame,end_frame,"), "{text}");
+    assert!(text.contains("chapter,Opening,"), "{text}");
+    // Verify the served tool description uses neutral standard terminology.
+    let desc = tool["description"].as_str().unwrap_or("");
+    assert!(desc.contains("standard XML"), "{desc}");
+    let format_desc = properties["export_format"]["description"].as_str().unwrap_or("");
+    assert!(format_desc.contains("standard XML"), "{format_desc}");
+}
+
+#[test]
+fn conversion_profiles_edl_honors_drop_frame_false_and_non_xml_allows_64bit_start_frame() {
+    let d = Scratch::new("audit-regressions-clock-range");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+
+    // 1. EDL export honors overrides.drop_frame = false on a 30000/1001 source.
+    let ndf_edl = d.0.join("ndf.edl");
+    let r_ndf = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": ndf_edl,
+        "export_format": "edl",
+        "overrides": {"drop_frame": false, "detect_scenes": false},
+        "markers": export_markers()
+    }));
+    assert_eq!(r_ndf["marker_export"]["format"], "edl", "{r_ndf}");
+    assert_eq!(r_ndf["marker_export"]["frame_rate"], json!([30000, 1001]), "{r_ndf}");
+    assert_eq!(r_ndf["marker_export"]["drop_frame"], false, "{r_ndf}");
+    let edl_text = fs::read_to_string(&ndf_edl).unwrap();
+    assert!(edl_text.starts_with("TITLE: movie\nFCM: NON-DROP FRAME\n\n"), "{edl_text}");
+    assert!(
+        edl_text.contains("01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01"),
+        "{edl_text}"
+    );
+    assert!(edl_text.contains("* MARKER: Opening @ 00:00:00:00 yellow\n"), "{edl_text}");
+    assert!(!edl_text.contains(';'), "non-drop EDL must not use drop-frame semicolons: {edl_text}");
+
+    // 2. Non-XML formats (CSV, EDL, JSON) accept start_frame above u32::MAX (4_294_967_296).
+    let high_start = u64::from(u32::MAX) + 1;
+    let high_csv = d.0.join("high_start.csv");
+    let r_csv = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_csv,
+        "start_frame": high_start,
+        "export_format": "csv",
+        "overrides": {"detect_scenes": false},
+        "markers": [{"kind": "scene", "frame": 2, "end_frame": 5, "label": "HighStart"}]
+    }));
+    assert_eq!(r_csv["marker_export"]["format"], "csv", "{r_csv}");
+    let csv_text = fs::read_to_string(&high_csv).unwrap();
+    assert!(csv_text.contains("chapter,Opening,4294967296,,"), "{csv_text}");
+    assert!(csv_text.contains("scene,HighStart,4294967298,4294967301,"), "{csv_text}");
+
+    let high_edl = d.0.join("high_start.edl");
+    let r_edl = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_edl,
+        "start_frame": high_start,
+        "export_format": "edl",
+        "overrides": {"drop_frame": false, "detect_scenes": false}
+    }));
+    assert_eq!(r_edl["marker_export"]["format"], "edl", "{r_edl}");
+    assert_eq!(r_edl["marker_export"]["drop_frame"], false, "{r_edl}");
+    let high_edl_text = fs::read_to_string(&high_edl).unwrap();
+    assert!(high_edl_text.starts_with("TITLE: movie\nFCM: NON-DROP FRAME\n\n"), "{high_edl_text}");
+    assert!(high_edl_text.contains("00:00:00:00 00:00:00:09"), "{high_edl_text}");
+
+    let high_json_out = d.0.join("high_start");
+    let r_json = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": high_json_out,
+        "start_frame": high_start,
+        "export_format": "json",
+        "overrides": {"detect_scenes": false}
+    }));
+    let high_manifest_path = d.0.join("high_start.ingest.json");
+    assert_eq!(r_json["manifest"], json!(high_manifest_path), "{r_json}");
+    let manifest: Value = serde_json::from_slice(&fs::read(&high_manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["start_frame"], json!(high_start), "{manifest}");
+
+    // Audio-only CSV export also accepts start_frame above u32::MAX.
+    let wav = d.0.join("voice.wav");
+    write_test_wav(&wav, 48_000, 2, 440.0, 440.0, 48_000);
+    let wav_csv = d.0.join("voice_high.csv");
+    let r_wav = d.action(json!({
+        "action": "export",
+        "source": wav,
+        "output": wav_csv,
+        "start_frame": high_start,
+        "export_format": "csv",
+        "markers": [{"kind": "chapter", "frame": 1, "label": "Verse"}]
+    }));
+    assert_eq!(r_wav["media_kind"], "audio", "{r_wav}");
+    let wav_csv_text = fs::read_to_string(&wav_csv).unwrap();
+    assert!(wav_csv_text.contains("chapter,Verse,4294967297,,"), "{wav_csv_text}");
+
+    // XML export still refuses start_frame exceeding the xmeml v5 32-bit range.
+    let high_xml = d.0.join("high_start_xml.xml");
+    let xml_fail = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": high_xml,
+                "start_frame": high_start,
+                "export_format": "xml",
+                "overrides": {"detect_scenes": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!xml_fail.status.success());
+    let xml_stderr = String::from_utf8_lossy(&xml_fail.stderr);
+    assert!(
+        xml_stderr.contains("Timeline exceeds XML frame range"),
+        "{xml_stderr}"
+    );
+    assert!(!high_xml.exists());
+}
+
+#[test]
+fn conversion_profiles_export_rejects_quote_delimiter_and_sidecars_false_with_scoped_isolation() {
+    let d = Scratch::new("audit-regressions-delim-sidecars");
+    let src = d.0.join("movie.mp4");
+    movie(&src);
+
+    // 1. Quote-character CSV delimiter is rejected before creating any file.
+    let quote_csv = d.0.join("quote_delim.csv");
+    let quote_out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": quote_csv,
+                "export_format": "csv",
+                "csv_delimiter": "\"",
+                "overrides": {"detect_scenes": false},
+                "markers": [{"kind": "scene", "frame": 1, "label": "a\"b"}]
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!quote_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&quote_out.stderr).contains("double quote"),
+        "{}",
+        String::from_utf8_lossy(&quote_out.stderr)
+    );
+    assert!(!quote_csv.exists());
+
+    // 2. Explicit overrides.sidecars=false on export is rejected before creating any file.
+    let no_sidecar_csv = d.0.join("no_sidecars.csv");
+    let sidecar_out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &d.0)
+        .args([
+            "--conversion-profiles",
+            &json!({
+                "action": "export",
+                "source": src,
+                "output": no_sidecar_csv,
+                "export_format": "csv",
+                "overrides": {"sidecars": false, "detect_scenes": false}
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sidecar_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sidecar_out.stderr).contains("sidecars=false"),
+        "{}",
+        String::from_utf8_lossy(&sidecar_out.stderr)
+    );
+    assert!(!no_sidecar_csv.exists());
+
+    // 3. Scoped-failure isolation: subsequent list and valid CSV export succeed cleanly.
+    let listed = d.action(json!({"action": "list"}));
+    assert!(listed["goals"].is_array(), "{listed}");
+    let ok_csv = d.0.join("valid.csv");
+    let ok = d.action(json!({
+        "action": "export",
+        "source": src,
+        "output": ok_csv,
+        "export_format": "csv",
+        "overrides": {"detect_scenes": false}
+    }));
+    assert_eq!(ok["marker_export"]["format"], "csv", "{ok}");
+    assert!(ok_csv.exists());
 }

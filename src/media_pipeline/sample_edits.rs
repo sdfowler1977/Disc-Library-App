@@ -10,6 +10,12 @@ use super::super::h264::{
 use super::super::metadata::{looks_like_provenance, FORBIDDEN_MP4_BOXES};
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
+#[path = "audio_replacement.rs"]
+mod audio_replacement;
+pub use audio_replacement::{
+    presentation_span, replace_soundtrack, replace_soundtrack_with_spec, AudioOutputSpec,
+    OutputBitDepth, OutputCodec,
+};
 
 #[path = "soundtracks.rs"]
 pub mod soundtracks;
@@ -550,7 +556,7 @@ fn track_body(
         }
         let bytes: u64 = actual_sizes.iter().map(|&n| u64::from(n)).sum();
         let bps = (bytes as f64 * 8.0 * f64::from(t.timescale) / ticks as f64) as u32;
-        Mp4Writer::audio_sample_description(spec, &[], bps)
+        Mp4Writer::audio_sample_description(spec, &[], bps, None)
     } else {
         sanitize_stsd(stsd, t.is_video())?
     };
@@ -952,8 +958,13 @@ fn copy_tracks(
 
     let mut reader = File::open(source).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::new(output);
+    let video_fourcc = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .and_then(|t| <[u8; 4]>::try_from(t.codec.as_bytes()).ok())
+        .unwrap_or(*b"avc1");
     let ftyp = match brand {
-        Some(brand) => build_ftyp(brand),
+        Some(brand) => build_ftyp(brand, &video_fourcc),
         None => box_wrap(b"ftyp", &top_level_box(source, b"ftyp")?),
     };
     writer.write_all(&ftyp).map_err(|e| e.to_string())?;

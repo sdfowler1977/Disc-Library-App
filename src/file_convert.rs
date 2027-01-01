@@ -317,6 +317,14 @@ pub struct BatchConvertReport {
     pub outputs: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub parallel_files: usize,
+    /// The audio and video save locations in force during the run, `null`
+    /// when the operator has not configured that location.
+    pub audio_directory: Option<String>,
+    pub video_directory: Option<String>,
+    /// The save-location routing of every completed output, in batch order:
+    /// the requested path, the destination it received, the output kind,
+    /// the rule that decided it, and whether a collision forced a free name.
+    pub routes: Vec<serde_json::Value>,
 }
 
 /// Returns true if a file extension is recognized as a convertible video or audio input.
@@ -343,6 +351,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "flac"
             | "m4a"
             | "ac3"
+            | "pvf"
     )
 }
 
@@ -413,6 +422,59 @@ pub fn convert_batch(
     }
 
     let mut report = BatchConvertReport::default();
+    // Route every planned output through the configured save locations: an
+    // audio-only output goes to the audio save location and a video output
+    // to the video save location. When neither location is configured the
+    // destination folder stays the default, and a routed destination that
+    // already exists is never silently replaced.
+    let save_locations = crate::save_locations::SaveLocations::load()?;
+    report.audio_directory = save_locations
+        .audio_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    report.video_directory = save_locations
+        .video_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    let mut reservations: Vec<PathBuf> = Vec::new();
+    let mut planned_routes: Vec<serde_json::Value> = Vec::with_capacity(total);
+    for out in planned_outputs.iter_mut() {
+        let requested = out.clone();
+        let plan = crate::save_locations::route(out, false, &save_locations)?;
+        let destination = match plan.rule {
+            crate::save_locations::DestinationRule::AudioSaveLocation
+            | crate::save_locations::DestinationRule::VideoSaveLocation => {
+                // Two outputs of one batch can route onto the same name;
+                // keep every routed destination unique before any file is
+                // written, without replacing anything that already exists.
+                crate::save_locations::reserve_in_use(&plan.destination, &mut reservations)
+            }
+            _ => plan.destination.clone(),
+        };
+        let renamed = destination.file_name() != requested.file_name();
+        let explanation = if destination != plan.destination {
+            format!(
+                "{} collides with another output in this batch in the {} save location, so the output is saved as {} instead of being silently overwritten",
+                requested
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                plan.kind.label(),
+                destination.display()
+            )
+        } else {
+            plan.explanation
+        };
+        planned_routes.push(serde_json::json!({
+            "requested": requested.display().to_string(),
+            "destination": destination.display().to_string(),
+            "kind": plan.kind.label(),
+            "rule": plan.rule.label(),
+            "renamed": renamed,
+            "explanation": explanation,
+        }));
+        *out = destination;
+    }
     let mut requests = Vec::with_capacity(total);
     let mut destinations = std::collections::BTreeSet::new();
     let mut independent = !template.split_chapters && !same_dir;
@@ -510,6 +572,7 @@ pub fn convert_batch(
                 Ok(()) => {
                     report.converted += 1;
                     report.outputs.push(group[index].output.clone());
+                    report.routes.push(planned_routes[start + index].clone());
                 }
                 Err(err) => {
                     report.failed += 1;
@@ -1654,6 +1717,37 @@ fn extract_audio_track(
             samples,
         });
     }
+    if disc_library::audio_codecs::pvf::looks_like_pvf(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let pcm = disc_library::audio_codecs::pvf::decode_pvf_pcm(&bytes)?;
+        if let Some(job) = job {
+            job.ensure(pcm.samples.len() as u64 * 4)?;
+        }
+        // 8-bit samples expand to left-aligned 16-bit integers, 16-bit
+        // samples pass through at their native width, and 32-bit samples
+        // fold into the pipeline's 24-bit ceiling by rounding — the same
+        // treatment the WAV reader gives 32-bit float sources.
+        let channels = u16::try_from(pcm.channels).unwrap_or(1);
+        let samples = match pcm.bits {
+            8 => pcm.samples.iter().map(|&v| v << 8).collect(),
+            16 => pcm.samples,
+            _ => pcm
+                .samples
+                .iter()
+                .map(|&v| {
+                    (f64::from(v) / 256.0)
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32
+                })
+                .collect(),
+        };
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: pcm.sample_rate,
+            channels,
+            bit_depth: if pcm.bits == 32 { 24 } else { 16 },
+            samples,
+        });
+    }
 
     let wanted = track_index.unwrap_or(0);
     match source::detect(path)? {
@@ -2212,14 +2306,55 @@ fn write_wav_input(
     Ok(())
 }
 
-/// Pure-Rust RIFF WAVE reader supporting 16-bit PCM, 24-bit Hi-Res PCM, and 32-bit IEEE float.
+/// Header metadata read from a RIFF WAVE file, including full
+/// `WAVEFORMATEXTENSIBLE` fields (`wValidBitsPerSample`, `dwChannelMask`,
+/// and validated `SubFormat` GUID).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavProbeInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub container_bits: u16,
+    pub valid_bits: u16,
+    pub channel_mask: u32,
+    pub is_float: bool,
+    pub frames: u64,
+}
+
+/// Inspects a RIFF WAVE header (`WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE`)
+/// without decoding sample frames.
+pub fn probe_wav_info(path: &Path) -> R<WavProbeInfo> {
+    let wave = pcm::Wave::open(path)?;
+    Ok(WavProbeInfo {
+        sample_rate: wave.rate,
+        channels: wave.channels,
+        container_bits: wave.container_bits,
+        valid_bits: wave.valid_bits,
+        channel_mask: wave.channel_mask,
+        is_float: wave.is_float,
+        frames: (wave.samples / usize::from(wave.channels)) as u64,
+    })
+}
+
+/// Pure-Rust RIFF WAVE reader supporting 8-bit unsigned PCM (`WAVEFORMATEX`),
+/// 16-bit PCM, 24-bit and 32-bit integer PCM, and 32-bit IEEE 754 float across
+/// both `WAVEFORMATEX` and full `WAVEFORMATEXTENSIBLE` headers.
 pub fn read_wav(path: &Path) -> R<(u32, u16, u16, Vec<i32>)> {
     let mut wave = pcm::Wave::open(path)?;
+    // Widen 8-bit unsigned PCM losslessly to signed 16-bit PCM (v << 8),
+    // matching the 16/24-bit signed PCM internal pipeline (RFC 9639 frame
+    // header sample-size codes 0x04 and 0x06).
+    let out_bits = if wave.bits < 16 {
+        16
+    } else if wave.valid_bits <= 16 && wave.bits == 24 {
+        16
+    } else {
+        wave.bits
+    };
     Ok((
         wave.rate,
         wave.channels,
-        wave.bits,
-        wave.read(wave.samples, wave.bits)?,
+        out_bits,
+        wave.read(wave.samples, out_bits)?,
     ))
 }
 

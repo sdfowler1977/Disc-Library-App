@@ -856,6 +856,31 @@ fn poly1305_aead_input(aad: &[u8], ct: &[u8]) -> Vec<u8> {
     mac_data
 }
 
+/// Fill `out` with cryptographically strong random bytes from the OS CSPRNG.
+pub fn random_bytes(out: &mut [u8]) -> R<()> {
+    fill_random(out)
+}
+
+/// Encrypt and authenticate `plaintext` with RFC 8439 ChaCha20-Poly1305.
+pub fn seal_chacha20_poly1305(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> R<Vec<u8>> {
+    chacha20_poly1305_encrypt(key, nonce, aad, plaintext)
+}
+
+/// Authenticate and decrypt `ciphertext_and_tag` with RFC 8439 ChaCha20-Poly1305.
+pub fn open_chacha20_poly1305(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext_and_tag: &[u8],
+) -> R<Vec<u8>> {
+    chacha20_poly1305_decrypt(key, nonce, aad, ciphertext_and_tag)
+}
+
 fn chacha20_poly1305_encrypt(key: &[u8], nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> R<Vec<u8>> {
     let k: [u8; 32] = key
         .try_into()
