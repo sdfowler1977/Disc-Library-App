@@ -14,6 +14,7 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
 - **[Lip-sync correction](docs/lip-sync-correction.md)** measures speech against mouth motion and corrects a fixed delay or gradual drift while preserving pitch.
+- **[Save locations](docs/save-locations.md)** — Route audio-only and video conversion outputs to separate folders at runtime with destination previews and collision-safe naming.
 - **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
 

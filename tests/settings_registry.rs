@@ -5073,3 +5073,80 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
         .iter()
         .any(|(name, _, _)| *name == "actor_director_tag_search"));
 }
+
+#[test]
+fn save_locations_settings_are_folder_settings_with_closed_validation() {
+    for key in ["save_locations.audio_dir", "save_locations.video_dir"] {
+        let mut registry = SettingsRegistry::new();
+
+        // The key exists, starts empty, and reads through the built-in
+        // default: no separate location means the existing output location.
+        let descriptor = registry.descriptor(key).expect("the key exists");
+        assert_eq!(descriptor.kind, settings_registry::ValueType::Text);
+        assert_eq!(descriptor.unit, settings_registry::Unit::Folder);
+        assert_eq!(descriptor.rule, settings_registry::Rule::OutputFolder);
+        assert_eq!(registry.get_text(key).unwrap(), "");
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::BuiltInDefault
+        );
+
+        // An absolute folder path is accepted and reads back as a user
+        // override above the built-in default.
+        let folder = format!("/tmp/save-locations/{key}");
+        registry
+            .set_user(key, SettingValue::Text(folder.clone()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), folder);
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::UserOverride
+        );
+
+        // The OutputFolder rule refuses parent-directory walks (with `/` or
+        // `\`) and NUL bytes, while a dotted segment that is not ".." stays
+        // valid.
+        for refused in [
+            "../x",
+            "a/../../b",
+            "a/../b",
+            "x/..",
+            r"..\x",
+            r"a\..\b",
+            r"x\..",
+            "nul\0byte",
+        ] {
+            assert!(
+                registry
+                    .set_user(key, SettingValue::Text(refused.to_owned()))
+                    .is_err(),
+                "{refused:?} must be refused for {key}"
+            );
+        }
+        registry
+            .set_user(key, SettingValue::Text("a/..b/c".to_owned()))
+            .expect("a dotted segment is not a parent-directory walk");
+        registry
+            .set_user(key, SettingValue::Text(r"a\..b\c".to_owned()))
+            .expect("a dotted backslash segment is not a parent-directory walk");
+
+        // An empty value clears the location and restores the default
+        // routing for that kind.
+        registry
+            .set_user(key, SettingValue::Text(String::new()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), "");
+
+        // The keys sit in the disc tape and compute category, next to the
+        // other library and conversion settings.
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "disc_tape_compute"
+        );
+    }
+
+    // The save_locations operation is published alongside the settings.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|&(name, _, _)| name == "save_locations"));
+}

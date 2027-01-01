@@ -1137,14 +1137,7 @@ impl App {
                                 let _ = tx_p.send(ConvertEvent::Progress(f, msg));
                                 Ok(())
                             })
-                            .map(|rep| {
-                                format!(
-                                    "Batch finished: {} converted, {} failed -> {}",
-                                    rep.converted,
-                                    rep.failed,
-                                    out.display()
-                                )
-                            })
+                            .map(|rep| crate::save_locations::format_batch_receipt(&rep))
                         } else {
                             let tx_p = tx.clone();
                             crate::file_convert::convert_file(&req, move |f| {
@@ -5904,6 +5897,87 @@ fn universal_file_converter_gui_layout_and_e2e() {
         crate::file_convert::decode_flac(&fs::read(&expected_flac).unwrap()).unwrap();
     assert_eq!((dsr, dch, dbps), (48_000, 2, 24));
     assert_eq!(dec.len(), frames * 2);
+}
+
+#[test]
+fn batch_convert_gui_receipt_reports_routed_save_location() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("gui-batch-save-locations");
+    let src_dir = data.path.join("src");
+    let requested_out = data.path.join("requested-out");
+    let routed_audio = data.path.join("routed-audio");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&requested_out).unwrap();
+    fs::create_dir_all(&routed_audio).unwrap();
+
+    let sr = 48_000u32;
+    let frames = 4_800usize;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sr);
+        let s =
+            (0.05 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 8_388_607.0).round() as i32;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    crate::file_convert::write_wav(&src_dir.join("Alpha.wav"), sr, 2, 24, &pcm).unwrap();
+    crate::file_convert::write_wav(&src_dir.join("Beta.wav"), sr, 2, 24, &pcm).unwrap();
+
+    let configure = serde_json::json!({
+        "action": "configure",
+        "audio_dir": routed_audio.display().to_string(),
+        "video_dir": "",
+    });
+    crate::engine_cli::run_operation("save_locations", configure.clone(), &configure, None)
+        .unwrap();
+
+    let mut app = App::new(start(true));
+    app.action("open_converter").unwrap();
+    app.lib.convert_src = src_dir.display().to_string();
+    app.action("lib:convert-fmt:3").unwrap(); // FLAC (audio-only)
+    app.lib.convert_out = requested_out.display().to_string();
+
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.lib.convert_job.is_none(),
+        "GUI batch conversion timed out: {}",
+        app.lib.note
+    );
+    let routed_str = routed_audio.display().to_string();
+    let requested_str = requested_out.display().to_string();
+    assert!(
+        app.lib.note.contains(&routed_str) && !app.lib.note.contains(&requested_str),
+        "GUI batch note must report routed save location, not requested folder: {}",
+        app.lib.note
+    );
+    assert!(
+        app.status.contains(&routed_str) && !app.status.contains(&requested_str),
+        "GUI batch status must report routed save location, not requested folder: {}",
+        app.status
+    );
+    assert!(routed_audio.join("Alpha.flac").is_file());
+    assert!(routed_audio.join("Beta.flac").is_file());
+    assert!(fs::read_dir(&requested_out).unwrap().next().is_none());
+
+    // Running the same batch again never overwrites and notes the renames.
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.lib.note.contains(&routed_str) && app.lib.note.contains("(2 renamed)"),
+        "second GUI batch note should report routed folder and renames: {}",
+        app.lib.note
+    );
+    assert!(routed_audio.join("Alpha (2).flac").is_file());
+    assert!(routed_audio.join("Beta (2).flac").is_file());
 }
 
 #[test]
