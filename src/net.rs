@@ -1033,6 +1033,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
                 | "audials_autotag"

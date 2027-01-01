@@ -2111,9 +2111,12 @@ fn source_scroll_result(
 }
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
 /// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
-/// `render_delay`, or `source_scroll` request belongs to the chosen operation
-/// and action.
-fn validate_strict_operation_fields(name: &str, fields: &serde_json::Map<String, Value>) -> R<()> {
+/// `render_delay`, `source_scroll`, or `radio_song_history` request belongs to
+/// the chosen operation and action.
+pub(crate) fn validate_strict_operation_fields(
+    name: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> R<()> {
     match name {
         "game_capture" => {
             let action = match fields.get("action") {
@@ -4068,6 +4071,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                         "action",
                         "store_path",
                         "station_name",
+                        "station_id",
                         "stream_url",
                         "start_epoch_secs",
                         "duration_secs",
@@ -4087,6 +4091,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                         "store_path",
                         "stream_url",
                         "station_name",
+                        "station_id",
                         "output_dir",
                         "output_format",
                         "duration_secs",
@@ -4153,6 +4158,22 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "radio_recorder",
                     ALLOWED_PODCAST_RADIO,
                 )?;
+            }
+        }
+        "radio_song_history" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The radio song history action must be text")?,
+            };
+            let allowed = crate::radio_song_history::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.iter().any(|name| name == key) {
+                    return Err(format!("Unknown radio_song_history field {key:?}"));
+                }
             }
         }
         "per_app_audio" => {
@@ -8139,6 +8160,15 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
 --radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
 --radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--radio-song-history status
+--radio-song-history record '{"station_id":"jazz-fm","title":"So What","artist":"Miles Davis","duration_seconds":325}'
+--radio-song-history list '{"limit":20}'
+--radio-song-history search '{"query":"jazz"}'
+--radio-song-history export '{"output":"history.json"}'
+--radio-song-history save_audio '{"entry_id":1,"audio_path":"recordings/jazz-fm/0001.flac"}'
+--radio-song-history prune '{"retention_seconds":604800}'
+--radio-song-history filter '{"query":"jazz","workers":4}'
+Song history settings: radio_song_history.retention_seconds, radio_song_history.keep_audio, radio_song_history.workers.
 --podcast-manager status
 --podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
 --podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
@@ -8365,6 +8395,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
+            | "radio_song_history"
             | "radio_hub"
             | "audials_autotag"
             | "podcast_hub"
@@ -10530,6 +10561,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_track_splitter"
             | "music_video_rip"
             | "radio_recorder"
+            | "radio_song_history"
             | "radio_hub"
             | "audials_autotag"
             | "podcast_hub"
@@ -10759,6 +10791,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // The song history reads a different field set per action, so a saved
+    // default is dropped for the fields the action does not read.
+    let radio_song_history_allowed = if name == "radio_song_history" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("status");
+        let allowed = crate::radio_song_history::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.iter().any(|allowed_field| allowed_field == key));
+        Some(allowed)
+    } else {
+        None
+    };
     // The caption burn-in action is optional, so the request without one
     // takes the report action's field list; the request itself is validated
     // against the same list before it reaches the operation.
@@ -10981,6 +11028,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "generation_loss_detection"
                 | "beat_analysis"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "bmp_sequence"
                 | "psd_sequence"
@@ -11343,6 +11391,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
+        // The song history keeps its retention window and its audio-retention
+        // switch beside the operation that writes the history.
+        "radio_song_history" => Some("radio_song_history."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         "nested_sequences" => Some("nested_sequences."),
@@ -11522,6 +11573,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if let Some(allowed) = &library_playlists_allowed {
                 if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = &radio_song_history_allowed {
+                if !allowed.iter().any(|allowed_field| allowed_field.as_str() == field) {
                     continue;
                 }
             }
@@ -12514,6 +12570,10 @@ fn run_operation_inner(
             } else {
                 radio_podcast::radio_operation(&x)
             }
+        }
+        "radio_song_history" => {
+            sync_memory_budget_settings()?;
+            crate::radio_song_history::operation(&x)
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "audials_autotag" => {
