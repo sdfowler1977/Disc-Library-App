@@ -930,8 +930,9 @@ const NARROWBAND_SPEECH_RATE_HZ: u32 = 8_000;
 /// (`p = 4`, ETSI EN 300 965 / GSM 06.32 §3.3.5).
 const GSM_0632_LPC_ORDER: usize = 4;
 
-/// Normative 4th-order normalized prediction error tone threshold
-/// (`predth = 0.0158`, ETSI EN 300 965 / GSM 06.32 §3.3.5): pure sinewaves,
+/// Tuned 4th-order normalized prediction error threshold (`0.0158`) for the
+/// geometric-mean tone check, distinct from ETSI EN 300 965 / GSM 06.32
+/// §3.10.6's `1464 / 32767` product threshold: pure sinewaves,
 /// amplitude-modulated tones, and dual tones yield `prederr < 0.0158` and are
 /// rejected as non-speech.
 const GSM_0632_TONE_PREDTH: f64 = 0.0158;
