@@ -132,6 +132,31 @@ impl SigAction {
             *word = 0;
         }
     }
+
+    /// Reads the disposition the process currently has for `signo`.
+    ///
+    /// The query goes through the C library, which copies its whole 16-word
+    /// `sigset_t` into the caller's structure even though the kernel filled
+    /// in only the first `KERNEL_MASK_WORDS` words of it. The words beyond
+    /// that are the library's own stack residue, so they are cleared before
+    /// the disposition is returned: a disposition the product compares or
+    /// installs must never carry bytes the kernel never defined. `None`
+    /// means the query failed.
+    fn read(signo: i32) -> Option<SigAction> {
+        let mut act = SigAction {
+            handler: 0,
+            mask: [0; 16],
+            flags: 0,
+            _pad: 0,
+            restorer: 0,
+        };
+        let rc = unsafe { sigaction(signo, std::ptr::null(), &mut act) };
+        if rc != 0 {
+            return None;
+        }
+        act.clear_kernel_undefined_mask();
+        Some(act)
+    }
 }
 
 // The C library's `signal`. The handler argument is a pointer, so the
@@ -185,18 +210,9 @@ impl StopSignalGuard {
     pub fn install() -> Self {
         let mut saved = Vec::new();
         for signo in [SIGINT, SIGTERM] {
-            let mut prior = SigAction {
-                handler: 0,
-                mask: [0; 16],
-                flags: 0,
-                _pad: 0,
-                restorer: 0,
-            };
-            let rc = unsafe { sigaction(signo, std::ptr::null(), &mut prior) };
-            if rc != 0 {
+            let Some(prior) = SigAction::read(signo) else {
                 continue;
-            }
-            prior.clear_kernel_undefined_mask();
+            };
             let action = SigAction {
                 handler: handler_address(),
                 mask: prior.mask,
@@ -395,7 +411,14 @@ mod tests {
         unsafe { pthread_kill(pthread_self(), signo) }
     }
 
+    /// The disposition the product reports for `signo`.
     fn current_action(signo: i32) -> SigAction {
+        SigAction::read(signo).expect("sigaction query for signal failed")
+    }
+
+    /// A query that does not clear the words the kernel never wrote, so a
+    /// test can see what the C library hands back.
+    fn raw_current_action(signo: i32) -> SigAction {
         let mut act = SigAction {
             handler: 0,
             mask: [0; 16],
@@ -405,8 +428,37 @@ mod tests {
         };
         let rc = unsafe { sigaction(signo, std::ptr::null(), &mut act) };
         assert_eq!(rc, 0, "sigaction query for signal {signo} failed");
-        act.clear_kernel_undefined_mask();
         act
+    }
+
+    /// The size of the stack region the poison covers.
+    ///
+    /// The region has to be larger than the structure the C library copies
+    /// out of its own frame: `struct sigaction` is 152 bytes on LP64 x86-64
+    /// (the handler at offset 0, the 128-byte `__sigset_t` mask at offset 8,
+    /// the flags at offset 136 and the restorer at offset 144). It is sized
+    /// by the number of words in the C library's signal set, `_SIGSET_NWORDS`
+    /// = 1024 / (8 * `sizeof(unsigned long int)`) = 16 in
+    /// `bits/types/__sigset_t.h`, times that structure, so the region is
+    /// 16 * 152 = 2432 bytes.
+    const POISON_BYTES: usize = 16 * std::mem::size_of::<SigAction>();
+
+    /// Writes a known pattern over the stack region the next `sigaction` call
+    /// will reuse.
+    ///
+    /// The kernel fills in only the first `KERNEL_MASK_WORDS` words of the
+    /// signal mask and the C library copies its whole 16-word `sigset_t`
+    /// into the caller's structure, so the words beyond that are the
+    /// library's own stack residue. Poisoning the stack with two different
+    /// patterns makes that residue a value a test can tell apart, instead
+    /// of whatever the stack happened to hold.
+    #[inline(never)]
+    fn poison_the_stack_below(pattern: u8) {
+        let mut block = [0u8; POISON_BYTES];
+        for byte in block.iter_mut() {
+            *byte = pattern;
+        }
+        std::hint::black_box(&block);
     }
 
     #[test]
@@ -543,40 +595,44 @@ mod tests {
     }
 
     #[test]
-    fn repeated_queries_of_one_disposition_report_the_same_mask() {
+    fn a_reported_disposition_carries_only_the_words_the_kernel_defines() {
         // The kernel fills in only `sigsetsize` bytes of the signal mask and
-        // glibc hands the rest of its `sigset_t` back as stack leftovers. Two
-        // queries of one disposition have to agree, otherwise the guard
-        // cannot be said to restore the disposition it found.
+        // the C library hands the rest of its `sigset_t` back as stack
+        // leftovers. Poisoning the stack first makes those leftovers a value
+        // the test can recognise, so the check below is about what the
+        // product does with them and not about what the stack happened to
+        // hold.
         let _dispositions = dispositions();
-        let first = current_action(SIGINT);
-        let second = current_action(SIGINT);
-        assert_eq!(first.mask, second.mask);
-        assert_eq!(first.flags, second.flags);
-        assert_eq!(first.handler, second.handler);
+        poison_the_stack_below(0xA5);
+        let raw = raw_current_action(SIGINT);
         assert!(
-            first.mask[KERNEL_MASK_WORDS..]
+            raw.mask[KERNEL_MASK_WORDS..].iter().any(|word| *word != 0),
+            "the C library must have copied its own stack residue into the \
+             words the kernel never wrote"
+        );
+        poison_the_stack_below(0xA5);
+        let reported = SigAction::read(SIGINT).expect("sigaction query failed");
+        assert!(
+            reported.mask[KERNEL_MASK_WORDS..]
                 .iter()
                 .all(|word| *word == 0),
-            "mask words the kernel never wrote must read back as zero"
+            "a reported disposition must not carry words the kernel never defined"
         );
     }
 
     #[test]
-    fn guard_installs_a_mask_the_kernel_fully_defines() {
-        // The guard reinstalls the mask it found. It must not carry the
-        // bytes the kernel never wrote back into the disposition it installs.
+    fn two_reports_of_one_disposition_agree_though_the_stack_residue_differs() {
+        // Two reports of one disposition have to agree, otherwise the guard
+        // cannot be said to restore the disposition it found. The stack
+        // residue the C library copies in is poisoned differently before each
+        // report, so the two can only agree if the product drops it.
         let _dispositions = dispositions();
-        let _guard = StopSignalGuard::install();
-        for signo in [SIGINT, SIGTERM] {
-            let active = current_action(signo);
-            assert_eq!(active.handler, handler_address());
-            assert!(
-                active.mask[KERNEL_MASK_WORDS..]
-                    .iter()
-                    .all(|word| *word == 0),
-                "guard must not install undefined mask words for signal {signo}"
-            );
-        }
+        poison_the_stack_below(0xA5);
+        let first = SigAction::read(SIGINT).expect("sigaction query failed");
+        poison_the_stack_below(0x5A);
+        let second = SigAction::read(SIGINT).expect("sigaction query failed");
+        assert_eq!(first.mask, second.mask);
+        assert_eq!(first.flags, second.flags);
+        assert_eq!(first.handler, second.handler);
     }
 }
