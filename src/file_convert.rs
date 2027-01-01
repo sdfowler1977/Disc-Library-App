@@ -10,7 +10,8 @@
 //!   - Genuine RFC 9639 Fixed-LPC (orders 0..=4) + Mid-Side Stereo + Rice/Rice2 compressed
 //!     FLAC encoder & decoder with RFC 1321 STREAMINFO MD5, CRC-8, and CRC-16 (16-bit & 24-bit).
 //!   - 16-bit & 24-bit Hi-Res RIFF WAVE reader & writer (plus 32-bit float WAV input).
-//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM and float decoding,
+//!   - Sun/NeXT AU (`.au`/`.snd`) G.711 mu-law, A-law, linear PCM, float and
+//!     G.726/G.722 ADPCM decoding,
 //!     detected by content, preserving sample rate, channels and sample fidelity.
 //!   - ITU-R BS.1770 / EBU R128 loudness mastering + 4x oversampled true-peak look-ahead
 //!     limiting via `crate::audio_mastering`.
