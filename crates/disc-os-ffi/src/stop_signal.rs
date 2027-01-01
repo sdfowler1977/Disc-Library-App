@@ -6,6 +6,26 @@
 //! was in place before the guard installed. The flag is never cleared while
 //! the process lives: an interrupt asked for once stops every recording that
 //! is still running and ends the process the way the application would have.
+//!
+//! # Unix signal widths
+//!
+//! The Unix half calls `sigaction` directly, so every width it depends on is
+//! pinned to the value the platform publishes:
+//!
+//! | Width | Value | Reference |
+//! |---|---|---|
+//! | Kernel signal set | 1 word = 8 bytes = 64 signals | `_NSIG` = 64 and `_NSIG_WORDS` = `_NSIG / _NSIG_BPW` = 1 in `include/uapi/asm-generic/signal.h`; glibc passes `_NSIG / 8` = 8 bytes to `rt_sigaction` |
+//! | C library signal set | 16 words = 128 bytes | `_SIGSET_NWORDS` = 1024 / (8 * `sizeof(unsigned long int)`) = 16 in `bits/types/__sigset_t.h` |
+//! | `struct sigaction` | 152 bytes: handler at 0, mask at 8, flags at 136, restorer at 144 | glibc x86-64 `bits/sigaction.h` |
+//! | `SA_SIGINFO` | `0x00000004` | `include/uapi/asm-generic/signal-defs.h` |
+//! | `SA_RESETHAND` | `0x80000000` | `include/uapi/asm-generic/signal-defs.h` |
+//! | `SA_RESTORER` | `0x04000000` | `arch/x86/include/uapi/asm/signal.h` |
+//! | `SIG_UNBLOCK` | 1 | glibc `bits/sigaction.h` |
+//! | Signal numbers | one-based, so signal `n` is bit `n - 1` | glibc `bits/sigset.h` |
+//!
+//! The kernel fills in one word of the mask and leaves the other 15 words of
+//! the C library's signal set untouched, so the guard clears them before it
+//! compares a disposition or installs one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -69,6 +89,45 @@ struct SigAction {
     restorer: usize,
 }
 
+/// The number of signal-mask words the Linux kernel transfers in a
+/// `sigaction` call. `rt_sigaction` moves `sigsetsize` bytes, and
+/// `sigsetsize` is `__NSIG / 8` = 8 bytes = 64 signals on x86-64 and
+/// AArch64, so only the first of glibc's 16 `sigset_t` words holds kernel
+/// state. The MIPS family uses a 128-bit signal set and moves 16 bytes.
+#[cfg(unix)]
+const KERNEL_MASK_WORDS: usize = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+    2
+} else {
+    1
+};
+
+#[cfg(unix)]
+impl SigAction {
+    /// Clears the signal-mask words the kernel never wrote.
+    ///
+    /// `rt_sigaction` moves `sigsetsize` bytes of the mask, which is 8 bytes
+    /// (one word, 64 signals) on x86-64 and AArch64 Linux. glibc copies its
+    /// whole 128-byte `sigset_t` into the caller's structure and leaves the
+    /// words it did not receive from the kernel as they were on its stack.
+    /// Keeping those bytes would carry uninitialised memory into the next
+    /// `sigaction` call and would make two queries of one disposition
+    /// compare unequal.
+    fn clear_kernel_undefined_mask(&mut self) {
+        for word in &mut self.mask[KERNEL_MASK_WORDS..] {
+            *word = 0;
+        }
+    }
+}
+
+// The C library's `signal`. The handler argument is a pointer, so the
+// `SIG_DFL` and `SIG_IGN` sentinels travel as plain integers. Declared once
+// for the crate so the shutdown handler and the stop-signal guard share a
+// single binding.
+#[cfg(unix)]
+extern "C" {
+    pub(crate) fn signal(signum: i32, handler: usize) -> usize;
+}
+
 #[cfg(unix)]
 const SIGINT: i32 = 2;
 #[cfg(unix)]
@@ -85,6 +144,21 @@ extern "C" {
 unsafe extern "C" fn record_stop(sig: i32) {
     STOP_SIGNO.store(sig as u32, Ordering::Relaxed);
     STOPPED.store(true, Ordering::Release);
+}
+
+/// The address of the interrupt handler, captured the first time it is
+/// needed. A function can exist as more than one copy in a program, so the
+/// guard installs the captured address and reports that same address instead
+/// of the address of whichever copy its own code happened to refer to.
+#[cfg(unix)]
+static HANDLER_ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// The address of the interrupt handler the guard installs. A caller can
+/// compare it with the handler of a disposition it queries to tell whether
+/// that disposition is the product's own interrupt handler.
+#[cfg(unix)]
+pub fn handler_address() -> usize {
+    *HANDLER_ADDRESS.get_or_init(|| record_stop as *const () as usize)
 }
 
 #[cfg(unix)]
@@ -107,8 +181,9 @@ impl StopSignalGuard {
             if rc != 0 {
                 continue;
             }
+            prior.clear_kernel_undefined_mask();
             let action = SigAction {
-                handler: record_stop as *const () as usize,
+                handler: handler_address(),
                 mask: prior.mask,
                 // Keep the prior flags (such as SA_RESTART) while clearing
                 // SA_RESETHAND (which would reset to SIG_DFL on first delivery)
@@ -127,6 +202,7 @@ impl StopSignalGuard {
             };
             let rc = unsafe { sigaction(signo, &action, &mut replaced) };
             if rc == 0 {
+                replaced.clear_kernel_undefined_mask();
                 saved.push(SavedAction {
                     signo,
                     action: replaced,
@@ -246,12 +322,47 @@ mod tests {
     use std::process::Command;
 
     const SIG_DFL: usize = 0;
+    const SIG_UNBLOCK: i32 = 1;
 
     extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
+        fn pthread_self() -> usize;
+        fn pthread_kill(thread: usize, sig: i32) -> i32;
+        fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     }
 
     unsafe extern "C" fn dummy_handler(_sig: i32) {}
+
+    /// The address of the dummy handler, held in a constant so every use
+    /// names the same copy of the function.
+    const DUMMY_HANDLER: unsafe extern "C" fn(i32) = dummy_handler;
+
+    /// Serialises the tests that read or write the process-wide signal
+    /// dispositions. The test harness runs the tests of a binary in parallel
+    /// threads, and the dispositions of SIGINT and SIGTERM belong to the
+    /// whole process, so two tests that install the guard would otherwise
+    /// pull the disposition out from under each other.
+    static DISPOSITIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn dispositions() -> std::sync::MutexGuard<'static, ()> {
+        DISPOSITIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The bit of a `sigset_t` word that stands for a signal. Signal
+    /// numbers are one-based, so signal `n` is bit `n - 1`.
+    fn signal_bit(signo: i32) -> u64 {
+        1u64 << (signo - 1)
+    }
+
+    /// Raises the signal at the calling thread.
+    ///
+    /// `kill(getpid(), ...)` is process-directed, so in a multi-threaded
+    /// process the kernel may deliver it on another thread and the handler
+    /// can run after the sender has already looked at the flag. A
+    /// thread-directed signal is delivered to the calling thread before the
+    /// call returns, which is the ordering the guard relies on.
+    fn raise_at_this_thread(signo: i32) -> i32 {
+        unsafe { pthread_kill(pthread_self(), signo) }
+    }
 
     fn current_action(signo: i32) -> SigAction {
         let mut act = SigAction {
@@ -263,11 +374,13 @@ mod tests {
         };
         let rc = unsafe { sigaction(signo, std::ptr::null(), &mut act) };
         assert_eq!(rc, 0, "sigaction query for signal {signo} failed");
+        act.clear_kernel_undefined_mask();
         act
     }
 
     #[test]
     fn guard_restores_exact_prior_action_for_sigint_and_sigterm() {
+        let _dispositions = dispositions();
         let orig_int = current_action(SIGINT);
         let orig_term = current_action(SIGTERM);
 
@@ -285,8 +398,8 @@ mod tests {
             let _guard = StopSignalGuard::install();
             let active_int = current_action(SIGINT);
             let active_term = current_action(SIGTERM);
-            assert_eq!(active_int.handler, record_stop as *const () as usize);
-            assert_eq!(active_term.handler, record_stop as *const () as usize);
+            assert_eq!(active_int.handler, handler_address());
+            assert_eq!(active_term.handler, handler_address());
         }
 
         let after_int = current_action(SIGINT);
@@ -300,24 +413,18 @@ mod tests {
 
         // Case 2: custom prior handler is preserved and restored.
         unsafe {
-            signal(SIGINT, dummy_handler as *const () as usize);
-            signal(SIGTERM, dummy_handler as *const () as usize);
+            signal(SIGINT, DUMMY_HANDLER as *const () as usize);
+            signal(SIGTERM, DUMMY_HANDLER as *const () as usize);
         }
         let custom_int = current_action(SIGINT);
         let custom_term = current_action(SIGTERM);
-        assert_eq!(custom_int.handler, dummy_handler as *const () as usize);
-        assert_eq!(custom_term.handler, dummy_handler as *const () as usize);
+        assert_eq!(custom_int.handler, DUMMY_HANDLER as *const () as usize);
+        assert_eq!(custom_term.handler, DUMMY_HANDLER as *const () as usize);
 
         {
             let _guard = StopSignalGuard::install();
-            assert_eq!(
-                current_action(SIGINT).handler,
-                record_stop as *const () as usize
-            );
-            assert_eq!(
-                current_action(SIGTERM).handler,
-                record_stop as *const () as usize
-            );
+            assert_eq!(current_action(SIGINT).handler, handler_address());
+            assert_eq!(current_action(SIGTERM).handler, handler_address());
         }
 
         let restored_int = current_action(SIGINT);
@@ -341,13 +448,12 @@ mod tests {
         const CHILD_ENV: &str = "DISC_STOP_SIGNAL_CHILD_SIGNO";
         const SENTINEL_ENV: &str = "DISC_STOP_SIGNAL_SENTINEL";
 
+        let _dispositions = dispositions();
         if let Ok(sig_text) = std::env::var(CHILD_ENV) {
             let signo: i32 = sig_text.parse().expect("valid signal number");
             let sentinel = std::env::var(SENTINEL_ENV).expect("sentinel path");
             let guard = StopSignalGuard::install();
-            unsafe {
-                assert_eq!(kill(getpid(), signo), 0, "self-signal succeeded");
-            }
+            assert_eq!(raise_at_this_thread(signo), 0, "self-signal succeeded");
             assert!(stop_requested(), "guard caught signal {signo}");
             assert_eq!(stop_signal(), signo as u32);
             // Simulate finalizing the recording before restoring and re-raising.
@@ -375,10 +481,15 @@ mod tests {
                 .env(SENTINEL_ENV, &sentinel);
             // Establish a known default disposition before exec so the parent
             // shell's signal mask cannot turn SIGINT/SIGTERM into SIG_IGN.
+            // The child's own threads must also start with both signals
+            // unblocked, because a blocked signal never reaches the handler.
             unsafe {
                 cmd.pre_exec(|| {
                     signal(SIGINT, SIG_DFL);
                     signal(SIGTERM, SIG_DFL);
+                    let mut set = [0u64; 16];
+                    set[0] = signal_bit(SIGINT) | signal_bit(SIGTERM);
+                    sigprocmask(SIG_UNBLOCK, &set, std::ptr::null_mut());
                     Ok(())
                 });
             }
@@ -394,6 +505,40 @@ mod tests {
                 status.signal(),
                 Some(signo),
                 "child with SIG_DFL must exit by re-raised signal {signo}, got {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_queries_of_one_disposition_report_the_same_mask() {
+        // The kernel fills in only `sigsetsize` bytes of the signal mask and
+        // glibc hands the rest of its `sigset_t` back as stack leftovers. Two
+        // queries of one disposition have to agree, otherwise the guard
+        // cannot be said to restore the disposition it found.
+        let _dispositions = dispositions();
+        let first = current_action(SIGINT);
+        let second = current_action(SIGINT);
+        assert_eq!(first.mask, second.mask);
+        assert_eq!(first.flags, second.flags);
+        assert_eq!(first.handler, second.handler);
+        assert!(
+            first.mask[KERNEL_MASK_WORDS..].iter().all(|word| *word == 0),
+            "mask words the kernel never wrote must read back as zero"
+        );
+    }
+
+    #[test]
+    fn guard_installs_a_mask_the_kernel_fully_defines() {
+        // The guard reinstalls the mask it found. It must not carry the
+        // bytes the kernel never wrote back into the disposition it installs.
+        let _dispositions = dispositions();
+        let _guard = StopSignalGuard::install();
+        for signo in [SIGINT, SIGTERM] {
+            let active = current_action(signo);
+            assert_eq!(active.handler, handler_address());
+            assert!(
+                active.mask[KERNEL_MASK_WORDS..].iter().all(|word| *word == 0),
+                "guard must not install undefined mask words for signal {signo}"
             );
         }
     }

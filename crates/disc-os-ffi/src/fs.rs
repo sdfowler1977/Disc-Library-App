@@ -1092,15 +1092,19 @@ pub fn install_shutdown_handler() {
     use std::sync::Once;
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-        }
+        use crate::stop_signal::signal;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         // SAFETY: handle_unix_shutdown_signal only executes an async-signal-safe atomic store.
         unsafe {
-            signal(SIGINT, handle_unix_shutdown_signal);
-            signal(SIGTERM, handle_unix_shutdown_signal);
+            signal(
+                SIGINT,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
+            signal(
+                SIGTERM,
+                handle_unix_shutdown_signal as extern "C" fn(i32) as *const () as usize,
+            );
         }
     });
 }
