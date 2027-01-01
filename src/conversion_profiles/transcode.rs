@@ -2165,6 +2165,15 @@ impl Publication {
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())
     }
+    /// Stream a sidecar through the new file so a large marker list never
+    /// has to live in memory as one string.
+    fn stream(&mut self, path: &Path, write: impl FnOnce(&mut File) -> R<()>) -> R<()> {
+        let mut file =
+            fs::File::create_new(path).map_err(|e| format!("Create {}: {e}", path.display()))?;
+        self.created.push(path.to_owned());
+        write(&mut file)?;
+        file.sync_all().map_err(|e| e.to_string())
+    }
 }
 impl Drop for Publication {
     fn drop(&mut self) {
@@ -2202,6 +2211,84 @@ fn reject_case_insensitive_existing_output(path: &Path) -> R<()> {
     Ok(())
 }
 
+/// Write the marker sidecars one conversion publishes, in the format the
+/// request names, and record what was published in the receipt. The XML
+/// format keeps the standard XML interchange timeline plus JSON manifest
+/// pair; the JSON format publishes the manifest alone; the CSV format streams
+/// every marker as one row of a flat table; the EDL format writes an edit
+/// decision list on the shared [`crate::timeline_edl`] marker model.
+fn write_sidecars(
+    publication: &mut Publication,
+    out: &Path,
+    seq: &Sequence,
+    media: &Path,
+    receipt: &mut Value,
+    format: ExportFormat,
+    p: &Profile,
+    req: &Request,
+) -> R<()> {
+    let manifest = ExportFormat::manifest_path(out);
+    let sidecar = format.sidecar_path(out);
+    match format {
+        ExportFormat::Xml => {
+            let (doc, json) = seq.render(media, receipt)?;
+            publication.write(&sidecar, &doc)?;
+            publication.write(&manifest, &json)?;
+            receipt["xml"] = json!(sidecar);
+            receipt["manifest"] = json!(manifest);
+        }
+        ExportFormat::Json => {
+            let json = seq.render_manifest(media, receipt)?;
+            publication.write(&manifest, &json)?;
+            receipt["manifest"] = json!(manifest);
+        }
+        ExportFormat::Csv => {
+            let delimiter =
+                marker_export::parse_csv_delimiter(req.csv_delimiter.as_deref().unwrap_or("comma"))?;
+            publication.stream(&sidecar, |file| {
+                let mut buffered = BufWriter::new(file);
+                marker_export::write_csv(
+                    &mut buffered,
+                    &seq.markers,
+                    seq.clock,
+                    seq.start,
+                    delimiter,
+                )?;
+                buffered.flush().map_err(|e| e.to_string())
+            })?;
+            receipt["marker_export"] = json!({
+                "format": "csv",
+                "file": sidecar,
+                "markers": seq.markers.len(),
+                "frame_rate": [seq.clock.fps.0, seq.clock.fps.1],
+                "drop_frame": seq.clock.drop_frame(),
+            });
+        }
+        ExportFormat::Edl => {
+            let (frame_rate, drop) =
+                marker_export::edl_clock(req.export_frame_rate, seq.clock, p.drop_frame)?;
+            let text = marker_export::edl_document(
+                media,
+                &seq.markers,
+                seq.clock,
+                seq.start,
+                seq.frames,
+                req.export_frame_rate,
+                p.drop_frame,
+            )?;
+            publication.write(&sidecar, &text)?;
+            receipt["marker_export"] = json!({
+                "format": "edl",
+                "file": sidecar,
+                "markers": seq.markers.len(),
+                "frame_rate": [frame_rate.num(), frame_rate.den()],
+                "drop_frame": drop,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     src: &Path,
     out: &Path,
@@ -2225,8 +2312,9 @@ fn transcode(
 ) -> R<Value> {
     let export = req.action == "export";
     let media = if export { src } else { out };
-    let xml = out.with_extension("xml");
-    let manifest = out.with_extension("ingest.json");
+    let format = req.export_format()?;
+    let manifest = ExportFormat::manifest_path(out);
+    let sidecar = format.sidecar_path(out);
     if !export
         && !out
             .extension()
@@ -2243,7 +2331,12 @@ fn transcode(
         return Err("Cut and scene markers require sidecars".into());
     }
     if sidecars {
-        for path in [&xml, &manifest] {
+        let planned: Vec<&Path> = match format {
+            ExportFormat::Xml => vec![&sidecar, &manifest],
+            ExportFormat::Json => vec![&manifest],
+            ExportFormat::Csv | ExportFormat::Edl => vec![&sidecar],
+        };
+        for path in planned {
             crate::container_recording::validate_safe_new_output_path(path)?;
             reject_case_insensitive_existing_output(path)?;
         }
@@ -2254,7 +2347,7 @@ fn transcode(
     progress(0.)?;
     let source = read_source(src, export)?;
     if source.is_audio_only() {
-        return run_audio_only(src, out, p, req, &source, export, sidecars, &xml, &manifest, progress);
+        return run_audio_only(src, out, p, req, &source, export, sidecars, format, progress);
     }
     let (w, h) = (source.width, source.height);
     if w == 0 || h == 0 || source.ends.is_empty() {
@@ -2264,17 +2357,12 @@ fn transcode(
     let frames = clock
         .frame(*source.ends.last().unwrap(), source.scale)?
         .max(1);
-    if frames > u64::from(u32::MAX)
-        || req.start_frame.checked_add(frames).is_none()
-        || req.start_frame > u64::from(u32::MAX)
-    {
-        return Err("Timeline exceeds XML frame range".into());
-    }
-    if sidecars {
-        let end = req
-            .start_frame
-            .checked_add(frames)
-            .ok_or("Timeline exceeds XML frame range")?;
+    let end = req
+        .start_frame
+        .checked_add(frames)
+        .ok_or("Timeline frame range overflows 64-bit counter")?;
+    if sidecars && format.uses_xml_units() {
+        // `xmeml` version 5 integer frame/duration fields are 32-bit (0..=u32::MAX).
         clock.xml_units(frames)?;
         clock.xml_units(req.start_frame)?;
         clock.xml_units(end)?;
@@ -2431,11 +2519,7 @@ fn transcode(
         receipt["achieved_kbps"] = json!(measured.achieved_bitrate_kbps);
     }
     if sidecars {
-        let (doc, json) = seq.render(media, &receipt)?;
-        publication.write(&xml, &doc)?;
-        publication.write(&manifest, &json)?;
-        receipt["xml"] = json!(xml);
-        receipt["manifest"] = json!(manifest);
+        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, p, req)?;
     }
     progress(1.)?;
     publication.created.clear();
@@ -2451,8 +2535,7 @@ fn run_audio_only(
     source: &Source,
     export: bool,
     sidecars: bool,
-    xml: &Path,
-    manifest: &Path,
+    format: ExportFormat,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<Value> {
     let media = if export { src } else { out };
@@ -2507,17 +2590,12 @@ fn run_audio_only(
     }
     let timeline_ms = (timeline_secs * 1000.0).round().max(1.0) as u64;
     let frames = clock.frame(timeline_ms, 1000)?.max(1);
-    if frames > u64::from(u32::MAX)
-        || req.start_frame.checked_add(frames).is_none()
-        || req.start_frame > u64::from(u32::MAX)
-    {
-        return Err("Timeline exceeds XML frame range".into());
-    }
-    if sidecars {
-        let end = req
-            .start_frame
-            .checked_add(frames)
-            .ok_or("Timeline exceeds XML frame range")?;
+    let end = req
+        .start_frame
+        .checked_add(frames)
+        .ok_or("Timeline frame range overflows 64-bit counter")?;
+    if sidecars && format.uses_xml_units() {
+        // `xmeml` version 5 integer frame/duration fields are 32-bit (0..=u32::MAX).
         clock.xml_units(frames)?;
         clock.xml_units(req.start_frame)?;
         clock.xml_units(end)?;
@@ -2633,11 +2711,7 @@ fn run_audio_only(
         receipt["achieved_kbps"] = json!(measured.achieved_bitrate_kbps);
     }
     if sidecars {
-        let (doc, json) = seq.render(media, &receipt)?;
-        publication.write(xml, &doc)?;
-        publication.write(manifest, &json)?;
-        receipt["xml"] = json!(xml);
-        receipt["manifest"] = json!(manifest);
+        write_sidecars(&mut publication, out, &seq, media, &mut receipt, format, p, req)?;
     }
     progress(1.)?;
     publication.created.clear();

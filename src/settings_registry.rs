@@ -7870,7 +7870,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "conversion_profiles",
-        "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
+        "Batch conversion profiles and NLE marker sidecars (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference, export_format, csv_delimiter, export_frame_rate). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems; markers as standard XML plus JSON manifest, JSON manifest only, streamed CSV or EDL",
         "{}",
     ),
     (

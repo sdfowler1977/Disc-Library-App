@@ -8098,6 +8098,8 @@ pub fn help() -> String {
 --conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
 --convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
 --conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
+--conversion-profiles export '{"source":"movie.mov","output":"sidecars","export_format":"csv","csv_delimiter":"semicolon"}'
+--conversion-profiles export '{"source":"movie.mov","export_format":"edl","export_frame_rate":[30000,1001]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'

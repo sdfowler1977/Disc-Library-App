@@ -513,13 +513,14 @@ fn cli_convert(a: &[String]) -> R<String> {
     crate::engine_cli::sync_memory_budget_settings()?;
     let src=std::path::absolute(arg(2)?).msg()?;
     let dst=std::path::absolute(arg(3)?).msg()?;
-    const PROFILE_FLAGS: [&str; 27] = [
+    const PROFILE_FLAGS: [&str; 30] = [
         "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
         "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
         "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
         "--cfr", "--drop-frame", "--sidecars", "--detect-scenes", "--scene-threshold",
         "--audio-codec", "--audio-bit-depth", "--audio-bitrate-kbps", "--audio-sample-rate",
-        "--audio-offset-ms", "--drift-ppm", "--stems",
+        "--audio-offset-ms", "--drift-ppm", "--stems", "--export-format", "--csv-delimiter",
+        "--export-frame-rate",
     ];
     if a[4..].iter().any(|v| PROFILE_FLAGS.contains(&v.as_str())) {
         let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
@@ -529,7 +530,7 @@ fn cli_convert(a: &[String]) -> R<String> {
             let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
             let norm = key.replace('-', "_");
             match norm.as_str() {
-                "profile"|"reference"=>{
+                "profile"|"reference"|"export_format"|"csv_delimiter"=>{
                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
                     request[norm]=serde_json::json!(value);
                 }
@@ -598,6 +599,13 @@ fn cli_convert(a: &[String]) -> R<String> {
                         serde_json::json!([num, den])
                     };
                     cli_overrides.insert("cfr".into(), v);
+                }
+                "export_frame_rate"=>{
+                    if request.get("export_frame_rate").is_some() {return Err("Duplicate --export-frame-rate".into());}
+                    let (n, d) = value.split_once('/').unwrap_or((value, "1"));
+                    let num = n.trim().parse::<u32>().map_err(|_|"--export-frame-rate: invalid numerator")?;
+                    let den = d.trim().parse::<u32>().map_err(|_|"--export-frame-rate: invalid denominator")?;
+                    request["export_frame_rate"]=serde_json::json!([num, den]);
                 }
                 "stems"=>{
                     if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}

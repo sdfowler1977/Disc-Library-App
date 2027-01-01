@@ -14018,10 +14018,22 @@ fn operation_result_lines(
                     );
                 }
             }
+            if let Some(count) = resp.get("exported") {
+                lines.push(format!("{count} exported · {} failed", resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(
+                        &mut lines,
+                        format!("{} · {}", err["source"].as_str()?, err["error"].as_str()?),
+                    );
+                }
+            }
             for key in ["media", "xml", "manifest"] {
                 if let Some(path) = resp[key].as_str() {
                     push_wrapped(&mut lines, path.to_owned());
                 }
+            }
+            if let Some(path) = resp["marker_export"]["file"].as_str() {
+                push_wrapped(&mut lines, path.to_owned());
             }
             return Some((lines, "Conversion profiles"));
         }
@@ -15982,8 +15994,19 @@ impl OperationPanel {
                 "drift_ppm",
                 "stems",
             ];
+            let export_format = self.display_choice("export_format");
+            let sidecars_disabled = self.action == "apply" && self.field("sidecars") == "false";
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
+                let format_visible = match key {
+                    "export_format" => !sidecars_disabled,
+                    "csv_delimiter" => !sidecars_disabled && export_format == "csv",
+                    "export_frame_rate" => !sidecars_disabled && export_format == "edl",
+                    _ => true,
+                };
+                if !format_visible {
+                    return false;
+                }
                 match self.action {
                     "save" => matches!(key, "profile" | "name") || OVERRIDE_KEYS.contains(&key),
                     "validate" => key == "profile" || OVERRIDE_KEYS.contains(&key),
@@ -15995,11 +16018,14 @@ impl OperationPanel {
                             | "source"
                             | "output"
                             | "start_frame"
+                            | "workers"
                             | "markers"
                             | "drop_frame"
-                            | "sidecars"
                             | "detect_scenes"
                             | "scene_threshold"
+                            | "export_format"
+                            | "csv_delimiter"
+                            | "export_frame_rate"
                     ),
                     _ => false,
                 }
@@ -16708,6 +16734,12 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "conversion_profiles" {
+            match key {
+                "export_format" => "xml",
+                "csv_delimiter" => "comma",
+                _ => "",
+            }
         } else {
             raw
         }
@@ -17942,6 +17974,33 @@ impl OperationPanel {
                     overrides.insert("cfr".into(), serde_json::json!([num, den]));
                 }
             }
+            if self.action == "apply" && self.field("sidecars") == "false" {
+                values.remove("export_format");
+                values.remove("csv_delimiter");
+                values.remove("export_frame_rate");
+            } else {
+                let export_format = self.display_choice("export_format");
+                if export_format != "csv" {
+                    values.remove("csv_delimiter");
+                }
+                if export_format != "edl" {
+                    values.remove("export_frame_rate");
+                }
+            }
+            if let Some(val) = values.remove("export_frame_rate") {
+                if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+                    let num = n
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate numerator")?;
+                    let den = d
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid export frame rate denominator")?;
+                    values.insert("export_frame_rate".into(), serde_json::json!([num, den]));
+                }
+            }
             for key in [
                 "target_kbps",
                 "max_kbps",
@@ -18004,7 +18063,7 @@ impl OperationPanel {
             {
                 values.insert("overrides".into(), OperationValue::Object(overrides));
             }
-            if self.action != "apply" {
+            if !matches!(self.action, "apply" | "export") {
                 values.remove("workers");
             }
         }
@@ -25755,6 +25814,8 @@ impl App {
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
+                        ("conversion_profiles", "export_format") => "Export format".into(),
+                        ("conversion_profiles", "csv_delimiter") => "CSV delimiter".into(),
                         ("live_private_data_redaction", "style") => "Mask style".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
@@ -25835,7 +25896,9 @@ impl App {
                         && key == "voice_preset"
                         && col >= 320)
                     || (self.operation.kind == "preview_viewport" && key == "fit")
-                    || (self.operation.kind == "posterize_effect" && key == "accelerator");
+                    || (self.operation.kind == "posterize_effect" && key == "accelerator")
+                    || (self.operation.kind == "conversion_profiles"
+                        && matches!(key, "export_format" | "csv_delimiter"));
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
                     let next = choices
@@ -26214,6 +26277,26 @@ impl App {
                         match *choice {
                             "studio_json" => "Studio JSON",
                             "interchange_json" => "Interchange JSON",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "conversion_profiles"
+                        && key == "export_format"
+                    {
+                        match *choice {
+                            "xml" => "XML",
+                            "json" => "JSON",
+                            "csv" => "CSV",
+                            "edl" => "EDL",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "conversion_profiles"
+                        && key == "csv_delimiter"
+                    {
+                        match *choice {
+                            "comma" => "Comma",
+                            "semicolon" => "Semi",
+                            "tab" => "Tab",
+                            "pipe" => "Pipe",
                             other => other,
                         }
                     } else {
@@ -26792,6 +26875,10 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "conversion_profiles"
+                    && key == "export_frame_rate"
+                {
+                    "EDL frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -31905,6 +31992,94 @@ mod operation_tests {
             payload["macros"][0]["steps"][0]["operation"]["scene"],
             "Main"
         );
+    }
+    #[test]
+    fn conversion_profiles_export_action_exposes_only_wired_sidecar_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("conversion-export-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:conversion_profiles").unwrap();
+        app.action("op:action:apply").unwrap();
+        let apply_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(apply_keys.contains(&"sidecars"), "{apply_keys:?}");
+        assert!(apply_keys.contains(&"export_format"), "{apply_keys:?}");
+        assert!(!apply_keys.contains(&"csv_delimiter"), "{apply_keys:?}");
+        assert!(!apply_keys.contains(&"export_frame_rate"), "{apply_keys:?}");
+
+        app.action("op:choice:sidecars:false").unwrap();
+        let no_sidecar_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!no_sidecar_keys.contains(&"export_format"), "{no_sidecar_keys:?}");
+        assert!(!no_sidecar_keys.contains(&"csv_delimiter"), "{no_sidecar_keys:?}");
+        assert!(!no_sidecar_keys.contains(&"export_frame_rate"), "{no_sidecar_keys:?}");
+
+        app.action("op:action:export").unwrap();
+        let export_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!export_keys.contains(&"sidecars"), "{export_keys:?}");
+        assert!(export_keys.contains(&"drop_frame"), "{export_keys:?}");
+        assert!(export_keys.contains(&"export_format"), "{export_keys:?}");
+        assert!(!export_keys.contains(&"csv_delimiter"), "{export_keys:?}");
+        assert!(!export_keys.contains(&"export_frame_rate"), "{export_keys:?}");
+
+        // Export format renders as a segmented button group on page 0.
+        app.draw(&mut canvas);
+        for fmt in ["xml", "json", "csv", "edl"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == format!("op:choice:export_format:{fmt}")),
+                "missing segmented button for export_format:{fmt}"
+            );
+        }
+
+        // Selecting CSV reveals only csv_delimiter and renders it as segmented buttons.
+        app.action("op:choice:export_format:csv").unwrap();
+        let csv_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(csv_keys.contains(&"csv_delimiter"), "{csv_keys:?}");
+        assert!(!csv_keys.contains(&"export_frame_rate"), "{csv_keys:?}");
+        app.action("op:choice:csv_delimiter:semicolon").unwrap();
+
+        // Switching to EDL hides csv_delimiter, reveals export_frame_rate, and omits stale csv_delimiter.
+        app.action("op:field:source").unwrap();
+        app.input("/media/show.mp4");
+        app.action("op:choice:export_format:edl").unwrap();
+        let edl_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|f| f.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(!edl_keys.contains(&"csv_delimiter"), "{edl_keys:?}");
+        assert!(edl_keys.contains(&"export_frame_rate"), "{edl_keys:?}");
+        app.action("op:choice:drop_frame:false").unwrap();
+        app.action("op:field:export_frame_rate").unwrap();
+        app.input("30000/1001");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "export");
+        assert_eq!(payload["export_format"], "edl");
+        assert_eq!(payload["export_frame_rate"], serde_json::json!([30000, 1001]));
+        assert!(payload.get("csv_delimiter").is_none(), "{payload}");
+        assert_eq!(payload["overrides"]["drop_frame"], false);
+        assert!(payload["overrides"].get("sidecars").is_none(), "{payload}");
     }
     #[test]
     fn the_nested_sequences_control_builds_its_placement_payload() {
