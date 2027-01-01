@@ -15,6 +15,16 @@ use std::sync::Mutex;
 static IN_FLIGHT: Mutex<u64> = Mutex::new(0);
 const WORKSPACE: u64 = 512 << 10;
 
+/// Default Standard-mode streaming I/O chunk size (64 KiB): exact multiple of
+/// the 64-byte SHA-256 block size (FIPS 180-4) and 4 KiB page size. Overridable
+/// at runtime via `compute.io_chunk_bytes`.
+pub const STANDARD_IO_CHUNK_BYTES: usize = 64 << 10;
+
+/// Default Performance-mode streaming I/O chunk size (1 MiB), matching
+/// `memory_budget::BudgetPolicy::runtime_limits` (`delivery_chunk_bytes(&policy, 1 << 20)`).
+/// Overridable at runtime via `compute.io_chunk_bytes` and lifted in YOLO mode.
+pub const PERFORMANCE_IO_CHUNK_BYTES: usize = 1 << 20;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Profile {
     pub mode: ResourceMode,
@@ -65,11 +75,11 @@ impl Profile {
                 cores,
             ));
         let auto_performance_workers = (cores - cores / 4).max(1);
-        let default_io = memory_budget::delivery_chunk_bytes(&policy, 1 << 20);
+        let default_io = memory_budget::delivery_chunk_bytes(&policy, PERFORMANCE_IO_CHUNK_BYTES);
         let (workers, io_bytes) = match mode {
             ResourceMode::Standard => (
                 parallel_encodes.unwrap_or(auto_standard_workers).max(1),
-                io_chunk_bytes.unwrap_or(64 << 10).max(1),
+                io_chunk_bytes.unwrap_or(STANDARD_IO_CHUNK_BYTES).max(1),
             ),
             ResourceMode::Performance => (
                 parallel_encodes.unwrap_or(auto_performance_workers).max(1),

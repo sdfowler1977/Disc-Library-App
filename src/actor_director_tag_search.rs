@@ -9,12 +9,14 @@ use crate::library_search::{
     field_selection_for, refresh_mode_for, SearchDoc, SearchIndex, INDEX_CACHE_FILE,
 };
 use disc_library::actor_director_search_core::{
-    dedupe_names, expand_url_template, fetch_multiple_sources_concurrent, name_matches,
-    normalize_title_key, parse_nfo_credits, plan_apply_credits, split_credit_names,
+    dedupe_names, encode_sources_json, expand_url_template, fetch_multiple_sources_concurrent,
+    fetch_online_records_streaming, load_metadata_credentials, lock_metadata_credentials,
+    metadata_source_secret_ref, name_matches, normalize_title_key, parse_nfo_credits,
+    plan_apply_credits, redact_credential_text, save_metadata_credentials, split_credit_names,
     validate_conflict_policy, validate_match_mode, validate_role, validate_source_format,
     validate_source_url, validate_sources_json, write_nfo_credits_sidecar, ConcurrentFetchEvent,
     ConcurrentFetchStats, CreditEditRecord, CreditEntry, CreditsStore, MetadataFetchTask,
-    MetadataSource, OnlineTitleRecord,
+    MetadataSource, OnlineTitleRecord, ProtectedCredential,
 };
 pub use disc_library::actor_director_search_core::{
     SearchStreamEvent, ACTIONS, CONFLICT_POLICIES, CREDITS_STORE_FILE, DEFAULT_TIMEOUT_MS,
@@ -134,6 +136,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "auth_header",
             "source_auth_token",
             "auth_token",
+            "clear_auth_token",
             "timeout_ms",
             "enabled",
         ],
@@ -258,7 +261,12 @@ pub fn operation_streaming(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "search".to_owned());
-    match action.as_str() {
+    let request_secret = input
+        .get("source_auth_token")
+        .or_else(|| input.get("auth_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let outcome = match action.as_str() {
         "search" => search_action(input, config, cancel, on_event),
         "online_search" => online_search_action(input, config, cancel, on_event),
         "apply_credits" => apply_credits_action(input, config, false),
@@ -271,7 +279,11 @@ pub fn operation_streaming(
             "Unknown {NAME} action {other:?}; use {}",
             ACTIONS.join(", ")
         )),
-    }
+    };
+    outcome.map_err(|err| match request_secret {
+        Some(secret) => redact_credential_text(&err, &[secret]),
+        None => err,
+    })
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> R<()> {
@@ -928,9 +940,77 @@ fn parse_metadata_sources_input(input: &Value) -> R<Option<Vec<String>>> {
     }
 }
 
-/// Resolve configured online metadata sources from request overrides and
-/// runtime settings (`library.credits.sources_json`, `library.credits.metadata_source`).
-fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
+/// One resolved online metadata source plus any scoped credential error.
+struct ResolvedOnlineSource {
+    source: MetadataSource,
+    credential_error: Option<String>,
+}
+
+/// Hydrate saved protected credentials from the encrypted vault onto
+/// configured metadata sources. Any vault error or missing stored token is
+/// scoped to the affected authenticated source(s) so unauthenticated sources
+/// and local catalog search continue to work.
+fn hydrate_resolved_sources(sources: Vec<MetadataSource>) -> Vec<ResolvedOnlineSource> {
+    let needs_vault = sources
+        .iter()
+        .any(|s| s.auth_token.is_none() && (s.has_auth_token || s.auth_token_ref.is_some()));
+    let vault_result = if needs_vault {
+        let data_dir = crate::queue::home();
+        lock_metadata_credentials(&data_dir)
+            .and_then(|_lock| load_metadata_credentials(&data_dir))
+    } else {
+        Ok(BTreeMap::new())
+    };
+    sources
+        .into_iter()
+        .map(|mut source| {
+            if source.auth_token.is_some()
+                || (!source.has_auth_token && source.auth_token_ref.is_none())
+            {
+                return ResolvedOnlineSource {
+                    source,
+                    credential_error: None,
+                };
+            }
+            match &vault_result {
+                Ok(secrets) => {
+                    let primary_ref = source.secret_ref_key();
+                    let fallback_ref = metadata_source_secret_ref(&source.name);
+                    if let Some(secret) = secrets
+                        .get(&primary_ref)
+                        .or_else(|| secrets.get(&fallback_ref))
+                        .filter(|s| !s.is_empty())
+                    {
+                        source.auth_token = Some(ProtectedCredential::new(secret));
+                        source.has_auth_token = true;
+                        ResolvedOnlineSource {
+                            source,
+                            credential_error: None,
+                        }
+                    } else {
+                        let name = source.name.clone();
+                        ResolvedOnlineSource {
+                            source,
+                            credential_error: Some(format!(
+                                "{NAME}: stored credential for metadata source {name:?} is missing from the protected credential store; save it again with action 'sources'"
+                            )),
+                        }
+                    }
+                }
+                Err(err) => ResolvedOnlineSource {
+                    source,
+                    credential_error: Some(err.clone()),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Resolve configured online metadata sources from request overrides, runtime
+/// settings (`library.credits.sources_json`, `library.credits.metadata_source`),
+/// an explicit per-request `metadata_sources` list, and the encrypted
+/// credential vault.
+fn resolve_online_sources(input: &Value) -> R<Vec<ResolvedOnlineSource>> {
     let configured = validate_sources_json(&setting_text("library.credits.sources_json"))?;
     let default_source_setting = setting_text("library.credits.metadata_source");
     let req_source_url = opt_str(input, "source_url")?;
@@ -941,7 +1021,17 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
         None => None,
     };
     let req_auth_header = opt_str(input, "source_auth_header")?.map(str::to_owned);
-    let req_auth_token = opt_str(input, "source_auth_token")?.map(str::to_owned);
+    let req_auth_token = match opt_str(input, "source_auth_token")? {
+        Some(tok) => {
+            if tok.chars().any(char::is_control) {
+                return Err(format!(
+                    "{NAME}: source_auth_token cannot contain control characters"
+                ));
+            }
+            Some(ProtectedCredential::new(tok))
+        }
+        None => None,
+    };
     let req_timeout_ms = opt_u64(input, "timeout_ms")?;
     if req_timeout_ms == Some(0) {
         return Err(format!("{NAME}: timeout_ms must be greater than zero"));
@@ -959,8 +1049,9 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
             if req_auth_header.is_some() {
                 src.auth_header = req_auth_header.clone();
             }
-            if req_auth_token.is_some() {
-                src.auth_token = req_auth_token.clone();
+            if let Some(token) = req_auth_token.clone() {
+                src.has_auth_token = true;
+                src.auth_token = Some(token);
             }
             if req_timeout_ms.is_some() {
                 src.timeout_ms = req_timeout_ms;
@@ -978,6 +1069,8 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
                 url_template: selector.to_owned(),
                 format: req_format.clone().unwrap_or_else(|| "auto".to_owned()),
                 auth_header: req_auth_header.clone(),
+                has_auth_token: req_auth_token.is_some(),
+                auth_token_ref: None,
                 auth_token: req_auth_token.clone(),
                 timeout_ms: req_timeout_ms,
                 enabled: true,
@@ -987,55 +1080,70 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
             "{NAME}: unknown metadata_source {selector:?}; configure it in library.credits.sources_json or supply source_url"
         ))
     };
+    let mut push_unique =
+        |source: MetadataSource,
+         resolved: &mut Vec<MetadataSource>,
+         seen: &mut std::collections::HashSet<String>| {
+            let key = format!(
+                "{}::{}",
+                source.name.to_ascii_lowercase(),
+                source.url_template
+            );
+            if seen.insert(key) {
+                resolved.push(source);
+            }
+        };
 
     // 1. Explicit multi-source list in `metadata_sources` (names or direct URLs).
     if let Some(selectors) = req_source_list {
-        let mut resolved = Vec::new();
+        let mut resolved: Vec<MetadataSource> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(url) = req_source_url {
             validate_source_url(url)?;
-            let src = MetadataSource {
-                name: req_source_name.unwrap_or("custom").to_owned(),
-                url_template: url.to_owned(),
-                format: req_format.clone().unwrap_or_else(|| "auto".to_owned()),
-                auth_header: req_auth_header.clone(),
-                auth_token: req_auth_token.clone(),
-                timeout_ms: req_timeout_ms,
-                enabled: true,
-            };
-            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
-            if seen.insert(key) {
-                resolved.push(src);
-            }
+            push_unique(
+                MetadataSource {
+                    name: req_source_name.unwrap_or("custom").to_owned(),
+                    url_template: url.to_owned(),
+                    format: req_format.clone().unwrap_or_else(|| "auto".to_owned()),
+                    auth_header: req_auth_header.clone(),
+                    has_auth_token: req_auth_token.is_some(),
+                    auth_token_ref: None,
+                    auth_token: req_auth_token.clone(),
+                    timeout_ms: req_timeout_ms,
+                    enabled: true,
+                },
+                &mut resolved,
+                &mut seen,
+            );
         } else if let Some(selector) = req_source_name {
             let src = resolve_selector(selector, "configured".to_owned())?;
-            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
-            if seen.insert(key) {
-                resolved.push(src);
-            }
+            push_unique(src, &mut resolved, &mut seen);
         }
         for (idx, selector) in selectors.iter().enumerate() {
             let fallback = format!("source_{}", idx + 1);
             let src = resolve_selector(selector, fallback)?;
-            let key = format!("{}::{}", src.name.to_ascii_lowercase(), src.url_template);
-            if seen.insert(key) {
-                resolved.push(src);
-            }
+            push_unique(src, &mut resolved, &mut seen);
         }
-        return Ok(resolved);
+        return Ok(hydrate_resolved_sources(resolved));
     }
 
     // 2. Explicit ad-hoc source_url in the request.
     if let Some(url) = req_source_url {
         validate_source_url(url)?;
-        return Ok(vec![MetadataSource {
-            name: req_source_name.unwrap_or("custom").to_owned(),
-            url_template: url.to_owned(),
-            format: req_format.unwrap_or_else(|| "auto".to_owned()),
-            auth_header: req_auth_header,
-            auth_token: req_auth_token,
-            timeout_ms: req_timeout_ms,
-            enabled: true,
+        let has_auth_token = req_auth_token.is_some();
+        return Ok(vec![ResolvedOnlineSource {
+            source: MetadataSource {
+                name: req_source_name.unwrap_or("custom").to_owned(),
+                url_template: url.to_owned(),
+                format: req_format.unwrap_or_else(|| "auto".to_owned()),
+                auth_header: req_auth_header,
+                has_auth_token,
+                auth_token_ref: None,
+                auth_token: req_auth_token,
+                timeout_ms: req_timeout_ms,
+                enabled: true,
+            },
+            credential_error: None,
         }]);
     }
 
@@ -1045,7 +1153,8 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
         (!s.is_empty()).then_some(s)
     });
     if let Some(selector) = wanted {
-        return Ok(vec![resolve_selector(selector, "configured".to_owned())?]);
+        let src = resolve_selector(selector, "configured".to_owned())?;
+        return Ok(hydrate_resolved_sources(vec![src]));
     }
 
     // 4. All enabled sources in `library.credits.sources_json`.
@@ -1059,7 +1168,7 @@ fn resolve_online_sources(input: &Value) -> R<Vec<MetadataSource>> {
             src
         })
         .collect();
-    Ok(enabled)
+    Ok(hydrate_resolved_sources(enabled))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,8 +1333,21 @@ fn search_action(
             }
             Ok(sources) => {
                 let total_sources = sources.len();
+                let mut fetchable: Vec<MetadataSource> = Vec::new();
+                for resolved in sources {
+                    let source = resolved.source;
+                    if let Some(err_msg) = resolved.credential_error {
+                        on_event(&SearchStreamEvent::SourceError {
+                            source: source.name.clone(),
+                            error: err_msg.clone(),
+                        })?;
+                        source_errors.push(json!({"source": source.name, "error": err_msg}));
+                        continue;
+                    }
+                    fetchable.push(source);
+                }
                 let (queried, results, errors, stats_out) = execute_online_sources_concurrent(
-                    &sources,
+                    &fetchable,
                     &criteria,
                     &title_map,
                     timeout_ms,
@@ -1236,7 +1358,7 @@ fn search_action(
                 )?;
                 queried_sources = queried;
                 online_results = results;
-                source_errors = errors;
+                source_errors.extend(errors);
                 fetch_stats = stats_out;
                 online_status = if source_errors.is_empty() {
                     "queried"
@@ -1330,9 +1452,24 @@ fn online_search_action(
     let title_map = build_local_title_map(&local_items);
 
     let mut streamed_count = 0usize;
-    let (queried_sources, online_results, source_errors, fetch_stats) =
+    let total_sources = sources.len();
+    let mut source_errors: Vec<Value> = Vec::new();
+    let mut fetchable: Vec<MetadataSource> = Vec::new();
+    for resolved in sources {
+        let source = resolved.source;
+        if let Some(err_msg) = resolved.credential_error {
+            on_event(&SearchStreamEvent::SourceError {
+                source: source.name.clone(),
+                error: err_msg.clone(),
+            })?;
+            source_errors.push(json!({"source": source.name, "error": err_msg}));
+            continue;
+        }
+        fetchable.push(source);
+    }
+    let (queried_sources, online_results, fetch_errors, fetch_stats) =
         execute_online_sources_concurrent(
-            &sources,
+            &fetchable,
             &criteria,
             &title_map,
             timeout_ms,
@@ -1341,9 +1478,10 @@ fn online_search_action(
             &mut streamed_count,
             on_event,
         )?;
+    source_errors.extend(fetch_errors);
 
     // If every targeted online source failed, return a scoped error truthfully.
-    if source_errors.len() == sources.len() {
+    if source_errors.len() == total_sources {
         let first_err = source_errors[0]["error"]
             .as_str()
             .unwrap_or("Online metadata source failed");
@@ -1572,23 +1710,29 @@ fn sources_action(input: &Value) -> R<Value> {
     let sub = opt_str(input, "source_action")?
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "list".to_owned());
-    let mut sources = validate_sources_json(&setting_text("library.credits.sources_json"))?;
     match sub.as_str() {
-        "list" => Ok(json!({
-            "action": "sources",
-            "source_action": "list",
-            "default_source": setting_text("library.credits.metadata_source"),
-            "online_enabled_default": setting_bool("library.credits.online_enabled", false),
-            "timeout_ms": setting_u64("library.credits.timeout_ms", DEFAULT_TIMEOUT_MS),
-            "source_workers": setting_u64("library.credits.source_workers", 0),
-            "count": sources.len(),
-            "sources": sources.iter().map(MetadataSource::public_json).collect::<Vec<_>>(),
-        })),
+        "list" => {
+            let sources = validate_sources_json(&setting_text("library.credits.sources_json"))?;
+            Ok(json!({
+                "action": "sources",
+                "source_action": "list",
+                "credential_protection": "encrypted_vault",
+                "default_source": setting_text("library.credits.metadata_source"),
+                "online_enabled_default": setting_bool("library.credits.online_enabled", false),
+                "timeout_ms": setting_u64("library.credits.timeout_ms", DEFAULT_TIMEOUT_MS),
+                "source_workers": setting_u64("library.credits.source_workers", 0),
+                "count": sources.len(),
+                "sources": sources.iter().map(MetadataSource::public_json).collect::<Vec<_>>(),
+            }))
+        }
         "add" | "upsert" => {
             let name = opt_str(input, "source_name")?
                 .or(opt_str(input, "name")?)
                 .ok_or_else(|| format!("{NAME}: sources add requires source_name (or name)"))?
                 .to_owned();
+            if name.chars().any(char::is_control) {
+                return Err(format!("{NAME}: source_name cannot contain control characters"));
+            }
             let url_template = opt_str(input, "source_url")?
                 .or(opt_str(input, "url_template")?)
                 .ok_or_else(|| {
@@ -1603,39 +1747,106 @@ fn sources_action(input: &Value) -> R<Value> {
             let auth_header = opt_str(input, "source_auth_header")?
                 .or(opt_str(input, "auth_header")?)
                 .map(str::to_owned);
-            let auth_token = opt_str(input, "source_auth_token")?
+            if let Some(ref h) = auth_header {
+                if h.chars()
+                    .any(|c| c.is_control() || c == ':' || c.is_whitespace())
+                {
+                    return Err(format!("{NAME}: source_auth_header is invalid"));
+                }
+            }
+            let provided_token = match opt_str(input, "source_auth_token")?
                 .or(opt_str(input, "auth_token")?)
-                .map(str::to_owned);
+            {
+                Some(tok) => {
+                    if tok.chars().any(char::is_control) {
+                        return Err(format!(
+                            "{NAME}: source_auth_token cannot contain control characters"
+                        ));
+                    }
+                    Some(ProtectedCredential::new(tok))
+                }
+                None => None,
+            };
+            let clear_auth_token = opt_bool(input, "clear_auth_token")?.unwrap_or(false);
             let timeout_ms = opt_u64(input, "timeout_ms")?;
             if timeout_ms == Some(0) {
                 return Err(format!("{NAME}: timeout_ms must be greater than zero"));
             }
             let enabled = opt_bool(input, "enabled")?.unwrap_or(true);
+
+            // Hold studio.lock -> metadata_credentials.lock in canonical order
+            // so concurrent CLI / RPC / GUI operations cannot race or deadlock.
+            let _studio_lock = crate::engine_cli::lock_studio_settings()?;
+            let data_dir = crate::queue::home();
+            let mut reg = crate::engine_cli::runtime_settings()?;
+            let mut sources = validate_sources_json(
+                &reg.get_text("library.credits.sources_json")
+                    .unwrap_or_default(),
+            )?;
+            let existing_pos = sources
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&name));
+            let existing_ref = existing_pos
+                .and_then(|pos| sources[pos].auth_token_ref.clone())
+                .filter(|r| !r.trim().is_empty());
+            let canonical_ref = metadata_source_secret_ref(&name);
+            let ref_key = existing_ref.unwrap_or_else(|| canonical_ref.clone());
+
+            let (has_auth_token, auth_token_ref) = if clear_auth_token {
+                let _cred_lock = lock_metadata_credentials(&data_dir)?;
+                let mut secrets = load_metadata_credentials(&data_dir)?;
+                let removed_primary = secrets.remove(&ref_key).is_some();
+                let removed_canonical = secrets.remove(&canonical_ref).is_some();
+                if removed_primary || removed_canonical {
+                    save_metadata_credentials(&data_dir, &secrets)?;
+                }
+                (false, None)
+            } else if let Some(ref token) = provided_token {
+                let _cred_lock = lock_metadata_credentials(&data_dir)?;
+                let mut secrets = load_metadata_credentials(&data_dir)?;
+                secrets.insert(ref_key.clone(), token.expose().to_owned());
+                save_metadata_credentials(&data_dir, &secrets)?;
+                (true, Some(ref_key))
+            } else if let Some(pos) = existing_pos {
+                // Preserve any previously saved credential when updating source fields.
+                if sources[pos].has_auth_token || sources[pos].auth_token_ref.is_some() {
+                    (true, Some(ref_key))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            };
+
             let entry = MetadataSource {
                 name: name.clone(),
                 url_template,
                 format,
                 auth_header,
-                auth_token,
+                has_auth_token,
+                auth_token_ref,
+                auth_token: None,
                 timeout_ms,
                 enabled,
             };
-            if let Some(pos) = sources
-                .iter()
-                .position(|s| s.name.eq_ignore_ascii_case(&name))
-            {
+            if let Some(pos) = existing_pos {
                 sources[pos] = entry;
             } else {
                 sources.push(entry);
             }
-            let encoded = serde_json::to_string(&sources)
-                .map_err(|e| format!("{NAME}: encoding metadata sources: {e}"))?;
+            let encoded = encode_sources_json(&sources)?;
             // Validate round-trip before saving to the settings registry.
             let _ = validate_sources_json(&encoded)?;
-            save_sources_setting(&encoded)?;
+            reg.set_user(
+                "library.credits.sources_json",
+                crate::settings_registry::SettingValue::Text(encoded),
+            )
+            .map_err(|e| e.to_string())?;
+            crate::engine_cli::save_studio_settings_unlocked(&reg, &data_dir)?;
             Ok(json!({
                 "action": "sources",
                 "source_action": "add",
+                "credential_protection": "encrypted_vault",
                 "name": name,
                 "count": sources.len(),
                 "sources": sources.iter().map(MetadataSource::public_json).collect::<Vec<_>>(),
@@ -1645,21 +1856,51 @@ fn sources_action(input: &Value) -> R<Value> {
             let name = opt_str(input, "source_name")?
                 .or(opt_str(input, "name")?)
                 .ok_or_else(|| format!("{NAME}: sources remove requires source_name (or name)"))?;
+            let _studio_lock = crate::engine_cli::lock_studio_settings()?;
+            let data_dir = crate::queue::home();
+            let mut reg = crate::engine_cli::runtime_settings()?;
+            let mut sources = validate_sources_json(
+                &reg.get_text("library.credits.sources_json")
+                    .unwrap_or_default(),
+            )?;
+            let mut removed_refs = Vec::new();
             let before = sources.len();
-            sources.retain(|s| !s.name.eq_ignore_ascii_case(name));
+            sources.retain(|s| {
+                if s.name.eq_ignore_ascii_case(name) {
+                    removed_refs.push(s.secret_ref_key());
+                    removed_refs.push(metadata_source_secret_ref(&s.name));
+                    false
+                } else {
+                    true
+                }
+            });
             if sources.len() == before {
                 return Err(format!("{NAME}: no configured metadata source named {name:?}"));
             }
-            let encoded = if sources.is_empty() {
-                String::new()
-            } else {
-                serde_json::to_string(&sources)
-                    .map_err(|e| format!("{NAME}: encoding metadata sources: {e}"))?
-            };
-            save_sources_setting(&encoded)?;
+            let encoded = encode_sources_json(&sources)?;
+            reg.set_user(
+                "library.credits.sources_json",
+                crate::settings_registry::SettingValue::Text(encoded),
+            )
+            .map_err(|e| e.to_string())?;
+            crate::engine_cli::save_studio_settings_unlocked(&reg, &data_dir)?;
+            // Best-effort vault cleanup; removing the source from settings succeeds
+            // even if a separate vault file is damaged, avoiding cascading breakage.
+            if let Ok(_cred_lock) = lock_metadata_credentials(&data_dir) {
+                if let Ok(mut secrets) = load_metadata_credentials(&data_dir) {
+                    let before_secrets = secrets.len();
+                    for r in &removed_refs {
+                        secrets.remove(r);
+                    }
+                    if secrets.len() != before_secrets {
+                        let _ = save_metadata_credentials(&data_dir, &secrets);
+                    }
+                }
+            }
             Ok(json!({
                 "action": "sources",
                 "source_action": "remove",
+                "credential_protection": "encrypted_vault",
                 "name": name,
                 "count": sources.len(),
                 "sources": sources.iter().map(MetadataSource::public_json).collect::<Vec<_>>(),
@@ -1669,16 +1910,6 @@ fn sources_action(input: &Value) -> R<Value> {
             "{NAME}: unknown source_action {other:?}; use list, add, or remove"
         )),
     }
-}
-
-fn save_sources_setting(encoded: &str) -> R<()> {
-    let mut reg = crate::engine_cli::runtime_settings()?;
-    reg.set_user(
-        "library.credits.sources_json",
-        crate::settings_registry::SettingValue::Text(encoded.to_owned()),
-    )
-    .map_err(|e| e.to_string())?;
-    crate::engine_cli::save_studio_settings(&reg)
 }
 
 fn index_action(
@@ -2145,6 +2376,9 @@ mod tests {
             "metadata_source:text",
             "metadata_sources:array",
             "source_url:text",
+            "source_auth_header:text",
+            "source_auth_token:secret",
+            "clear_auth_token:bool",
             "item:path",
             "actors:array",
             "directors:array",

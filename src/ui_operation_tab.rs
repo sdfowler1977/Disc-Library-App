@@ -30,6 +30,15 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     }
     items
 }
+pub(crate) fn is_secret_operation_field(kind: &str, key: &str) -> bool {
+    widget_list(kind, "fields")
+        .iter()
+        .any(|spec| *spec == format!("{key}:secret"))
+        || matches!(
+            key,
+            "passphrase" | "stream_key" | "backup_stream_key" | "source_auth_token"
+        )
+}
 const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
     "title:text",
     "artist:text",
@@ -13276,7 +13285,15 @@ fn operation_result_lines(
                         let name = src["name"].as_str().unwrap_or("");
                         let url = src["url_template"].as_str().unwrap_or("");
                         let fmt = src["format"].as_str().unwrap_or("auto");
-                        push_wrapped(&mut lines, format!("{name} ({fmt})   ·   {url}"));
+                        let auth_badge = if src["has_auth_token"] == true {
+                            "   ·   Protected token"
+                        } else {
+                            ""
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("{name} ({fmt})   ·   {url}{auth_badge}"),
+                        );
                     }
                 }
                 "list_edits" => {
@@ -23711,6 +23728,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
+        let secret_field = is_secret_operation_field(self.operation.kind, key);
         let browse = path_field
             && (key != "output"
                 || matches!(
@@ -23802,7 +23820,7 @@ impl App {
                 && value.chars().count() as i32 * 10 > entry_width - 16
             {
                 stereo_filename(&value)
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if secret_field {
                 "••••••••"
             } else if self.operation.kind == "audio_declipping" && path_field && !active
                 && crate::ui_font::measure_width(&value, 13, true) > entry_width - 8 {
@@ -23820,7 +23838,7 @@ impl App {
         if active {
             let shown = if value.is_empty() {
                 ""
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if secret_field {
                 "••••••••"
             } else {
                 &value
@@ -24674,6 +24692,15 @@ impl App {
                                 self.studio_settings = settings;
                             }
                             self.pro_scene_frame_cache.clear();
+                        }
+                        if self.operation.kind == crate::actor_director_tag_search::NAME
+                            && v["action"] == "sources"
+                        {
+                            if let Ok(settings) = crate::engine_cli::runtime_settings() {
+                                self.studio_settings = settings;
+                            }
+                            // Clear typed secret once saved to the encrypted vault.
+                            self.operation.fields.remove("source_auth_token");
                         }
                         if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
                             self.operation.review_source = v["source"].as_str().map(str::to_owned);
@@ -52389,6 +52416,7 @@ mod operation_tests {
     #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
         let source = data.path.join("pcx-source.mov");
         {
@@ -52468,6 +52496,26 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.action("op:choice:pixel_format:rgba32").unwrap();
         app.action("op:choice:alpha:keep").unwrap();
+        // Verify the manifest_write_buffer_bytes field is exposed on the
+        // Operations UI (paged fields) and applied to the export.
+        let mut found_buf_field = app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        if !found_buf_field {
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            found_buf_field = app
+                .hits
+                .iter()
+                .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        }
+        assert!(
+            found_buf_field,
+            "the PCX sequence panel must expose manifest_write_buffer_bytes"
+        );
+        app.action("op:field:manifest_write_buffer_bytes").unwrap();
+        app.input("4096");
         execute(&mut app, &mut canvas);
         assert!(
             output.join("frame0001.pcx").is_file(),
@@ -52483,6 +52531,11 @@ mod operation_tests {
         assert_eq!(response["alpha_written"], true);
         assert_eq!(response["pixel_format"], "rgba32");
         assert_eq!(response["frames"], 3);
+        assert!(
+            response["manifest_write_buffer_bytes"].as_u64().unwrap_or(0) > 0
+                && response["manifest_write_buffer_bytes"].as_u64().unwrap_or(u64::MAX) <= 4096,
+            "the GUI manifest_write_buffer_bytes field must govern manifest saving: {response}"
+        );
         assert_eq!(
             response["exact"], false,
             "narrowing 16-bit ProRes samples to 8-bit must not claim exact: true"
@@ -52490,16 +52543,16 @@ mod operation_tests {
 
         let bytes = std::fs::read(output.join("frame0001.pcx")).unwrap();
         let decoded = disc_library::pcx::decode(&bytes).unwrap();
-        assert_eq!(decoded.image.width, 8);
-        assert_eq!(decoded.image.height, 4);
+        assert_eq!(decoded.width(), 8);
+        assert_eq!(decoded.height(), 4);
         assert!(
-            decoded.image.alpha.is_some(),
+            decoded.alpha().is_some(),
             "the written picture carries its alpha plane"
         );
         let red = ((24_000u32 * 255 + 32768) / 65535) as u8;
         for pixel in 0..32usize {
             assert_eq!(
-                decoded.image.rgb[pixel * 3],
+                decoded.rgb()[pixel * 3],
                 red,
                 "the written picture keeps the colour of the source"
             );
@@ -56746,6 +56799,156 @@ mod operation_tests {
         assert_eq!(app.lib.search_director, "Denis Villeneuve");
         assert_eq!(app.library_search_filter_count(), 2);
         app.draw(&mut canvas);
+    }
+
+    #[test]
+    fn actor_director_tag_search_secret_widget_masks_token_protects_and_uses_credential() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("actor-director-cred-gui");
+        let secret = "gui_meta_secret_7742";
+
+        // Minimal loopback HTTP server verifying the saved protected token header.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_header = format!("X-Catalog-Token: {secret}");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains(&expected_header) {
+                    let body = serde_json::json!({
+                        "results": [{
+                            "title": "Sicario",
+                            "year": 2015,
+                            "directors": ["Denis Villeneuve"],
+                            "actors": [{"name": "Emily Blunt", "role": "Kate Macer"}]
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+                    );
+                }
+            }
+        });
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:actor_director_tag_search").unwrap();
+        app.action("op:action:sources").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(is_secret_operation_field(
+            "actor_director_tag_search",
+            "source_auth_token"
+        ));
+
+        app.action("op:field:source_action").unwrap();
+        app.input("add");
+        app.action("op:field:source_name").unwrap();
+        app.input("gui_auth_source");
+        app.action("op:field:source_url").unwrap();
+        app.input(&format!("http://127.0.0.1:{port}/auth?director={{director}}"));
+        app.action("op:field:source_format").unwrap();
+        app.input("json");
+        app.action("op:field:source_auth_header").unwrap();
+        app.input("X-Catalog-Token");
+        app.action("op:field:source_auth_token").unwrap();
+        app.input(secret);
+
+        // Focused secret field never exposes plaintext to external IMEs.
+        assert!(app.is_sensitive_text_field());
+        assert_eq!(
+            app.focused_surrounding_text(),
+            Some(disc_library::text_input::SurroundingText::empty())
+        );
+        app.draw(&mut canvas);
+
+        // Execute `sources` add through the Operations UI.
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains(secret),
+            "Operations UI result must never echo source_auth_token: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.field("source_auth_token").is_empty(),
+            "source_auth_token field must be cleared from UI memory after saving"
+        );
+        let (lines, _) = operation_result_lines(
+            "actor_director_tag_search",
+            app.operation.last_response.as_ref(),
+            "",
+        )
+        .unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("Protected token")),
+            "sources result should indicate protected token without value: {lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains(secret)));
+
+        // Neither studio.json nor the vault file on disk holds the plaintext secret.
+        let studio_on_disk =
+            std::fs::read_to_string(data.path.join("studio.json")).unwrap_or_default();
+        assert!(!studio_on_disk.contains(secret));
+        let vault_on_disk =
+            std::fs::read(data.path.join("secrets").join("metadata_credentials.vault")).unwrap();
+        assert!(!String::from_utf8_lossy(&vault_on_disk).contains(secret));
+
+        // Settings UI editor never echoes the secret and rejects plaintext auth_token writes.
+        app.page = Page::Settings;
+        app.action("cfg:tab:5").unwrap();
+        app.draw(&mut canvas);
+        app.action("cfg:edit:library.credits.sources_json").unwrap();
+        let draft = app
+            .settings_editing
+            .as_ref()
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
+        assert!(!draft.contains(secret), "Settings editor leaked secret: {draft}");
+        app.settings_editing = None;
+        let bad_edit = app.apply_studio_json_setting(
+            "library.credits.sources_json",
+            &serde_json::json!([{
+                "name": "gui_auth_source",
+                "url_template": format!("http://127.0.0.1:{port}/auth"),
+                "auth_token": secret
+            }])
+            .to_string(),
+        );
+        let err = bad_edit.unwrap_err();
+        assert!(!err.contains(secret), "Settings UI error echoed secret: {err}");
+
+        // Execute `online_search` from the Operations UI with empty source_auth_token field:
+        // must authenticate using the saved encrypted credential from the vault.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:actor_director_tag_search").unwrap();
+        app.action("op:action:online_search").unwrap();
+        *app.operation.field_mut("director").unwrap() = "Denis Villeneuve".into();
+        *app.operation.field_mut("metadata_source").unwrap() = "gui_auth_source".into();
+        assert!(app.operation.field("source_auth_token").is_empty());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(resp["matched"], 1, "{resp}");
+        assert_eq!(resp["results"][0]["title"], "Sicario", "{resp}");
+        assert!(!app.operation.result.contains(secret));
+        server.join().unwrap();
     }
 
     #[test]

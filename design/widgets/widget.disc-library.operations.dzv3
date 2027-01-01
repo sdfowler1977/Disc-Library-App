@@ -981,7 +981,8 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint",
-        "overwrite:bool"
+        "overwrite:bool",
+        "manifest_write_buffer_bytes:uint"
       ]
     },
     "qoi_sequence": {
@@ -4069,7 +4070,8 @@
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
-        "source_auth_token:text",
+        "source_auth_token:secret",
+        "clear_auth_token:bool",
         "timeout_ms:uint",
         "item:path",
         "actors:array",

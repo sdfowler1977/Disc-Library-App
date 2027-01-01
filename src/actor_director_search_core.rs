@@ -7,10 +7,13 @@
 //! user-configured metadata source, using the product's own HTTP/1.1 and
 //! verified TLS transport without client-identifying User-Agent headers.
 
+use base64::Engine as _;
+use disc_os_ffi::pure_tls::{open_chacha20_poly1305, random_bytes, seal_chacha20_poly1305};
 use disc_os_ffi::tls_http::TlsStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -85,8 +88,79 @@ pub struct CreditEntry {
     pub role: Option<String>,
 }
 
+/// Directory under the product data folder holding protected credential files.
+pub const METADATA_SECRETS_DIR: &str = "secrets";
+
+/// Owner-only encryption key file for protected metadata credentials.
+pub const METADATA_CREDENTIALS_KEY_FILE: &str = "metadata_credentials.key";
+
+/// Authenticated-encrypted vault storing metadata source credentials.
+pub const METADATA_CREDENTIALS_VAULT_FILE: &str = "metadata_credentials.vault";
+
+/// Lock file serializing reads, migrations, and updates to the credential vault.
+pub const METADATA_CREDENTIALS_LOCK_FILE: &str = "metadata_credentials.lock";
+
+const METADATA_CREDENTIALS_AAD: &[u8] = b"disc-library:metadata-credentials";
+const METADATA_CREDENTIALS_CIPHER: &str = "chacha20-poly1305";
+
+/// In-memory credential wrapper that never prints its plaintext value in Debug
+/// output and wipes its heap bytes when dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProtectedCredential(Vec<u8>);
+
+impl ProtectedCredential {
+    pub fn new(value: impl AsRef<str>) -> Self {
+        Self(value.as_ref().as_bytes().to_vec())
+    }
+
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for ProtectedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Drop for ProtectedCredential {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            *byte = 0;
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
+}
+
+/// Replace any occurrence of a non-empty secret inside `text` with `[redacted]`.
+pub fn redact_credential_text(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    out
+}
+
+/// Canonical non-secret vault reference key for a metadata source name.
+pub fn metadata_source_secret_ref(name: &str) -> String {
+    format!("metadata_source:{}", name.trim().to_ascii_lowercase())
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 /// One user-configured online metadata source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataSource {
     pub name: String,
     pub url_template: String,
@@ -94,12 +168,36 @@ pub struct MetadataSource {
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_auth_token: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
+    pub auth_token_ref: Option<String>,
+    /// Runtime-only hydrated credential; never serialized to settings, RPC, or logs.
+    #[serde(skip)]
+    pub auth_token: Option<ProtectedCredential>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl fmt::Debug for MetadataSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetadataSource")
+            .field("name", &self.name)
+            .field("url_template", &self.url_template)
+            .field("format", &self.format)
+            .field("auth_header", &self.auth_header)
+            .field("has_auth_token", &self.has_credential())
+            .field("auth_token_ref", &self.auth_token_ref)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 fn default_source_format() -> String {
@@ -111,15 +209,35 @@ fn default_true() -> bool {
 }
 
 impl MetadataSource {
-    /// Public view safe for UI and reports: indicates whether an auth token
-    /// is configured without exposing the token value.
+    /// Vault key identifying this source's protected credential.
+    pub fn secret_ref_key(&self) -> String {
+        self.auth_token_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| metadata_source_secret_ref(&self.name))
+    }
+
+    /// Whether a credential is stored or hydrated for this source.
+    pub fn has_credential(&self) -> bool {
+        self.has_auth_token
+            || self
+                .auth_token
+                .as_ref()
+                .is_some_and(|t| !t.expose().trim().is_empty())
+    }
+
+    /// Public view safe for UI and reports: indicates whether a protected auth
+    /// token is configured without exposing the token value.
     pub fn public_json(&self) -> Value {
         json!({
             "name": self.name,
             "url_template": self.url_template,
             "format": self.format,
             "auth_header": self.auth_header,
-            "has_auth_token": self.auth_token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            "has_auth_token": self.has_credential(),
+            "auth_token_ref": self.auth_token_ref,
             "timeout_ms": self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
             "enabled": self.enabled,
         })
@@ -502,24 +620,162 @@ pub fn validate_source_url(raw: &str) -> R<()> {
     Ok(())
 }
 
-/// Validate and decode `library.credits.sources_json`.
+/// Validate and decode `library.credits.sources_json` in strict mode.
 ///
 /// Accepts an empty string (no configured sources), a JSON array of source
 /// objects, or a JSON object mapping source names to source objects.
+/// Plaintext `auth_token` / `source_auth_token` fields are refused so raw
+/// credentials are never persisted in `studio.json`.
 pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
+    let (sources, _, _) = parse_sources_json_inner(raw, false)?;
+    Ok(sources)
+}
+
+/// Parse `library.credits.sources_json` while allowing legacy plaintext
+/// `auth_token` / `source_auth_token` entries so existing saved credentials
+/// can be migrated losslessly into the encrypted credential store.
+///
+/// Returns `(sanitized_sources, extracted_tokens_by_ref, had_legacy_plaintext_field)`.
+pub fn parse_sources_json_for_migration(
+    raw: &str,
+) -> R<(Vec<MetadataSource>, BTreeMap<String, String>, bool)> {
+    parse_sources_json_inner(raw, true)
+}
+
+/// Quick check whether a raw `library.credits.sources_json` string contains
+/// legacy plaintext `auth_token` or `source_auth_token` keys.
+pub fn has_legacy_plaintext_tokens(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let entry_has_token = |v: &Value| {
+        v.as_object().is_some_and(|obj| {
+            obj.contains_key("auth_token") || obj.contains_key("source_auth_token")
+        })
+    };
+    match &parsed {
+        Value::Array(items) => items.iter().any(entry_has_token),
+        Value::Object(map) => map.values().any(entry_has_token),
+        _ => false,
+    }
+}
+
+/// Defense-in-depth sanitizer for `library.credits.sources_json` text before
+/// returning it through CLI `--settings-get`, `--settings-describe`, MCP
+/// `settings_get` / `settings_set`, JSON-RPC `settings.*`, or the Settings UI.
+pub fn sanitize_sources_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return raw.to_owned();
+    };
+    let mut changed = false;
+    let sanitize_entry = |entry: &mut Value, fallback_name: Option<&str>, changed: &mut bool| {
+        if let Some(obj) = entry.as_object_mut() {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .or(fallback_name)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut found_non_empty = false;
+            for secret_key in ["auth_token", "source_auth_token"] {
+                if let Some(removed) = obj.remove(secret_key) {
+                    *changed = true;
+                    if removed.as_str().is_some_and(|s| !s.is_empty()) {
+                        found_non_empty = true;
+                    }
+                }
+            }
+            if found_non_empty {
+                obj.insert("has_auth_token".into(), Value::Bool(true));
+                if !obj
+                    .get("auth_token_ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    if let Some(name) = name {
+                        obj.insert(
+                            "auth_token_ref".into(),
+                            Value::String(metadata_source_secret_ref(&name)),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    match &mut parsed {
+        Value::Array(items) => {
+            for item in items {
+                sanitize_entry(item, None, &mut changed);
+            }
+        }
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if let Some(item) = map.get_mut(&key) {
+                    sanitize_entry(item, Some(&key), &mut changed);
+                }
+            }
+        }
+        _ => {}
+    }
+    if changed {
+        parsed.to_string()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Encode configured metadata sources into `library.credits.sources_json`.
+/// Never serializes in-memory `auth_token` values.
+pub fn encode_sources_json(sources: &[MetadataSource]) -> R<String> {
+    if sources.is_empty() {
+        return Ok(String::new());
+    }
+    serde_json::to_string(sources)
+        .map_err(|e| format!("{NAME}: encoding metadata sources: {e}"))
+}
+
+fn parse_sources_json_inner(
+    raw: &str,
+    allow_plaintext_tokens: bool,
+) -> R<(Vec<MetadataSource>, BTreeMap<String, String>, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), BTreeMap::new(), false));
     }
     let parsed: Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("library.credits.sources_json is not valid JSON: {e}"))?;
     let mut out = Vec::new();
+    let mut extracted_tokens = BTreeMap::new();
+    let mut had_plaintext = false;
     let mut seen_names: HashSet<String> = HashSet::new();
-    let parse_one = |fallback_name: Option<&str>, entry: &Value| -> R<MetadataSource> {
+    let parse_one = |fallback_name: Option<&str>,
+                     entry: &Value,
+                     extracted_tokens: &mut BTreeMap<String, String>,
+                     had_plaintext: &mut bool|
+     -> R<MetadataSource> {
         let obj = entry
             .as_object()
             .ok_or("Each configured metadata source must be a JSON object")?;
         for key in obj.keys() {
+            if matches!(key.as_str(), "auth_token" | "source_auth_token") {
+                if !allow_plaintext_tokens {
+                    return Err(
+                        "library.credits.sources_json must not store plaintext auth_token; use actor_director_tag_search action 'sources' to store credentials in the protected credential store"
+                            .to_owned(),
+                    );
+                }
+                continue;
+            }
             if !matches!(
                 key.as_str(),
                 "name"
@@ -527,12 +783,13 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
                     | "url"
                     | "format"
                     | "auth_header"
-                    | "auth_token"
+                    | "has_auth_token"
+                    | "auth_token_ref"
                     | "timeout_ms"
                     | "enabled"
             ) {
                 return Err(format!(
-                    "Unknown metadata source field {key:?}; expected name, url_template, format, auth_header, auth_token, timeout_ms, enabled"
+                    "Unknown metadata source field {key:?}; expected name, url_template, format, auth_header, has_auth_token, auth_token_ref, timeout_ms, enabled"
                 ));
             }
         }
@@ -545,7 +802,9 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
             .ok_or("Each configured metadata source needs a non-empty name")?
             .to_owned();
         if name.chars().any(char::is_control) {
-            return Err(format!("Metadata source name {name:?} contains control characters"));
+            return Err(format!(
+                "Metadata source name {name:?} contains control characters"
+            ));
         }
         let url_template = obj
             .get("url_template")
@@ -566,7 +825,10 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
                 let s = s.trim();
                 if s.is_empty() {
                     None
-                } else if s.chars().any(|c| c.is_control() || c == ':' || c.is_whitespace()) {
+                } else if s
+                    .chars()
+                    .any(|c| c.is_control() || c == ':' || c.is_whitespace())
+                {
                     return Err(format!("Metadata source {name:?} auth_header is invalid"));
                 } else {
                     Some(s.to_owned())
@@ -574,18 +836,69 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
             }
             Some(_) => return Err(format!("Metadata source {name:?} auth_header must be text")),
         };
-        let auth_token = match obj.get("auth_token") {
+        let mut has_auth_token = match obj.get("has_auth_token") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(format!(
+                    "Metadata source {name:?} has_auth_token must be boolean"
+                ))
+            }
+        };
+        let mut auth_token_ref = match obj.get("auth_token_ref") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
-                if s.chars().any(char::is_control) {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().any(char::is_control) {
                     return Err(format!(
-                        "Metadata source {name:?} auth_token cannot contain control characters"
+                        "Metadata source {name:?} auth_token_ref cannot contain control characters"
                     ));
+                } else {
+                    Some(trimmed.to_owned())
                 }
-                (!s.is_empty()).then_some(s.clone())
             }
-            Some(_) => return Err(format!("Metadata source {name:?} auth_token must be text")),
+            Some(_) => {
+                return Err(format!(
+                    "Metadata source {name:?} auth_token_ref must be text"
+                ))
+            }
         };
+        if allow_plaintext_tokens {
+            let legacy_val = obj
+                .get("auth_token")
+                .or_else(|| obj.get("source_auth_token"));
+            if let Some(val) = legacy_val {
+                *had_plaintext = true;
+                match val {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if s.chars().any(char::is_control) {
+                            return Err(format!(
+                                "Metadata source {name:?} auth_token cannot contain control characters"
+                            ));
+                        }
+                        if !s.is_empty() {
+                            let ref_key = auth_token_ref
+                                .clone()
+                                .unwrap_or_else(|| metadata_source_secret_ref(&name));
+                            extracted_tokens.insert(ref_key.clone(), s.clone());
+                            auth_token_ref = Some(ref_key);
+                            has_auth_token = true;
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Metadata source {name:?} auth_token must be text"
+                        ))
+                    }
+                }
+            }
+        }
+        if has_auth_token && auth_token_ref.is_none() {
+            auth_token_ref = Some(metadata_source_secret_ref(&name));
+        }
         let timeout_ms = match obj.get("timeout_ms") {
             None | Some(Value::Null) => None,
             Some(Value::Number(n)) => {
@@ -611,7 +924,9 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
             url_template,
             format,
             auth_header,
-            auth_token,
+            has_auth_token,
+            auth_token_ref,
+            auth_token: None,
             timeout_ms,
             enabled,
         })
@@ -620,7 +935,7 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
     match &parsed {
         Value::Array(items) => {
             for entry in items {
-                let src = parse_one(None, entry)?;
+                let src = parse_one(None, entry, &mut extracted_tokens, &mut had_plaintext)?;
                 if !seen_names.insert(src.name.to_ascii_lowercase()) {
                     return Err(format!(
                         "Duplicate metadata source name {:?} in library.credits.sources_json",
@@ -632,7 +947,7 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
         }
         Value::Object(map) => {
             for (name, entry) in map {
-                let src = parse_one(Some(name), entry)?;
+                let src = parse_one(Some(name), entry, &mut extracted_tokens, &mut had_plaintext)?;
                 if !seen_names.insert(src.name.to_ascii_lowercase()) {
                     return Err(format!(
                         "Duplicate metadata source name {:?} in library.credits.sources_json",
@@ -649,7 +964,291 @@ pub fn validate_sources_json(raw: &str) -> R<Vec<MetadataSource>> {
             )
         }
     }
-    Ok(out)
+    Ok((out, extracted_tokens, had_plaintext))
+}
+
+/// Directory storing encrypted metadata credentials inside `data_dir`.
+pub fn metadata_secrets_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(METADATA_SECRETS_DIR)
+}
+
+/// Path to the owner-only master key for metadata credentials.
+pub fn metadata_credentials_key_path(data_dir: &Path) -> PathBuf {
+    metadata_secrets_dir(data_dir).join(METADATA_CREDENTIALS_KEY_FILE)
+}
+
+/// Path to the encrypted metadata credentials vault file.
+pub fn metadata_credentials_vault_path(data_dir: &Path) -> PathBuf {
+    metadata_secrets_dir(data_dir).join(METADATA_CREDENTIALS_VAULT_FILE)
+}
+
+fn reject_symlink(path: &Path) -> R<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "{NAME}: refusing symbolic link in credential store: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_secrets_dir(data_dir: &Path) -> R<PathBuf> {
+    let dir = metadata_secrets_dir(data_dir);
+    reject_symlink(&dir)?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("{NAME}: creating credential store directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn write_owner_only_atomic(dir: &Path, path: &Path, payload: &[u8]) -> R<()> {
+    reject_symlink(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("credentials");
+    let tmp = dir.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        now_ns()
+    ));
+    reject_symlink(&tmp)?;
+    let mut opts = File::options();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("{NAME}: creating credential temp file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = file.write_all(payload).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{NAME}: writing credential store: {e}"));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{NAME}: committing credential store: {e}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Acquire an exclusive file lock protecting reads, migrations, and writes of
+/// the metadata credential vault. Never conflicts with `studio.lock`.
+pub fn lock_metadata_credentials(data_dir: &Path) -> R<File> {
+    let dir = ensure_secrets_dir(data_dir)?;
+    let lock_path = dir.join(METADATA_CREDENTIALS_LOCK_FILE);
+    reject_symlink(&lock_path)?;
+    let mut opts = File::options();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("{NAME}: opening credential store lock: {e}"))?;
+    file.lock()
+        .map_err(|e| format!("{NAME}: locking credential store: {e}"))?;
+    Ok(file)
+}
+
+fn load_master_key(data_dir: &Path, create_if_missing: bool) -> R<Option<[u8; 32]>> {
+    let dir = metadata_secrets_dir(data_dir);
+    let key_path = metadata_credentials_key_path(data_dir);
+    reject_symlink(&dir)?;
+    reject_symlink(&key_path)?;
+    match std::fs::read(&key_path) {
+        Ok(raw) => {
+            #[cfg(windows)]
+            let plain = disc_os_ffi::platform_win::dpapi_unprotect(&raw)
+                .map_err(|e| format!("{NAME}: unprotecting credential key: {e}"))?;
+            #[cfg(not(windows))]
+            let plain = raw;
+            let key: [u8; 32] = plain.try_into().map_err(|_| {
+                format!("{NAME}: stored metadata credential key has invalid length")
+            })?;
+            Ok(Some(key))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            let dir = ensure_secrets_dir(data_dir)?;
+            let mut key = [0u8; 32];
+            random_bytes(&mut key)
+                .map_err(|e| format!("{NAME}: generating credential key: {e}"))?;
+            #[cfg(windows)]
+            let encoded = disc_os_ffi::platform_win::dpapi_protect(&key)
+                .map_err(|e| format!("{NAME}: protecting credential key: {e}"))?;
+            #[cfg(not(windows))]
+            let encoded = key.to_vec();
+            write_owner_only_atomic(&dir, &key_path, &encoded)?;
+            Ok(Some(key))
+        }
+        Err(e) => Err(format!("{NAME}: reading credential key: {e}")),
+    }
+}
+
+/// Load and decrypt all protected metadata source credentials from the
+/// authenticated vault in `data_dir/secrets/metadata_credentials.vault`.
+pub fn load_metadata_credentials(data_dir: &Path) -> R<BTreeMap<String, String>> {
+    let dir = metadata_secrets_dir(data_dir);
+    let vault_path = metadata_credentials_vault_path(data_dir);
+    reject_symlink(&dir)?;
+    reject_symlink(&vault_path)?;
+    let raw = match std::fs::read(&vault_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{NAME}: reading credential vault: {e}")),
+    };
+    if raw.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let key = load_master_key(data_dir, false)?.ok_or_else(|| {
+        format!("{NAME}: stored metadata credentials cannot be decrypted because the credential key is missing")
+    })?;
+    let envelope: Value = serde_json::from_slice(&raw).map_err(|_| {
+        format!("{NAME}: stored metadata credential vault is corrupted")
+    })?;
+    let cipher = envelope
+        .get("cipher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if cipher != METADATA_CREDENTIALS_CIPHER {
+        return Err(format!(
+            "{NAME}: stored metadata credential vault uses unsupported cipher"
+        ));
+    }
+    let nonce_b64 = envelope
+        .get("nonce")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{NAME}: stored metadata credential vault is missing nonce"))?;
+    let ct_b64 = envelope
+        .get("ciphertext")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            format!("{NAME}: stored metadata credential vault is missing ciphertext")
+        })?;
+    let nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(nonce_b64)
+        .map_err(|_| format!("{NAME}: stored metadata credential vault has invalid nonce"))?;
+    let nonce: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| format!("{NAME}: stored metadata credential vault has invalid nonce length"))?;
+    let ct = base64::engine::general_purpose::STANDARD
+        .decode(ct_b64)
+        .map_err(|_| format!("{NAME}: stored metadata credential vault has invalid ciphertext"))?;
+    let mut plaintext = open_chacha20_poly1305(&key, &nonce, METADATA_CREDENTIALS_AAD, &ct)
+        .map_err(|_| {
+            format!("{NAME}: stored metadata credentials could not be decrypted (authentication failed)")
+        })?;
+    let parsed: R<BTreeMap<String, String>> = serde_json::from_slice(&plaintext).map_err(|_| {
+        format!("{NAME}: decrypted metadata credential payload is malformed")
+    });
+    for byte in &mut plaintext {
+        *byte = 0;
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    parsed
+}
+
+/// Encrypt and atomically save all protected metadata source credentials into
+/// `data_dir/secrets/metadata_credentials.vault` with ChaCha20-Poly1305 and
+/// owner-only file permissions.
+pub fn save_metadata_credentials(
+    data_dir: &Path,
+    secrets: &BTreeMap<String, String>,
+) -> R<()> {
+    let dir = ensure_secrets_dir(data_dir)?;
+    let vault_path = metadata_credentials_vault_path(data_dir);
+    let key = load_master_key(data_dir, true)?.ok_or_else(|| {
+        format!("{NAME}: failed to initialize metadata credential key")
+    })?;
+    let mut nonce = [0u8; 12];
+    random_bytes(&mut nonce)
+        .map_err(|e| format!("{NAME}: generating credential nonce: {e}"))?;
+    let mut plaintext = serde_json::to_vec(secrets)
+        .map_err(|e| format!("{NAME}: serializing metadata credentials: {e}"))?;
+    let ct_res = seal_chacha20_poly1305(&key, &nonce, METADATA_CREDENTIALS_AAD, &plaintext);
+    for byte in &mut plaintext {
+        *byte = 0;
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    let ct = ct_res.map_err(|e| format!("{NAME}: encrypting metadata credentials: {e}"))?;
+    let envelope = json!({
+        "cipher": METADATA_CREDENTIALS_CIPHER,
+        "nonce": base64::engine::general_purpose::STANDARD.encode(nonce),
+        "ciphertext": base64::engine::general_purpose::STANDARD.encode(ct),
+    });
+    let encoded = serde_json::to_vec(&envelope)
+        .map_err(|e| format!("{NAME}: encoding credential vault: {e}"))?;
+    write_owner_only_atomic(&dir, &vault_path, &encoded)
+}
+
+/// Remove any credentials in the vault not referenced by any configured source.
+pub fn prune_metadata_credentials(data_dir: &Path, sources: &[MetadataSource]) -> R<usize> {
+    let _lock = lock_metadata_credentials(data_dir)?;
+    let mut secrets = load_metadata_credentials(data_dir)?;
+    if secrets.is_empty() {
+        return Ok(0);
+    }
+    let active_refs: HashSet<String> = sources
+        .iter()
+        .filter(|s| s.has_auth_token || s.auth_token_ref.is_some())
+        .map(MetadataSource::secret_ref_key)
+        .collect();
+    let before = secrets.len();
+    secrets.retain(|k, _| active_refs.contains(k));
+    let removed = before.saturating_sub(secrets.len());
+    if removed > 0 {
+        save_metadata_credentials(data_dir, &secrets)?;
+    }
+    Ok(removed)
+}
+
+/// Migrate any legacy plaintext `auth_token` fields in `raw` (`library.credits.sources_json`)
+/// into the encrypted credential vault under `data_dir/secrets/` without losing
+/// any existing metadata sources.
+///
+/// Returns `Ok(Some(migrated_json))` when legacy plaintext tokens were migrated,
+/// or `Ok(None)` when `raw` already contained no plaintext tokens.
+pub fn migrate_sources_json_to_vault(raw: &str, data_dir: &Path) -> R<Option<String>> {
+    if !has_legacy_plaintext_tokens(raw) {
+        return Ok(None);
+    }
+    let (sources, extracted, had_plaintext) = parse_sources_json_for_migration(raw)?;
+    if !had_plaintext {
+        return Ok(None);
+    }
+    if !extracted.is_empty() {
+        let _lock = lock_metadata_credentials(data_dir)?;
+        let mut secrets = load_metadata_credentials(data_dir)?;
+        for (ref_key, token) in extracted {
+            secrets.insert(ref_key, token);
+        }
+        save_metadata_credentials(data_dir, &secrets)?;
+    }
+    let migrated = encode_sources_json(&sources)?;
+    Ok(Some(migrated))
 }
 
 /// Validate persisted defaults for the `actor_director_tag_search` operation key.
@@ -1626,8 +2225,28 @@ pub fn fetch_multiple_sources_concurrent(
 
 /// Fetch records from a configured online metadata source (`http://`,
 /// `https://`, `file://`, or local path) and stream every parsed record to
-/// `on_record` as it arrives.
+/// `on_record` as it arrives. Any returned error is redacted so the source
+/// auth token can never leak into responses or logs.
 pub fn fetch_online_records_streaming(
+    source: &MetadataSource,
+    url: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    on_record: &mut dyn FnMut(OnlineTitleRecord) -> R<()>,
+) -> R<usize> {
+    let secret_slice = source
+        .auth_token
+        .as_ref()
+        .map(ProtectedCredential::expose)
+        .filter(|s| !s.is_empty());
+    let result = fetch_online_records_streaming_inner(source, url, timeout, cancel, on_record);
+    result.map_err(|err| match secret_slice {
+        Some(secret) => redact_credential_text(&err, &[secret]),
+        None => err,
+    })
+}
+
+fn fetch_online_records_streaming_inner(
     source: &MetadataSource,
     url: &str,
     timeout: Duration,
@@ -1934,17 +2553,26 @@ fn open_metadata_stream(
             "GET {target} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/x-ndjson, application/json, application/xml, text/xml, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
         );
         if let (Some(header), Some(token)) = (&source.auth_header, &source.auth_token) {
-            if !header.is_empty() && !token.is_empty() {
-                req_headers.push_str(&format!("{header}: {token}\r\n"));
+            let exposed = token.expose();
+            if !header.is_empty() && !exposed.is_empty() {
+                req_headers.push_str(&format!("{header}: {exposed}\r\n"));
             }
         }
         req_headers.push_str("\r\n");
-        stream
-            .write_all(req_headers.as_bytes())
-            .map_err(|e| format!("{NAME}: sending request to {host}: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("{NAME}: flushing request to {host}: {e}"))?;
+        let mut req_bytes = req_headers.into_bytes();
+        let write_res = stream
+            .write_all(&req_bytes)
+            .map_err(|e| format!("{NAME}: sending request to {host}: {e}"))
+            .and_then(|_| {
+                stream
+                    .flush()
+                    .map_err(|e| format!("{NAME}: flushing request to {host}: {e}"))
+            });
+        for byte in &mut req_bytes {
+            *byte = 0;
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        write_res?;
 
         let mut reader = BufReader::new(stream);
         let mut raw = read_http_line(&mut reader)
@@ -2638,5 +3266,208 @@ mod tests {
         let titles: Vec<&str> = records.iter().map(|(_, _, t)| t.as_str()).collect();
         assert_eq!(titles, vec!["Alpha Film", "Beta Film", "Gamma Film"]);
         assert_eq!(errors, vec![(1, "broken".to_owned())]);
+    }
+
+    #[test]
+    fn protected_credential_vault_roundtrip_encryption_redaction_and_tamper_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "metadata-cred-vault-unit-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let token = "tok_ultra_secret_98412";
+        let ref_key = metadata_source_secret_ref("Auth_Catalog");
+        assert_eq!(ref_key, "metadata_source:auth_catalog");
+
+        // Save to encrypted vault and confirm plaintext never hits disk.
+        let mut secrets = BTreeMap::new();
+        secrets.insert(ref_key.clone(), token.to_owned());
+        save_metadata_credentials(&dir, &secrets).unwrap();
+
+        let vault_path = metadata_credentials_vault_path(&dir);
+        let key_path = metadata_credentials_key_path(&dir);
+        let vault_bytes = std::fs::read(&vault_path).unwrap();
+        let key_bytes = std::fs::read(&key_path).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&vault_bytes).contains(token),
+            "encrypted vault must not contain plaintext token"
+        );
+        assert!(
+            !String::from_utf8_lossy(&key_bytes).contains(token),
+            "master key file must not contain plaintext token"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(metadata_secrets_dir(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            let vault_mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(key_mode, 0o600);
+            assert_eq!(vault_mode, 0o600);
+        }
+
+        // Reload decrypts cleanly to exact original token.
+        let loaded = load_metadata_credentials(&dir).unwrap();
+        assert_eq!(loaded.get(&ref_key).map(String::as_str), Some(token));
+
+        // Debug & JSON serialization never leak the token.
+        let src = MetadataSource {
+            name: "auth_catalog".to_owned(),
+            url_template: "https://example.invalid/auth".to_owned(),
+            format: "json".to_owned(),
+            auth_header: Some("X-Catalog-Token".to_owned()),
+            has_auth_token: true,
+            auth_token_ref: Some(ref_key.clone()),
+            auth_token: Some(ProtectedCredential::new(token)),
+            timeout_ms: Some(5000),
+            enabled: true,
+        };
+        let dbg_str = format!("{src:?}");
+        assert!(!dbg_str.contains(token), "Debug leaked token: {dbg_str}");
+        assert!(dbg_str.contains("[redacted]"));
+        let encoded = encode_sources_json(&[src.clone()]).unwrap();
+        assert!(!encoded.contains(token), "encoded sources_json leaked token");
+        assert!(encoded.contains("\"has_auth_token\":true"));
+        assert!(!src.public_json().to_string().contains(token));
+
+        // Strict validation refuses plaintext auth_token and never echoes it.
+        let bad = format!(
+            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","auth_token":"{token}"}}]"#
+        );
+        let err = validate_sources_json(&bad).unwrap_err();
+        assert!(!err.contains(token), "validation error echoed token: {err}");
+        let bad_alias = format!(
+            r#"[{{"name":"auth_catalog","url_template":"https://example.invalid/auth","source_auth_token":"{token}"}}]"#
+        );
+        let err_alias = validate_sources_json(&bad_alias).unwrap_err();
+        assert!(
+            !err_alias.contains(token),
+            "validation error echoed source_auth_token: {err_alias}"
+        );
+
+        // Defense-in-depth sanitizer strips plaintext tokens from array & object forms.
+        let sanitized = sanitize_sources_json(&bad);
+        assert!(!sanitized.contains(token));
+        assert!(sanitized.contains("\"has_auth_token\":true"));
+
+        // Tampering with ciphertext produces a scoped decryption error without leaking token.
+        let mut tampered: Value = serde_json::from_slice(&vault_bytes).unwrap();
+        let mut ct_bytes = base64::engine::general_purpose::STANDARD
+            .decode(tampered["ciphertext"].as_str().unwrap())
+            .unwrap();
+        ct_bytes[0] ^= 0xFF;
+        tampered["ciphertext"] =
+            Value::String(base64::engine::general_purpose::STANDARD.encode(ct_bytes));
+        std::fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let tamper_err = load_metadata_credentials(&dir).unwrap_err();
+        assert!(
+            tamper_err.contains("authentication failed"),
+            "unexpected tamper error: {tamper_err}"
+        );
+        assert!(!tamper_err.contains(token));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_sources_json_preserves_all_sources_and_moves_tokens_to_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "metadata-cred-migrate-unit-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_token_a = "legacy_tok_alpha_111";
+        let legacy_token_b = "legacy_tok_beta_222";
+        let legacy_json = json!([
+            {
+                "name": "public_feed",
+                "url_template": "https://public.example.invalid/feed?actor={actor}",
+                "format": "ndjson",
+                "timeout_ms": 4000,
+                "enabled": true
+            },
+            {
+                "name": "auth_alpha",
+                "url_template": "https://alpha.example.invalid/search?director={director}",
+                "format": "json",
+                "auth_header": "X-Alpha-Key",
+                "auth_token": legacy_token_a,
+                "timeout_ms": 7500,
+                "enabled": true
+            },
+            {
+                "name": "auth_beta",
+                "url_template": "https://beta.example.invalid/search",
+                "format": "xml_nfo",
+                "auth_header": "Authorization",
+                "source_auth_token": legacy_token_b,
+                "enabled": false
+            }
+        ])
+        .to_string();
+
+        let migrated = migrate_sources_json_to_vault(&legacy_json, &dir)
+            .unwrap()
+            .expect("legacy plaintext tokens must trigger migration");
+        assert!(!migrated.contains(legacy_token_a));
+        assert!(!migrated.contains(legacy_token_b));
+
+        // Strict validation passes on migrated JSON and preserves every source & field.
+        let sources = validate_sources_json(&migrated).unwrap();
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].name, "public_feed");
+        assert!(!sources[0].has_auth_token);
+        assert_eq!(sources[0].timeout_ms, Some(4000));
+        assert_eq!(sources[1].name, "auth_alpha");
+        assert!(sources[1].has_auth_token);
+        assert_eq!(
+            sources[1].auth_token_ref.as_deref(),
+            Some("metadata_source:auth_alpha")
+        );
+        assert_eq!(sources[1].auth_header.as_deref(), Some("X-Alpha-Key"));
+        assert_eq!(sources[2].name, "auth_beta");
+        assert!(sources[2].has_auth_token);
+        assert!(!sources[2].enabled);
+
+        // Second migration call is a clean idempotent no-op.
+        assert!(migrate_sources_json_to_vault(&migrated, &dir)
+            .unwrap()
+            .is_none());
+
+        // Vault holds both migrated credentials encrypted at rest.
+        let vault = load_metadata_credentials(&dir).unwrap();
+        assert_eq!(
+            vault.get("metadata_source:auth_alpha").map(String::as_str),
+            Some(legacy_token_a)
+        );
+        assert_eq!(
+            vault.get("metadata_source:auth_beta").map(String::as_str),
+            Some(legacy_token_b)
+        );
+
+        // Pruning drops credentials for removed sources while preserving remaining ones.
+        let remaining = vec![sources[0].clone(), sources[1].clone()];
+        let removed = prune_metadata_credentials(&dir, &remaining).unwrap();
+        assert_eq!(removed, 1);
+        let vault_after = load_metadata_credentials(&dir).unwrap();
+        assert_eq!(
+            vault_after
+                .get("metadata_source:auth_alpha")
+                .map(String::as_str),
+            Some(legacy_token_a)
+        );
+        assert!(!vault_after.contains_key("metadata_source:auth_beta"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

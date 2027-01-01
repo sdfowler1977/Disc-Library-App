@@ -285,6 +285,7 @@ fn properties_pcx_sequence(_name: &str, props: &mut Value) {
         props[key] = json!({"type":"integer","minimum":min,"maximum":max});
     }
     props["overwrite"] = json!({"type":"boolean"});
+    props["manifest_write_buffer_bytes"] = json!({"type":"integer","minimum":0});
 }
 
 #[inline(never)]
