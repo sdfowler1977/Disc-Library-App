@@ -32,6 +32,7 @@ pub enum InputFormat {
     Aiff,
     Mp4,
     Mkv,
+    Sol,
 }
 
 impl InputFormat {
@@ -45,6 +46,7 @@ impl InputFormat {
             Self::Aiff => "aiff",
             Self::Mp4 => "mp4",
             Self::Mkv => "mkv",
+            Self::Sol => "sol",
         }
     }
 }
@@ -153,6 +155,7 @@ pub const READABLE_FORMATS: &[&str] = &[
     "mov",
     "mkv",
     "mka",
+    "sol",
 ];
 
 /// Recognize an input from its leading bytes.
@@ -183,6 +186,9 @@ pub fn detect_format(bytes: &[u8]) -> Option<InputFormat> {
     if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
         // An ID3v2 header carries a synchsafe size; the frame stream follows.
         return Some(InputFormat::Mp3);
+    }
+    if crate::sol_audio::is_sol_head(bytes) {
+        return Some(InputFormat::Sol);
     }
     if looks_like_mpeg_frame(bytes) {
         return Some(InputFormat::Mp3);
@@ -229,6 +235,18 @@ pub fn decode_input(format: InputFormat, bytes: &[u8], path: &Path) -> R<PcmTrac
             mp4_audio::decode_mp4_audio(&track)?
         }
         InputFormat::Mkv => mkv_audio::read_mkv_audio(bytes)?.track,
+        InputFormat::Sol => {
+            let sol = crate::sol_audio::decode_bytes(
+                bytes,
+                crate::sol_audio::PcmEndianness::LittleEndian,
+            )?;
+            let samples: Vec<f32> =
+                sol.samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+            let mut pcm = PcmTrack::new(sol.sample_rate(), usize::from(sol.channels()), samples);
+            pcm.bit_depth = 16;
+            pcm.float = false;
+            pcm
+        }
     };
     if decoded.frames() == 0 {
         return Err(format!("{} decoded to zero audio frames", path.display()));
@@ -711,6 +729,7 @@ pub fn resolve_output_format(
                 _ => Ok(OutputFormat::Ogg),
             },
             InputFormat::Aiff => Ok(OutputFormat::Aiff),
+            InputFormat::Sol => Ok(OutputFormat::Wav),
             InputFormat::Mp4 => match source_codec {
                 Some("alac") => Ok(OutputFormat::Alac),
                 Some("mp4a") | Some("ac-3") | None => Ok(OutputFormat::M4a),

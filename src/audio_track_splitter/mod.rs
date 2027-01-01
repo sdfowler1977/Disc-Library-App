@@ -1532,7 +1532,7 @@ fn input_tag_form(format: InputFormat) -> &'static str {
         InputFormat::Ogg => tag_form(OutputFormat::Ogg),
         InputFormat::Mp4 => tag_form(OutputFormat::M4a),
         InputFormat::Aiff => tag_form(OutputFormat::Aiff),
-        InputFormat::Wav | InputFormat::Mkv => tag_form(OutputFormat::Wav),
+        InputFormat::Wav | InputFormat::Mkv | InputFormat::Sol => tag_form(OutputFormat::Wav),
     }
 }
 
@@ -1609,7 +1609,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
             }
         }
         InputFormat::Aiff => Some(audio_codecs::AudioFormat::Aiff),
-        InputFormat::Wav | InputFormat::Mkv => None,
+        InputFormat::Wav | InputFormat::Mkv | InputFormat::Sol => None,
     };
     if let (Some(output), Some(container)) = (&request.output, container) {
         let target = Path::new(output);
@@ -1673,7 +1673,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
             let out = audio_codecs::aiff::patch_id3_chunk(&bytes, id3.as_deref())?;
             write_target(path, request.output.as_deref(), &out)?
         }
-        InputFormat::Wav | InputFormat::Mkv => {
+        InputFormat::Wav | InputFormat::Mkv | InputFormat::Sol => {
             return Ok(json!({
                 "action": "tag",
                 "input": path,

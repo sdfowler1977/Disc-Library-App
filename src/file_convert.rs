@@ -343,6 +343,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "flac"
             | "m4a"
             | "ac3"
+            | "sol"
     )
 }
 
@@ -1639,6 +1640,21 @@ fn extract_audio_track(
             channels: ch,
             bit_depth: bps,
             samples,
+        });
+    }
+    if disc_library::sol_audio::is_sol_head(&head) {
+        let bytes = conversion_resources::read(path)?;
+        // The conversion path takes the native little-endian byte order; the
+        // import operation exposes the runtime endianness parameter.
+        let track = disc_library::sol_audio::decode_bytes(
+            &bytes,
+            disc_library::sol_audio::PcmEndianness::LittleEndian,
+        )?;
+        return Ok(ExtractedAudio::Pcm {
+            sample_rate: track.sample_rate(),
+            channels: u16::try_from(track.channels()).unwrap_or(1),
+            bit_depth: 16,
+            samples: track.samples.iter().map(|&s| i32::from(s)).collect(),
         });
     }
 
@@ -3582,7 +3598,7 @@ fn fold_frame_to_surround5_i16(fr: &[i16]) -> [i16; 6] {
     }
 }
 
-fn write_m4a_from_pcm(
+pub(crate) fn write_m4a_from_pcm(
     path: &Path,
     src_sr: u32,
     src_ch: u16,

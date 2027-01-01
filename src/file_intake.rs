@@ -55,6 +55,8 @@ pub enum Container {
     Wave,
     /// Free Lossless Audio Codec container.
     Flac,
+    /// Sierra SOL audio.
+    SierraSol,
     /// A raw elementary video or audio stream.
     Elementary,
     /// Not a container this survey recognizes.
@@ -75,6 +77,7 @@ impl Container {
             Self::Ogg => "ogg",
             Self::Wave => "wave",
             Self::Flac => "flac",
+            Self::SierraSol => "sierra-sol",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
         }
@@ -160,6 +163,8 @@ pub enum AudioCodec {
     Dts,
     Flac,
     Wma,
+    /// Sierra SOL audio.
+    SierraSol,
     #[default]
     Unknown,
 }
@@ -178,6 +183,7 @@ impl AudioCodec {
             Self::Dts => "dts",
             Self::Flac => "flac",
             Self::Wma => "wma",
+            Self::SierraSol => "sierra-sol",
             Self::Unknown => "unknown",
         }
     }
@@ -251,10 +257,11 @@ impl MediaInfo {
 }
 
 /// File extensions the survey accepts, including the legacy ones.
-pub const EXTENSIONS: [&str; 39] = [
+pub const EXTENSIONS: [&str; 40] = [
     "mkv", "mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "m2v", "mpv", "vob", "ts",
     "m2ts", "mts", "asf", "wmv", "flv", "f4v", "ogv", "ogg", "webm", "rm", "rmvb", "3gp", "3g2",
     "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac", "ac3", "wav", "wave", "flac", "m4a",
+    "sol",
 ];
 
 fn extension(path: &Path) -> String {
@@ -349,6 +356,9 @@ pub fn detect_container(head: &[u8]) -> Container {
     if head.len() >= 4 && &head[..4] == b"OggS" {
         return Container::Ogg;
     }
+    if disc_library::sol_audio::is_sol_head(head) {
+        return Container::SierraSol;
+    }
     if head.len() >= 4 && &head[..4] == [0x00, 0x00, 0x01, 0xB3] {
         return Container::Elementary;
     }
@@ -391,6 +401,7 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Ogg => probe_ogg(&head),
         Container::Wave => probe_wave(&head),
         Container::Flac => probe_flac(&head),
+        Container::SierraSol => probe_sol(&head, size),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -1553,6 +1564,30 @@ fn probe_wave(head: &[u8]) -> MediaInfo {
     if byte_rate > 0 && data_len > 0 {
         info.duration_ms = Some((u64::from(data_len) * 1000) / u64::from(byte_rate));
     }
+    info
+}
+
+/// Report the geometry a Sierra SOL header states. A malformed or truncated
+/// header leaves the survey without an audio track rather than failing.
+fn probe_sol(head: &[u8], size: u64) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::SierraSol,
+        ..MediaInfo::default()
+    };
+    let header = match disc_library::sol_audio::probe(
+        head,
+        size,
+        disc_library::sol_audio::PcmEndianness::LittleEndian,
+    ) {
+        Ok(header) => header,
+        Err(_) => return info,
+    };
+    info.audio = Some(AudioTrack {
+        codec: AudioCodec::SierraSol,
+        sample_rate: Some(header.sample_rate),
+        channels: Some(u32::from(header.channels)),
+    });
+    info.duration_ms = Some(header.duration_ms());
     info
 }
 

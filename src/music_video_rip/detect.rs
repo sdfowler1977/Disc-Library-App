@@ -1224,6 +1224,9 @@ fn analyse_sound(
         InputFormat::Flac => analyse_sound_flac_stream(path, settings, policy),
         InputFormat::Mp3 => analyse_sound_mp3_stream(path, settings, policy),
         InputFormat::Ogg => analyse_sound_ogg_stream(path, settings, policy),
+        // The in-house SOL decoder has no streaming analysis surface; the
+        // analysis reports honestly empty rather than guessing.
+        InputFormat::Sol => Ok(empty()),
     }
 }
 

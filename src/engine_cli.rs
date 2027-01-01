@@ -7943,6 +7943,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "streaming_outputs"
             | "ad_breaks"
             | "silence_splitting"
+            | "sol_audio_import"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -8516,6 +8517,9 @@ fn operation_defaults_inner(
     }
     if name == "audio_stereo_widening" {
         crate::stereo_media::validate_defaults(&values)?;
+    }
+    if name == "sol_audio_import" {
+        crate::sol_audio_operation::validate_defaults(&values)?;
     }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
@@ -9190,6 +9194,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::silence_splitting::operation(&x, Some(cancel))
         }
+        "sol_audio_import" => {
+            let x = operation_input(name, input, false)?;
+            crate::sol_audio_operation::operation(&x, Some(cancel))
+        }
         "audio_vibrato" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9382,6 +9390,10 @@ pub(crate) fn gui_generation_loss(input: &str, progress: &crate::generation_loss
 }
 pub(crate) fn stereo_panel_defaults() -> R<Value> {
     merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
+}
+
+pub(crate) fn sol_panel_defaults() -> R<Value> {
+    merged_operation_fields("sol_audio_import", &json!({}), true, true)
 }
 
 pub(crate) fn combing_panel_defaults() -> R<Value> {
@@ -9863,6 +9875,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "teletext_subtitles"
                 | "combing_detection"
                 | "silence_splitting"
+                | "sol_audio_import"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -11268,6 +11281,7 @@ fn run_operation_inner(
         "audio_stereo_widening" => crate::stereo_media::operation(
             &x, &std::sync::atomic::AtomicBool::new(false),
         ),
+        "sol_audio_import" => crate::sol_audio_operation::operation(&x, None),
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
             crate::tremolo_media::operation(&x, &stop)

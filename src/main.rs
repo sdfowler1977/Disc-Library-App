@@ -98,6 +98,7 @@ mod ad_breaks;
 mod recorded_break;
 mod scene_cut;
 mod silence_splitting;
+mod sol_audio_operation;
 mod scene_qc;
 mod combing_video;
 mod smart_crop;

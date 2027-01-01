@@ -1050,6 +1050,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "premiere_ingest"
                 | "per_app_audio"
                 | "game_capture"
+                | "sol_audio_import"
         ) {
             return;
         }

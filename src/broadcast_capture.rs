@@ -1820,6 +1820,7 @@ fn extension_for_mime(mime: &str, bytes: &[u8]) -> &'static str {
             InputFormat::Mp4 => "m4a",
             InputFormat::Aiff => "aiff",
             InputFormat::Mkv => "mka",
+            InputFormat::Sol => "sol",
         };
     }
     let m = mime.to_ascii_lowercase();

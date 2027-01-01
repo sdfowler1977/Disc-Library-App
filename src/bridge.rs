@@ -10597,6 +10597,11 @@ fn operation_tool_audio_stereo_widening(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_sol_audio_import(entry: &mut V) {
+    entry["inputSchema"] = crate::sol_audio_operation::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_phaser(entry: &mut V) {
                 entry["inputSchema"] = json!({
                     "type":"object", "additionalProperties":false,
@@ -12579,6 +12584,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
     ("jpeg2000", operation_tool_jpeg2000),
+    ("sol_audio_import", operation_tool_sol_audio_import),
 ];
 
 pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
@@ -12741,6 +12747,10 @@ impl App for Desktop {
         if k == "audio_stereo_widening" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::stereo_media::operation(&merged, cancel);
+        }
+        if k == "sol_audio_import" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::sol_audio_operation::operation(&merged, Some(cancel));
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

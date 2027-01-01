@@ -7117,6 +7117,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"threshold_db":-48.0,"min_silence_ms":500,"keep_silence_ms":100,"min_segment_ms":1000,"audio_track":1,"workers":0}"#,
     ),
     (
+        "sol_audio_import",
+        "In-house import of Sierra SOL (.sol) audio. Analyze a source header or import to a .wav, .flac or .m4a copy. Both header versions and the 8-bit and 16-bit PCM and DPCM encodings are detected. pcm_endianness selects the 16-bit byte order. bitrate_kbps sets the M4A bitrate, zero keeps 256. Workers 0 selects all available cores.",
+        r#"{"pcm_endianness":"little_endian","workers":0,"bitrate_kbps":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",

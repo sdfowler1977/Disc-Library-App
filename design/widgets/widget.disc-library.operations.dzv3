@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e722a8a14447448342e676dacb60bfb7cda4a7567edeb36f586b343dcc2f846d",
+  "content_digest": "sha256:feb7ca43b97a7f404b2d6a26cf6183366f8fcda8b52f359e5704d31ac3d3ca6b",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1848,6 +1848,18 @@
         "bitrate_kbps:uint",
         "overwrite:bool",
         "hardware:bool"
+      ]
+    },
+    "sol_audio_import": {
+      "label": "Sierra SOL import",
+      "actions": ["analyze", "import"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "pcm_endianness:choice:little_endian|big_endian",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_tremolo": {

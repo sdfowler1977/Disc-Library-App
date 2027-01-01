@@ -13335,6 +13335,11 @@ impl OperationPanel {
         if self.kind == "silence_splitting" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "overwrite:bool"));
         }
+        if self.kind == "sol_audio_import" && self.action == "analyze" {
+            fields.retain(|f| {
+                !matches!(*f, "output:path" | "overwrite:bool" | "bitrate_kbps:uint")
+            });
+        }
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "confirm_clear" => self.action == "clear",
@@ -14559,6 +14564,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "sol_audio_import" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -14661,6 +14668,7 @@ impl OperationPanel {
                 | "teletext_subtitles"
                 | "combing_detection"
                 | "silence_splitting"
+                | "sol_audio_import"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -16825,7 +16833,7 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if matches!(value, "scene_cut" | "combing_detection" | "silence_splitting" | "generation_loss_detection") {
+            } else if matches!(value, "scene_cut" | "combing_detection" | "silence_splitting" | "generation_loss_detection" | "sol_audio_import") {
                 "analyze"
             } else if value == "job_notifications" {
                 "history"
@@ -16882,6 +16890,11 @@ impl App {
                 self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::vibrato_panel_defaults()?
+            } else if value == "sol_audio_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::sol_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video" | "teletext_subtitles") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -19135,7 +19148,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "sol_audio_import")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -20739,6 +20752,8 @@ impl App {
                 ("audio_stereo_widening", "render") => "Render",
                 ("audio_stereo_widening", "preview") => "Stereo preview",
                 ("audio_stereo_widening", "mono") => "Mono check",
+                ("sol_audio_import", "analyze") => "Analyze file",
+                ("sol_audio_import", "import") => "Import track",
                 ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
@@ -21133,6 +21148,8 @@ impl App {
                 let enabled = self.operation.effective_bool(key);
                 let label = if self.operation.kind == "audio_vibrato" && key == "overwrite" {
                     format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "sol_audio_import" && key == "overwrite" {
+                    format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "silence_splitting" && key == "overwrite" {
                     format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "generation_loss_detection" {
@@ -21275,6 +21292,7 @@ impl App {
                         ("audio_vibrato", "waveform") => "Pitch waveform".into(),
                         ("audio_vibrato", "resource_mode") => "Resource mode".into(),
                         ("audio_vibrato", "format") => "Output format".into(),
+                        ("sol_audio_import", "pcm_endianness") => "PCM byte order".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -22171,6 +22189,8 @@ impl App {
                 "Analyze video"
             } else if self.operation.kind == "audio_stereo_widening" {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
+            } else if self.operation.kind == "sol_audio_import" {
+                if self.operation.action == "import" { "Import track" } else { "Analyze file" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
