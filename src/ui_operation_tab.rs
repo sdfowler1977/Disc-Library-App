@@ -14105,10 +14105,11 @@ fn operation_result_lines(
                 "list" => format!("{} naming rules", count("count")),
                 "presets" => format!("{} saved presets", count("count")),
                 "preview" => format!(
-                    "{} files · {} to rename · {} unchanged",
+                    "{} files · {} to rename · {} skipped · {} unchanged",
                     count("files"),
                     count("renamed"),
-                    count("skipped")
+                    count("skipped"),
+                    count("unchanged")
                 ),
                 "apply" => format!(
                     "{} renamed · {} skipped · {} failed",
@@ -14123,6 +14124,15 @@ fn operation_result_lines(
             }
             if let Some(workers) = resp["workers_used"].as_u64() {
                 push_wrapped(&mut lines, format!("{workers} workers"));
+            }
+            for rule in resp["rules"].as_array().into_iter().flatten() {
+                let text = |key: &str| rule[key].as_str().unwrap_or_default();
+                push_wrapped(&mut lines, format!("{} · {} · {}", text("id"), text("scope"), text("name")));
+                push_wrapped(&mut lines, text("description"));
+                push_wrapped(&mut lines, format!("File · {}", text("template")));
+                if let Some(folder) = rule["folder_template"].as_str() {
+                    push_wrapped(&mut lines, format!("Folder · {folder}"));
+                }
             }
             for plan in resp["plans"].as_array().into_iter().flatten() {
                 let mut description = format!(
@@ -24469,7 +24479,7 @@ impl App {
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
-            ("library_tag_naming", "list") => "Show the naming rules the library can apply. Each rule names a file from the tags its name states.",
+            ("library_tag_naming", "list") => "List rule IDs, scopes and templates. Enter IDs separated by commas in Rules.",
             ("library_tag_naming", "configure") => "Choose the rules and the handling of folders, collisions and case. The saved set is the one the next request uses.",
             ("library_tag_naming", "preview") => "Show what the rules would name. Nothing moves until Apply runs.",
             ("library_tag_naming", "apply") => "Rename the files the rules name. A name that already exists is never overwritten.",
@@ -27655,7 +27665,7 @@ impl App {
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
                         let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
-                        let numbered = self.operation.kind == "audio_vibrato";
+                        let numbered = matches!(self.operation.kind, "audio_vibrato" | "library_tag_naming");
                         if numbered {
                             c.txt(x + width - 307, result_y + 9, 125,
                                 &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
@@ -28897,6 +28907,52 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn library_tag_naming_catalog_pages_and_rule_input() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("naming-panel");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:library_tag_naming").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(response), "").unwrap();
+        let catalog = lines.join("\n");
+        for rule in crate::library_tag_naming::CATALOG {
+            assert!(catalog.contains(rule.id));
+            assert!(catalog.contains(rule.name));
+            assert!(catalog.contains(rule.file_template));
+            if let Some(folder) = rule.folder_template {
+                assert!(catalog.contains(folder));
+            }
+        }
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_NAMING_SNAPSHOTS") {
+                fs::write(
+                    PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[]),
+                )
+                .unwrap();
+            }
+        };
+        snapshot(&mut canvas, "catalog.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.job_page, 1);
+        snapshot(&mut canvas, "catalog-next.png");
+        app.action("op:action:preview").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:rules"));
+        app.action("op:field:rules").unwrap();
+        app.input("movie_title_year,series_show_season_episode");
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["rules"], "movie_title_year,series_show_season_episode");
+    }
+
     #[test]
     fn compositor_status_hides_sticky_render_fields_and_formats_missing_sources() {
         let mut panel = OperationPanel::default();

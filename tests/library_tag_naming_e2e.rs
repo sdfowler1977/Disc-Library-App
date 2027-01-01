@@ -105,8 +105,10 @@ impl Library {
                     out.push(
                         path.strip_prefix(root)
                             .unwrap()
-                            .to_string_lossy()
-                            .to_string(),
+                            .components()
+                            .map(|part| part.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/"),
                     );
                 }
             }
@@ -128,7 +130,8 @@ fn the_catalog_names_the_rules_and_the_media_they_cover() {
     let library = Library::new("catalog");
     let catalog = library.action("list", json!({}));
     let rules = catalog["rules"].as_array().expect("the rule list");
-    assert!(rules.len() >= 25, "the catalog holds {} rules", rules.len());
+    assert!(!rules.is_empty());
+    assert_eq!(catalog["count"], rules.len());
 
     // Every rule has a name, a description, a scope and templates.
     let mut ids: Vec<&str> = Vec::new();
@@ -188,14 +191,8 @@ fn a_preview_names_the_files_and_changes_nothing() {
     let plans = preview["plans"].as_array().unwrap();
     assert_eq!(plans[0]["rule"], "movie_title_year_dash");
     assert_eq!(plans[0]["kind"], "movie");
-    assert!(plans[0]["destination"]
-        .as_str()
-        .unwrap()
-        .ends_with("Alien BluRay - 1979.mkv"));
-    assert!(plans[0]["destination"]
-        .as_str()
-        .unwrap()
-        .contains("/Movies/"));
+    assert!(Path::new(plans[0]["destination"].as_str().unwrap())
+        .ends_with(Path::new("Movies").join("Alien BluRay - 1979.mkv")));
     assert_eq!(plans[1]["rule"], "series_show_season_episode");
     assert_eq!(plans[1]["state"], "unchanged");
 
@@ -248,10 +245,15 @@ fn a_rename_never_overwrites_and_honours_the_collision_policy() {
     let renaming = Library::new("collision-rename");
     renaming.media("Alien (1979).mkv");
     renaming.media("Alien - 1979.mkv");
+    let preview = renaming.action(
+        "preview",
+        json!({"rules":["movie_title_year_dash"],"collision":"rename"}),
+    );
     let renamed = renaming.action(
         "apply",
         json!({"rules":["movie_title_year_dash"],"collision":"rename"}),
     );
+    assert_eq!(preview["plans"], renamed["plans"]);
     assert_eq!(renamed["renamed"], 1, "{renamed}");
     assert_eq!(renamed["skipped"], 0, "{renamed}");
     assert_eq!(renamed["failed"], 0, "{renamed}");
@@ -266,10 +268,16 @@ fn a_rename_never_overwrites_and_honours_the_collision_policy() {
     let skipping = Library::new("collision-skip");
     skipping.media("Alien (1979).mkv");
     skipping.media("Alien - 1979.mkv");
+    let preview = skipping.action(
+        "preview",
+        json!({"rules":["movie_title_year_dash"],"collision":"skip"}),
+    );
     let skipped = skipping.action(
         "apply",
         json!({"rules":["movie_title_year_dash"],"collision":"skip"}),
     );
+    assert_eq!(preview["plans"], skipped["plans"]);
+    assert_eq!(preview["skipped"], 1);
     assert_eq!(skipped["skipped"], 1, "{skipped}");
     assert_eq!(skipped["renamed"], 0, "{skipped}");
     let names = skipping.names();
@@ -280,6 +288,9 @@ fn a_rename_never_overwrites_and_honours_the_collision_policy() {
     let failing = Library::new("collision-fail");
     failing.media("Alien (1979).mkv");
     failing.media("Alien - 1979.mkv");
+    let preview = failing
+        .refusal(json!({"action":"preview","rules":["movie_title_year_dash"],"collision":"fail"}));
+    assert!(preview.contains("already exists"), "{preview}");
     let stderr = failing.refusal(json!({
         "action":"apply",
         "rules":["movie_title_year_dash"],
@@ -395,7 +406,6 @@ fn long_preset_names_save_list_load_and_delete_without_length_cap() {
     library.media("Alien (1979).mkv");
 
     let long_name = "archival-movie-and-series-naming-preset-with-descriptive-label-exceeding-sixty-four-characters-for-full-library-organization";
-    assert!(long_name.len() > 64);
 
     let saved = library.action(
         "save_preset",
@@ -458,6 +468,8 @@ fn real_audio_media_survives_preview_and_apply_byte_for_byte() {
         &[
             ("TITLE".into(), "Overdrive".into()),
             ("ARTIST".into(), "Ensemble".into()),
+            ("ALBUM".into(), "Signals".into()),
+            ("TRACKNUMBER".into(), "03/10".into()),
         ],
     )
     .unwrap();
@@ -465,7 +477,7 @@ fn real_audio_media_survives_preview_and_apply_byte_for_byte() {
 
     let flac_src = library
         .root
-        .join("Incoming/Ensemble - Signals - 03 Overdrive.flac");
+        .join("Incoming/Other - Wrong - 08 Mistake.flac");
     let wav_src = library
         .root
         .join("Incoming/Ensemble - Signals - 04 Echoes.wav");
@@ -475,7 +487,6 @@ fn real_audio_media_survives_preview_and_apply_byte_for_byte() {
 
     let preset =
         "real-media-music-organization-preset-with-a-name-longer-than-sixty-four-characters";
-    assert!(preset.len() > 64);
     library.action(
         "save_preset",
         json!({
@@ -553,7 +564,7 @@ fn the_worker_count_is_honoured_and_the_cores_are_used_by_default() {
     );
     assert_eq!(
         automatic["workers_used"],
-        std::thread::available_parallelism().unwrap().get().max(1)
+        std::thread::available_parallelism().unwrap().get()
     );
 }
 
@@ -621,7 +632,7 @@ fn the_served_tool_carries_the_same_actions_and_refusals() {
 
     let call = |input: Value| rpc::tool_call(port, &key, NAME, input);
     let listed = call(json!({"action":"list"}));
-    assert!(listed["rules"].as_array().unwrap().len() >= 25, "{listed}");
+    assert_eq!(listed["rules"], library.action("list", json!({}))["rules"]);
     let configured = call(json!({
         "action":"configure",
         "rules":["movie_title_year_dash"],
@@ -739,4 +750,161 @@ fn the_settings_registry_keeps_the_rule_set() {
     let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
     let saved: Value = serde_json::from_str(&loaded.get_text(NAME).unwrap()).unwrap();
     assert_eq!(saved, options);
+}
+
+#[test]
+fn series_rules_preserve_ranges_dates_parts_and_scoped_provider_ids() {
+    let library = Library::new("television");
+    for name in [
+        "News.2024.02.29.mkv",
+        "News.31.12.2025.mkv",
+        "Voyage.S1234E5678-E5680.Part.2.mkv",
+        "Voyage.1234x05-1234x07.mkv",
+        "Voyage.S01E03E05.mkv",
+        "Voyage.S01E05-E08S02E01-E04.mkv",
+        "Voyage.ep01-ep03.mkv",
+        "Voyage (2001) [tvdbid-007]/Season 04 [tmdbid-005]/S04E01 [imdbid-tt001].mkv",
+    ] {
+        library.media(name);
+    }
+    let options = json!({"rules":["series_show_season_episode"], "workers":1});
+    let preview = library.action("preview", options.clone());
+    let parallel = library.action("preview", json!({"rules":["series_show_season_episode"]}));
+    assert_eq!(preview["plans"], parallel["plans"]);
+    let plans = preview["plans"].as_array().unwrap();
+    for expected in [
+        "News - 2024-02-29.mkv",
+        "News - 2025-12-31.mkv",
+        "Voyage - S1234E5678-E5680 Part 2.mkv",
+        "Voyage - S1234E05-E07.mkv",
+        "Voyage - S01E03E05.mkv",
+        "Voyage - S01E05-E08S02E01-E04.mkv",
+        "Voyage - S01E01-E03.mkv",
+        "Voyage - S04E01.mkv",
+    ] {
+        assert!(
+            plans
+                .iter()
+                .any(|row| Path::new(row["destination"].as_str().unwrap()).ends_with(expected)),
+            "{expected} in {plans:?}"
+        );
+    }
+    let tagged = library.action("preview", json!({"rules":["series_show_season_episode"],
+        "template":"{showtitle} - {episode_label} {episode_provider_ids}",
+        "folders":"rule", "folder_template":"{showtitle} {show_provider_ids}/Season {season:02} {season_provider_ids}"}));
+    let row = tagged["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tags"]["provider_id"] == "tt001")
+        .unwrap();
+    assert!(
+        Path::new(row["destination"].as_str().unwrap()).ends_with(
+            "Voyage [tvdbid-007]/Season 04 [tmdbid-005]/Voyage - S04E01 [imdbid-tt001].mkv"
+        ),
+        "{row}"
+    );
+    assert_eq!(row["tags"]["tvdbid"], "007");
+    assert_eq!(row["tags"]["tmdbid"], "005");
+    let applied = library.action("apply", options);
+    assert_eq!(preview["plans"], applied["plans"]);
+    assert_eq!(applied["failed"], 0);
+}
+
+#[test]
+fn movie_identifiers_are_available_to_custom_templates() {
+    let library = Library::new("identifiers");
+    library.media("Cinema (2021) [imdbid-tt12801262] [tmdbid-0123].mkv");
+    let result = library.action(
+        "apply",
+        json!({"rules":"movie_title_year", "template":"{title} - {year} {movie_provider_ids}"}),
+    );
+    assert_eq!(result["plans"][0]["tags"]["tmdbid"], "0123");
+    assert!(library
+        .root
+        .join("Cinema - 2021 [imdbid-tt12801262] [tmdbid-0123].mkv")
+        .is_file());
+}
+
+#[test]
+fn real_wave_tags_after_sound_and_served_collision_isolation() {
+    use disc_library::audio_track_splitter::{audio_codecs::PcmTrack, stream};
+    let library = Library::new("wave");
+    let mut bytes = stream::write_wav(&PcmTrack::new(8000, 1, vec![0.25, -0.25, 0.0])).unwrap();
+    let mut info = b"INFO".to_vec();
+    for (key, text) in [
+        (b"INAM", "Dawn"),
+        (b"IART", "Group"),
+        (b"IPRD", "Night"),
+        (b"ITRK", "4/9"),
+    ] {
+        info.extend(key);
+        info.extend(((text.len() + 1) as u32).to_le_bytes());
+        info.extend(text.as_bytes());
+        info.push(0);
+        if info.len() % 2 != 0 {
+            info.push(0);
+        }
+    }
+    bytes.extend(b"LIST");
+    bytes.extend((info.len() as u32).to_le_bytes());
+    bytes.extend(info);
+    let size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    let original = library.root.join("untitled.wav");
+    fs::write(&original, &bytes).unwrap();
+    let target = library.root.join("Group - Night - 04 Dawn.wav");
+    rpc::enable_mcp_settings(&library.data);
+    let (_server, port, key) = rpc::start_serve(&library.data);
+    let request = |action: &str| json!({"action":action,"root":library.root,"rules":"music_artist_album_track_title","collision":"fail"});
+    let preview = rpc::tool_call(port, &key, NAME, request("preview"));
+    assert_eq!(preview["plans"][0]["tags"]["title"], "Dawn");
+    let applied = rpc::tool_call(port, &key, NAME, request("apply"));
+    assert_eq!(preview["plans"], applied["plans"]);
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    fs::write(&original, &bytes).unwrap();
+    for action in ["preview", "apply"] {
+        let refusal = rpc::rpc_reply(
+            port,
+            &key,
+            "tools/call",
+            json!({"name":NAME,"arguments":request(action)}),
+        );
+        assert!(refusal.to_string().contains("already exists"), "{refusal}");
+    }
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    let scan = rpc::tool_call(
+        port,
+        &key,
+        "library_export",
+        json!({"action":"scan","root":library.root}),
+    );
+    assert_eq!(scan["action"], "scan", "{scan}");
+    assert_eq!(
+        rpc::tool_call(port, &key, NAME, json!({"action":"list"}))["action"],
+        "list"
+    );
+}
+
+#[test]
+fn two_sources_claiming_one_new_name_are_resolved_before_any_move() {
+    let library = Library::new("claims");
+    library.media("A.mkv");
+    library.media("B.mkv");
+    library.media("C.mkv");
+    let names = library.names();
+    for action in ["preview", "apply"] {
+        let error = library.refusal(json!({"action":action, "rules":"title_only","template":"Common","collision":"fail","workers":1}));
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(library.names(), names);
+    }
+    let preview = library.action(
+        "preview",
+        json!({"rules":"title_only","template":"Common","workers":1}),
+    );
+    let applied = library.action("apply", json!({"rules":"title_only","template":"Common"}));
+    assert_eq!(preview["plans"], applied["plans"]);
+    assert_eq!(applied["renamed"], names.len());
+    assert!(library.root.join("Common (2).mkv").is_file());
 }

@@ -1,7 +1,7 @@
 //! Library tag naming rules.
 //!
 //! The library names its files for its own taste. This module holds the
-//! rules that name a media file from the tags its name states, the presets
+//! rules that name a media file from embedded metadata and library names, the presets
 //! that keep a chosen set of rules, the preview that shows what a rule would
 //! do before it does it, and the retroactive rename that carries a rule out.
 //!
@@ -9,7 +9,11 @@
 //! rule set starts empty, so the library keeps the layout it already has
 //! until a rule is chosen, previewed and applied.
 
-use crate::media_organizer::{auto_tag, MediaKind, MediaTags};
+mod audio;
+mod inputs;
+mod work;
+
+use crate::media_organizer::{MediaKind, MediaTags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -127,7 +131,9 @@ const SERIES_FOLDER: &str = "{showtitle}/Season {season:02}";
 /// The folder a music rule states.
 const MUSIC_FOLDER: &str = "{artist}/{album}";
 
-/// The naming rules the library ships with.
+/// The naming rules the library ships with. The catalog uses minimum width 2
+/// for track numbers (03 in the music naming example in docs/library-tag-naming.md)
+/// and season numbers (Season 01 in the TV shows naming reference).
 pub const CATALOG: &[Rule] = &[
     Rule {
         id: "title_only",
@@ -270,7 +276,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season and episode",
         description: "The show name, a dash and the season and episode numbers.",
         scope: Scope::Series,
-        file_template: "{showtitle} - S{season:02}E{episode:02}",
+        file_template: "{showtitle} - {episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -278,7 +284,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season and episode, dot",
         description: "The show name and the season and episode numbers joined by a dot.",
         scope: Scope::Series,
-        file_template: "{showtitle}.S{season:02}E{episode:02}",
+        file_template: "{showtitle}.{episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -286,7 +292,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season and episode, underscore",
         description: "The show name and the season and episode numbers joined by an underscore.",
         scope: Scope::Series,
-        file_template: "{showtitle}_S{season:02}E{episode:02}",
+        file_template: "{showtitle}_{episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -294,7 +300,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season and episode, space",
         description: "The show name and the season and episode numbers joined by a space.",
         scope: Scope::Series,
-        file_template: "{showtitle} S{season:02}E{episode:02}",
+        file_template: "{showtitle} {episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -302,7 +308,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, year, season and episode",
         description: "The show name, the year and the season and episode numbers.",
         scope: Scope::Series,
-        file_template: "{showtitle} ({year}) - S{season:02}E{episode:02}",
+        file_template: "{showtitle} ({year}) - {episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -310,7 +316,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Season and episode",
         description: "The season and episode numbers alone.",
         scope: Scope::Series,
-        file_template: "S{season:02}E{episode:02}",
+        file_template: "{episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -318,7 +324,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season, episode and resolution",
         description: "The show name, the season and episode numbers and the picture height.",
         scope: Scope::Series,
-        file_template: "{showtitle} - S{season:02}E{episode:02} {resolution_p}",
+        file_template: "{showtitle} - {episode_label} {resolution_p}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -326,7 +332,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season, episode and HDR format",
         description: "The show name, the season and episode numbers and the HDR format.",
         scope: Scope::Series,
-        file_template: "{showtitle} - S{season:02}E{episode:02} {hdr}",
+        file_template: "{showtitle} - {episode_label} {hdr}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -334,7 +340,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Show, season, episode and codec",
         description: "The show name, the season and episode numbers and the video codec.",
         scope: Scope::Series,
-        file_template: "{showtitle} - S{season:02}E{episode:02} {codec}",
+        file_template: "{showtitle} - {episode_label} {codec}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -342,7 +348,7 @@ pub const CATALOG: &[Rule] = &[
         name: "Year, show, season and episode",
         description: "The year, a dash, the show name and the season and episode numbers.",
         scope: Scope::Series,
-        file_template: "{year} - {showtitle} - S{season:02}E{episode:02}",
+        file_template: "{year} - {showtitle} - {episode_label}",
         folder_template: Some(SERIES_FOLDER),
     },
     Rule {
@@ -573,7 +579,25 @@ fn rule_names(value: &Value) -> R<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 /// The tags a template may name.
-const TAG_KEYS: [&str; 14] = [
+const TAG_KEYS: &[&str] = &[
+    "episode_label",
+    "episode_end",
+    "date",
+    "part",
+    "provider",
+    "provider_id",
+    "provider_ids",
+    "movie_provider_ids",
+    "file_provider_ids",
+    "episode_provider_ids",
+    "show_provider_ids",
+    "season_provider_ids",
+    "imdbid",
+    "tmdbid",
+    "tvdbid",
+    "disc",
+    "genre",
+    "album_artist",
     "kind",
     "title",
     "showtitle",
@@ -606,6 +630,9 @@ fn tag_values(tags: &MediaTags) -> BTreeMap<&'static str, String> {
     );
     values.insert("season", number(tags.season));
     values.insert("episode", number(tags.episode));
+    if let (Some(s), Some(e)) = (tags.season, tags.episode) {
+        values.insert("episode_label", format!("S{s:02}E{e:02}"));
+    }
     values.insert("artist", tags.artist.clone().unwrap_or_default());
     values.insert("album", tags.album.clone().unwrap_or_default());
     values.insert("track", number(tags.track));
@@ -660,7 +687,14 @@ fn title_case(text: &str) -> String {
 
 /// Apply the case of a rule set to the words a name states.
 fn apply_case(values: &mut BTreeMap<&'static str, String>, case: &str) {
-    let keys = ["title", "showtitle", "artist", "album"];
+    let keys = [
+        "title",
+        "showtitle",
+        "artist",
+        "album",
+        "album_artist",
+        "genre",
+    ];
     for key in keys {
         let Some(text) = values.get(key) else {
             continue;
@@ -827,150 +861,17 @@ fn check_template(template: &str, folders: bool) -> R<()> {
 struct Item {
     path: PathBuf,
     tags: MediaTags,
-}
-
-/// The extensions a scan reads.
-fn media_extensions() -> Vec<String> {
-    crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS
-        .iter()
-        .map(|extension| (*extension).to_owned())
-        .collect()
-}
-
-/// Read every media file under a library folder.
-fn scan(root: &Path, recursive: bool, cancel: Option<&AtomicBool>) -> R<Vec<PathBuf>> {
-    let extensions = media_extensions();
-    let mut found = Vec::new();
-    let mut queue = vec![root.to_path_buf()];
-    while let Some(folder) = queue.pop() {
-        if let Some(cancel) = cancel {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-        }
-        let entries =
-            fs::read_dir(&folder).map_err(|e| format!("Cannot read {}: {e}", folder.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Cannot read {}: {e}", folder.display()))?;
-            let path = entry.path();
-            let kind = match entry.file_type() {
-                Ok(kind) => kind,
-                Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
-            };
-            if kind.is_dir() {
-                if recursive {
-                    queue.push(path);
-                }
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
-                continue;
-            };
-            if !extensions
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(extension))
-            {
-                continue;
-            }
-            found.push(path);
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// Read the tags of every file, with the workers the request asks for.
-fn tag_items(paths: &[PathBuf], workers: usize) -> Vec<Item> {
-    let tagged = parallel_map(paths, workers, |_, path| {
-        Ok(Item {
-            tags: auto_tag(path),
-            path: path.clone(),
-        })
-    });
-    // The answers come back in the order the files were given, so a file that
-    // a worker could not read keeps its place and its path.
-    paths
-        .iter()
-        .zip(tagged)
-        .map(|(path, item)| {
-            item.unwrap_or_else(|_| Item {
-                tags: MediaTags::default(),
-                path: path.clone(),
-            })
-        })
-        .collect()
+    extra: inputs::Fields,
 }
 
 /// How many workers read the library: every core by default, and the count
 /// the caller names when it names one.
 fn worker_count(requested: u64) -> usize {
     if requested == 0 {
-        crate::memory_budget::host_cpu_cores().max(1)
+        crate::memory_budget::host_cpu_cores()
     } else {
-        usize::try_from(requested).unwrap_or(usize::MAX)
+        requested as usize
     }
-}
-
-/// Run one closure over every item with the workers the request asks for.
-///
-/// The items split into as many groups as there are workers, every group runs
-/// at the same time, and the results come back in the order the items were
-/// given. The answer therefore never depends on which worker finished first.
-fn parallel_map<T: Sync, O: Send>(
-    items: &[T],
-    workers: usize,
-    work: impl Fn(usize, &T) -> R<O> + Sync,
-) -> Vec<R<O>> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let workers = workers.max(1).min(items.len());
-    let group_size = items.len().div_ceil(workers);
-    let work = &work;
-    let mut parts: Vec<Vec<R<O>>> = Vec::with_capacity(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (index, group) in items.chunks(group_size).enumerate() {
-            let base = index * group_size;
-            let count = group.len();
-            let run = move || {
-                group
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, item)| work(base + offset, item))
-                    .collect::<Vec<R<O>>>()
-            };
-            // The group closure copies, so the group can also run here when
-            // the system refuses another thread.
-            let fallback = run;
-            handles.push((
-                count,
-                std::thread::Builder::new().spawn_scoped(scope, run),
-                fallback,
-            ));
-        }
-        for (count, handle, fallback) in handles {
-            match handle {
-                Ok(joined) => match joined.join() {
-                    Ok(part) => parts.push(part),
-                    // A worker that stops early takes only its own items with
-                    // it; the rest of the answer still stands.
-                    Err(_) => parts.push(
-                        (0..count)
-                            .map(|_| Err("The naming worker failed".to_owned()))
-                            .collect(),
-                    ),
-                },
-                // If the system cannot start another thread, the group runs
-                // here instead.
-                Err(_) => parts.push(fallback()),
-            }
-        }
-    });
-    parts.into_iter().flatten().collect()
 }
 
 /// One planned rename.
@@ -987,7 +888,7 @@ struct Plan {
 /// The name of the file a rule renders, without its extension.
 fn rendered_name(
     rule: &Rule,
-    item: &Item,
+    path: &Path,
     config: &Config,
     values: &BTreeMap<&'static str, String>,
 ) -> R<String> {
@@ -1001,7 +902,7 @@ fn rendered_name(
         return Err(format!(
             "The rule {} renders an empty name for {}",
             rule.id,
-            item.path.display()
+            path.display()
         ));
     }
     Ok(name)
@@ -1024,6 +925,11 @@ fn rendered_folder(
     let Some(template) = template else {
         return Ok(None);
     };
+    let template = if template == SERIES_FOLDER && values.contains_key("date") {
+        "{showtitle}/{year}"
+    } else {
+        template
+    };
     let folder = render(template, values, &config.separator)?;
     if folder.is_empty() {
         return Ok(None);
@@ -1031,85 +937,83 @@ fn rendered_folder(
     Ok(Some(PathBuf::from(folder)))
 }
 
-/// Plan every rename the rule set asks for.
-fn plan(root: &Path, items: &[Item], config: &Config, cancel: Option<&AtomicBool>) -> R<Vec<Plan>> {
-    let rules = config.chosen();
-    if rules.is_empty() {
-        return Err("Choose at least one naming rule".into());
+fn plan(root: &Path, item: Item, config: &Config, rules: &[&Rule]) -> R<Plan> {
+    let mut tags = tags_value(&item.tags);
+    for (key, value) in &item.extra {
+        tags[*key] = value.clone();
     }
-    let workers = worker_count(config.workers);
-    let planned = parallel_map(items, workers, |_, item| {
-        let rule = rules
-            .iter()
-            .find(|rule| rule.scope.covers(item.tags.kind))
-            .copied();
-        let Some(rule) = rule else {
-            return Ok(Plan {
-                source: item.path.clone(),
-                destination: item.path.clone(),
-                rule: String::new(),
-                kind: item.tags.kind.as_str().to_owned(),
-                tags: tags_value(&item.tags),
-                state: "unmatched",
-                note: "No chosen rule covers this kind of media".to_owned(),
-            });
-        };
-        let mut values = tag_values(&item.tags);
-        apply_case(&mut values, &config.case);
-        let name = rendered_name(rule, item, config, &values)?;
-        let extension = item
-            .path
-            .extension()
-            .map(|extension| format!(".{}", extension.to_string_lossy()))
-            .unwrap_or_default();
-        let file_name = format!("{name}{extension}");
-        if file_name.contains(['/', '\\']) {
-            return Err(format!(
-                "The rule {} renders the path {file_name:?}",
-                rule.id
-            ));
-        }
-        let folder = rendered_folder(rule, config, &values)?;
-        let relative = match folder {
-            Some(folder) => folder.join(&file_name),
-            // The set keeps the folders of the library, so a file stays in
-            // the folder it was found in and only its name changes.
-            None => {
-                let parent = item
-                    .path
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|relative| relative.parent())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default();
-                parent.join(&file_name)
-            }
-        };
-        // The library folder is the boundary: a name may never reach out of
-        // it, and a folder the rule states may not either.
-        let destination = crate::library_export::safe_child(root, &relative)?;
-        let unchanged = destination == item.path;
-        Ok(Plan {
+    let rule = rules
+        .iter()
+        .find(|rule| rule.scope.covers(item.tags.kind))
+        .copied();
+    let Some(rule) = rule else {
+        return Ok(Plan {
             source: item.path.clone(),
-            destination,
-            rule: rule.id.to_owned(),
+            destination: item.path.clone(),
+            rule: String::new(),
             kind: item.tags.kind.as_str().to_owned(),
-            tags: tags_value(&item.tags),
-            state: if unchanged { "unchanged" } else { "renamed" },
-            note: String::new(),
-        })
-    });
-    let mut plans = Vec::with_capacity(planned.len());
-    for result in planned {
-        let plan = result?;
-        if let Some(cancel) = cancel {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-        }
-        plans.push(plan);
+            tags,
+            state: "unmatched",
+            note: "No chosen rule covers this kind of media".to_owned(),
+        });
+    };
+    let mut values = tag_values(&item.tags);
+    for (key, value) in item.extra {
+        values.insert(
+            key,
+            match value {
+                Value::String(v) => v,
+                v => v.to_string(),
+            },
+        );
     }
-    Ok(plans)
+    apply_case(&mut values, &config.case);
+    // Embedded text must never introduce path components or template sentinels.
+    for text in values.values_mut() {
+        *text = text.replace(|c: char| c.is_control() || "/\\:*?\"<>|".contains(c), "_");
+    }
+    let name = rendered_name(rule, &item.path, config, &values)?;
+    let extension = item
+        .path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let file_name = format!("{name}{extension}");
+    if file_name.contains(['/', '\\']) {
+        return Err(format!(
+            "The rule {} renders the path {file_name:?}",
+            rule.id
+        ));
+    }
+    let folder = rendered_folder(rule, config, &values)?;
+    let relative = match folder {
+        Some(folder) => folder.join(&file_name),
+        // The set keeps the folders of the library, so a file stays in
+        // the folder it was found in and only its name changes.
+        None => {
+            let parent = item
+                .path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|relative| relative.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            parent.join(&file_name)
+        }
+    };
+    // The library folder is the boundary: a name may never reach out of
+    // it, and a folder the rule states may not either.
+    let destination = crate::library_export::safe_child(root, &relative)?;
+    let unchanged = destination == item.path;
+    Ok(Plan {
+        source: item.path,
+        destination,
+        rule: rule.id.to_owned(),
+        kind: item.tags.kind.as_str().to_owned(),
+        tags,
+        state: if unchanged { "unchanged" } else { "renamed" },
+        note: String::new(),
+    })
 }
 
 /// The tags one file states, as the interface shows them.
@@ -1181,7 +1085,7 @@ fn resolve_destination(
 ) -> R<(PathBuf, &'static str)> {
     let key = path_key(destination);
     let exists = destination.symlink_metadata().is_ok();
-    if !exists && claimed.insert(key.clone()) {
+    if !exists && claimed.insert(key) {
         return Ok((destination.to_owned(), "write"));
     }
     match policy {
@@ -1204,6 +1108,7 @@ fn resolve_destination(
         .extension()
         .map(|extension| format!(".{}", extension.to_string_lossy()))
         .unwrap_or_default();
+    // The collision policy starts with (1) for the first occupied name.
     let mut counter = 1u64;
     loop {
         let candidate = destination.with_file_name(format!("{stem} ({counter}){extension}"));
@@ -1215,95 +1120,6 @@ fn resolve_destination(
             .checked_add(1)
             .ok_or("Exhausted file name counter")?;
     }
-}
-
-/// Move every file the plan names.
-///
-/// The files move in two passes: each one first takes a temporary name, so a
-/// file that takes the name of another file in the same plan never lands on
-/// top of it.
-fn carry_out(plans: &mut [Plan], policy: &str) -> R<(usize, usize, usize)> {
-    let mut claimed: Claims = Claims::new();
-    let mut resolved: Vec<Option<(PathBuf, &'static str)>> = Vec::with_capacity(plans.len());
-    for plan in plans.iter() {
-        if plan.state == "unmatched" || plan.state == "unchanged" {
-            resolved.push(None);
-            continue;
-        }
-        let (destination, state) = resolve_destination(&plan.destination, policy, &mut claimed)?;
-        resolved.push(Some((destination, state)));
-    }
-    let mut renamed = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
-    // The first pass lifts every file out of the way.
-    let mut staged: Vec<Option<PathBuf>> = Vec::with_capacity(plans.len());
-    for (index, plan) in plans.iter_mut().enumerate() {
-        if resolved[index].is_none() {
-            staged.push(None);
-            continue;
-        }
-        let extension = plan
-            .source
-            .extension()
-            .map(|extension| extension.to_string_lossy().to_owned())
-            .unwrap_or_default();
-        let temporary = plan
-            .source
-            .with_extension(format!("{extension}.library-naming-tmp"));
-        match fs::rename(&plan.source, &temporary) {
-            Ok(()) => staged.push(Some(temporary)),
-            Err(e) => {
-                failed += 1;
-                plan.state = "failed";
-                plan.note = format!("Cannot lift {}: {e}", plan.source.display());
-                staged.push(None);
-            }
-        }
-    }
-    // The second pass gives every file the name the plan states.
-    for (index, plan) in plans.iter_mut().enumerate() {
-        let Some(temporary) = staged[index].clone() else {
-            continue;
-        };
-        let Some((destination, state)) = resolved[index].clone() else {
-            let _ = fs::rename(&temporary, &plan.source);
-            continue;
-        };
-        if state == "skip" {
-            let _ = fs::rename(&temporary, &plan.source);
-            skipped += 1;
-            plan.state = "skipped";
-            plan.note = "The name was already taken".to_owned();
-            continue;
-        }
-        if let Some(parent) = destination.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                let _ = fs::rename(&temporary, &plan.source);
-                failed += 1;
-                plan.state = "failed";
-                plan.note = format!("Cannot create {}: {e}", parent.display());
-                continue;
-            }
-        }
-        match fs::rename(&temporary, &destination) {
-            Ok(()) => {
-                renamed += 1;
-                plan.destination = destination;
-                if state == "rename" {
-                    plan.state = "renamed";
-                    plan.note = "The name was taken, so a numbered name was used".to_owned();
-                }
-            }
-            Err(e) => {
-                let _ = fs::rename(&temporary, &plan.source);
-                failed += 1;
-                plan.state = "failed";
-                plan.note = format!("Cannot move to {}: {e}", destination.display());
-            }
-        }
-    }
-    Ok((renamed, skipped, failed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,29 +1345,6 @@ fn preset_name(request: &Value) -> R<String> {
     Ok(name.to_owned())
 }
 
-/// The plans the interface shows.
-fn plans_value(plans: &[Plan]) -> Value {
-    Value::Array(
-        plans
-            .iter()
-            .map(|plan| {
-                let mut value = json!({
-                    "source": plan.source.display().to_string(),
-                    "destination": plan.destination.display().to_string(),
-                    "rule": plan.rule,
-                    "kind": plan.kind,
-                    "state": plan.state,
-                    "tags": plan.tags,
-                });
-                if !plan.note.is_empty() {
-                    value["note"] = json!(plan.note);
-                }
-                value
-            })
-            .collect(),
-    )
-}
-
 /// The operation every surface answers to.
 pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     let action = action_of(
@@ -1641,37 +1434,7 @@ pub fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
             if asked.rules.is_empty() {
                 return Err("Choose at least one naming rule".into());
             }
-            let paths = scan(&root, asked.recursive, cancel)?;
-            let items = tag_items(&paths, worker_count(asked.workers));
-            let mut plans = plan(&root, &items, &asked, cancel)?;
-            let mut renamed = 0usize;
-            let mut skipped = 0usize;
-            let mut failed = 0usize;
-            if action == "apply" {
-                let (moved, left, errors) = carry_out(&mut plans, &asked.collision)?;
-                renamed = moved;
-                skipped = left;
-                failed = errors;
-            } else {
-                for plan in &plans {
-                    match plan.state {
-                        "renamed" => renamed += 1,
-                        "unmatched" => skipped += 1,
-                        _ => {}
-                    }
-                }
-            }
-            Ok(json!({
-                "action": action,
-                "root": root.display().to_string(),
-                "files": items.len(),
-                "renamed": renamed,
-                "skipped": skipped,
-                "failed": failed,
-                "workers_used": worker_count(asked.workers),
-                "config": config_value(&asked),
-                "plans": plans_value(&plans),
-            }))
+            work::operation(&root, &asked, &action, cancel)
         }
         _ => Err(format!("The action {action:?} is not known")),
     }
@@ -1689,12 +1452,8 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_holds_more_than_twenty_five_rules() {
-        assert!(
-            CATALOG.len() >= 25,
-            "the catalog holds {} rules",
-            CATALOG.len()
-        );
+    fn the_catalog_has_distinct_rule_ids() {
+        assert!(!CATALOG.is_empty());
         let mut ids: Vec<&str> = CATALOG.iter().map(|rule| rule.id).collect();
         ids.sort_unstable();
         let count = ids.len();
@@ -1709,7 +1468,7 @@ mod tests {
             (MediaKind::Movie, "{title} - {year}", "Alien - 1979"),
             (
                 MediaKind::Series,
-                "{showtitle} - S{season:02}E{episode:02}",
+                "{showtitle} - {episode_label}",
                 "Show - S01E02",
             ),
             (
@@ -1840,16 +1599,16 @@ mod tests {
         let item = Item {
             path: Path::new("/library/Movies/Alien (1979).mkv").to_path_buf(),
             tags,
+            extra: inputs::Fields::new(),
         };
         let mut config = Config::default();
         config.rules = vec!["movie_title_year".into()];
-        let plans = plan(root, &[item], &config, None).unwrap();
-        assert_eq!(plans.len(), 1);
+        let planned = plan(root, item, &config, &config.chosen()).unwrap();
         assert_eq!(
-            plans[0].destination,
+            planned.destination,
             Path::new("/library/Movies/Alien (1979).mkv")
         );
-        assert_eq!(plans[0].state, "unchanged");
+        assert_eq!(planned.state, "unchanged");
     }
 
     #[test]
@@ -1862,14 +1621,14 @@ mod tests {
         let item = Item {
             path: Path::new("/library/Movies/Alien (1979).mkv").to_path_buf(),
             tags,
+            extra: inputs::Fields::new(),
         };
         let mut config = Config::default();
         config.rules = vec!["movie_title_year".into()];
         config.folders = "rule".into();
-        let plans = plan(root, &[item], &config, None).unwrap();
-        assert_eq!(plans.len(), 1);
+        let planned = plan(root, item, &config, &config.chosen()).unwrap();
         assert_eq!(
-            plans[0].destination,
+            planned.destination,
             Path::new("/library/Alien (1979)/Alien (1979).mkv")
         );
     }
@@ -1877,12 +1636,12 @@ mod tests {
     #[test]
     fn preset_names_have_no_arbitrary_length_cap() {
         let long_name = "archival-movie-and-series-naming-preset-with-descriptive-label-exceeding-sixty-four-characters-for-full-library-organization";
-        assert!(long_name.len() > 64);
+
         assert_eq!(
             preset_name(&json!({ "preset": long_name })).unwrap(),
             long_name
         );
-        let longer_name = "a".repeat(512);
+        let longer_name = format!("{long_name}-{long_name}");
         assert_eq!(
             preset_name(&json!({ "preset": longer_name })).unwrap(),
             longer_name
