@@ -56,8 +56,13 @@ fn main() {
     // The optional product-owned module runs on the DSP, independent of
     // the Windows host CPU. Discovery still requires a matching driver.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let source = root.join("crates/disc-os-ffi/dsp/disc_signal.so");
-        let catalog = root.join("crates/disc-os-ffi/dsp/libdisc_signal.cat");
+        // Watch the directory so adding or removing either optional file
+        // invalidates the build. Watching a missing file forces every test
+        // invocation to rebuild the entire package.
+        let dsp = root.join("crates/disc-os-ffi/dsp");
+        println!("cargo:rerun-if-changed={}", dsp.display());
+        let source = dsp.join("disc_signal.so");
+        let catalog = dsp.join("libdisc_signal.cat");
         if source.is_file() && catalog.is_file() {
             println!("cargo:rerun-if-changed={}", source.display());
             println!("cargo:rerun-if-changed={}", catalog.display());
@@ -78,10 +83,6 @@ fn main() {
                 fs::copy(&catalog, deps.join("libdisc_signal.cat"))
                     .expect("copy DSP catalog beside Windows dependencies");
             }
-        } else {
-            // A missing rerun-if-changed path makes every Cargo invocation
-            // rebuild the application. Watch for the optional pair to arrive.
-            println!("cargo:rerun-if-changed=crates/disc-os-ffi/dsp");
         }
     }
 }
