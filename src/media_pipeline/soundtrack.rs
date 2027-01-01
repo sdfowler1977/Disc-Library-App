@@ -113,7 +113,12 @@ pub fn write(
     let mut header = clean_header(b"mvhd", required(&moov, b"mvhd")?)?;
     let mut reader = File::open(source).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::new(output);
-    let ftyp = build_ftyp(brand);
+    let video_fourcc = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .and_then(|track| <[u8; 4]>::try_from(track.codec.as_bytes()).ok())
+        .unwrap_or(*b"avc1");
+    let ftyp = build_ftyp(brand, &video_fourcc);
     writer.write_all(&ftyp).map_err(|e| e.to_string())?;
     writer
         .write_all(b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0")

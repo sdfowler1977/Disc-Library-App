@@ -8416,6 +8416,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "teletext_subtitles"
             | "caption_burn_in"
+            | "teleprompter_overlay"
             | "spherical_video"
             | "faded_color_restoration"
             | "clip_color_match"
@@ -9496,6 +9497,11 @@ fn operation_defaults_inner(
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
+    if name == "teleprompter_overlay" && strict_write {
+        let mut defaults = values.clone();
+        defaults.remove("script");
+        crate::teleprompter_overlay::config_from_request(&Value::Object(defaults))?;
+    }
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -10044,6 +10050,9 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::faded_color_media::operation(&x, Some(cancel))
         }
+        "teleprompter_overlay" => {
+            teleprompter_operation(&operation_input(name, input, false)?, Some(cancel))
+        }
         "audio_bitcrusher" => {
             let fields = operation_input(name, input, false)?;
             bitcrusher_operation(&fields, Some(cancel))
@@ -10159,6 +10168,14 @@ pub fn operation_cancellable(
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub(crate) fn teleprompter_operation(
+    fields: &Value,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    crate::teleprompter_overlay::operation_with_cancel(fields, cancel)
 }
 
 pub(crate) fn bitcrusher_operation(
@@ -11062,6 +11079,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "combing_detection"
                 | "silence_splitting"
                 | "caption_burn_in"
+                | "teleprompter_overlay"
                 | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
@@ -11443,6 +11461,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
+        "teleprompter_overlay" => Some("teleprompter_overlay."),
         "timecode_slate" => Some("timecode_slate."),
         "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
@@ -12768,6 +12787,7 @@ fn run_operation_inner(
             register_scope_codecs();
             caption_burn_in_operation(&x, caption_runtime)
         }
+        "teleprompter_overlay" => teleprompter_operation(&x, crate::net::operation_token().as_deref()),
         "spherical_video" => {
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)

@@ -958,8 +958,13 @@ fn copy_tracks(
 
     let mut reader = File::open(source).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::new(output);
+    let video_fourcc = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .and_then(|t| <[u8; 4]>::try_from(t.codec.as_bytes()).ok())
+        .unwrap_or(*b"avc1");
     let ftyp = match brand {
-        Some(brand) => build_ftyp(brand),
+        Some(brand) => build_ftyp(brand, &video_fourcc),
         None => box_wrap(b"ftyp", &top_level_box(source, b"ftyp")?),
     };
     writer.write_all(&ftyp).map_err(|e| e.to_string())?;

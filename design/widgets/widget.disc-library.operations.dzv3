@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9aa6385c1d9ba6ab53c2a93a0d9377479ffebaf1d7accd8beb42c561e5545815",
+  "content_digest": "sha256:d3eacc611861a9d6b1f248bd9dac6d8ec08a4bc8cc994a0255a7eb9bd96673e8",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3545,6 +3545,56 @@
         "min_chroma_tile:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
         "overwrite:bool"
+      ]
+    },
+    "teleprompter_overlay": {
+      "label": "Teleprompter overlay",
+      "description": "Scroll a script over a video, preview a frame or present a live session. Render keeps all soundtracks.",
+      "actions": [
+        "report",
+        "preview",
+        "render",
+        "start",
+        "pause",
+        "resume",
+        "restart",
+        "status",
+        "stop"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "script:path",
+        "session:text",
+        "text:text",
+        "codec:choice:h264|hevc",
+        "container:choice:mp4|mov",
+        "font_size:uint",
+        "line_spacing:float",
+        "speed:float",
+        "text_color:text",
+        "background_color:text",
+        "text_opacity:float",
+        "background_opacity:float",
+        "margin_left:uint",
+        "margin_right:uint",
+        "margin_top:uint",
+        "margin_bottom:uint",
+        "alignment:choice:left|center|right",
+        "mirror:bool",
+        "start_delay_ms:uint",
+        "loop_script:bool",
+        "at_ms:uint",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "fps_den:uint",
+        "bitrate_kbps:uint",
+        "quality:uint",
+        "duration_ms:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "yolo:bool"
       ]
     },
     "clip_color_match": {

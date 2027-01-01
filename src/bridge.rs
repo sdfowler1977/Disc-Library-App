@@ -13080,6 +13080,10 @@ impl App for Desktop {
         if k == "keyframe_restoration" {
             return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
         }
+        if k == "teleprompter_overlay" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teleprompter_operation(&merged, Some(cancel));
+        }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::bitcrusher_operation(&merged, Some(cancel));
