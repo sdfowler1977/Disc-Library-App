@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e26c3adf5d8539245034060317e4361b81246cbd3059f529da90aa40f873d0fa",
+  "content_digest": "sha256:ffc1f3af595cb70fb6f889727901205c9ec73a27284babaa7d32e8972bf14731",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -4718,6 +4718,24 @@
         "workers:uint",
         "overwrite:bool",
         "report:path"
+      ]
+    },
+    "save_locations": {
+      "label": "Save locations",
+      "description": "Direct audio-only and video conversion outputs to separate folders. Empty locations keep the existing output location as the default.",
+      "actions": [
+        "status",
+        "configure",
+        "preview"
+      ],
+      "fields": [
+        "audio_dir:path",
+        "video_dir:path",
+        "name:text",
+        "format:choice:mp4|mov|mkv|wav|flac|m4a|ac3|srt",
+        "kind:choice:audio|video",
+        "output_dir:path",
+        "output:path"
       ]
     },
     "post_save_verification": {

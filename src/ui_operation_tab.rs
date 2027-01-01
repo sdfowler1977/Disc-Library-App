@@ -12640,6 +12640,48 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn format_save_locations_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if resp["action"].as_str() == Some("preview") {
+        let destination = resp["destination"].as_str().unwrap_or_default();
+        push_wrapped(&mut lines, format!("Destination: {destination}"));
+        let kind = resp["kind"].as_str().unwrap_or_default();
+        let rule = match resp["rule"].as_str().unwrap_or_default() {
+            "explicit_output" => "explicit per-job output override preserved",
+            "audio_save_location" => "audio save location",
+            "video_save_location" => "video save location",
+            "default_output_location" => "existing output location (default)",
+            other => other,
+        };
+        push_wrapped(&mut lines, format!("{kind} output routed by the {rule}"));
+        if resp["renamed"].as_bool().unwrap_or(false) {
+            push_wrapped(
+                &mut lines,
+                "That name was already taken, so a free unique name was chosen instead of replacing the existing file.".to_owned(),
+            );
+        }
+        if let Some(explanation) = resp["explanation"].as_str() {
+            push_wrapped(&mut lines, explanation.to_owned());
+        }
+        return lines;
+    }
+    for (label, key) in [
+        ("Audio outputs", "audio_directory"),
+        ("Video outputs", "video_directory"),
+    ] {
+        match resp[key].as_str() {
+            Some(dir) => push_wrapped(&mut lines, format!("{label}: {dir}")),
+            None => push_wrapped(&mut lines, format!("{label}: the existing output location")),
+        }
+    }
+    if let Some(default) = resp["default_output_location"].as_str() {
+        push_wrapped(&mut lines, default.to_owned());
+    }
+    if let Some(explanation) = resp["explanation"].as_str() {
+        push_wrapped(&mut lines, explanation.to_owned());
+    }
+    lines
+}
 /// Render the native review queue of saved-media verifications: the record
 /// list for `list`, and the per-check results with issues and suggested fixes
 /// for `verify`, `reverify` and `review`. Verification only reads the media;
@@ -12831,6 +12873,9 @@ fn operation_result_lines(
                 "Check the preview for missed text. Use solid masks for sensitive content.".into(),
             );
             return Some((lines, "Redaction"));
+        }
+        if kind == "save_locations" {
+            return Some((format_save_locations_lines(resp), "Page"));
         }
         if kind == "silence_splitting" {
             let mut lines = vec![format!(
@@ -15525,6 +15570,13 @@ impl OperationPanel {
             });
             return fields;
         }
+        if self.kind == "save_locations" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "audio_dir" | "video_dir" => self.action == "configure",
+                _ => self.action == "preview",
+            });
+            return fields;
+        }
         if self.kind == "playback_loops" {
             fields.retain(|field| match *field {
                 "source:path" => true,
@@ -17099,6 +17151,7 @@ impl OperationPanel {
                 | "hdr_metadata"
                 | "generation_loss_detection"
                 | "job_notifications"
+                | "save_locations"
                 | "target_quality_encoding"
                 | "post_save_verification"
         ) || self.kind == "legacy_intake"
@@ -17300,6 +17353,18 @@ impl OperationPanel {
                 }
                 (_, _, raw) => raw,
             };
+            // Configure always names both locations so an emptied field
+            // clears its saved directory instead of being skipped as blank.
+            if self.kind == "save_locations"
+                && self.action == "configure"
+                && matches!(key, "audio_dir" | "video_dir")
+            {
+                values.insert(
+                    key.to_owned(),
+                    OperationValue::String(raw.trim().to_owned()),
+                );
+                continue;
+            }
             if raw.is_empty() {
                 if self.kind == "audio_fingerprint"
                     && key == "audio_track"
@@ -19895,6 +19960,7 @@ impl App {
                 || value == "jpeg2000"
                 || value == "audio_fingerprint"
                 || value == "sdi_input"
+                || value == "save_locations"
             {
                 "status"
             } else if value == "library_search" || value == "actor_director_tag_search" {
@@ -20128,6 +20194,22 @@ impl App {
                     self.operation
                         .fields
                         .insert("root".into(), root.display().to_string());
+                }
+            }
+            if value == "save_locations" {
+                // Show the stored directories so a configure run edits what
+                // is actually saved instead of starting from blanks.
+                if let Ok(config) = crate::save_locations::SaveLocations::load() {
+                    if let Some(audio) = &config.audio_dir {
+                        self.operation
+                            .fields
+                            .insert("audio_dir".into(), audio.display().to_string());
+                    }
+                    if let Some(video) = &config.video_dir {
+                        self.operation
+                            .fields
+                            .insert("video_dir".into(), video.display().to_string());
+                    }
                 }
             }
             if value == "generation_loss_detection" {
@@ -25074,6 +25156,10 @@ impl App {
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
             ("sdi_input", "capture_frame") | ("sdi_input", "record") => "Capture or record SDI fill+key video with SMPTE timecode and embedded audio channels over an optional backdrop.",
             ("sdi_input", _) => "Manage broadcast SDI input, key/fill compositing, recorded fixtures, and Studio scene sources.",
+            ("save_locations", "status") => "Review where audio-only and video conversion outputs are saved. Empty locations keep the existing output location as the default.",
+            ("save_locations", "configure") => "Set a separate folder for audio-only or video outputs. An emptied field clears that location and restores the existing default.",
+            ("save_locations", "preview") => "Preview the destination a conversion output would receive, including collision renaming and explicit per-job overrides.",
+            ("save_locations", _) => "Choose Status to review the saved locations, Configure to change them, or Preview to test a destination.",
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -26067,6 +26153,11 @@ impl App {
                         ("conversion_profiles", "csv_delimiter") => "CSV delimiter".into(),
                         ("live_private_data_redaction", "style") => "Mask style".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
+                        ("save_locations", "audio_dir") => "Audio save location".into(),
+                        ("save_locations", "video_dir") => "Video save location".into(),
+                        ("save_locations", "output_dir") => "Output folder".into(),
+                        ("save_locations", "name") => "Item name".into(),
+                        ("save_locations", "kind") => "Output kind".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -28537,6 +28628,7 @@ impl App {
                                     | "audio_route"
                                     | "speech_boost"
                                     | "live_voice_chain"
+                                    | "save_locations"
                                     | "playback_loops"
                             )
                         {
@@ -37378,6 +37470,103 @@ mod operation_tests {
         assert!(tag_keys.contains(&"title"));
         assert!(!tag_keys.contains(&"output_dir"));
         assert!(!tag_keys.contains(&"silence_threshold_db"));
+    }
+
+    #[test]
+    fn save_locations_gui_filters_fields_per_action_and_previews_destinations() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("save-locations-gui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:save_locations").unwrap();
+
+        // Default action is status: shows zero input fields.
+        assert_eq!(app.operation.action, "status");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "status action should show no fields: {:?}",
+            app.operation.visible_fields()
+        );
+
+        app.action("op:action:configure").unwrap();
+        let configure_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert_eq!(configure_keys, vec!["audio_dir", "video_dir"]);
+
+        // Configure always names both locations, so an emptied field
+        // clears its saved directory instead of being skipped as blank.
+        let audio_dir = _data.path.join("audio");
+        app.action("op:field:audio_dir").unwrap();
+        app.input(audio_dir.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "configure");
+        assert_eq!(payload["audio_dir"], audio_dir.display().to_string());
+        assert_eq!(payload["video_dir"], "");
+
+        app.action("op:action:preview").unwrap();
+        let preview_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["name", "format", "kind", "output_dir", "output"] {
+            assert!(preview_keys.contains(&key), "preview should show {key}");
+        }
+        assert!(!preview_keys.contains(&"audio_dir"));
+        assert!(!preview_keys.contains(&"video_dir"));
+
+        // The result formatter renders the previewed destination and its rule.
+        let destination = audio_dir.join("song.wav");
+        let preview = serde_json::json!({
+            "operation": "save_locations",
+            "action": "preview",
+            "kind": "audio",
+            "rule": "audio_save_location",
+            "renamed": false,
+            "destination": destination.display().to_string(),
+            "explanation": "The audio output is saved to the configured audio save location.",
+        });
+        let lines = operation_result_lines("save_locations", Some(&preview), "")
+            .unwrap()
+            .0;
+        // The result formatter wraps long lines, so a long destination can
+        // be split across lines; join them before checking the rendered text.
+        let rendered = lines.concat();
+        assert!(
+            rendered.contains(&destination.display().to_string()),
+            "preview result should name the destination: {lines:?}"
+        );
+        assert!(
+            rendered.contains("audio save location"),
+            "preview result should name the routing rule: {lines:?}"
+        );
+
+        let status = serde_json::json!({
+            "operation": "save_locations",
+            "action": "status",
+            "audio_directory": null,
+            "video_directory": null,
+            "default_output_location": "Unconfigured locations keep the existing output location as the default.",
+            "explanation": "No separate locations are configured.",
+        });
+        let lines = operation_result_lines("save_locations", Some(&status), "")
+            .unwrap()
+            .0;
+        let rendered = lines.concat();
+        assert!(
+            rendered.contains("the existing output location"),
+            "status result should report the default location: {lines:?}"
+        );
+        assert!(
+            rendered.contains("No separate locations"),
+            "status result should report the explanation: {lines:?}"
+        );
     }
 
     #[test]
