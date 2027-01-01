@@ -817,7 +817,7 @@ fn visit_ordered(
     match codec {
         "avc1" | "avc3" => avc = Some(BaselineH264Decoder::from_avcc(config)?),
         "hvc1" | "hev1" => hevc = Some(HvccStreamDecoder::from_hvcc(config)?),
-        "png " | "jpeg" | "mjpg" => (),
+        "vp08" | "png " | "jpeg" | "mjpg" => (),
         _ => return Err(format!("Unsupported movie codec {}", codec)),
     }
     let _decode = super::scope_decode_budget(dimensions.0, dimensions.1, hevc.is_some())?;
@@ -856,6 +856,10 @@ fn visit_ordered(
                 .pop_front()
                 .ok_or("Missing HEVC presentation picture")?;
             super::scope_signal(p.width, p.height, &p.y, &p.u, &p.v, p.depth, p.color, tags)?
+        } else if codec == "vp08" {
+            let sample = packet(target)?;
+            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+            super::scope_signal(fw, fh, &y, &u, &v, 8, (None, None, None, None), tags)?
         } else {
             let sample = packet(target)?;
             crate::color_scopes::decode_still_picture(source, &sample, preserve)?.0
@@ -874,6 +878,7 @@ fn visit_matroska(
     let codec = match track.codec.as_str() {
         "V_MPEGH/ISO/HEVC" => "hvc1",
         "V_MPEG4/ISO/AVC" => "avc1",
+        "V_VP8" => "vp08",
         other => return Err(format!("Unsupported Matroska video codec {other}")),
     };
     visit_ordered(

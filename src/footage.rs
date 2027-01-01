@@ -580,7 +580,7 @@ fn read_mp4_inner(
     let (width, height, fps, frames, rgba_frames) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
+            "avc1" | "avc3" | "hvc1" | "hev1" | "vp08" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -786,6 +786,18 @@ fn read_mp4_inner(
                         video.width as usize,
                         video.height as usize,
                     )?);
+                }
+                (pictures, None)
+            } else if video.codec == "vp08" {
+                let mut pictures = Vec::with_capacity(video.sizes.len());
+                for index in 0..video.sizes.len() {
+                    let sample = mp4::read_sample(&mut file, video, index)?;
+                    let (fw, fh, y, u, v) =
+                        crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                    if (fw, fh) != (video.width as usize, video.height as usize) {
+                        return Err("VP8 picture dimensions differ from the track".into());
+                    }
+                    pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, fw, fh)?);
                 }
                 (pictures, None)
             } else {
@@ -1154,6 +1166,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 | "avc3"
                 | "hvc1"
                 | "hev1"
+                | "vp08"
                 | "png "
                 | "AVdh" | "AVdn"
                 | "v210"
@@ -1335,6 +1348,33 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 ));
             }
             (bd, ch, false, col, out)
+        } else if video.codec == "vp08" {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                if (fw, fh) != (video.width as usize, video.height as usize) {
+                    return Err("VP8 picture dimensions differ from the track".into());
+                }
+                out.push(PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        fw,
+                        fh,
+                        fallback_color,
+                        &y,
+                        &u,
+                        &v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            (
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
         } else {
             let mut decoder =
                 crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
@@ -2504,6 +2544,7 @@ pub(crate) fn mp4_precision_header(
             | "av01"
             | "hvc1"
             | "hev1"
+            | "vp08"
             | "png "
             | "AVdh" | "AVdn"
             | "v210"
@@ -3338,6 +3379,20 @@ impl PrecisionVideoReader {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return vc3_precision(&sample, w, h, col);
                 }
+                if video.codec == "vp08" {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    let (fw, fh, y, u, v) =
+                        crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)?;
+                    if (fw, fh) != (w, h) {
+                        return Err("VP8 picture dimensions differ from the track".into());
+                    }
+                    return Ok(PrecisionFrame::Yuv(
+                        disc_library::time_remap::YuvPicture::from_yuv420p8(
+                            fw, fh, col, &y, &u, &v,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ));
+                }
                 if video.codec == "v210" {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Yuv(unpack_v210(&sample, w, h, col)?));
@@ -3600,6 +3655,20 @@ impl PrecisionVideoReader {
                             self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
+                    }
+                    "V_VP8" => {
+                        let raw = read_raw(file, off, len)?;
+                        let (fw, fh, y, u, v) =
+                            crate::media_pipeline::vp8::decode_vp8_keyframe(&raw)?;
+                        if (fw, fh) != (w, h) {
+                            return Err("Matroska VP8 picture dimensions differ from track".into());
+                        }
+                        Ok(PrecisionFrame::Yuv(
+                            disc_library::time_remap::YuvPicture::from_yuv420p8(
+                                fw, fh, col, &y, &u, &v,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ))
                     }
                     other => Err(format!("Unsupported Matroska video codec {other}")),
                 }
@@ -6728,5 +6797,218 @@ mod tests {
                 .sum::<u64>()
         };
         assert!(mean(&clip.frames[1]) > mean(&clip.frames[2]));
+    }
+
+    #[test]
+    fn vp8_webm_readback_and_scoped_failure_across_product_readers() {
+        use crate::media_pipeline::mkv::{
+            xiph_lace_vorbis_headers, MkvTrackKind, MkvTrackSpec, MkvWriter,
+        };
+        use crate::media_pipeline::vp8::Vp8Encoder;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let work_dir = std::env::temp_dir().join(format!(
+            "vp8-readback-unit-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let webm_path = work_dir.join("real_vp8_with_audio.webm");
+        let (w, h) = (64usize, 48usize);
+
+        // Encode 4 distinct real YUV420p frames with the in-house VP8 encoder
+        // plus stereo sine-wave audio with the in-house Vorbis encoder (silent, written to file).
+        let luma_levels = [36u8, 96u8, 156u8, 216u8];
+        let u_plane = vec![118u8; (w / 2) * (h / 2)];
+        let v_plane = vec![142u8; (w / 2) * (h / 2)];
+        let mut vp8_enc = Vp8Encoder::new(w, h, 18, 1200);
+        let vp8_packets: Vec<Vec<u8>> = luma_levels
+            .iter()
+            .map(|&luma| {
+                let y_plane = vec![luma; w * h];
+                vp8_enc.encode_keyframe(&y_plane, &u_plane, &v_plane)
+            })
+            .collect();
+
+        let samples_per_channel = 48_000 * 4 / 25;
+        let mut pcm = Vec::with_capacity(samples_per_channel * 2);
+        for i in 0..samples_per_channel {
+            let t = i as f32 / 48_000.0;
+            pcm.push((2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.25);
+            pcm.push((2.0 * std::f32::consts::PI * 550.0 * t).sin() * 0.25);
+        }
+        let pcm_track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: pcm,
+            language: *b"eng",
+            name: "Stereo".to_owned(),
+        };
+        let (vorbis_headers, vorbis_packets) =
+            disc_library::audio_codecs::ogg::encode_vorbis_packets(&pcm_track, 128).unwrap();
+        let vorbis_private = xiph_lace_vorbis_headers(&vorbis_headers).unwrap();
+
+        let tracks = [
+            MkvTrackSpec {
+                track_number: 1,
+                codec_id: "V_VP8".to_owned(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "Video".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Video {
+                    width: w as u32,
+                    height: h as u32,
+                    default_duration_ns: 40_000_000,
+                    colour: Default::default(),
+                    bits_per_channel: 8,
+                },
+            },
+            MkvTrackSpec {
+                track_number: 2,
+                codec_id: "A_VORBIS".to_owned(),
+                codec_private: vorbis_private,
+                language: *b"eng",
+                name: "Stereo".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Audio {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+            },
+        ];
+        let mut writer = MkvWriter::create(&webm_path, "vp8-unit", &tracks).unwrap();
+        for (idx, pkt) in vp8_packets.iter().enumerate() {
+            writer.write_block(1, idx as u64 * 40, true, pkt).unwrap();
+        }
+        for (pkt, granule) in &vorbis_packets {
+            let pts_ms = (*granule * 1000) / 48_000;
+            writer.write_block(2, pts_ms, true, pkt).unwrap();
+        }
+        writer.finish(Some(160)).unwrap();
+
+        let raw_bytes = std::fs::read(&webm_path).unwrap();
+        assert!(raw_bytes.windows(5).any(|win| win == b"V_VP8"));
+        assert!(raw_bytes.windows(8).any(|win| win == b"A_VORBIS"));
+
+        // 1. crate::footage::read (RGB + decoded Vorbis audio)
+        let clip = read(&webm_path).expect("footage::read must decode V_VP8 WebM");
+        assert_eq!((clip.width, clip.height), (w, h));
+        assert_eq!(clip.frames.len(), 4);
+        assert_eq!(clip.audio.len(), 1);
+        assert_eq!(clip.audio[0].channels, 2);
+        assert!(
+            clip.audio[0].samples.iter().any(|s| s.abs() > 0.01),
+            "decoded Vorbis soundtrack must preserve real audio signal"
+        );
+        let frame_mean_r = |rgb: &[u8]| -> f64 {
+            rgb.iter().step_by(3).map(|&b| f64::from(b)).sum::<f64>() / (w * h) as f64
+        };
+        assert!(
+            frame_mean_r(&clip.frames[3]) > frame_mean_r(&clip.frames[0]) + 80.0,
+            "decoded VP8 frames must reflect distinct encoded luma levels"
+        );
+
+        // 2. crate::footage::read_picture_only and crate::footage::read_rgba
+        let pic_only = read_picture_only(&webm_path).expect("read_picture_only must decode V_VP8");
+        assert_eq!(pic_only.frames.len(), 4);
+        assert!(pic_only.audio.is_empty());
+        let rgba = read_rgba(&webm_path, true).expect("read_rgba must decode V_VP8");
+        assert_eq!(rgba.frames.len(), 4);
+        assert_eq!(rgba.frames[0].len(), w * h * 4);
+        assert_eq!(rgba.frames[0][3], 255);
+        assert_eq!(rgba.audio.len(), 1);
+
+        // 3. crate::footage::probe_precision_header + read_precision + PrecisionVideoReader
+        let header = probe_precision_header(&webm_path)
+            .expect("probe_precision_header must accept V_VP8 WebM");
+        assert_eq!((header.width, header.height, header.frame_count), (w, h, 4));
+        assert_eq!(header.bit_depth, 8);
+        assert_eq!(header.audio_tracks, 1);
+        assert!(header.supports_streaming);
+
+        let precision = read_precision(&webm_path)
+            .expect("read_precision must decode V_VP8 WebM");
+        assert_eq!(precision.frames.len(), 4);
+        assert_eq!(precision.audio.len(), 1);
+
+        let mut reader = PrecisionVideoReader::open(&webm_path, 2)
+            .expect("PrecisionVideoReader::open must accept V_VP8 WebM");
+        for idx in 0..4 {
+            let frame = reader
+                .load_frame(idx)
+                .unwrap_or_else(|e| panic!("PrecisionVideoReader failed on VP8 frame {idx}: {e}"));
+            match frame {
+                PrecisionFrame::Yuv(yuv) => {
+                    assert_eq!((yuv.width() as usize, yuv.height() as usize), (w, h));
+                    let mean_y = yuv.y().iter().map(|&v| f64::from(v)).sum::<f64>()
+                        / (w * h) as f64;
+                    assert!(
+                        (mean_y - f64::from(luma_levels[idx])).abs() < 12.0,
+                        "frame {idx} mean_y={mean_y} vs expected {}",
+                        luma_levels[idx]
+                    );
+                }
+                PrecisionFrame::Rgb16(_) => panic!("expected YUV precision frame for VP8"),
+            }
+        }
+        let (audio_track, _) = reader
+            .read_audio_track(0, None)
+            .expect("PrecisionVideoReader audio readback must decode Vorbis");
+        assert!(audio_track.samples.iter().any(|s| s.abs() > 0.01));
+
+        // 4. legacy_footage::matroska_video_packets
+        let packets = crate::legacy_footage::matroska_video_packets(&webm_path)
+            .expect("matroska_video_packets must accept V_VP8");
+        assert_eq!(packets.codec, "V_VP8");
+        assert_eq!(packets.packets.len(), 4);
+        assert_eq!((packets.width, packets.height), (w, h));
+
+        // 5. Scoped failure: corrupt VP8 bitstream inside valid Matroska/WebM container
+        // must fail cleanly without panicking and without affecting subsequent valid reads.
+        let corrupt_path = work_dir.join("corrupt_vp8.webm");
+        let track_spec = crate::media_pipeline::mkv::MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_VP8".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"und",
+            name: "Video".to_owned(),
+            default_track: true,
+            kind: crate::media_pipeline::mkv::MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 40_000_000,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        };
+        let mut corrupt_writer =
+            crate::media_pipeline::mkv::MkvWriter::create(&corrupt_path, "corrupt", &[track_spec])
+                .unwrap();
+        // Set bit 0 = 1 (inter-predicted frame without prior keyframe).
+        corrupt_writer
+            .write_block(1, 0, true, &[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        corrupt_writer.finish(Some(40)).unwrap();
+
+        let err_read = read(&corrupt_path).unwrap_err();
+        assert!(
+            err_read.contains("VP8"),
+            "scoped corrupt VP8 error must name VP8: {err_read}"
+        );
+        let err_prec = read_precision(&corrupt_path).unwrap_err();
+        assert!(err_prec.contains("VP8"), "unexpected error: {err_prec}");
+        let mut corrupt_reader = PrecisionVideoReader::open(&corrupt_path, 2).unwrap();
+        let err_stream = corrupt_reader.load_frame(0).unwrap_err();
+        assert!(err_stream.contains("VP8"), "unexpected error: {err_stream}");
+
+        // Valid WebM still decodes cleanly right after the scoped failure.
+        let retry_clip = read(&webm_path).expect("valid V_VP8 WebM must decode after scoped failure");
+        assert_eq!(retry_clip.frames.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

@@ -2364,7 +2364,8 @@ fn analyse_pictures_mkv(
             ..PictureAnalysis::default()
         });
     };
-    if video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty() {
+    let is_vp8 = video.codec_id == "V_VP8";
+    if !is_vp8 && (video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty()) {
         return Ok(PictureAnalysis {
             duration_ms: meta.duration_ms,
             ..PictureAnalysis::default()
@@ -2382,16 +2383,21 @@ fn analyse_pictures_mkv(
         .saturating_add(128 * 1024);
     let mut lease = super::acquire_budget(policy, "detect_video_mkv", work_bytes)?;
 
-    let mut avcc = video.codec_private.clone();
-    let nal_len_size = if avcc.len() >= 5 && avcc[0] == 1 {
-        let nls = usize::from((avcc[4] & 0x03) + 1);
-        avcc[4] |= 0x03;
-        nls
+    let (mut decoder, nal_len_size) = if is_vp8 {
+        (None, 4)
     } else {
-        4
+        let mut avcc = video.codec_private.clone();
+        let nls = if avcc.len() >= 5 && avcc[0] == 1 {
+            let nls = usize::from((avcc[4] & 0x03) + 1);
+            avcc[4] |= 0x03;
+            nls
+        } else {
+            4
+        };
+        let dec = BaselineH264Decoder::from_avcc(&avcc)
+            .map_err(|e| format!("Cannot decode Matroska H.264 header: {e}"))?;
+        (Some(dec), nls)
     };
-    let mut decoder = BaselineH264Decoder::from_avcc(&avcc)
-        .map_err(|e| format!("Cannot decode Matroska H.264 header: {e}"))?;
     let mut measure = PictureMeasure::new(settings);
     let mut max_pts_ms = meta.duration_ms;
 
@@ -2417,9 +2423,14 @@ fn analyse_pictures_mkv(
             lease.ensure(policy, "detect_video_mkv",
                 work_bytes.saturating_add((raw.len() as u64).saturating_mul(3))
                     .saturating_add(seq.saturating_mul(64)), EVENT_BUDGET_CHUNK_BYTES)?;
-            let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
-            let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
-            let (y, width, height) = decoder.decode_avcc_sample_luma(&cleaned)?;
+            let (y, width, height) = if let Some(dec) = decoder.as_mut() {
+                let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
+                let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
+                dec.decode_avcc_sample_luma(&cleaned)?
+            } else {
+                let (w, h, y, _u, _v) = crate::media_pipeline::vp8::decode_vp8_keyframe(raw)?;
+                (y, w, h)
+            };
             let picture = analysis::gray_plane(&y, width, height, grid, grid);
             let pts_ms = blk.pts_ms.saturating_add(per_frame_ms * idx as u64);
             max_pts_ms = max_pts_ms.max(pts_ms.saturating_add(per_frame_ms));

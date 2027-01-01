@@ -10488,6 +10488,151 @@ audio_mute track=3 mute=true
         );
     }
 
+    #[test]
+    fn gui_webm_default_and_auto_capture_reopen_and_decode_through_footage() {
+        let _env_lock = crate::overrides::test_env_lock();
+        for (label, explicit_codec) in [
+            ("gui-webm-default-readback", None),
+            ("gui-webm-auto-readback", Some("auto")),
+        ] {
+            let data = crate::overrides::TestDataDir::new(label);
+            let dest_root = data.path.join("library");
+            let captures_dir = data.path.join("captures");
+            fs::create_dir_all(&dest_root).unwrap();
+            fs::create_dir_all(&captures_dir).unwrap();
+
+            let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+            studio_reg
+                .set(
+                    "capture.mode",
+                    crate::settings_registry::SettingValue::Text("professional".into()),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            studio_reg
+                .set(
+                    "output.directory",
+                    crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            studio_reg
+                .set(
+                    "output.container",
+                    crate::settings_registry::SettingValue::Text("webm".into()),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            if let Some(codec) = explicit_codec {
+                studio_reg
+                    .set(
+                        "output.video_encoder",
+                        crate::settings_registry::SettingValue::Text(codec.into()),
+                        crate::settings_registry::Origin::UserOverride,
+                    )
+                    .unwrap();
+            }
+            studio_reg
+                .set(
+                    "audio.desktop_device_1",
+                    crate::settings_registry::SettingValue::Text("Disabled".into()),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            studio_reg
+                .set(
+                    "audio.mic_device_1",
+                    crate::settings_registry::SettingValue::Text("Disabled".into()),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            studio_reg
+                .set(
+                    "capture.auto_start",
+                    crate::settings_registry::SettingValue::Bool(false),
+                    crate::settings_registry::Origin::UserOverride,
+                )
+                .unwrap();
+            studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+
+            let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+            scenes.scenes[0].width = 64;
+            scenes.scenes[0].height = 64;
+            scenes.save().unwrap();
+
+            let mut app = App::try_new(start(true)).expect("App::try_new failed");
+            app.cfg.dest = dest_root.display().to_string();
+            app.edit.dest = app.cfg.dest.clone();
+            app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+            app.serve_commit();
+            let port = app
+                .mcp
+                .bound_port()
+                .expect("App must bind live MCP server");
+            let key_file = data.path.join("gui-webm.peer");
+            fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+            let peer = crate::net::Client::load(&key_file).unwrap();
+
+            let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
+            app.action("capture_page").unwrap();
+            app.pad_selected_key = 0;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == "start_capture").unwrap();
+            app.action("pad_assign").unwrap();
+            app.pad_selected_key = 1;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == "stop_capture").unwrap();
+            app.action("pad_assign").unwrap();
+
+            app.cap_title = format!("GUI WebM {label}");
+            while app.capture_studio.selected_source().name != "Color" {
+                app.action("cs_src_next").unwrap();
+            }
+            app.action("pad_key:0").unwrap();
+            assert!(app.has_active_capture(), "GUI WebM capture failed to start: {}", app.status);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                app.poll();
+                if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            assert!(
+                app.active_capture().is_some_and(|cap| cap.frames >= 1),
+                "GUI WebM capture produced zero frames"
+            );
+
+            // Stop via RPC and verify real V_VP8 WebM readback through crate::footage.
+            let (err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+            assert!(!err, "RPC capture_stop failed: {stopped}");
+            let gui_webm = PathBuf::from(stopped["output"].as_str().expect("output path"));
+            assert!(gui_webm.is_file());
+            assert_eq!(gui_webm.extension().and_then(|e| e.to_str()), Some("webm"));
+            let raw = fs::read(&gui_webm).unwrap();
+            assert!(raw.windows(5).any(|w| w == b"V_VP8"), "recorded WebM must carry V_VP8");
+
+            let decoded = crate::footage::read(&gui_webm)
+                .unwrap_or_else(|e| panic!("{label}: crate::footage::read failed on GUI WebM: {e}"));
+            assert!(!decoded.frames.is_empty(), "{label}: decoded frames must be non-empty");
+            assert_eq!((decoded.width, decoded.height), (64, 64));
+
+            let prec = crate::footage::read_precision(&gui_webm)
+                .unwrap_or_else(|e| panic!("{label}: read_precision failed on GUI WebM: {e}"));
+            assert_eq!(prec.frames.len(), decoded.frames.len());
+
+            let mut reader = crate::footage::PrecisionVideoReader::open(&gui_webm, 2)
+                .unwrap_or_else(|e| panic!("{label}: PrecisionVideoReader::open failed: {e}"));
+            assert_eq!(reader.header().frame_count, decoded.frames.len());
+            let first = reader
+                .load_frame(0)
+                .unwrap_or_else(|e| panic!("{label}: PrecisionVideoReader::load_frame(0) failed: {e}"));
+            assert!(matches!(first, crate::footage::PrecisionFrame::Yuv(_)));
+
+            app.poll();
+            assert!(!app.has_active_capture());
+        }
+    }
+
     fn setup_rpc_capture_test_app(
         label: &str,
     ) -> (

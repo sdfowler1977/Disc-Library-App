@@ -2699,3 +2699,219 @@ fn webm_default_and_auto_capture_records_real_media_across_cli_basic_and_studio(
         "rejected Basic WebM must not leave partial files: {leftover:?}"
     );
 }
+
+#[test]
+fn vp8_webm_readback_end_to_end_across_capture_rpc_and_readers() {
+    let work = Work::new("vp8-webm-readback-e2e");
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "webm");
+    // Silent test: disable host desktop/mic devices; scene supplies a real file-backed stereo tone.
+    work.set_setting("audio.desktop_device_1", "Disabled");
+    work.set_setting("audio.mic_device_1", "Disabled");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = work.media_fixture_with_sound("vp8_readback_src", 132, 330.0, 550.0);
+    let server = Server::start(&work);
+    server.call(
+        "scene_new",
+        json!({"name": "Vp8ReadbackScene", "width": 96, "height": 64}),
+    );
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": media_src, "scene": "Vp8ReadbackScene"}),
+    );
+
+    let record_webm = |name: &str| -> PathBuf {
+        server.call(
+            "capture_start",
+            json!({"name": name, "scene": "Vp8ReadbackScene"}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = server.call("studio_status", json!({}));
+            let frames = st["capture"]["frames"].as_u64().unwrap_or(0);
+            if frames >= 4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for recorded frames on {name}: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let stopped = server.call("capture_stop", json!({}));
+        let out = PathBuf::from(
+            stopped["output"]
+                .as_str()
+                .expect("capture_stop must return output path"),
+        );
+        assert!(out.is_file(), "expected recorded WebM at {}", out.display());
+        assert_eq!(out.extension().and_then(|e| e.to_str()), Some("webm"));
+        let raw = fs::read(&out).unwrap();
+        assert!(raw.windows(5).any(|w| w == b"V_VP8"), "must carry V_VP8");
+        assert!(raw.windows(8).any(|w| w == b"A_VORBIS"), "must carry A_VORBIS");
+        out
+    };
+
+    // 1. Record default WebM (output.video_encoder unset) and explicit "auto" WebM.
+    let default_webm = record_webm("vp8_readback_default");
+    server.call(
+        "settings_set",
+        json!({"key": "output.video_encoder", "value": "auto"}),
+    );
+    let auto_webm = record_webm("vp8_readback_auto");
+
+    // 2. Ordinary success: reopen and decode both recorded WebM files through product readers
+    //    over the live served RPC server.
+    for webm in [&default_webm, &auto_webm] {
+        let src_str = webm.to_str().unwrap();
+
+        // 2a. preview_media_io frame readback
+        let preview = disc_library::preview_media_io::read_source_frame(
+            webm,
+            &disc_library::preview_media_io::FrameSelector {
+                frame: Some(0),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap_or_else(|e| panic!("preview_media_io failed on {}: {e}", webm.display()));
+        assert_eq!((preview.width, preview.height), (96, 64));
+        assert_eq!(preview.media.codec, "vp8");
+        assert!(preview.media.frame_count >= 4);
+
+        // 2b. Served RPC color_scopes (exercises engine_cli + legacy_footage::matroska_video_packets)
+        let scopes = server.call(
+            "color_scopes",
+            json!({
+                "input": {
+                    "action": "measure",
+                    "source": src_str,
+                    "scopes": "histogram",
+                }
+            }),
+        );
+        assert_eq!(scopes["action"], json!("measure"));
+        assert_eq!(scopes["width"], json!(96));
+        assert_eq!(scopes["height"], json!(64));
+        assert!(
+            scopes["frames"].as_u64().unwrap_or(0) >= 4,
+            "color_scopes must decode VP8 WebM frames: {scopes}"
+        );
+
+        // 2c. Served RPC scene_cut (exercises scene_cut Matroska VP8 reader)
+        let cuts = server.call(
+            "scene_cut",
+            json!({"action": "analyze", "source": src_str}),
+        );
+        assert!(
+            cuts["frames"].as_u64().unwrap_or(0) >= 4,
+            "scene_cut must decode VP8 WebM frames: {cuts}"
+        );
+
+        // 2d. Served RPC intro_credits_markers (exercises intro_credits_markers/detection.rs)
+        let markers = server.call(
+            "intro_credits_markers",
+            json!({"action": "analyze", "source": src_str}),
+        );
+        assert_eq!(markers["operation"], json!("intro_credits_markers"));
+
+        // 2e. Served RPC generation_loss_detection (exercises generation_loss/source.rs)
+        let gen_loss = server.call(
+            "generation_loss_detection",
+            json!({"source": src_str}),
+        );
+        assert_eq!(gen_loss["codec"], json!("VP8"));
+        assert!(gen_loss["frames"].as_u64().unwrap_or(0) >= 4);
+
+        // 2f. Served RPC ad_breaks (exercises ad_breaks/media.rs)
+        let breaks = server.call(
+            "ad_breaks",
+            json!({"action": "analyze", "source": src_str}),
+        );
+        assert!(
+            breaks.get("duration_ms").is_some(),
+            "ad_breaks analyze must decode VP8 WebM: {breaks}"
+        );
+    }
+
+    // 2g. Served RPC ab_compare (exercises comparison/video.rs VP8 decoder)
+    let cmp_out = work.file("vp8_compare.mp4");
+    let cmp = server.call(
+        "ab_compare",
+        json!({
+            "source": default_webm.to_str().unwrap(),
+            "second": auto_webm.to_str().unwrap(),
+            "output": cmp_out.to_str().unwrap(),
+            "mode": "side_by_side",
+        }),
+    );
+    assert!(
+        cmp["metrics"]["frames_compared"].as_u64().unwrap_or(0) >= 1,
+        "ab_compare must decode both VP8 WebM files: {cmp}"
+    );
+    assert!(cmp_out.is_file());
+
+    // 3. Scoped failure: malformed V_VP8 WebM fails cleanly over served RPC without
+    //    degrading the server or blocking subsequent valid VP8 or MP4 operations.
+    let corrupt_webm = work.file("corrupt_vp8_rpc.webm");
+    let track_spec = disc_library::media_pipeline::mkv::MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_VP8".to_owned(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "Video".to_owned(),
+        default_track: true,
+        kind: disc_library::media_pipeline::mkv::MkvTrackKind::Video {
+            width: 96,
+            height: 64,
+            default_duration_ns: 40_000_000,
+            colour: Default::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut cwriter = disc_library::media_pipeline::mkv::MkvWriter::create(
+        &corrupt_webm,
+        "corrupt",
+        &[track_spec],
+    )
+    .unwrap();
+    cwriter
+        .write_block(1, 0, true, &[0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        .unwrap();
+    cwriter.finish(Some(40)).unwrap();
+
+    let bad_scopes = server.call_raw(
+        "color_scopes",
+        json!({
+            "input": {
+                "action": "measure",
+                "source": corrupt_webm.to_str().unwrap(),
+                "scopes": "histogram",
+            }
+        }),
+    );
+    assert_eq!(
+        bad_scopes["isError"],
+        json!(true),
+        "corrupt VP8 WebM must return scoped error over RPC: {bad_scopes}"
+    );
+
+    // Server remains healthy: valid VP8 WebM and original H.264 MP4 still succeed cleanly.
+    let ok_after_err = server.call(
+        "color_scopes",
+        json!({
+            "input": {
+                "action": "measure",
+                "source": default_webm.to_str().unwrap(),
+                "scopes": "histogram",
+            }
+        }),
+    );
+    assert_eq!(ok_after_err["width"], json!(96));
+    let mp4_after_err = server.call(
+        "scene_cut",
+        json!({"action": "analyze", "source": media_src.to_str().unwrap()}),
+    );
+    assert!(mp4_after_err["frames"].as_u64().unwrap_or(0) >= 1);
+}
