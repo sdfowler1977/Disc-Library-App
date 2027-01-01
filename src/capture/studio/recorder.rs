@@ -9860,8 +9860,10 @@ fn open_recording(
         }
     };
     opts.rate_control = settings.studio.rate_control.clone();
-    opts.video_codec =
-        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &settings.studio.video_codec,
+        opts.container,
+    )?;
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
@@ -9986,8 +9988,10 @@ fn open_recording(
         }
     };
     opts.rate_control = settings.studio.rate_control.clone();
-    opts.video_codec =
-        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse_for_container(
+        &settings.studio.video_codec,
+        opts.container,
+    )?;
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }

@@ -291,6 +291,28 @@ impl RecordingVideoCodec {
         }
     }
 
+    /// Return the default video codec compatible with `container` when no
+    /// explicit video codec is requested.
+    pub fn default_for_container(container: RecordingContainer) -> Self {
+        match container {
+            RecordingContainer::WebM => Self::Vp8,
+            RecordingContainer::Vc3 => Self::Vc3Hr,
+            _ => Self::H264,
+        }
+    }
+
+    /// Parse a video codec specification for `container`, resolving empty or
+    /// `"auto"` to a container-compatible default while preserving explicit
+    /// codec selections so incompatible codecs are rejected truthfully.
+    pub fn parse_for_container(raw: &str, container: RecordingContainer) -> R<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            Ok(Self::default_for_container(container))
+        } else {
+            Self::parse(trimmed)
+        }
+    }
+
     /// Validate that this video codec can be truthfully carried in `container`
     /// without silent codec substitution.
     pub fn validate_for_container(self, container: RecordingContainer) -> R<()> {
@@ -683,13 +705,7 @@ impl ContainerEncodeOptions {
         audio_format: Option<(u32, usize)>,
     ) -> Self {
         let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
-        let default_video_codec = if container == RecordingContainer::WebM {
-            RecordingVideoCodec::Vp8
-        } else if container == RecordingContainer::Vc3 {
-            RecordingVideoCodec::Vc3Hr
-        } else {
-            RecordingVideoCodec::H264
-        };
+        let default_video_codec = RecordingVideoCodec::default_for_container(container);
         Self {
             container,
             video_codec: default_video_codec,
@@ -893,17 +909,11 @@ impl ContainerEncodeOptions {
             };
         }
         if let Ok(vc) = reg.get_text("output.video_encoder") {
-            if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
-                let trimmed = vc.trim();
-                self.video_codec = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-                    if self.container == RecordingContainer::WebM {
-                        RecordingVideoCodec::Vp8
-                    } else {
-                        RecordingVideoCodec::H264
-                    }
-                } else {
-                    RecordingVideoCodec::parse(trimmed)?
-                };
+            if is_explicit("output.video_encoder") {
+                self.video_codec =
+                    RecordingVideoCodec::parse_for_container(vc.trim(), self.container)?;
+            } else if !is_explicit("nle.delivery_preset") {
+                self.video_codec = RecordingVideoCodec::default_for_container(self.container);
             }
         }
         if is_explicit("enc.force_software") && reg.get_bool("enc.force_software").unwrap_or(false) {
@@ -17065,5 +17075,131 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_default_codec_resolves_vp8_preserves_explicit_and_rejects_incompatible() {
+        assert_eq!(
+            RecordingVideoCodec::default_for_container(RecordingContainer::WebM),
+            RecordingVideoCodec::Vp8
+        );
+        assert_eq!(
+            RecordingVideoCodec::default_for_container(RecordingContainer::Vc3),
+            RecordingVideoCodec::Vc3Hr
+        );
+        for other in [
+            RecordingContainer::Mp4,
+            RecordingContainer::HybridMp4,
+            RecordingContainer::FragmentedMp4,
+            RecordingContainer::Matroska,
+            RecordingContainer::QuickTime,
+            RecordingContainer::MpegTs,
+            RecordingContainer::Flv,
+        ] {
+            assert_eq!(
+                RecordingVideoCodec::default_for_container(other),
+                RecordingVideoCodec::H264
+            );
+            assert_eq!(
+                RecordingVideoCodec::parse_for_container("auto", other).unwrap(),
+                RecordingVideoCodec::H264
+            );
+        }
+
+        // Empty / auto resolve to VP8 for WebM.
+        assert_eq!(
+            RecordingVideoCodec::parse_for_container("", RecordingContainer::WebM).unwrap(),
+            RecordingVideoCodec::Vp8
+        );
+        assert_eq!(
+            RecordingVideoCodec::parse_for_container("auto", RecordingContainer::WebM).unwrap(),
+            RecordingVideoCodec::Vp8
+        );
+        // Explicit compatible codecs for WebM are preserved.
+        assert_eq!(
+            RecordingVideoCodec::parse_for_container("vp8", RecordingContainer::WebM).unwrap(),
+            RecordingVideoCodec::Vp8
+        );
+        assert_eq!(
+            RecordingVideoCodec::parse_for_container("av1", RecordingContainer::WebM).unwrap(),
+            RecordingVideoCodec::Av1
+        );
+        // Explicit incompatible codecs are parsed truthfully and rejected by container validation.
+        for bad in ["h264", "h264_intra", "hevc", "prores", "ffv1"] {
+            let parsed =
+                RecordingVideoCodec::parse_for_container(bad, RecordingContainer::WebM).unwrap();
+            let err = parsed
+                .validate_for_container(RecordingContainer::WebM)
+                .expect_err("incompatible explicit WebM codec must be rejected");
+            assert!(
+                err.to_ascii_lowercase().contains("webm"),
+                "expected WebM incompatibility error for {bad}, got: {err}"
+            );
+        }
+
+        // Registry default `output.video_encoder = "h264"` must not override WebM's VP8 default
+        // when the user only selected WebM as container, while an explicit user override IS honored
+        // and truthfully rejected if incompatible.
+        let mut reg = disc_library::settings_registry::SettingsRegistry::default();
+        reg.set_user(
+            "output.container",
+            disc_library::settings_registry::SettingValue::Text("webm".into()),
+        )
+        .unwrap();
+        let mut auto_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::WebM,
+            64,
+            48,
+            (30, 1),
+            1_000,
+            None,
+        );
+        auto_opts.apply_registry(&reg).unwrap();
+        assert_eq!(auto_opts.container, RecordingContainer::WebM);
+        assert_eq!(auto_opts.video_codec, RecordingVideoCodec::Vp8);
+        assert!(auto_opts
+            .video_codec
+            .validate_for_container(auto_opts.container)
+            .is_ok());
+
+        reg.set_user(
+            "output.video_encoder",
+            disc_library::settings_registry::SettingValue::Text("av1".into()),
+        )
+        .unwrap();
+        let mut av1_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::WebM,
+            64,
+            48,
+            (30, 1),
+            1_000,
+            None,
+        );
+        av1_opts.apply_registry(&reg).unwrap();
+        assert_eq!(av1_opts.video_codec, RecordingVideoCodec::Av1);
+        assert!(av1_opts
+            .video_codec
+            .validate_for_container(av1_opts.container)
+            .is_ok());
+
+        reg.set_user(
+            "output.video_encoder",
+            disc_library::settings_registry::SettingValue::Text("h264".into()),
+        )
+        .unwrap();
+        let mut bad_reg_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::WebM,
+            64,
+            48,
+            (30, 1),
+            1_000,
+            None,
+        );
+        bad_reg_opts.apply_registry(&reg).unwrap();
+        assert_eq!(bad_reg_opts.video_codec, RecordingVideoCodec::H264);
+        assert!(bad_reg_opts
+            .video_codec
+            .validate_for_container(bad_reg_opts.container)
+            .is_err());
     }
 }

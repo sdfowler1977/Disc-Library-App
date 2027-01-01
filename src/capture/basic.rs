@@ -2038,7 +2038,8 @@ fn build_basic_container_options(
     if mapped_encoder != crate::container_recording::ContainerEncoderPreference::Auto {
         opts.encoder_preference = mapped_encoder;
     }
-    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video_codec)?;
+    opts.video_codec =
+        crate::container_recording::RecordingVideoCodec::parse_for_container(video_codec, container)?;
     opts.rate_control = rate_control.to_owned();
     if keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = keyframe_interval_frames;
