@@ -2200,6 +2200,15 @@ fn build_subtitle_track_edit(
             duration: Some(new_dur),
         });
     }
+    // Timed text can start with a zero-byte gap. When the cuts remove
+    // every actual cue, that gap alone cannot clear the retained timeline.
+    if matches!(track.codec.as_str(), "tx3g" | "text")
+        && samples.iter().all(|s| {
+            matches!(s, SampleEntry::Copy { index, .. } if track.sizes[*index] == 0)
+        })
+    {
+        samples.clear();
+    }
     if samples.is_empty() {
         if matches!(track.codec.as_str(), "tx3g" | "mp4s" | "text") {
             let retained_ticks = scale_round(retained_duration_ms, scale, 1000)?

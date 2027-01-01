@@ -1104,3 +1104,377 @@ fn served_rpc_streaming_and_scoped_failure_isolation_and_widget_diagnostics() {
         String::from_utf8_lossy(&diag.stderr)
     );
 }
+
+#[test]
+fn metadata_credential_protection_saves_reloads_migrates_masks_uses_and_isolates_failures() {
+    let scratch = ScratchDir::new("cred-protection");
+    let data = scratch.path.join("data");
+    let root = scratch.path.join("library");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&root).unwrap();
+
+    fs::write(
+        root.join("Arrival (2016).mp4"),
+        build_tagged_mp4("Arrival", "2016", &["Denis Villeneuve"], &["Amy Adams"]),
+    )
+    .unwrap();
+
+    let mock = MockMetadataServer::start();
+    let secret = "secret-token-123";
+
+    // -----------------------------------------------------------------------
+    // 1. Saving, masking, reloading, preserving on update, and using via CLI
+    // -----------------------------------------------------------------------
+    let added = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "sources",
+            &json!({
+                "source_action": "add",
+                "source_name": "auth_catalog",
+                "source_url": format!("{}/auth?director={{director}}", mock.base_url()),
+                "source_format": "json",
+                "source_auth_header": "X-Catalog-Token",
+                "source_auth_token": secret
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(added["credential_protection"], "encrypted_vault");
+    assert_eq!(added["sources"][0]["has_auth_token"], true);
+    assert!(!added.to_string().contains(secret), "sources add echoed secret");
+
+    // Add a second unauthenticated source alongside the authenticated one.
+    run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "sources",
+            &json!({
+                "source_action": "add",
+                "source_name": "public_catalog",
+                "source_url": format!("{}/catalog.xml", mock.base_url()),
+                "source_format": "xml_nfo"
+            })
+            .to_string(),
+        ],
+    );
+
+    // Neither studio.json nor the encrypted vault on disk may contain plaintext secret.
+    let studio_on_disk = fs::read_to_string(data.join("studio.json")).unwrap();
+    assert!(
+        !studio_on_disk.contains(secret),
+        "studio.json leaked plaintext token: {studio_on_disk}"
+    );
+    assert!(studio_on_disk.contains("has_auth_token"));
+    let vault_path = data.join("secrets").join("metadata_credentials.vault");
+    assert!(vault_path.is_file(), "encrypted credential vault must exist");
+    let vault_raw = fs::read(&vault_path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&vault_raw).contains(secret),
+        "vault file on disk must be encrypted and never contain plaintext token"
+    );
+
+    // CLI --settings-get and --settings-describe must never echo the token.
+    let got_setting = run_cli_json(&data, &["--settings-get", "library.credits.sources_json"]);
+    assert!(
+        !got_setting.to_string().contains(secret),
+        "--settings-get leaked plaintext token"
+    );
+    let described = run_cli_json(&data, &["--settings-describe"]);
+    assert!(
+        !described.to_string().contains(secret),
+        "--settings-describe leaked plaintext token"
+    );
+
+    // CLI --settings-set must reject plaintext auth_token without echoing it.
+    let bad_set = bin_cmd(&data)
+        .args([
+            "--settings-set",
+            &format!(
+                "library.credits.sources_json=[{{\"name\":\"auth_catalog\",\"url_template\":\"{}/auth\",\"auth_token\":\"{secret}\"}}]",
+                mock.base_url()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_set.status.success(), "--settings-set must refuse plaintext auth_token");
+    assert!(
+        !String::from_utf8_lossy(&bad_set.stderr).contains(secret)
+            && !String::from_utf8_lossy(&bad_set.stdout).contains(secret),
+        "--settings-set error echoed plaintext token"
+    );
+
+    // Updating another field on the source without re-entering source_auth_token preserves it.
+    let updated = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "sources",
+            &json!({
+                "source_action": "add",
+                "source_name": "auth_catalog",
+                "source_url": format!("{}/auth?director={{director}}", mock.base_url()),
+                "source_format": "json",
+                "source_auth_header": "X-Catalog-Token",
+                "timeout_ms": 9000
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(updated["sources"][0]["has_auth_token"], true);
+    assert!(!updated.to_string().contains(secret));
+
+    // Fresh CLI process reloads from encrypted vault and authenticates to the real HTTP server.
+    let online_auth = run_cli_json(
+        &data,
+        &[
+            "--actor-director-tag-search",
+            "online_search",
+            &json!({
+                "director": "Denis Villeneuve",
+                "metadata_source": "auth_catalog"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(online_auth["matched"], 1);
+    assert_eq!(online_auth["results"][0]["title"], "Sicario");
+    assert!(!online_auth.to_string().contains(secret));
+
+    // -----------------------------------------------------------------------
+    // 2. Served RPC (MCP + JSON-RPC) writeOnly schema, masking, refusal, usage
+    // -----------------------------------------------------------------------
+    let rpc = ServedRpc::start(&data);
+    rpc.handshake();
+
+    let tools = rpc.rpc("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "actor_director_tag_search")
+        .expect("actor_director_tag_search in tools/list");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["source_auth_token"]["writeOnly"],
+        json!(true)
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["auth_token"]["writeOnly"],
+        json!(true)
+    );
+
+    // MCP settings_get, JSON-RPC settings.get, and settings.describe never echo the secret.
+    let mcp_get = rpc.rpc(
+        "tools/call",
+        json!({"name": "settings_get", "arguments": {"key": "library.credits.sources_json"}}),
+    );
+    assert_eq!(mcp_get["result"]["isError"], false, "{mcp_get}");
+    assert!(!mcp_get.to_string().contains(secret));
+
+    let rpc_get = rpc.rpc("settings.get", json!({"key": "library.credits.sources_json"}));
+    assert!(!rpc_get.to_string().contains(secret));
+
+    let rpc_desc = rpc.rpc("settings.describe", json!({}));
+    assert!(!rpc_desc.to_string().contains(secret));
+
+    // MCP settings_set and JSON-RPC settings.set refuse plaintext auth_token without echoing it.
+    let mcp_bad_set = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": {
+                "key": "library.credits.sources_json",
+                "value": json!([{
+                    "name": "auth_catalog",
+                    "url_template": format!("{}/auth", mock.base_url()),
+                    "auth_token": secret
+                }]).to_string()
+            }
+        }),
+    );
+    assert_eq!(mcp_bad_set["result"]["isError"], true, "{mcp_bad_set}");
+    assert!(!mcp_bad_set.to_string().contains(secret));
+
+    // Served RPC online_search authenticates using the saved protected credential.
+    let rpc_auth = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "actor_director_tag_search",
+            "arguments": {
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_source": "auth_catalog"
+            }
+        }),
+    );
+    assert_eq!(rpc_auth["result"]["isError"], false, "{rpc_auth}");
+    assert_eq!(
+        rpc_auth["result"]["structuredContent"]["results"][0]["title"],
+        "Sicario"
+    );
+    assert!(!rpc_auth.to_string().contains(secret));
+
+    // -----------------------------------------------------------------------
+    // 3. Scoped failure isolation: tampered vault fails ONLY authenticated source
+    // -----------------------------------------------------------------------
+    let mut tampered: Value = serde_json::from_slice(&fs::read(&vault_path).unwrap()).unwrap();
+    tampered["ciphertext"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    fs::write(&vault_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+
+    // Targeted authenticated online_search fails cleanly with a scoped error and zero secret leak.
+    let failed_auth = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "actor_director_tag_search",
+            "arguments": {
+                "action": "online_search",
+                "director": "Denis Villeneuve",
+                "metadata_source": "auth_catalog"
+            }
+        }),
+    );
+    assert_eq!(failed_auth["result"]["isError"], true, "{failed_auth}");
+    assert!(!failed_auth.to_string().contains(secret));
+    assert!(
+        failed_auth.to_string().contains("authentication failed"),
+        "expected decryption failure message: {failed_auth}"
+    );
+
+    // Combined local + online search across both sources still returns local AND public_catalog
+    // results while recording ONLY auth_catalog in source_errors!
+    let partial = rpc.rpc(
+        "tools/call",
+        json!({
+            "name": "actor_director_tag_search",
+            "arguments": {
+                "action": "search",
+                "root": root.display().to_string(),
+                "director": "Denis Villeneuve",
+                "online": true
+            }
+        }),
+    );
+    assert_eq!(partial["result"]["isError"], false, "{partial}");
+    let sc = &partial["result"]["structuredContent"];
+    assert_eq!(sc["matched"], 1, "local catalog search must remain intact: {sc}");
+    assert_eq!(
+        sc["online_matched"], 1,
+        "unauthenticated public_catalog must still succeed: {sc}"
+    );
+    assert_eq!(sc["online_status"], "partial");
+    assert_eq!(sc["source_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["source_errors"][0]["source"], "auth_catalog");
+    assert!(!sc.to_string().contains(secret));
+
+    // Unrelated RPC settings_get remains completely healthy.
+    let unrelated = rpc.rpc("settings.get", json!({"key": "library.credits.timeout_ms"}));
+    assert!(unrelated.get("error").is_none(), "{unrelated}");
+
+    drop(rpc);
+
+    // -----------------------------------------------------------------------
+    // 4. Lossless automatic migration of legacy plaintext credentials on disk
+    // -----------------------------------------------------------------------
+    let mig_data = scratch.path.join("legacy-data");
+    fs::create_dir_all(&mig_data).unwrap();
+    let legacy_sources = json!([
+        {
+            "name": "public_keep",
+            "url_template": format!("{}/catalog.xml", mock.base_url()),
+            "format": "xml_nfo",
+            "enabled": true
+        },
+        {
+            "name": "legacy_auth",
+            "url_template": format!("{}/auth?director={{director}}", mock.base_url()),
+            "format": "json",
+            "auth_header": "X-Catalog-Token",
+            "auth_token": secret,
+            "timeout_ms": 8000,
+            "enabled": true
+        }
+    ])
+    .to_string();
+    let legacy_studio = json!({
+        "mode": "standard",
+        "profile": {},
+        "overrides": {
+            "library.credits.sources_json": legacy_sources
+        }
+    });
+    fs::write(
+        mig_data.join("studio.json"),
+        serde_json::to_string_pretty(&legacy_studio).unwrap(),
+    )
+    .unwrap();
+
+    // First settings read triggers lossless migration and never echoes the legacy token.
+    let migrated_get = run_cli_json(&mig_data, &["--settings-get", "library.credits.sources_json"]);
+    assert!(!migrated_get.to_string().contains(secret));
+    let migrated_studio_on_disk = fs::read_to_string(mig_data.join("studio.json")).unwrap();
+    assert!(
+        !migrated_studio_on_disk.contains(secret),
+        "migrated studio.json must not retain plaintext auth_token"
+    );
+    assert!(migrated_studio_on_disk.contains("public_keep"));
+    assert!(migrated_studio_on_disk.contains("legacy_auth"));
+
+    // Both the migrated authenticated source AND the existing unauthenticated source work.
+    let migrated_auth = run_cli_json(
+        &mig_data,
+        &[
+            "--actor-director-tag-search",
+            "online_search",
+            &json!({
+                "director": "Denis Villeneuve",
+                "metadata_source": "legacy_auth"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(migrated_auth["matched"], 1);
+    assert_eq!(migrated_auth["results"][0]["title"], "Sicario");
+    assert!(!migrated_auth.to_string().contains(secret));
+
+    let migrated_public = run_cli_json(
+        &mig_data,
+        &[
+            "--actor-director-tag-search",
+            "online_search",
+            &json!({
+                "actor": "Amy Adams",
+                "metadata_source": "public_keep"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(migrated_public["matched"], 1);
+    assert_eq!(migrated_public["results"][0]["title"], "Arrival");
+
+    // clear_auth_token revokes the saved credential without removing the source.
+    let cleared = run_cli_json(
+        &mig_data,
+        &[
+            "--actor-director-tag-search",
+            "sources",
+            &json!({
+                "source_action": "add",
+                "source_name": "legacy_auth",
+                "source_url": format!("{}/auth?director={{director}}", mock.base_url()),
+                "source_format": "json",
+                "source_auth_header": "X-Catalog-Token",
+                "clear_auth_token": true
+            })
+            .to_string(),
+        ],
+    );
+    let legacy_entry = cleared["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "legacy_auth")
+        .unwrap();
+    assert_eq!(legacy_entry["has_auth_token"], false);
+}

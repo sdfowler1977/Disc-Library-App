@@ -26,12 +26,13 @@ Open **Operations → Save locations** to review, configure, or preview routing:
   written by the converter (`.wav`, `.flac`, `.m4a`, `.ac3`, and subtitle
   sidecar `.srt`) are saved into the audio folder.
 - When `save_locations.video_dir` is set, batch video targets written by the
-  converter (`.mp4`, `.m4v`, `.mov`, and `.mkv`) are saved into the video
-  folder.
+  converter (`.mp4`, `.mov`, and `.mkv`) are saved into the video folder.
+  Requesting `m4v` (`--format m4v`) writes `.mp4`.
 - **Converter output formats vs. classifier-recognized extensions:** The file
   converter (`--convert --format` and `preview` with `format`) writes only the
   target formats listed above (audio/subtitle: `.wav`, `.flac`, `.m4a`, `.ac3`,
-  `.srt`; video: `.mp4`, `.m4v`, `.mov`, `.mkv`). When routing or previewing a
+  `.srt`; video: `.mp4`, `.mov`, `.mkv`; requesting `m4v` via `--format m4v`
+  writes `.mp4`). When routing or previewing a
   path by filename extension without a `format` field, the output-kind
   classifier also recognizes additional extensions so path classification stays
   consistent:

@@ -9178,6 +9178,13 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
+        (
+            "include_nfo",
+            json!({
+                "type": ["boolean", "null"],
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),
@@ -9203,7 +9210,13 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("digest", json!({"type": ["boolean", "null"]})),
         ("workers", json!({"type": "integer", "minimum": 0})),
         ("refresh", json!({"type": ["string", "boolean"]})),
-        ("include_nfo", json!({"type": "boolean"})),
+        (
+            "include_nfo",
+            json!({
+                "type": "boolean",
+                "description": crate::library_search::INCLUDE_NFO_DESCRIPTION
+            }),
+        ),
         ("write_nfo", json!({"type": "boolean"})),
         ("actor", json!({"type": "string"})),
         ("director", json!({"type": "string"})),
@@ -9223,7 +9236,8 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("source_url", json!({"type": "string"})),
         ("source_format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("source_auth_header", json!({"type": "string"})),
-        ("source_auth_token", json!({"type": "string"})),
+        ("source_auth_token", json!({"type": "string", "writeOnly": true})),
+        ("clear_auth_token", json!({"type": "boolean"})),
         ("timeout_ms", json!({"type": "integer", "minimum": 1})),
         ("stream", json!({"type": "boolean"})),
         ("item", json!({"type": "string"})),
@@ -9239,7 +9253,7 @@ fn operation_tool_actor_director_tag_search(entry: &mut V) {
         ("url_template", json!({"type": "string"})),
         ("format", json!({"type": "string", "enum": crate::actor_director_tag_search::SOURCE_FORMATS})),
         ("auth_header", json!({"type": "string"})),
-        ("auth_token", json!({"type": "string"})),
+        ("auth_token", json!({"type": "string", "writeOnly": true})),
         ("enabled", json!({"type": "boolean"})),
     ] {
         props.insert(k.to_owned(), v);
@@ -10799,6 +10813,13 @@ fn operation_tool_four_xa_audio_import(entry: &mut V) {
     });
 }
 
+#[inline(never)]
+fn operation_tool_audio_dereverberation(entry: &mut V) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::dereverberation::properties();
+}
+
+#[inline(never)]
 fn operation_tool_audio_vibrato(entry: &mut V) {
     entry["inputSchema"] = crate::vibrato::schema();
 }
@@ -10806,6 +10827,11 @@ fn operation_tool_audio_vibrato(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_audio_stereo_widening(entry: &mut V) {
     entry["inputSchema"] = crate::stereo_media::schema();
+}
+
+#[inline(never)]
+fn operation_tool_au_import(entry: &mut V) {
+    entry["inputSchema"] = crate::au_import::schema();
 }
 
 #[inline(never)]
@@ -10835,7 +10861,6 @@ fn operation_tool_audio_phaser(entry: &mut V) {
 
 #[inline(never)]
 fn operation_tool_audio_reverb(entry: &mut V) {
-
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -12858,6 +12883,31 @@ fn operation_tool_capture_performance(entry: &mut V) {
                 });
 }
 
+#[inline(never)]
+fn operation_tool_composition_outputs(entry: &mut V) {
+    let integer = json!({"type":"integer","minimum":0});
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::composition_outputs::ACTIONS},
+        "id":{"type":"string","minLength":1},
+        "name":{"type":"string","minLength":1},
+        "scene":{"type":"string"},
+        "kind":{"type":"string","enum":["streaming","recording","preview"]},
+        "target":{"type":"string","minLength":1},
+        "workers":integer,
+        "width":integer,
+        "height":integer,
+        "frame_rate":integer,
+        "video_bitrate_kbps":integer,
+        "audio_bitrate_kbps":integer,
+        "sample_rate":integer,
+        "buffer_frames":integer,
+        "shared_preview":{"type":"string","enum":crate::composition_outputs::PREVIEW_SINKS},
+        "shared_program":{"type":"string","minLength":1},
+    });
+}
+
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
@@ -12902,7 +12952,9 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("four_xa_audio_import", operation_tool_four_xa_audio_import),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
+    ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
+    ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
@@ -12922,6 +12974,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("render_delay", operation_tool_render_delay),
     ("source_scroll", operation_tool_source_scroll),
     ("streaming_outputs", operation_tool_streaming_outputs),
+    (crate::composition_outputs::NAME, operation_tool_composition_outputs),
     ("transport_rist", operation_tool_transport_rist),
     ("disc_mastering", operation_tool_disc_mastering),
     ("ad_breaks", operation_tool_ad_breaks),
@@ -13673,6 +13726,16 @@ impl App for Desktop {
                     val.as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
                         .unwrap_or_else(|| val.to_json())
+                } else if desc.key == "library.credits.sources_json" {
+                    val.as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
+                        .unwrap_or_else(|| val.to_json())
                 } else {
                     val.to_json()
                 };
@@ -13935,6 +13998,10 @@ impl App for Desktop {
                     if let Some(raw) = applied.as_text() {
                         crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
                     }
+                } else if key == "library.credits.sources_json" {
+                    if let Some(raw) = applied.as_text() {
+                        let _ = crate::engine_cli::prune_metadata_credentials_for_sources_json(raw);
+                    }
                 }
                 if let Some(device) = encode_device {
                     let mut guard = self.cfg.lock().unwrap();
@@ -14045,6 +14112,17 @@ impl App for Desktop {
                     applied
                         .as_text()
                         .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
+                        .unwrap_or_else(|| applied.to_json())
+                } else if key == "library.credits.sources_json" {
+                    applied
+                        .as_text()
+                        .map(|text| {
+                            V::String(
+                                disc_library::actor_director_search_core::sanitize_sources_json(
+                                    text,
+                                ),
+                            )
+                        })
                         .unwrap_or_else(|| applied.to_json())
                 } else {
                     applied.to_json()

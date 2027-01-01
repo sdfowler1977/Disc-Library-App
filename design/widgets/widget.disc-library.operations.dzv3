@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e7db426ee3a37305c1b7918f7eedf3ecf8e88135e261ce5e80481ffb85f130cc",
+  "content_digest": "sha256:128df682e7dce04c6095fe5c955db0bccfbdcd0c158dd8f0d4eed72b009d09e0",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -981,7 +981,8 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint",
-        "overwrite:bool"
+        "overwrite:bool",
+        "manifest_write_buffer_bytes:uint"
       ]
     },
     "qoi_sequence": {
@@ -1683,6 +1684,42 @@
         "test_pattern:bool"
       ]
     },
+    "composition_outputs": {
+      "label": "Composition outputs",
+      "actions": [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check"
+      ],
+      "fields": [
+        "id:text",
+        "name:text",
+        "scene:text",
+        "kind:choice:streaming|recording|preview",
+        "target:text",
+        "workers:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:uint",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "sample_rate:uint",
+        "buffer_frames:uint",
+        "shared_preview:choice:viewport|multiview|virtual_camera|monitor|program",
+        "shared_program:text"
+      ]
+    },
     "stream_health": {
       "label": "Stream health",
       "actions": [
@@ -2055,6 +2092,34 @@
         "buffer_frames:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "bitrate_kbps:uint"
+      ]
+    },
+    "audio_dereverberation": {
+      "label": "Audio dereverberation",
+      "actions": [
+        "render",
+        "live",
+        "disable",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "source_id:text",
+        "track:uint",
+        "strength:float",
+        "mix:float",
+        "decay_mode:choice:auto|manual",
+        "decay_s:float",
+        "early_ms:float",
+        "analysis_ms:float",
+        "smoothing_ms:float",
+        "bands:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "audio_stereo_widening": {
@@ -4006,6 +4071,10 @@
     },
     "library_search": {
       "label": "Library search",
+      "description": "Turning off NFO stops reading NFO files; applied credits stay.",
+      "field_descriptions": {
+        "include_nfo": "Read sibling and single-movie folder NFO sidecar credits. Setting false stops reading NFO files but keeps credits already applied via apply_credits or edit_credits."
+      },
       "actions": [
         "search",
         "save",
@@ -4043,6 +4112,7 @@
         "min_duration_seconds:uint",
         "max_duration_seconds:uint",
         "has_duplicate:bool",
+        "include_nfo:bool",
         "refresh:text",
         "fields:text",
         "sort:text",
@@ -4083,7 +4153,8 @@
         "source_url:text",
         "source_format:text",
         "source_auth_header:text",
-        "source_auth_token:text",
+        "source_auth_token:secret",
+        "clear_auth_token:bool",
         "timeout_ms:uint",
         "item:path",
         "actors:array",
@@ -4967,6 +5038,24 @@
         "digits:uint"
       ]
     },
+    "verified_copy_repair": {
+      "label": "Verified copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
+      ]
+    },
     "subtitle_image_recognition": {
       "label": "Subtitle image recognition",
       "fields": [
@@ -5001,6 +5090,24 @@
         "kind:choice:audio|video",
         "output_dir:path",
         "output:path"
+      ]
+    },
+    "copy_repair": {
+      "label": "Copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     },
     "post_save_verification": {
@@ -5126,6 +5233,20 @@
         "hardware:bool",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "au_import": {
+      "label": "AU audio import",
+      "description": "Import Sun/NeXT AU audio (.au / .snd) detected by content: mu-law, A-law, linear PCM and float samples keep their sample rate, channel count and fidelity.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "format:choice:auto|wav|flac|alac|m4a|mp4|mov|mp3|mp2|aac|ac3|aiff|aifc|ogg|opus",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     }
   }
