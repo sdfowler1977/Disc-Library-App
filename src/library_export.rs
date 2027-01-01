@@ -3223,7 +3223,7 @@ fn inspect(path: &Path) -> R<Option<std::fs::Metadata>> {
 
 // Check even the last component, including dangling links. No directories
 // need to exist for a dry run. Treat template syntax consistently on all hosts.
-fn safe_child(root: &Path, relative: &Path) -> R<PathBuf> {
+pub fn safe_child(root: &Path, relative: &Path) -> R<PathBuf> {
     if relative.as_os_str().is_empty() {
         return Err("Empty library path".into());
     }

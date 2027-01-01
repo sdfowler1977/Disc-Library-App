@@ -80,6 +80,7 @@ pub mod audio_ducking;
     pub mod audio_tremolo;
 pub mod audio_vibrato;
 pub mod radio_recorder;
+pub mod radio_song_history;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
 pub mod captions_engine;

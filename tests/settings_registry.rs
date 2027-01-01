@@ -3891,6 +3891,40 @@ fn media_version_grouping_preferences_round_trip_without_library_selections() {
 }
 
 #[test]
+fn library_tag_naming_preferences_round_trip_without_the_library_folder() {
+    let mut reg = SettingsRegistry::new();
+    let key = "library_tag_naming";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["rules"], json!([]));
+    assert_eq!(defaults["folders"], "keep");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["case"], "as_is");
+    assert_eq!(defaults["separator"], " - ");
+    assert_eq!(defaults["recursive"], true);
+    assert_eq!(defaults["workers"], 0);
+    // The library folder and the preset name belong to a request, so a saved
+    // preference never carries either of them.
+    assert!(defaults.get("root").is_none());
+    assert!(defaults.get("preset").is_none());
+
+    let options = json!({
+        "rules":["movie_title_year_dash","series_show_season_episode"],
+        "folders":"rule",
+        "collision":"skip",
+        "case":"upper",
+        "separator":" _ ",
+        "recursive":false,
+        "workers":4,
+        "template":"{title}",
+        "folder_template":"{title} ({year})"
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
 fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
     let key = "audio_stereo_widening";
     let mut registry = SettingsRegistry::new();

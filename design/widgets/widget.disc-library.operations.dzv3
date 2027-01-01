@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d2beeb4c461cf455818ff8410249b80922b770da3df1e54994a47fb61a067815",
+  "content_digest": "sha256:21640dcbd237db1d45ba6f058527eee99541904c4b4bd0d070312a5144079b3d",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -3744,6 +3744,33 @@
         "recursive:bool"
       ]
     },
+    "library_tag_naming": {
+      "label": "Library tag naming rules",
+      "actions": [
+        "list",
+        "configure",
+        "preview",
+        "apply",
+        "presets",
+        "save_preset",
+        "load_preset",
+        "delete_preset",
+        "reset"
+      ],
+      "fields": [
+        "root:path",
+        "rules:text",
+        "folders:choice:keep|rule",
+        "collision:choice:rename|skip|fail",
+        "case:choice:as_is|lower|upper|title",
+        "separator:text",
+        "recursive:bool",
+        "workers:uint",
+        "template:text",
+        "folder_template:text",
+        "preset:text"
+      ]
+    },
     "library_export": {
       "label": "Library export",
       "actions": [
@@ -3892,6 +3919,53 @@
         "path:path",
         "root:path",
         "fields:text",
+        "workers:uint"
+      ]
+    },
+    "radio_song_history": {
+      "label": "Radio song history",
+      "actions": [
+        "status",
+        "record",
+        "list",
+        "search",
+        "filter",
+        "export",
+        "save_audio",
+        "prune",
+        "remove",
+        "clear"
+      ],
+      "fields": [
+        "entry_id:uint",
+        "station_id:text",
+        "station_name:text",
+        "url:text",
+        "title:text",
+        "artist:text",
+        "album:text",
+        "genre:text",
+        "source:text",
+        "wishlist_matched:bool",
+        "query:text",
+        "started_epoch_secs:uint",
+        "ended_epoch_secs:uint",
+        "duration_seconds:uint",
+        "from_epoch_secs:uint",
+        "to_epoch_secs:uint",
+        "now_epoch_secs:uint",
+        "audio_path:path",
+        "output:path",
+        "offset:uint",
+        "limit:uint",
+        "has_audio:bool",
+        "audio_saved:bool",
+        "keep_audio:bool",
+        "retention_seconds:uint",
+        "overwrite:bool",
+        "remove_audio:bool",
+        "move:bool",
+        "replace:bool",
         "workers:uint"
       ]
     },
