@@ -9517,13 +9517,79 @@ fn operation_tool_radio_recorder(entry: &mut V) {
                     "days_of_week": {"type": "array", "items": {"type": "string"}},
                     "stations": {"type": "array", "items": {"type": "object"}},
                     "enabled": {"type": "boolean"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "limit": {"type": "integer", "minimum": u64::MIN,
+                        "description": "History entries to return. Omit or use 0 for all entries."},
                     "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
                 }).as_object() {
                     props.extend(m.clone());
                 }
                 entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
 
+}
+
+#[inline(never)]
+fn operation_tool_radio_song_history(entry: &mut V) {
+    // History IDs, epoch seconds, durations and counts are unsigned (u64::MIN = 0).
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input": {"type": ["object", "string"]},
+        "action": {"type": "string", "enum": crate::radio_song_history::RADIO_SONG_HISTORY_ACTIONS,
+            "description": "status, record, list, search, filter, export, save_audio, prune, remove or clear"},
+        "entry_id": {"type": "integer", "minimum": u64::MIN,
+            "description": "History entry number to save, remove or replace audio for"},
+        "station_id": {"type": "string",
+            "description": "Station id to record the song for or to filter by"},
+        "station_name": {"type": "string",
+            "description": "Station name to record the song for or to filter by"},
+        "url": {"type": "string",
+            "description": "Stream URL to record with the song. Use query to search or filter by URL."},
+        "title": {"type": "string", "description": "Song title"},
+        "artist": {"type": "string", "description": "Performing artist"},
+        "album": {"type": "string", "description": "Album name"},
+        "genre": {"type": "string", "description": "Station or song genre to record or filter by"},
+        "source": {"type": "string",
+            "description": "Where the entry came from, for example a recording or a live capture"},
+        "wishlist_matched": {"type": "boolean",
+            "description": "Set or restrict by the wishlist match of the song"},
+        "query": {"type": "string",
+            "description": "Text matched against title, artist, album, station name, genre and stream URL"},
+        "started_epoch_secs": {"type": "integer", "minimum": u64::MIN,
+            "description": "Playback start time in Unix seconds"},
+        "ended_epoch_secs": {"type": "integer", "minimum": u64::MIN,
+            "description": "Playback end time in Unix seconds"},
+        "duration_seconds": {"type": "integer", "minimum": u64::MIN,
+            "description": "Playback length in seconds"},
+        "from_epoch_secs": {"type": "integer", "minimum": u64::MIN,
+            "description": "Lower time bound of a filter in Unix seconds"},
+        "to_epoch_secs": {"type": "integer", "minimum": u64::MIN,
+            "description": "Upper time bound of a filter in Unix seconds"},
+        "now_epoch_secs": {"type": "integer", "minimum": u64::MIN,
+            "description": "Reference time in Unix seconds for pruning"},
+        "audio_path": {"type": "string",
+            "description": "Recording or buffer file to attach to the entry"},
+        "output": {"type": "string", "description": "Export file path"},
+        "offset": {"type": "integer", "minimum": u64::MIN,
+            "description": "Number of entries to skip"},
+        "limit": {"type": "integer", "minimum": u64::MIN,
+            "description": "Largest number of entries to return; 0 or omitted returns all matching entries"},
+        "has_audio": {"type": "boolean",
+            "description": "Restrict to entries that carry audio"},
+        "audio_saved": {"type": "boolean",
+            "description": "Restrict to entries whose audio is saved"},
+        "keep_audio": {"type": "boolean",
+            "description": "Copy the supplied audio into history. Automatic entries otherwise link to the recording."},
+        "retention_seconds": {"type": "integer", "minimum": u64::MIN,
+            "description": "Keep entries for this many seconds; 0 keeps every entry"},
+        "overwrite": {"type": "boolean", "description": "Replace an existing export file"},
+        "remove_audio": {"type": "boolean",
+            "description": "Delete the saved audio along with the entry"},
+        "move": {"type": "boolean",
+            "description": "Move the audio file into the history folder"},
+        "replace": {"type": "boolean",
+            "description": "Replace an owned copy or recording link. Linked recordings are left intact."},
+        "workers": {"type": "integer", "minimum": u64::MIN,
+            "description": "Parallel workers for the history scans, audio copies and pruning; 0 uses the saved count or automatic multicore count"}
+    });
 }
 
 #[inline(never)]
@@ -12440,6 +12506,57 @@ fn operation_tool_media_version_grouping(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_library_tag_naming(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    // Config::default uses 0 workers for automatic selection and empty templates.
+    // Explicit minLength 0 permits empty overrides in net::matches_schema_type.
+    // net::matches_schema_type defaults to 1 byte for a nonempty path, preset or rule ID.
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::library_tag_naming::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "rules":{"type":["array","string"],"items":{"type":"string","minLength":1}},
+        "folders":{"type":"string","enum":crate::library_tag_naming::FOLDERS},
+        "collision":{"type":"string","enum":crate::library_tag_naming::COLLISIONS},
+        "case":{"type":"string","enum":crate::library_tag_naming::CASES},
+        "separator":{"type":"string","minLength":0},
+        "recursive":{"type":"boolean"},
+        "workers":{"type":"integer","minimum":0},
+        "template":{"type":"string","minLength":0},
+        "folder_template":{"type":"string","minLength":0},
+        "preset":{"type":"string","minLength":1}
+    });
+}
+
+#[inline(never)]
+fn operation_tool_portable_device_transfer(entry: &mut V) {
+    entry["inputSchema"]["additionalProperties"] = json!(false);
+    entry["inputSchema"]["properties"] = json!({
+        "input":{"type":["object","string"]},
+        "action":{"type":"string","enum":crate::portable_device_transfer::ACTIONS},
+        "root":{"type":"string","minLength":1},
+        "items":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+        "playlist":{"type":"string"},
+        "collection":{"type":"string"},
+        "profile":{"type":"string"},
+        "name":{"type":"string"},
+        "destination":{"type":"string","minLength":1},
+        "format":{"type":"string","enum":crate::portable_device_transfer::FORMATS},
+        // `file_convert::ConvertRequest::height` is `u32` (ISO/IEC 14496-12 / Matroska 32-bit picture height).
+        "height":{"type":"integer","minimum":0,"maximum":u32::MAX},
+        "folder_template":{"type":"string"},
+        "file_template":{"type":"string"},
+        "include_subtitles":{"type":"boolean"},
+        "include_artwork":{"type":"boolean"},
+        "collision":{"type":"string","enum":crate::portable_device_transfer::COLLISIONS},
+        "verify":{"type":"boolean"},
+        "restart":{"type":"boolean"},
+        "workers":{"type":"integer","minimum":0},
+        "reserve_bytes":{"type":"integer","minimum":0}
+    });
+}
+
+#[inline(never)]
 fn operation_tool_library_export(entry: &mut V) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12758,6 +12875,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("crash_safe_recover", operation_tool_crash_safe_recover),
     ("recording_recovery_prompt", operation_tool_recording_recovery_prompt),
     ("radio_recorder", operation_tool_radio_recorder),
+    ("radio_song_history", operation_tool_radio_song_history),
     ("podcast_manager", operation_tool_podcast_manager),
     ("per_app_audio", operation_tool_per_app_audio),
     ("game_capture", operation_tool_game_capture),
@@ -12822,6 +12940,8 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("sdi_input", operation_tool_sdi_input),
     (crate::chroma_key::OPERATION, operation_tool_crate_chroma_key_operation),
     (crate::media_version_grouping::NAME, operation_tool_media_version_grouping),
+    (crate::library_tag_naming::NAME, operation_tool_library_tag_naming),
+    (crate::portable_device_transfer::NAME, operation_tool_portable_device_transfer),
     ("library_export", operation_tool_library_export),
     ("broadcast_capture", operation_tool_broadcast_capture),
     ("stream_health", operation_tool_stream_health),
@@ -12968,8 +13088,17 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "faded_color_restoration" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::faded_color_media::operation(&merged, Some(cancel));
+        }
         if k == "keyframe_restoration" {
             return crate::engine_cli::operation_cancellable(k, &x.to_string(), cancel);
+        }
+        if k == "teleprompter_overlay" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teleprompter_operation(&merged, Some(cancel));
         }
         if k == "audio_bitcrusher" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -12990,6 +13119,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::four_xa_media::operation(&merged, Some(cancel));
         }
+        if k == "vc3_codec" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::vc3_codec::operation_with_cancel(&merged, Some(cancel));
+        }
         if k == crate::media_version_grouping::NAME {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
@@ -13003,6 +13137,16 @@ impl App for Desktop {
                 &crate::engine_cli::library_catalog_config(),
                 cancel,
             );
+        }
+        if k == crate::portable_device_transfer::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            let raw = crate::portable_device_transfer::operation_json(
+                &merged.to_string(),
+                Some(cancel),
+            )?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("portable_device_transfer response: {e}"));
         }
         if k == "teletext_subtitles" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;

@@ -549,6 +549,11 @@ fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
 }
 
 #[inline(never)]
+fn enrich_tool_teleprompter_overlay(_name: &str, props: &mut V) {
+    props["text"] = json!({"type":"string","format":"multiline","minLength":0});
+}
+
+#[inline(never)]
 fn enrich_tool_nested_sequences(_name: &str, props: &mut V) {
 
                 props["source_path"] = json!({"type":"string"});
@@ -933,6 +938,7 @@ static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
     ("dvd_remote", enrich_tool_dvd_remote),
     ("dvd_nav", enrich_tool_dvd_nav),
     ("timeline_edl", enrich_tool_timeline_edl),
+    ("teleprompter_overlay", enrich_tool_teleprompter_overlay),
     ("nested_sequences", enrich_tool_nested_sequences),
     ("qoi_sequence", enrich_tool_qoi_sequence),
     ("bmp_sequence", enrich_tool_bmp_sequence),
@@ -1033,6 +1039,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
                 | "audials_autotag"
@@ -1060,6 +1067,8 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
+                | "library_tag_naming"
+                | "portable_device_transfer"
                 | "library_search"
                 | "actor_director_tag_search"
                 | "media_metadata"

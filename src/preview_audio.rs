@@ -389,4 +389,124 @@ mod tests {
         let mut trimmed = Reader::decoded(sound, 1, false, -2).unwrap();
         assert_eq!(trimmed.through(3).unwrap().samples, [-16384, 24576]);
     }
+
+    #[test]
+    fn preview_audio_handles_video_only_and_embedded_subtitle_movies_silently() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-audio-subtitles");
+
+        // 1. Video-only MP4 must open cleanly with no audio reader.
+        let video_only = data.path.join("video-only.mp4");
+        {
+            use disc_library::media_pipeline::{
+                compute::ComputeTopology,
+                h264::RealH264Encoder,
+                mp4::Mp4Writer,
+                types::{MediaTags, MemoryPolicy},
+            };
+            let mut writer =
+                Mp4Writer::create(&video_only, 128, 80, 10, &MediaTags::default(), &[]).unwrap();
+            let mut enc = RealH264Encoder::new(128, 80, 10, 700);
+            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            writer.set_video_config(enc.avcc_record());
+            for frame in 0..4 {
+                let y = vec![(50 + frame * 25) as u8; 128 * 80];
+                let (pic, _) = enc.encode_yuv420p(
+                    &topology,
+                    &y,
+                    &[128; 2560],
+                    &[128; 2560],
+                    frame * 100_000,
+                    frame == 0,
+                );
+                writer
+                    .write_video_sample(&pic.avcc_sample, pic.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        assert!(Reader::open(&video_only, 0)
+            .expect("video-only preview audio reader opens cleanly")
+            .is_none());
+
+        // 2. Real H.264 + AAC + tx3g movie decodes video past 200ms and audio PCM silently.
+        let av_path = data.path.join("av-sub.mp4");
+        {
+            use disc_library::media_pipeline::{
+                aac::AacEncoder,
+                compute::ComputeTopology,
+                h264::RealH264Encoder,
+                mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
+                types::{MediaTags, MemoryPolicy},
+            };
+            let mut writer =
+                Mp4Writer::create(&av_path, 128, 80, 10, &MediaTags::default(), &[]).unwrap();
+            let mut enc = RealH264Encoder::new(128, 80, 10, 700);
+            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            writer.set_video_config(enc.avcc_record());
+            for frame in 0..5 {
+                let y = vec![(60 + frame * 20) as u8; 128 * 80];
+                let (pic, _) = enc.encode_yuv420p(
+                    &topology,
+                    &y,
+                    &[128; 2560],
+                    &[128; 2560],
+                    frame * 100_000,
+                    frame == 0,
+                );
+                writer
+                    .write_video_sample(&pic.avcc_sample, pic.keyframe)
+                    .unwrap();
+            }
+            let aac = AacEncoder::new(48_000, 2, 128);
+            let atrack = writer.add_audio(AudioTrackSpec::aac(
+                "Stereo",
+                *b"eng",
+                48_000,
+                2,
+                aac.audio_specific_config(),
+            ));
+            let pcm: Vec<i16> = (0..24_000)
+                .flat_map(|i| {
+                    let s = ((i as f32 * 0.06).sin() * 8000.0) as i16;
+                    [s, -s]
+                })
+                .collect();
+            for pkt in aac.encode_pcm(&pcm, 0) {
+                writer.write_audio_sample(atrack, &pkt.data).unwrap();
+            }
+            let sub = writer.add_text_subtitle(SubtitleTrackSpec {
+                name: "Subtitles (en)".into(),
+                language_iso639_2: *b"eng",
+                width: 128,
+                height: 80,
+                palette_yuv: [0; 64],
+                enabled: false,
+            });
+            writer
+                .write_subtitle_sample(sub, 100, 300, b"\x00\x06Hello!")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mut last_ms = -1i64;
+        crate::media::preview(&av_path, 0, |_buf, _size, ms| {
+            last_ms = ms;
+            ms < 200
+        })
+        .expect("preview decodes H.264 + AAC + tx3g movie");
+        assert!(last_ms >= 200, "preview clock reached {last_ms}ms");
+
+        let mut reader = Reader::open(&av_path, 0)
+            .expect("AV preview audio reader opens cleanly")
+            .expect("AV movie exposes audio reader");
+        let mut av_stats = PreviewAudio::default();
+        assert!(!av_stats.enabled, "test audio output stays muted");
+        av_stats.play(
+            reader
+                .through(400)
+                .expect("AV preview audio decodes PCM silently"),
+        );
+        assert!(av_stats.samples > 0);
+        assert!(av_stats.peak > 0);
+    }
 }

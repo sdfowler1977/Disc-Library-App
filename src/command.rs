@@ -227,7 +227,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             return Ok(String::new());
         }
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "four_xa_audio_import" | "media_version_grouping" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
+    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "teleprompter_overlay" | "keyframe_restoration" | "replay_gain_tagging" | "audio_declipping" | "four_xa_audio_import" | "media_version_grouping" | "portable_device_transfer" | "generation_loss_detection" | "combing_detection" | "bloom_effect" | "audio_vibrato" | "audio_bitcrusher") {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);
@@ -299,8 +299,8 @@ fn cli_studio(a: &[String]) -> R<String> {
         | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
         | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
         | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-        | "preview_viewport" | "autopilot" | "watch_state" | "media_version_grouping" | "actor_director_tag_search"
-        | "vhs_calibration" | "vhs_restore" | "guided_start"
+        | "preview_viewport" | "autopilot" | "watch_state" | "subtitle_search" | "media_version_grouping" | "actor_director_tag_search"
+        | "vhs_calibration" | "vhs_restore" | "faded_color_restoration" | "guided_start"
         | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
         | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "keyframe_restoration" | "lip_sync_correction" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
         return Err("Unknown studio action".into());
@@ -708,6 +708,11 @@ fn cli_convert(a: &[String]) -> R<String> {
             "failed": report.failed,
             "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "errors": report.errors,
+            "save_locations": {
+                "audio_directory": report.audio_directory,
+                "video_directory": report.video_directory,
+                "routes": report.routes,
+            },
         }).to_string())
     } else {
         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
@@ -715,7 +720,20 @@ fn cli_convert(a: &[String]) -> R<String> {
             Ok(())
         })?;
         eprintln!("Conversion resources {resources}");
-        Ok(summary)
+        // Report where the completed output was saved. The single-file form
+        // names its output explicitly, so the per-job override is preserved;
+        // the line appears whenever a separate save location is configured.
+        let save_locations = crate::save_locations::SaveLocations::load()?;
+        if save_locations.configured() {
+            let plan = crate::save_locations::route(&req.output, true, &save_locations)?;
+            Ok(format!(
+                "{summary}\nSaved to {} ({})",
+                plan.destination.display(),
+                plan.rule.label()
+            ))
+        } else {
+            Ok(summary)
+        }
     }
 }
 

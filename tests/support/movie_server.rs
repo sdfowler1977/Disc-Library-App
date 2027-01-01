@@ -49,7 +49,6 @@ pub fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }
-
 pub fn post(port: u16, key: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
     stream

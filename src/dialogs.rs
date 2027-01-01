@@ -280,6 +280,11 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
+            if self.operation.previewing && !self.operation.subtitle_cues.is_empty() {
+                let visible = self.operation.subtitle_visible;
+                self.btn(c, x + 244, t + 18, 162, 34, "pv:subtitles",
+                    if visible { "Hide subtitles" } else { "Show subtitles" }, if visible { 2 } else { 0 });
+            }
             if let Some(viewing) = &self.viewing {
                 let watched = viewing.playback.item.watched;
                 self.btn(c, x + 418, t + 18, 164, 34, "pv:watched",
@@ -314,6 +319,16 @@ impl App {
                 None => (None, None),
             };
             let regions = self.preview_view.draw(c, before_slice, after_slice);
+            if self.operation.previewing && self.operation.subtitle_visible {
+                self.draw_subtitle_overlay(
+                    c,
+                    self.preview_view.viewport.area,
+                    t + 18,
+                    target_ms.max(0) as u64,
+                );
+            } else {
+                self.operation.subtitle_pages = 0;
+            }
             for (control, rect) in regions {
                 let key = match control {
                     crate::preview_viewport::Control::StepBack => "pv:step_back",
@@ -4127,6 +4142,23 @@ impl App {
             }
             "recovery" => self.open(self.jobs[ii].recovery_folder())?,
             "preview" => self.preview(),
+            "pv:subtitles" => {
+                self.operation.subtitle_visible = !self.operation.subtitle_visible;
+                self.operation.subtitle_page = None;
+            }
+            "pv:sub_prev" => {
+                if self.operation.subtitle_pages > 1 {
+                    let current = self.operation.subtitle_page.unwrap_or(0);
+                    self.operation.subtitle_page = Some(current.saturating_sub(1));
+                }
+            }
+            "pv:sub_next" => {
+                if self.operation.subtitle_pages > 1 {
+                    let current = self.operation.subtitle_page.unwrap_or(0);
+                    self.operation.subtitle_page =
+                        Some((current + 1).min(self.operation.subtitle_pages - 1));
+                }
+            }
             "pv:watched" => self.toggle_preview_watched()?,
             "pause" => {
                 self.paused = !self.paused;

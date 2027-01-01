@@ -4824,6 +4824,8 @@ pub struct MkvVideoStreamIndex {
 #[derive(Debug)]
 pub struct BudgetedMkvVideoStreamIndex {
     track: MkvVideoStreamIndex,
+    default_duration_ns: u64,
+    timestamp_span_ms: u64,
     _leases: Vec<crate::memory_budget::BudgetLease>,
 }
 
@@ -4831,6 +4833,23 @@ impl BudgetedMkvVideoStreamIndex {
     /// Shared view of the indexed track metadata and packet table.
     pub fn track(&self) -> &MkvVideoStreamIndex {
         &self.track
+    }
+
+    /// A rate derived from track timing, excluding the playback default for
+    /// a single untimed packet. Keep fractional rates for bitrate calculation.
+    pub fn measured_rate(&self) -> Option<(u32, u32)> {
+        let (n, d) = if self.default_duration_ns != 0 {
+            (1_000_000_000, self.default_duration_ns)
+        } else if self.timestamp_span_ms != 0 {
+            ((self.track.packets.len() as u64 - 1) * 1000, self.timestamp_span_ms)
+        } else {
+            return None;
+        };
+        let (mut a, mut b) = (n, d);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some((u32::try_from(n / a).ok()?, u32::try_from(d / a).ok()?))
     }
 
     /// Total bytes currently held in the R16 memory ledger for this index.
@@ -6016,6 +6035,8 @@ pub fn index_mkv_video_streaming_budgeted(
     }
 
     Ok(Some(BudgetedMkvVideoStreamIndex {
+        default_duration_ns: default_dur_ns,
+        timestamp_span_ms: max_ts.saturating_sub(min_ts),
         track: MkvVideoStreamIndex {
             codec_id,
             codec_private: codec_private_vec,

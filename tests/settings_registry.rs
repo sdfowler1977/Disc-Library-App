@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::actor_director_search_core;
+pub use disc_library::subtitle_search;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_ducking;
 pub use disc_library::audio_track_splitter;
@@ -39,6 +40,29 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn subtitle_search_settings_are_typed_and_offline_by_default() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_bool("subtitle_search.online"), Ok(false));
+    assert_eq!(registry.get_int("subtitle_search.workers"), Ok(0));
+    for (key, value) in [
+        ("subtitle_search.service", SettingValue::Text("subtitles.json".into())),
+        ("subtitle_search.language", SettingValue::Text("pt-BR".into())),
+        ("subtitle_search.workers", SettingValue::Int(513)),
+        ("subtitle_search.identity", SettingValue::Text("require".into())),
+        ("subtitle_search.delivery", SettingValue::Text("embed".into())),
+        ("subtitle_search.resource_mode", SettingValue::Text("yolo".into())),
+        ("subtitle_search.timeout_ms", SettingValue::Int(9000)),
+        ("subtitle_search.max_bytes", SettingValue::Int(1000000)),
+        ("subtitle_search.online", SettingValue::Bool(true)),
+    ] {
+        registry.set_user(key, value.clone()).unwrap();
+        assert_eq!(registry.get_with_origin(key).unwrap().0, value);
+    }
+    assert!(registry.set_user("subtitle_search.timeout_ms", SettingValue::Int(0)).is_err());
+    assert!(registry.set_user("subtitle_search.delivery", SettingValue::Text("erase".into())).is_err());
+}
 
 #[test]
 fn b_frame_setting_matches_the_encoder_field_range() {
@@ -3748,6 +3772,68 @@ fn media_version_grouping_preferences_round_trip_without_library_selections() {
 }
 
 #[test]
+fn library_tag_naming_preferences_round_trip_without_the_library_folder() {
+    let mut reg = SettingsRegistry::new();
+    let key = "library_tag_naming";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["rules"], json!([]));
+    assert_eq!(defaults["folders"], "keep");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["case"], "as_is");
+    assert_eq!(defaults["separator"], " - ");
+    assert_eq!(defaults["recursive"], true);
+    assert_eq!(defaults["workers"], 0);
+    // The library folder and the preset name belong to a request, so a saved
+    // preference never carries either of them.
+    assert!(defaults.get("root").is_none());
+    assert!(defaults.get("preset").is_none());
+
+    let options = json!({
+        "rules":["movie_title_year_dash","series_show_season_episode"],
+        "folders":"rule",
+        "collision":"skip",
+        "case":"upper",
+        "separator":" _ ",
+        "recursive":false,
+        "workers":4,
+        "template":"{title}",
+        "folder_template":"{title} ({year})"
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
+fn portable_device_transfer_preferences_round_trip_without_selections() {
+    let mut reg = SettingsRegistry::new();
+    let key = "portable_device_transfer";
+    let defaults: Value = serde_json::from_str(&reg.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["format"], "source");
+    assert_eq!(defaults["collision"], "rename");
+    assert_eq!(defaults["verify"], true);
+    assert!(defaults.get("items").is_none());
+    assert!(defaults.get("destination").is_none());
+    let options = json!({
+        "format": "mp4",
+        "height": 720,
+        "folder_template": "{show}/{title}",
+        "file_template": "{title}",
+        "include_subtitles": false,
+        "include_artwork": true,
+        "collision": "fail",
+        "verify": false,
+        "workers": 3,
+        "reserve_bytes": 1024
+    });
+    reg.set_user(key, SettingValue::Text(options.to_string())).unwrap();
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, options);
+}
+
+#[test]
 fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
     let key = "audio_stereo_widening";
     let mut registry = SettingsRegistry::new();
@@ -4929,4 +5015,81 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert!(settings_registry::OPERATIONS
         .iter()
         .any(|(name, _, _)| *name == "actor_director_tag_search"));
+}
+
+#[test]
+fn save_locations_settings_are_folder_settings_with_closed_validation() {
+    for key in ["save_locations.audio_dir", "save_locations.video_dir"] {
+        let mut registry = SettingsRegistry::new();
+
+        // The key exists, starts empty, and reads through the built-in
+        // default: no separate location means the existing output location.
+        let descriptor = registry.descriptor(key).expect("the key exists");
+        assert_eq!(descriptor.kind, settings_registry::ValueType::Text);
+        assert_eq!(descriptor.unit, settings_registry::Unit::Folder);
+        assert_eq!(descriptor.rule, settings_registry::Rule::OutputFolder);
+        assert_eq!(registry.get_text(key).unwrap(), "");
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::BuiltInDefault
+        );
+
+        // An absolute folder path is accepted and reads back as a user
+        // override above the built-in default.
+        let folder = format!("/tmp/save-locations/{key}");
+        registry
+            .set_user(key, SettingValue::Text(folder.clone()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), folder);
+        assert_eq!(
+            registry.get_with_origin(key).unwrap().1,
+            Origin::UserOverride
+        );
+
+        // The OutputFolder rule refuses parent-directory walks (with `/` or
+        // `\`) and NUL bytes, while a dotted segment that is not ".." stays
+        // valid.
+        for refused in [
+            "../x",
+            "a/../../b",
+            "a/../b",
+            "x/..",
+            r"..\x",
+            r"a\..\b",
+            r"x\..",
+            "nul\0byte",
+        ] {
+            assert!(
+                registry
+                    .set_user(key, SettingValue::Text(refused.to_owned()))
+                    .is_err(),
+                "{refused:?} must be refused for {key}"
+            );
+        }
+        registry
+            .set_user(key, SettingValue::Text("a/..b/c".to_owned()))
+            .expect("a dotted segment is not a parent-directory walk");
+        registry
+            .set_user(key, SettingValue::Text(r"a\..b\c".to_owned()))
+            .expect("a dotted backslash segment is not a parent-directory walk");
+
+        // An empty value clears the location and restores the default
+        // routing for that kind.
+        registry
+            .set_user(key, SettingValue::Text(String::new()))
+            .unwrap();
+        assert_eq!(registry.get_text(key).unwrap(), "");
+
+        // The keys sit in the disc tape and compute category, next to the
+        // other library and conversion settings.
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "disc_tape_compute"
+        );
+    }
+
+    // The save_locations operation is published alongside the settings.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|&(name, _, _)| name == "save_locations"));
 }

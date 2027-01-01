@@ -547,7 +547,8 @@ pub enum VideoCodec {
 }
 
 impl MediaKind {
-    fn as_str(&self) -> &'static str {
+    /// The name the kind is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Movie => "movie",
             Self::Series => "series",
@@ -565,7 +566,8 @@ impl MediaKind {
 }
 
 impl HdrFormat {
-    fn as_str(&self) -> &'static str {
+    /// The name the format is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Sdr => "sdr",
             Self::Hdr10 => "hdr10",
@@ -599,7 +601,8 @@ impl HdrFormat {
 }
 
 impl VideoCodec {
-    fn as_str(&self) -> &'static str {
+    /// The name the codec is written as.
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Av1 => "av1",
             Self::Hevc => "hevc",
