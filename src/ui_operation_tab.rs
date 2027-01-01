@@ -931,12 +931,21 @@ fn format_radio_song_history_lines(response: &OperationValue) -> Vec<String> {
             let bytes = response["removed_audio_bytes"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
-                format!("Cleared history: {removed} song(s), {} of audio", format_byte_count(bytes)),
+                format!(
+                    "Removed {removed} song(s) and {} of audio",
+                    format_byte_count(bytes)
+                ),
             );
         }
         other => {
             push_wrapped(&mut lines, format!("Radio song history action completed: {other}"));
         }
+    }
+    if let Some(retained) = response["retained"].as_u64().filter(|count| *count > 0) {
+        push_wrapped(
+            &mut lines,
+            format!("Kept {retained} song(s) because their audio could not be deleted."),
+        );
     }
     lines
 }
@@ -26490,7 +26499,7 @@ impl App {
                         "audio_saved" => "Only songs with saved audio",
                         "remove_audio" => "Remove the audio too",
                         "move" => "Move the file into the history",
-                        "replace" => "Replace the audio already saved",
+                        "replace" => "Replace saved audio or link",
                         "offset" => "Start at",
                         "limit" => "Maximum songs",
                         "workers" => "Workers (0 = automatic)",
@@ -46461,6 +46470,21 @@ mod operation_tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn radio_song_history_details_distinguish_deletion_failures_from_total_entries() {
+        let partial = serde_json::json!({
+            "action": "prune", "pruned": 3, "entries": 5, "retained": 2
+        });
+        let details = format_radio_song_history_lines(&partial).join(" ");
+        assert!(details.contains("Entries left: 5"), "{details}");
+        assert!(details.contains("Kept 2"), "{details}");
+        let missing = serde_json::json!({
+            "action": "remove", "entry": {"title": "Test"}, "removed_audio": false
+        });
+        let details = format_radio_song_history_lines(&missing).join(" ");
+        assert!(!details.contains("audio removed"), "{details}");
     }
 
     #[test]

@@ -828,7 +828,7 @@ pub fn record_station_with_cancel(
 
     let mut reader = BufferedReader::new(transport, initial);
     let started = Instant::now();
-    let record_started = crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64;
+    let record_started = now_epoch_secs();
     let deadline = Duration::from_secs(opts.duration_secs.max(1));
     let metaint = station.icy_metaint;
     let mut until_meta = metaint.unwrap_or(0);
@@ -904,7 +904,7 @@ pub fn record_station_with_cancel(
             bytes: final_bytes.len(),
             wishlist_matched: matched,
             started_epoch_secs: track_started,
-            ended_epoch_secs: crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64,
+            ended_epoch_secs: now_epoch_secs(),
         });
         audio_buf.clear();
         Ok(())
@@ -971,7 +971,7 @@ pub fn record_station_with_cancel(
                                 )?;
                             }
                             current_title = parsed;
-                            track_started = crate::radio_podcast::recorder_manager::now_unix_secs().max(0) as u64;
+                            track_started = now_epoch_secs();
                         }
                     }
                 }

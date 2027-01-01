@@ -395,7 +395,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 // Exact UTC Civil Calendar & RFC 3339 Timestamp Arithmetic (pure Rust)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn now_unix_secs() -> i64 {
+fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -879,7 +879,7 @@ fn capture_radio_over_stream<S: RadioStreamTransport>(
     )?;
 
     let capture_start = Instant::now();
-    let capture_epoch_start = now_unix_secs().max(0) as u64;
+    let capture_epoch_start = crate::radio_recorder::now_epoch_secs();
     let mut last_data = Instant::now();
     loop {
         if is_cancelled(cancel) {
@@ -957,7 +957,7 @@ fn capture_radio_over_stream<S: RadioStreamTransport>(
     } else {
         payload
     };
-    let capture_epoch_end = now_unix_secs().max(0) as u64;
+    let capture_epoch_end = crate::radio_recorder::now_epoch_secs();
     let mut segments = demux_icy_payload_checked(&body, icy_metaint)?;
     assign_segment_timing(&mut segments, capture_epoch_start, capture_epoch_end, icy_br);
     let total_audio_bytes: usize = segments.iter().map(|s| s.audio_bytes.len()).sum();
@@ -9878,7 +9878,7 @@ pub fn capture_radio_station(
             title: if title.is_empty() { stem } else { title.to_owned() },
             bytes: written,
             matched_wishlist_ids: matched,
-            started_epoch_secs: super::recorder_manager::now_unix_secs().max(0) as u64,
+            started_epoch_secs: now_epoch_secs(),
         }))
     };
 
@@ -9919,7 +9919,7 @@ pub fn capture_radio_station(
             bytes,
             matched_wishlist_ids,
             started_epoch_secs,
-            ended_epoch_secs: super::recorder_manager::now_unix_secs().max(0) as u64,
+            ended_epoch_secs: now_epoch_secs(),
         });
         Ok(())
     };

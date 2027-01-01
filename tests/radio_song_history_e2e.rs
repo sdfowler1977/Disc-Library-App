@@ -1,9 +1,11 @@
 //! Exercise the shipped command and loopback server with the radio song
-//! history. Audio evidence is silent WAV bytes and a silent mock stream, so
-//! no external media tool is ever needed.
+//! history. PCM samples are encoded and decoded in files only. The loopback
+//! stream is silent and no test opens an audio output device.
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
 
+use disc_library::audio_track_splitter::audio_codecs::PcmTrack;
+use disc_library::audio_track_splitter::stream::{decode_input, detect_format, write_wav};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -43,24 +45,10 @@ impl Files {
     fn song_audio(&self) -> PathBuf {
         self.state().join("song-audio")
     }
-    /// Make the owned audio directory unwritable so deleting a copy fails.
-    fn lock_song_audio(&self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(self.song_audio(), fs::Permissions::from_mode(0o555)).unwrap();
-        }
-    }
-    fn unlock_song_audio(&self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(self.song_audio(), fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .args(args)
+            .current_dir(&self.0)
             .env("DISC_LIBRARY_DATA", &self.0)
             .output()
             .unwrap()
@@ -78,18 +66,14 @@ impl Files {
         assert!(!out.status.success(), "unexpected success for {x}");
         message(&out)
     }
-    /// A silent 16-bit mono WAV written byte by byte.
-    fn silent_wav(&self, name: &str, frames: usize) -> PathBuf {
+    /// A mono PCM ramp makes missing or zeroed samples detectable.
+    fn recording(&self, name: &str, frames: usize) -> PathBuf {
         let path = self.file(name);
-        let mut wave = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
-        wave.extend(8000u32.to_le_bytes());
-        wave.extend(8000u32.to_le_bytes());
-        wave.extend(b"\x02\0\x10\0data");
-        wave.extend((frames as u32 * 2).to_le_bytes());
-        wave.extend(vec![0u8; frames * 2]);
-        let size = (wave.len() - 8) as u32;
-        wave[4..8].copy_from_slice(&size.to_le_bytes());
-        fs::write(&path, wave).unwrap();
+        let samples = (0..frames)
+            .map(|i| i as f32 / frames as f32 - 0.5)
+            .collect();
+        let track = PcmTrack::new(8000, 1, samples);
+        fs::write(&path, write_wav(&track).unwrap()).unwrap();
         path
     }
     /// Record one song at a fixed start time; ends 180 seconds later.
@@ -130,8 +114,13 @@ fn spawn_silent_icecast() -> (String, thread::JoinHandle<()>) {
     let url = format!("http://{addr}/live.pcm");
     let handle = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut req_buf = [0u8; 1024];
-            let _ = stream.read(&mut req_buf);
+            // Read the complete request, including fragmented TCP headers.
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
             let metaint = 4096usize;
             let hdr = format!(
                 "ICY 200 OK\r\nContent-Type: audio/pcm\r\nicy-name: Silent Jazz FM\r\nicy-genre: Jazz\r\nicy-br: 320\r\nicy-metaint: {metaint}\r\n\r\n"
@@ -139,9 +128,10 @@ fn spawn_silent_icecast() -> (String, thread::JoinHandle<()>) {
             let _ = stream.write_all(hdr.as_bytes());
             let meta = |title: &str| -> Vec<u8> {
                 let payload = format!("StreamTitle='{title}';");
-                let blocks = payload.len().div_ceil(16).max(1);
+                // ICY metadata length is one byte counting 16-byte blocks.
+                let blocks = payload.len().div_ceil(16);
                 let mut out = vec![0u8; 1 + blocks * 16];
-                out[0] = blocks as u8;
+                out[0] = u8::try_from(blocks).unwrap();
                 out[1..1 + payload.len()].copy_from_slice(payload.as_bytes());
                 out
             };
@@ -168,6 +158,8 @@ fn cli_records_browses_searches_filters_exports_and_clears() {
     assert_eq!(first["entry"]["genre"], "Jazz");
     assert_eq!(first["entry"]["source"], "manual");
     assert_eq!(first["pruned"], 0);
+    assert_eq!(first["retained"], 0);
+    assert_eq!(first["entries"], 1);
 
     let second = f.record("So What", "Miles Davis", 2000);
     assert_eq!(second["entry"]["id"], 1);
@@ -208,10 +200,7 @@ fn cli_records_browses_searches_filters_exports_and_clears() {
     assert_eq!(status["entries"], 2);
     assert_eq!(status["stations"], 1);
     assert_eq!(status["retained_audio_files"], 0);
-    assert!(status["store"]
-        .as_str()
-        .unwrap()
-        .ends_with("radio-podcast/radio_song_history.json"));
+    assert_eq!(Path::new(status["store"].as_str().unwrap()), f.store());
     assert_eq!(status["oldest_started_epoch_secs"], 1000);
     assert_eq!(status["newest_started_epoch_secs"], 2000);
 
@@ -241,6 +230,8 @@ fn cli_records_browses_searches_filters_exports_and_clears() {
 
     let cleared = f.run(json!({"action": "clear"}));
     assert_eq!(cleared["removed"], 1);
+    assert_eq!(cleared["retained"], 0);
+    assert_eq!(cleared["entries"], 0);
     assert_eq!(f.run(json!({"action": "list"}))["total"], 0);
 }
 
@@ -290,7 +281,7 @@ fn cli_refuses_unknown_actions_fields_and_incomplete_requests() {
 #[test]
 fn saved_settings_drive_retention_and_audio_retention() {
     let f = Files::new();
-    let recording = f.silent_wav("recording.wav", 4000);
+    let recording = f.recording("recording.wav", 4000);
 
     f.success(&[
         "--settings-set",
@@ -415,8 +406,8 @@ fn worker_counts_are_honored_and_the_results_stay_the_same() {
 #[test]
 fn late_audio_is_saved_and_prune_only_touches_owned_copies() {
     let f = Files::new();
-    let first_recording = f.silent_wav("first-recording.wav", 4000);
-    let second_recording = f.silent_wav("second-recording.wav", 4000);
+    let first_recording = f.recording("first-recording.wav", 4000);
+    let second_recording = f.recording("second-recording.wav", 4000);
 
     let old = f.record("Blue Train", "John Coltrane", 1000);
     let old_id = old["entry"]["id"].as_u64().unwrap();
@@ -439,6 +430,15 @@ fn late_audio_is_saved_and_prune_only_touches_owned_copies() {
     assert!(!Path::new(&owned).is_absolute());
     assert!(f.song_audio().join(&owned).is_file());
     assert!(first_recording.is_file());
+    let copy = f.song_audio().join(&owned);
+    let bytes = fs::read(&copy).unwrap();
+    assert_eq!(bytes, fs::read(&first_recording).unwrap());
+    let audio = decode_input(detect_format(&bytes).unwrap(), &bytes, &copy).unwrap();
+    assert_eq!(
+        (audio.sample_rate, audio.channels, audio.frames()),
+        (8000, 1, 4000)
+    );
+    assert!(audio.samples.first().unwrap() < &0.0 && audio.samples.last().unwrap() > &0.0);
     assert_eq!(
         saved["audio_bytes"],
         fs::metadata(f.song_audio().join(&owned)).unwrap().len()
@@ -475,7 +475,7 @@ fn late_audio_is_saved_and_prune_only_touches_owned_copies() {
     assert!(second_recording.is_file());
 
     // Move consumes the source after copying it into the history.
-    let movable = f.silent_wav("movable.wav", 2000);
+    let movable = f.recording("movable.wav", 2000);
     let moved = f.run(json!({
         "action": "save_audio",
         "entry_id": recent_id,
@@ -512,13 +512,39 @@ fn late_audio_is_saved_and_prune_only_touches_owned_copies() {
     // A zero retention keeps everything.
     let kept = f.run(json!({"action": "prune", "retention_seconds": 0}));
     assert_eq!(kept["pruned"], 0);
+    assert_eq!(kept["retained"], 0);
     assert_eq!(kept["entries"], 1);
+}
+
+#[test]
+fn remove_distinguishes_missing_audio_from_an_empty_file() {
+    let f = Files::new();
+    let source = f.recording("source.wav", 24);
+    for missing in [true, false] {
+        let saved = f.run(json!({
+            "action": "record", "title": "Signal", "keep_audio": true,
+            "audio_path": source,
+        }));
+        let entry = &saved["entry"];
+        let path = f.song_audio().join(entry["audio_path"].as_str().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&source).unwrap());
+        if missing {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, []).unwrap();
+        }
+        let result = f.run(json!({"action": "remove", "entry_id": entry["id"]}));
+        assert_eq!(result["removed_audio"], !missing);
+        assert_eq!(result["removed_audio_bytes"], 0);
+        assert!(!path.exists());
+        assert_eq!(f.run(json!({"action": "list"}))["total"], 0);
+    }
 }
 
 #[test]
 fn served_rpc_covers_every_action_and_refuses_bad_requests() {
     let f = Files::new();
-    let recording = f.silent_wav("recording.wav", 4000);
+    let recording = f.recording("recording.wav", 4000);
     movie_rpc::enable_mcp_settings(&f.0);
     let (_guard, port, key) = movie_rpc::start_serve(&f.0);
 
@@ -530,6 +556,19 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
         .find(|t| t["name"] == OP)
         .expect("the radio_song_history tool is published");
     let props = &tool["inputSchema"]["properties"];
+    assert!(props["query"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("stream URL"));
+    let recorder = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "radio_recorder")
+        .unwrap();
+    let limit = &recorder["inputSchema"]["properties"]["limit"];
+    assert_eq!(limit["minimum"], 0);
+    assert!(limit.get("maximum").is_none());
     assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
     let actions = tool["inputSchema"]["properties"]["action"]["enum"]
         .as_array()
@@ -564,7 +603,7 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
         port,
         &key,
         OP,
-        json!({"action": "record", "station_name": "Jazz FM",
+        json!({"action": "record", "station_name": "Jazz FM", "url": "http://relay.example/live",
             "title": "Blue Train", "artist": "John Coltrane",
             "started_epoch_secs": 1000, "ended_epoch_secs": 1180}),
     );
@@ -604,6 +643,16 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
     assert_eq!(listed["total"], 2);
     let found = movie_rpc::tool_call(port, &key, OP, json!({"action": "search", "query": "blue"}));
     assert_eq!(found["total"], 1);
+    for action in ["search", "filter"] {
+        let by_url = movie_rpc::tool_call(
+            port,
+            &key,
+            OP,
+            json!({"action": action, "query": "RELAY.EXAMPLE"}),
+        );
+        assert_eq!(by_url["total"], 1);
+        assert_eq!(by_url["entries"][0]["id"], first["entry"]["id"]);
+    }
     let filtered = movie_rpc::tool_call(
         port,
         &key,
@@ -654,6 +703,13 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
         movie_rpc::tool_call(port, &key, OP, json!({"action": "list"}))["total"],
         2
     );
+    let shared = movie_rpc::tool_call(
+        port,
+        &key,
+        "radio_recorder",
+        json!({"action": "history", "limit": 0}),
+    );
+    assert_eq!(shared["count"], 2);
 
     let removed = movie_rpc::tool_call(port, &key, OP, json!({"action": "remove", "entry_id": 0}));
     assert_eq!(removed["entry"]["title"], "Blue Train");
@@ -686,7 +742,6 @@ fn served_rpc_covers_every_action_and_refuses_bad_requests() {
 fn recording_a_station_adds_every_played_song_to_the_history() {
     let f = Files::new();
     let (url, server) = spawn_silent_icecast();
-    let recordings = f.file("recordings");
 
     let receipt = f.success(&[
         "--radio-recorder",
@@ -695,7 +750,7 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
             "store_path": f.file("radio_store.json").display().to_string(),
             "station_id": "silent-jazz",
             "stream_url": url,
-            "output_dir": recordings.display().to_string(),
+            "output_dir": "recordings",
             "output_format": "flac",
             "duration_secs": 5,
             "split_songs": true,
@@ -724,6 +779,7 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
         let path = Path::new(entry["audio_path"].as_str().unwrap());
         assert!(path.is_file(), "{}", path.display());
         assert!(path.is_absolute());
+        assert_eq!(entry["audio_saved"], false);
     }
     let titles: Vec<&str> = listed["entries"]
         .as_array()
@@ -748,7 +804,8 @@ fn recording_a_station_adds_every_played_song_to_the_history() {
         .as_str()
         .unwrap()
         .to_owned();
-    f.run(json!({"action": "remove", "entry_id": first_id}));
+    let removed = f.run(json!({"action": "remove", "entry_id": first_id}));
+    assert_eq!(removed["removed_audio"], false);
     assert!(Path::new(&first_path).is_file());
     assert_eq!(f.run(json!({"action": "list"}))["total"], 1);
 }
@@ -891,7 +948,7 @@ fn automatic_entries_keep_the_station_id_of_the_station_that_played_them() {
 #[test]
 fn a_failed_audio_deletion_is_reported_and_the_entry_is_kept() {
     let f = Files::new();
-    let recording = f.silent_wav("kept-recording.wav", 24);
+    let recording = f.recording("kept-recording.wav", 24);
     let recorded = f.record("So What", "Miles Davis", 1000);
     let entry_id = recorded["entry"]["id"].as_u64().unwrap();
 
@@ -904,11 +961,12 @@ fn a_failed_audio_deletion_is_reported_and_the_entry_is_kept() {
     let owned_path = f.song_audio().join(&owned);
     assert!(owned_path.is_file());
 
-    // The owned audio directory cannot be written to, so the copy the
-    // history owns cannot be deleted.
-    f.lock_song_audio();
+    // A directory at the owned path makes remove_file fail on every host,
+    // including when the process can bypass file permission checks.
+    let held = f.file("held.wav");
+    fs::rename(&owned_path, &held).unwrap();
+    fs::create_dir(&owned_path).unwrap();
     let refused = f.failure(json!({"action": "remove", "entry_id": entry_id}));
-    f.unlock_song_audio();
 
     // The removal is refused instead of reported as a success, and the
     // entry keeps its audio so the file is not orphaned.
@@ -917,10 +975,12 @@ fn a_failed_audio_deletion_is_reported_and_the_entry_is_kept() {
     let listed = f.run(json!({"action": "list"}));
     assert_eq!(listed["total"], 1, "{listed}");
     assert_eq!(listed["entries"][0]["id"], entry_id);
-    assert!(owned_path.is_file());
+    assert_eq!(listed["entries"][0]["audio_path"], owned);
+    assert_eq!(fs::read(&held).unwrap(), fs::read(&recording).unwrap());
 
-    // Once the directory is writable again the entry goes away with its
-    // audio.
+    // Retry against the original file.
+    fs::remove_dir(&owned_path).unwrap();
+    fs::rename(&held, &owned_path).unwrap();
     let removed = f.run(json!({"action": "remove", "entry_id": entry_id}));
     assert_eq!(removed["removed_audio"], true, "{removed}");
     assert!(!owned_path.exists());

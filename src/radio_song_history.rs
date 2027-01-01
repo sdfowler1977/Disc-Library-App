@@ -6,6 +6,10 @@
 //! history, and can late-save a song that already finished playing once a
 //! retained recording or buffer file for it is available. Retention length
 //! and audio retention are user settings; no fixed entry cap is imposed.
+//!
+//! Numeric ranges (docs/radio-song-history.md): unsigned epoch seconds,
+//! durations, counts and IDs start at u64::MIN (0). Computed times and
+//! retention cutoffs saturate at 0 and u64::MAX (18446744073709551615).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -505,18 +509,16 @@ struct AudioRemovalFailure {
     error: String,
 }
 
-/// Delete the audio the history owns for `entry` and return the bytes that
-/// were really unlinked. A file that is already gone counts as released with
-/// zero bytes; every other failure is reported, so no caller can claim a
-/// deletion that did not happen.
-fn remove_owned_audio(dir: &Path, entry: &RadioSongEntry) -> R<u64> {
+/// Only a successful unlink returns Some, including Some(0) for an empty
+/// file. A missing file or an external recording needs no deletion.
+fn remove_owned_audio(dir: &Path, entry: &RadioSongEntry) -> R<Option<u64>> {
     let Some(path) = owned_audio_file(dir, entry) else {
-        return Ok(0);
+        return Ok(None);
     };
     let bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     match fs::remove_file(&path) {
-        Ok(()) => Ok(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Ok(()) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -530,13 +532,13 @@ fn remove_owned_audio_batch(
     entries: &[RadioSongEntry],
     workers: usize,
 ) -> (u64, Vec<AudioRemovalFailure>) {
-    let results: Vec<R<u64>> =
-        parallel_map(entries, workers, |entry| remove_owned_audio(dir, entry));
+    let results = parallel_map(entries, workers, |entry| remove_owned_audio(dir, entry));
     let mut bytes = 0u64;
     let mut failures = Vec::new();
     for (entry, result) in entries.iter().zip(results) {
         match result {
-            Ok(removed) => bytes += removed,
+            Ok(Some(removed)) => bytes += removed,
+            Ok(None) => {}
             Err(error) => failures.push(AudioRemovalFailure {
                 entry_id: entry.id,
                 error,
@@ -565,7 +567,9 @@ fn audio_extension(source: &Path) -> String {
 /// stays a distinct file the history can remove. `taken` holds the names
 /// reserved in the same batch, which are not on disk yet. Suffixes advance
 /// without an arbitrary collision cap and only fail if Rust's `u64::MAX`
-/// counter space is exhausted.
+/// counter space is exhausted. The recorder's slug_id format uses 48
+/// characters or a 12-digit hexadecimal fallback. The six-digit ID padding
+/// is a minimum width only and never truncates an ID.
 fn reserve_audio_name(
     dir: &Path,
     entry_id: u64,
@@ -823,6 +827,7 @@ fn record(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     Ok(json!({
         "action": "record",
         "entry": entry_json(&entry),
+        "entries": store.entries.len(),
         "retention_seconds": retention,
         "pruned": pruned,
         "removed_audio_bytes": removed_audio_bytes,
@@ -936,30 +941,19 @@ fn save_audio(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
         ));
     }
     let (audio_name, audio_bytes) = retain_audio_copy(dir, &source_path, entry_id, &label)?;
-    let previous = store.entries[index].audio_path.clone();
-    let replaced = previous.is_some();
-    if replace {
+    let previous = &store.entries[index];
+    let replaced = previous.audio_path.is_some();
+    if replace && previous.audio_path.as_deref() != Some(&audio_name) {
         // Only a file the history owns is removed; a recording reference
         // belongs to the recording and stays where it is. retain_audio_copy
         // picks a free name, so a previous name equal to the new one means
         // its file was already gone and deleting by name would remove the
         // fresh copy.
-        if let Some(previous_name) = &previous {
-            if Path::new(previous_name).is_relative() && *previous_name != audio_name {
-                let previous_path = audio_dir(dir).join(previous_name);
-                if let Err(e) = fs::remove_file(&previous_path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        // The fresh copy is dropped again so no file is left
-                        // without an entry, and the entry keeps the audio it
-                        // had. The source is untouched.
-                        let _ = fs::remove_file(audio_dir(dir).join(&audio_name));
-                        return Err(format!(
-                            "the audio of entry {entry_id} could not be replaced: {}: {e}",
-                            previous_path.display()
-                        ));
-                    }
-                }
-            }
+        if let Err(error) = remove_owned_audio(dir, previous) {
+            let _ = fs::remove_file(audio_dir(dir).join(&audio_name));
+            return Err(format!(
+                "the audio of entry {entry_id} could not be replaced: {error}"
+            ));
         }
     }
     if move_source {
@@ -1030,23 +1024,22 @@ fn remove(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     // The audio is released before the entry is dropped. A file that cannot
     // be deleted keeps its entry, so the file is never orphaned and the
     // action never claims a deletion that did not happen.
-    let removed_audio_bytes = if remove_audio && owns_audio(&entry) {
+    let removed_audio_bytes = if remove_audio {
         remove_owned_audio(dir, &entry).map_err(|error| {
             format!(
                 "radio_song_history: the audio of entry {entry_id} could not be deleted and the entry was kept: {error}"
             )
         })?
     } else {
-        0
+        None
     };
-    let removed_audio = remove_audio && owns_audio(&entry);
     store.entries.remove(index);
     save_store(dir, &store)?;
     Ok(json!({
         "action": "remove",
         "entry": entry_json(&entry),
-        "removed_audio": removed_audio,
-        "removed_audio_bytes": removed_audio_bytes,
+        "removed_audio": removed_audio_bytes.is_some(),
+        "removed_audio_bytes": removed_audio_bytes.unwrap_or_default(),
         "workers": resolve_workers(workers_from_fields(fields)),
     }))
 }
@@ -1070,6 +1063,7 @@ fn clear(dir: &Path, fields: &Map<String, Value>) -> R<Value> {
     Ok(json!({
         "action": "clear",
         "removed": removed,
+        "entries": store.entries.len(),
         "removed_audio_bytes": removed_audio_bytes,
         "retained": failures.len(),
         "audio_removal_failures": audio_removal_failures_json(&failures),
@@ -1299,7 +1293,12 @@ fn append_entries_gated(dir: &Path, entries: &[NewSongEntry], keep_audio: bool) 
     for (index, new) in entries.iter().enumerate() {
         let audio_path = match (keep_audio, new.audio_path.as_deref()) {
             (true, Some(_)) => copies[index].as_ref().map(|(name, _)| name.clone()),
-            (_, Some(source)) => Some(source.to_owned()),
+            (_, Some(source)) => Some(
+                std::path::absolute(source)
+                    .map_err(|e| format!("{source}: {e}"))?
+                    .display()
+                    .to_string(),
+            ),
             (_, None) => None,
         };
         let gated = NewSongEntry {
@@ -1387,7 +1386,7 @@ fn parallel_map<T: Sync, R: Send>(
     if items.is_empty() {
         return Vec::new();
     }
-    let pool_size = workers.max(1).min(items.len());
+    let pool_size = workers.min(items.len());
     if pool_size <= 1 {
         return items.iter().map(&work).collect();
     }
@@ -1728,6 +1727,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept_all["pruned"], 0);
+        assert_eq!(kept_all["retained"], 0);
         assert_eq!(kept_all["entries"], 2);
         let pruned = prune(
             &dir,
@@ -1738,6 +1738,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pruned["pruned"], 1);
+        assert_eq!(pruned["retained"], 0);
         assert_eq!(pruned["entries"], 1);
         let store = load_store(&dir).unwrap();
         assert_eq!(store.entries[0].title, "Recent Song");
@@ -1824,21 +1825,19 @@ mod tests {
         saved["audio_path"].as_str().unwrap().to_owned()
     }
 
-    /// Make the owned audio directory unwritable so deleting a copy fails.
-    fn lock_audio_dir(dir: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(audio_dir(dir), fs::Permissions::from_mode(0o555)).unwrap();
+    /// remove_file refuses a directory even with elevated privileges.
+    /// Preserve each real copy while the directory occupies its path.
+    fn with_blocked_audio<T>(paths: &[&Path], operation: impl FnOnce() -> T) -> T {
+        for path in paths {
+            fs::rename(path, path.with_extension("held")).unwrap();
+            fs::create_dir(path).unwrap();
         }
-    }
-
-    fn unlock_audio_dir(dir: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(audio_dir(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        let result = operation();
+        for path in paths {
+            fs::remove_dir(path).unwrap();
+            fs::rename(path.with_extension("held"), path).unwrap();
         }
+        result
     }
 
     #[test]
@@ -1849,15 +1848,9 @@ mod tests {
         let owned_path = audio_dir(&dir).join(&owned);
         assert!(owned_path.is_file());
 
-        lock_audio_dir(&dir);
-        let outcome = remove(
-            &dir,
-            &json!({"action": "remove", "entry_id": 0})
-                .as_object()
-                .unwrap()
-                .clone(),
-        );
-        unlock_audio_dir(&dir);
+        let outcome = with_blocked_audio(&[&owned_path], || {
+            remove(&dir, json!({"entry_id": 0}).as_object().unwrap())
+        });
 
         // The deletion failed, so the action reports the failure instead of
         // claiming the audio is gone.
@@ -1878,7 +1871,10 @@ mod tests {
         let dir = temp_dir("prune-clear-audio-failure");
         append_entries_to(
             &dir,
-            &[new_entry("Old", 1000, 1060), new_entry("Recent", 9000, 9060)],
+            &[
+                new_entry("Old", 1000, 1060),
+                new_entry("Recent", 9000, 9060),
+            ],
         )
         .unwrap();
         let old_owned = owned_audio_copy(&dir, 0, 48);
@@ -1886,21 +1882,12 @@ mod tests {
         let old_path = audio_dir(&dir).join(&old_owned);
         let recent_path = audio_dir(&dir).join(&recent_owned);
 
-        lock_audio_dir(&dir);
-        let pruned = prune(
-            &dir,
-            &json!({"action": "prune", "retention_seconds": 5000, "now_epoch_secs": 10_000})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-        let cleared = clear(
-            &dir,
-            &json!({"action": "clear"}).as_object().unwrap().clone(),
-        )
-        .unwrap();
-        unlock_audio_dir(&dir);
+        let (pruned, cleared) = with_blocked_audio(&[&old_path, &recent_path], || {
+            let fields = json!({"retention_seconds": 5000, "now_epoch_secs": 10_000});
+            let pruned = prune(&dir, fields.as_object().unwrap()).unwrap();
+            let cleared = clear(&dir, &Map::new()).unwrap();
+            (pruned, cleared)
+        });
 
         // Nothing was retired, because retiring it would orphan its audio.
         assert_eq!(pruned["pruned"], 0);
@@ -1910,8 +1897,12 @@ mod tests {
         assert_eq!(pruned["audio_removal_failures"][0]["entry_id"], 0);
         assert_eq!(cleared["removed"], 0);
         assert_eq!(cleared["retained"], 2);
+        assert_eq!(cleared["entries"], 2);
         assert_eq!(cleared["removed_audio_bytes"], 0);
-        assert_eq!(cleared["audio_removal_failures"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            cleared["audio_removal_failures"].as_array().unwrap().len(),
+            2
+        );
 
         let store = load_store(&dir).unwrap();
         assert_eq!(store.entries.len(), 2);
@@ -2173,21 +2164,21 @@ mod tests {
     }
 
     #[test]
-    fn list_and_legacy_view_do_not_impose_uncited_caps() {
+    fn list_and_legacy_view_honor_limits_beyond_the_former_ceiling() {
         let dir = temp_dir("uncapped-list");
-        let batch: Vec<NewSongEntry> = (0..65u64)
+        let batch: Vec<NewSongEntry> = (0..2002u64)
             .map(|i| new_entry(&format!("Track {i:03}"), 1000 + i * 60, 1060 + i * 60))
             .collect();
         append_entries_to(&dir, &batch).unwrap();
 
-        // Omitting limit or passing 0 returns all 65 entries without truncation.
+        // Exercise both sides of the old recorder limits (100 and 2000).
         let all = list(
             &dir,
             &json!({"action": "list"}).as_object().unwrap().clone(),
         )
         .unwrap();
-        assert_eq!(all["total"], 65);
-        assert_eq!(all["returned"], 65);
+        assert_eq!(all["total"], batch.len());
+        assert_eq!(all["returned"], batch.len());
 
         // Passing a limit above 1000 is honored without error or clamping.
         let high = list(
@@ -2198,14 +2189,21 @@ mod tests {
                 .clone(),
         )
         .unwrap();
-        assert_eq!(high["total"], 65);
-        assert_eq!(high["returned"], 65);
+        assert_eq!(high["total"], batch.len());
+        assert_eq!(high["returned"], 1500);
 
-        // Legacy view reflects the exact same 65 entries and honors no-limit.
-        let (legacy_total, legacy_entries) = legacy_history_view(&dir, None).unwrap();
-        assert_eq!(legacy_total, 65);
-        assert_eq!(legacy_entries.len(), 65);
-        assert_eq!(entry_count(&dir).unwrap(), 65);
+        for (limit, expected) in [
+            (None, batch.len()),
+            (Some(0), batch.len()),
+            (Some(2001), 2001),
+            (Some(1), 1),
+        ] {
+            let (total, entries) = legacy_history_view(&dir, limit).unwrap();
+            assert_eq!(total, batch.len());
+            assert_eq!(entries.len(), expected);
+            assert_eq!(entries[0].title, batch.last().unwrap().title);
+        }
+        assert_eq!(entry_count(&dir).unwrap(), batch.len());
 
         // Long alphanumeric extensions are preserved without an 8-char cap.
         assert_eq!(
