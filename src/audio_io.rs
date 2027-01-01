@@ -314,12 +314,21 @@ pub(crate) fn render_loop(
         encoded.durations.fill(den);
         match format {
             Some(AudioFormat::Mp4) => {
-                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0)?
+                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0, None)?
             }
             Some(AudioFormat::Mov) => {
-                write_isobmff(output, Mp4Brand::QuickTime, true, Some(&encoded), &audio, None, 0)?
+                write_isobmff(
+                    output,
+                    Mp4Brand::QuickTime,
+                    true,
+                    Some(&encoded),
+                    &audio,
+                    None,
+                    0,
+                    None,
+                )?
             }
-            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None)?,
+            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None, None)?,
             _ => return Err("Select a movie container for the clip".into()),
         }
     }

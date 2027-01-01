@@ -26223,8 +26223,8 @@ impl App {
                         "attack_ms" => "Speech attack (ms)",
                         "max_offset_ms" => "Max offset (ms, 0=uncapped)",
                         "search_window_ms" => "Search window (ms, 0=uncapped)",
-                        "min_drift_scale" => "Min drift scale",
-                        "max_drift_scale" => "Max drift scale",
+                        "min_drift_scale" => "Min drift scale (0=uncapped)",
+                        "max_drift_scale" => "Max drift scale (0=uncapped)",
                         "drift_threshold" => "Drift threshold",
                         "high_confidence_ratio" => "High confidence ratio",
                         "high_confidence_mad_ms" => "High confidence MAD (ms)",
@@ -41490,9 +41490,10 @@ mod operation_tests {
         fs::write(
             &subtitles,
             "1\n00:00:00,600 --> 00:00:01,200\nFirst line\n\n\
-             2\n00:00:01,800 --> 00:00:02,400\nSecond line\n\n\
-             3\n00:00:03,000 --> 00:00:03,600\nThird line\n\n\
-             4\n00:00:04,500 --> 00:00:05,100\nFourth line\n\n",
+             2\n00:00:04,800 --> 00:00:05,400\nSecond line\n\n\
+             3\n00:00:10,300 --> 00:00:11,000\nThird line\n\n\
+             4\n00:00:13,000 --> 00:00:13,800\nFourth line\n\n\
+             5\n00:00:16,500 --> 00:00:17,500\nFifth line\n\n",
         )
         .unwrap();
 
