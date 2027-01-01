@@ -605,6 +605,19 @@ pub fn cached_probe() -> Option<Report> {
         .map(|(_, report)| current_pressure(report.clone()))
 }
 
+/// Whether the operating-system environment masks hardware compute
+/// accelerators from process visibility.
+pub fn accelerators_masked() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        driver::accelerators_masked()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Fast OS adapter identity check for whether an explicit `npu:<device_id>`
 /// exists on the current host before opening any NPU session.
 pub fn has_npu_adapter_id(device_id: &str) -> bool {

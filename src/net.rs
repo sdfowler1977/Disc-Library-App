@@ -196,6 +196,19 @@ pub trait App: Send + Sync + 'static {
         }
         self.dispatch(method, args)
     }
+    /// Streaming variant of [`App::dispatch_cancellable`] that emits
+    /// incremental result events before returning the final response object.
+    fn dispatch_streaming(
+        &self,
+        method: &str,
+        args: &V,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(&V) -> R<()>,
+    ) -> R<V> {
+        let result = self.dispatch_cancellable(method, args, cancel)?;
+        on_event(&json!({"event": "summary", "payload": result}))?;
+        Ok(result)
+    }
     fn output(&self, job: &str) -> R<PathBuf>;
     /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
     /// order. The listener checks this per request, so an endpoint that is
@@ -533,6 +546,11 @@ fn enrich_tool_timeline_edl(_name: &str, props: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
 
+}
+
+#[inline(never)]
+fn enrich_tool_teleprompter_overlay(_name: &str, props: &mut V) {
+    props["text"] = json!({"type":"string","format":"multiline","minLength":0});
 }
 
 #[inline(never)]
@@ -920,6 +938,7 @@ static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
     ("dvd_remote", enrich_tool_dvd_remote),
     ("dvd_nav", enrich_tool_dvd_nav),
     ("timeline_edl", enrich_tool_timeline_edl),
+    ("teleprompter_overlay", enrich_tool_teleprompter_overlay),
     ("nested_sequences", enrich_tool_nested_sequences),
     ("qoi_sequence", enrich_tool_qoi_sequence),
     ("bmp_sequence", enrich_tool_bmp_sequence),
@@ -1020,6 +1039,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
                 | "radio_recorder"
+                | "radio_song_history"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
                 | "audials_autotag"
@@ -1036,15 +1056,22 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "replay_gain_tagging"
+                | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
                 | "surround_upmix"
                 | "custom_capture_profiles"
+                | "flanger_effect"
                 | "library_export"
                 | "media_version_grouping"
+                | "library_tag_naming"
+                | "portable_device_transfer"
                 | "library_search"
+                | "actor_director_tag_search"
                 | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -1066,6 +1093,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             let kind = parts.next().unwrap_or_default();
             match key {
                 "controls" if name == "photo_slideshow" => continue,
+                "keyframes" if name == "privacy_pixelation" => continue,
                 "images" if name == "photo_slideshow" => {
                     props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
                         {"type":"string","minLength":1},
@@ -1391,7 +1419,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" | "library_search" => &["action"],
+        "library_catalog" | "whep_studio" | "library_search" | "actor_director_tag_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
@@ -1469,6 +1497,30 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
 
 fn command_with_cancel(a: &dyn App, k: &str, x: &V, cancel: Option<&AtomicBool>) -> R<V> {
     command_checked_with_cancel(a, k, x, cancel).map_err(|(_, message)| message)
+}
+
+fn command_streaming_with_cancel(
+    a: &dyn App,
+    k: &str,
+    x: &V,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(&V) -> R<()>,
+) -> Result<V, (i64, String)> {
+    let t = catalog_for_command(a, k, x)
+        .into_iter()
+        .find(|t| t["name"] == k)
+        .ok_or((-32602, "Unknown tool".to_owned()))?;
+    let schema = &t["inputSchema"];
+    let _args = x
+        .as_object()
+        .ok_or((-32602, "Expected an argument object".to_owned()))?;
+    let request = normalize_operation(k, x).map_err(|e| (-32602, e))?;
+    let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    let contract = if direct.is_object() { direct } else { schema };
+    validation::validate(contract, &request, k)
+        .map_err(|e| (-32602, a.operation_error(k, &request, e)))?;
+    a.dispatch_streaming(k, &request, cancel, on_event)
+        .map_err(|e| (-32602, e))
 }
 
 pub(crate) fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
@@ -3109,7 +3161,10 @@ fn serve(
         return a.studio_socket(s, nonce, &data[start..], live);
     }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
-    let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
+    let rpc_body = matches!(
+        req.path,
+        Some("/mcp" | "/acp" | "/a2a" | "/stream/actor_director_tag_search")
+    ) && req.method == Some("POST");
     if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
         return reply(
             &mut s,
@@ -3285,10 +3340,169 @@ fn serve(
                 _ => {}
             }
         }
+        let accept = get("accept");
+        if accept.contains("text/event-stream")
+            && !accept.contains("application/json")
+            && call["jsonrpc"] == "2.0"
+        {
+            let stream_target = if call["method"] == "tools/call"
+                && call["params"]["name"] == "actor_director_tag_search"
+            {
+                Some((
+                    true,
+                    call["params"]
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                ))
+            } else if call["method"] == "actor_director_tag_search" {
+                Some((
+                    false,
+                    call.get("params").cloned().unwrap_or_else(|| json!({})),
+                ))
+            } else {
+                None
+            };
+            if let Some((is_tool_call, args)) = stream_target {
+                let id = call.get("id").cloned().unwrap_or(V::Null);
+                let inflight = state.mcp_begin_request(&id);
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                )
+                .s()?;
+                let outcome = command_streaming_with_cancel(
+                    a,
+                    "actor_director_tag_search",
+                    &args,
+                    inflight.flag(),
+                    &mut |event| {
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": event,
+                        });
+                        write!(s, "event: message\ndata: {note}\n\n").s()?;
+                        s.flush().s()?;
+                        Ok(())
+                    },
+                );
+                let final_msg = match outcome {
+                    Ok(result) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": result.to_string()}],
+                            "structuredContent": result,
+                            "isError": false
+                        }
+                    }),
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err((_, message)) if is_tool_call => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": message}],
+                            "isError": true
+                        }
+                    }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": message}
+                    }),
+                };
+                write!(s, "event: message\ndata: {final_msg}\n\n").s()?;
+                s.flush().s()?;
+                return Ok(());
+            }
+        }
         return match rpc_with_state(a, Some(state), &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
+    }
+    if path == "/stream/actor_director_tag_search" {
+        if !endpoint_served(a, endpoints, 0) {
+            return reply(
+                &mut s,
+                "404 Not Found",
+                json,
+                br#"{"error":"The MCP endpoint is switched off"}"#,
+            );
+        }
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let params = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    br#"{"error":"Invalid JSON request body"}"#,
+                )
+            }
+        };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                json!({"error": dup_err}).to_string().as_bytes(),
+            );
+        }
+        let sse = get("accept").contains("text/event-stream");
+        let cancel = AtomicBool::new(false);
+        let content_type = if sse {
+            "text/event-stream"
+        } else {
+            "application/x-ndjson"
+        };
+        let mut started = false;
+        let run = command_streaming_with_cancel(
+            a,
+            "actor_director_tag_search",
+            &params,
+            &cancel,
+            &mut |event| {
+                if !started {
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+                    )
+                    .s()?;
+                    started = true;
+                }
+                if sse {
+                    let ev_name = event["event"].as_str().unwrap_or("message");
+                    write!(s, "event: {ev_name}\ndata: {event}\n\n").s()?;
+                } else {
+                    writeln!(s, "{event}").s()?;
+                }
+                s.flush().s()?;
+                Ok(())
+            },
+        );
+        if let Err((_, message)) = run {
+            if !started {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    json!({"error": message}).to_string().as_bytes(),
+                );
+            }
+            let err_event = json!({"event": "error", "error": message});
+            if sse {
+                let _ = write!(s, "event: error\ndata: {err_event}\n\n");
+            } else {
+                let _ = writeln!(s, "{err_event}");
+            }
+            let _ = s.flush();
+        }
+        return Ok(());
     }
     if path == "/acp" || path == "/a2a" {
         let acp = path == "/acp";

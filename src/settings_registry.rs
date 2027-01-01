@@ -459,6 +459,8 @@ pub enum Unit {
     PixelsPerSecond,
     /// Kilobits per second.
     KilobitsPerSecond,
+    /// Megabits per second.
+    MegabitsPerSecond,
     /// Milliseconds.
     Milliseconds,
     /// Seconds.
@@ -502,6 +504,7 @@ impl Unit {
             Unit::Pixels => "pixels",
             Unit::PixelsPerSecond => "pixels per second",
             Unit::KilobitsPerSecond => "kilobits per second",
+            Unit::MegabitsPerSecond => "megabits per second",
             Unit::Milliseconds => "milliseconds",
             Unit::Seconds => "seconds",
             Unit::Minutes => "minutes",
@@ -891,6 +894,15 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
         })?;
         for (field, val) in obj {
             match field.as_str() {
+                "dereverberation" => {
+                    let settings: disc_library::audio_dereverberation::Settings =
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("source filter {source_key:?} dereverberation: {e}")
+                        })?;
+                    settings.validate().map_err(|e| {
+                        format!("source filter {source_key:?} dereverberation: {e}")
+                    })?;
+                }
                 "gain_db" => check_num(source_key, field, val, -60.0, 30.0, false)?,
                 "invert_polarity"
                 | "noise_suppression_enabled"
@@ -1330,6 +1342,9 @@ pub enum Rule {
     CineonSourcesJson,
     /// Optional JSON object mapping SGI timeline reel names to media paths.
     SgiSourcesJson,
+    /// Optional JSON array or map of configured online metadata sources for
+    /// actor/director tag search.
+    MetadataSourcesJson,
     /// Single-file SGI output name pattern (no path separators or directory traversal).
     SgiNamePattern,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
@@ -1734,6 +1749,10 @@ impl Rule {
             Rule::SgiSourcesJson => match value.as_text() {
                 Some(text) => validate_sgi_sources_json(text),
                 None => Err("sgi_rgb_sequence.sources must be JSON text".to_owned()),
+            },
+            Rule::MetadataSourcesJson => match value.as_text() {
+                Some(text) => crate::actor_director_search_core::validate_sources_json(text).map(|_| ()),
+                None => Err("library.credits.sources_json must be JSON text".to_owned()),
             },
             Rule::SgiNamePattern => match value.as_text() {
                 Some(text) => validate_sgi_name_pattern(text),
@@ -5816,6 +5835,26 @@ impl SettingsRegistry {
                 }
             }
         }
+        if descriptor.key == "actor_director_tag_search" {
+            if let Some(raw) = value.as_text() {
+                let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!("actor_director_tag_search must be valid JSON: {e}"),
+                    }
+                })?;
+                let map = parsed.as_object().ok_or_else(|| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "actor_director_tag_search must be a JSON object".to_owned(),
+                })?;
+                crate::actor_director_search_core::validate_defaults(map).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
+        }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
             crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -6466,6 +6505,15 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
+                // Retired encoder labels are accepted only while reading saved state.
+                let migrated;
+                let value = match (descriptor.key, value.as_str()) {
+                    ("output.video_encoder", Some("dnx_hd" | "dnx_hr")) => {
+                        migrated = Value::from(if value == "dnx_hd" { "vc3_hd" } else { "vc3_hr" });
+                        &migrated
+                    }
+                    _ => value,
+                };
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
                     setting_value_from_json(descriptor.key, value, descriptor.kind)?,
@@ -6685,6 +6733,43 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// A saved effect cannot select media, start playback or authorize replacement.
+pub fn validate_bitcrusher_defaults(fields: &Map<String, Value>) -> Result<(), String> {
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            // Binary quantization minimum is 1 bit (2 levels); no artificial upper cap.
+            "bit_depth" => value.as_f64().is_some_and(|x| x.is_finite() && x >= 1.0),
+            // Decimation holds at least 1 source frame per capture.
+            "rate_divisor" => value.as_f64().is_some_and(|x| x.is_finite() && x >= 1.0),
+            // 0 uses rate_divisor; positive Hz specifies target decimation rate.
+            "downsample_hz" | "hp_cutoff_hz" | "lp_cutoff_hz" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0)
+            }
+            // Normalized unit-interval controls [0, 1].
+            "mix" | "smooth" | "scale" | "jitter" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x))
+            }
+            // Decibel gain ratio 10^(dB / 20) must be finite; no arbitrary dB clamp.
+            "in_gain_db" | "out_gain_db" => {
+                value.as_f64().is_some_and(|x| x.is_finite() && 10.0_f64.powf(x / 20.0).is_finite())
+            }
+            "dither" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::Dither::parse(x).is_ok()),
+            "low_bit_mode" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::LowBitMode::parse(x).is_ok()),
+            "bit_op" => value.as_str().is_some_and(|x| disc_library::audio_bitcrusher::BitOp::parse(x).is_ok()),
+            "bit_mask" | "seed" => value.is_u64(),
+            "bit_copy_source" | "bitrate_kbps" => value.as_u64().is_some_and(|x| u32::try_from(x).is_ok()),
+            "hardware" => value.is_boolean(),
+            "workers" | "buffer_frames" => value.as_u64().is_some_and(|x| usize::try_from(x).is_ok()),
+            "resource_mode" => value.as_str().is_some_and(|x| x == "auto" || crate::memory_budget::ResourceMode::parse_strict(x).is_some()),
+            _ => return Err(format!("Cannot save audio_bitcrusher field {key:?}")),
+        };
+        if !valid {
+            return Err(format!("Invalid audio_bitcrusher field {key:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the same pitch controls for a partial saved preset or a render.
 /// Paths and permission to replace an existing file apply only to one run.
 pub fn vibrato_config(
@@ -6744,6 +6829,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_bitcrusher" {
+        let values = serde_json::from_str::<Map<String, Value>>(value.as_text().unwrap_or_default())
+            .map_err(|e| format!("Invalid bitcrusher settings: {e}"))?;
+        validate_bitcrusher_defaults(&values)?;
+    }
     if descriptor.key == "audio_vibrato" {
         let fields = serde_json::from_str(value.as_text().ok_or("Expected vibrato settings")?)
             .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
@@ -7126,11 +7216,25 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
     r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
+pub const LIP_SYNC_DEFAULTS: &str = concat!(
+    r#"{"mode":"drift","offset_mode":"auto","offset_ms":0.0,"drift_ppm":0.0,"target_ms":0.0,"#,
+    r#""sensitivity":0.7,"max_offset_ms":1000.0,"step_ms":5.0,"window_ms":3000.0,"min_confidence":0.25,"#,
+    r#""audio_track":0,"audio_codec":"auto","audio_bit_depth":"auto","audio_bitrate_kbps":0,"#,
+    r#""segments":[],"speech_low_hz":100.0,"speech_high_hz":3800.0,"analysis_width":160,"#,
+    r#""mouth_mode":"auto","mouth_x":0.3,"mouth_y":0.5,"mouth_width":0.4,"mouth_height":0.35,"#,
+    r#""fade_ms":4.0,"grain_ms":40.0,"search_ms":8.0,"workers":0}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "combing_detection",
         "Combing and blended fields in video. Analyze source with an optional JSON report, or preview to an annotated MP4 or MOV output. Region coordinates are in source pixels. Zero width or height extends to the picture edge. Sensitivity and motion threshold range from 0 to 1.",
         r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
+    ),
+    (
+        "teleprompter_overlay",
+        "Teleprompter overlay: scroll a script over video, preview it, or display a live session. Start and status publish transparent frames. Render keeps all soundtracks and source timing unless a rate is selected. Cancel a render with a console interrupt or notifications/cancelled using the request ID (report, preview, render, start, pause, resume, restart, status, stop; source, output, text, script, session, action, font_size, line_spacing, speed, text_color, background_color, text_opacity, background_opacity, margin_left, margin_right, margin_top, margin_bottom, alignment, mirror, start_delay_ms, loop_script, at_ms, width, height, fps, fps_den, codec, container, bitrate_kbps, quality, duration_ms, workers, overwrite, yolo)",
+        r##"{"font_size":6,"line_spacing":1.25,"speed":1.0,"text_color":"#FFFFFF","background_color":"#000000","text_opacity":1.0,"background_opacity":0.55,"margin_left":48,"margin_right":48,"margin_top":48,"margin_bottom":48,"alignment":"center","mirror":false,"start_delay_ms":0,"loop_script":false,"fps":0,"fps_den":1,"codec":"h264","container":"mp4","bitrate_kbps":8000}"##,
     ),
     (
         "silence_splitting",
@@ -7194,6 +7298,26 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "privacy_pixelation",
+        "Privacy pixelation masks (source, output, regions with shape, place, size, rotation, feather, effect, block_size, blur_radius, color, invert, time ranges and keyframes, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "emboss_effect",
+        "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range_start, time_range_end, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "oil_paint_effect",
+        "Oil painting with multi-scale directional brush strokes, perceptual palette recolorization, impasto relief, and configurable JPEG quality and chroma sampling (source, output, brush_size, stroke_length, brush_layers, palette_colors, palette_strength, paint_relief, light_angle, detail, canvas_texture, canvas_grain, blend, directions, anisotropy, temporal_smoothing, spacing, seed, workers, accelerator, accelerator_min_edge, jpeg_quality, jpeg_subsampling, bitrate_kbps)",
+        r#"{"jpeg_quality":92,"jpeg_subsampling":"444"}"#,
+    ),
+    (
+        "posterize_effect",
+        "Reduce every colour channel to a number of levels (source, output, levels, dither, strength, keyframes, start_seconds, end_seconds, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "kaleidoscope",
         "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
         "{}",
@@ -7247,6 +7371,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "keyframe_restoration",
+        "Keyframe restoration (source, output, keyframes, keyframe_interval, correction_strength, denoise, sharpen, brightness, contrast, propagation, decay, max_distance, scene_cut_threshold, cuts, consistency, color_tolerance, search_radius, window_radius, refinements, read_cache_frames, workers, accelerator, overwrite). Keyframes are zero-based frame numbers or objects with frame, strength, correction overrides, red, green, blue and optional x, y, width, height.",
+        r#"{"keyframe_interval":0,"correction_strength":1.0,"denoise":0.75,"sharpen":0.15,"brightness":0.0,"contrast":1.0,"propagation":"bidirectional","decay":1.0,"max_distance":0,"scene_cut_threshold":0.24,"consistency":1.5,"color_tolerance":0.2,"search_radius":12,"window_radius":3,"refinements":2,"read_cache_frames":2,"workers":0,"accelerator":"auto"}"#,
+    ),
+    (
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
         r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
@@ -7292,6 +7421,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "save_locations",
+        "Separate save locations for audio-only and video conversion outputs (status, configure with audio_dir and video_dir, preview with name, format, kind, output override and output_dir). Empty locations keep the existing output location as the default.",
+        "{}",
+    ),
+    (
         "contact_sheet",
         "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
         "{}",
@@ -7313,7 +7447,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "pcx_sequence",
-        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite)",
+        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite, manifest_write_buffer_bytes)",
         "{}",
     ),
     (
@@ -7463,14 +7597,39 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "au_import",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_loudness",
         "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
         r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
     ),
     (
+        "replay_gain_tagging",
+        "ReplayGain track and album loudness, peak tags and playback without changing encoded audio (action, source, sources, output, output_directory, in_place, overwrite, target_lufs, peak_mode, playback_mode, preamp_db, prevent_clipping, hardware, workers, resource_mode)",
+        r#"{"target_lufs":-18.0,"peak_mode":"sample","playback_mode":"track","preamp_db":0.0,"prevent_clipping":true,"hardware":true,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "loudness_normalizer",
         "Two-pass broadcast loudness and true-peak normalization to EBU R128 or ATSC A/85 with ITU-R BS.1770-4 K-weighted integrated, momentary and short-term gating, EBU Tech 3342 loudness range, an oversampled true-peak brickwall limiter and a JSON audit report, for one file or a whole batch (source, sources, output, output_directory, report, name_template, profile, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, workers, yolo, target_lufs, target_range_lu, ceiling_db, tolerance_lu, max_passes, oversample, peak_kernel_half, peak_kernel_window, momentary_ms, short_term_ms, hop_ms, absolute_gate_lu, relative_gate_lu, range_relative_gate_lu, range_low_percentile, range_high_percentile, limit, attack_ms, release_ms, lookahead_ms, shape_range, dynamics_ratio)",
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
+    ),
+    (
+        "audio_bitcrusher",
+        "Bitcrusher for audio files and video soundtracks. Supports continuous fractional bit_depth (>= 1, unbounded), rate_divisor or downsample_hz decimation, low_bit_mode (truncate/preserve/noise), bit_op (none/invert/zero/copy) with bit_mask and bit_copy_source, in_gain_db/out_gain_db, smooth interpolation (0-1), ITU-T G.711 mu-law low-level scale (0-1), clock jitter (0-1), post-crush Butterworth hp_cutoff_hz/lp_cutoff_hz filters, dither, seed, and dry/wet mix (0-1). Render to the output extension or preview. Track is zero-based; zero workers and buffer_frames select automatic sizing.",
+        r#"{"bit_depth":8,"rate_divisor":4,"downsample_hz":0,"dither":"off","low_bit_mode":"truncate","bit_op":"none","bit_mask":0,"bit_copy_source":0,"in_gain_db":0,"out_gain_db":0,"smooth":0,"scale":0,"jitter":0,"hp_cutoff_hz":0,"lp_cutoff_hz":0,"seed":0,"mix":1,"workers":0,"buffer_frames":0,"resource_mode":"auto","hardware":true,"bitrate_kbps":0}"#,
+    ),
+    (
+        "audio_declipping",
+        "Audio declipping for recordings and video soundtracks. Analyze or render a source to output. Thresholds are full-scale magnitudes, sensitivity ranges from exact plateaus (0) to all samples over threshold (1), min_run is in samples and headroom_db reserves peak space. Blank track selects all soundtracks.",
+        r#"{"threshold":0.99,"sensitivity":0.0,"min_run":2,"max_lift_db":12.0,"headroom_db":1.0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_dereverberation",
+        "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":50,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,
     ),
     (
         "audio_stereo_widening",
@@ -7501,6 +7660,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "surround_upmix",
         "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
         r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
+    ),
+    (
+        "flanger_effect",
+        "A flanger effect for audio and media: the programme is mixed with a copy of itself that has been delayed by a short, continuously swept delay, with a base delay, a modulation depth, a modulation rate, a sine or triangle waveform, a starting phase, comb feedback and a dry/wet balance, linked or independent stereo channels, figures that arrive smoothly when they change, a peak ceiling and a live preview through the sound card, written to a delivery that keeps the source's video, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, rate_hz, depth_ms, base_delay_ms, feedback, mix, waveform, phase, link_channels, stereo_spread, output_gain_db, peak_ceiling_db, smoothing_ms, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
+        r#"{"rate_hz":0.5,"depth_ms":3.0,"base_delay_ms":1.0,"feedback":0.5,"mix":0.5,"waveform":"sine","phase":0.0,"link_channels":false,"stereo_spread":0.5,"output_gain_db":0.0,"peak_ceiling_db":-1.0,"smoothing_ms":25.0,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "audio_mastering",
@@ -7566,6 +7730,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "memory_budget",
         "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
         r#"{}"#,
+    ),
+    (
+        "vc3_codec",
+        "SMPTE ST 2019-1 (VC-3) intraframe mezzanine encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, alpha_bit_depth, lossless_alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, workers, rate_control, max_slice_bytes, color_primaries, color_transfer, color_matrix, full_range, source, alpha_source, output, container, frames, reference)",
+        r#"{"family":"vc3_hr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"alpha_bit_depth":0,"lossless_alpha":false,"slice_count":0,"workers":0,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":0}"#,
     ),
     (
         "audio_track_splitter",
@@ -7688,6 +7857,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "subtitle_search",
+        "Subtitle search by title, year, language and file identity. Search a local catalog or enable online lookup for a service URL. Download a chosen match_id as a sidecar or embedded track.",
+        "{}",
+    ),
+    (
         "watch_state",
         "Local anonymous Continue Watching and resume state. Continue lists unfinished items. Resume decodes the saved position. Clear removes one item or all saved entries. For a disc, specify a one-based title.",
         "{}",
@@ -7721,6 +7895,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "restore_presets",
         "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container, width, height, target, ask)",
         r#"{}"#,
+    ),
+    (
+        "studio_compositor",
+        "Report compositor status or render a show or live scene set to a still image or video (action status or render, show or show_file, scene, sources or sources_file, output, width, height, bit_depth, transparent, cancel_file, accelerator, workers, layout, transition, transition_to_scene, transition_progress, frames, fps, fps_num, fps_den, cfr, frame_durations_ms, codec, rate_control, passes, bitrate_kbps, max_bitrate_kbps, qp, crf, keyframe_interval, b_frames, profile, color_space, full_range, audio_source, audio_tracks, audio_bitrate_kbps, audio_resync)",
+        "{}",
     ),
     (
         "captions",
@@ -7774,12 +7953,17 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "conversion_profiles",
-        "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
+        "Batch conversion profiles and NLE marker sidecars (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference, export_format, csv_delimiter, export_frame_rate). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems; markers as standard XML plus JSON manifest, JSON manifest only, streamed CSV or EDL",
         "{}",
     ),
     (
         "radio_recorder",
         "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
+        "{}",
+    ),
+    (
+        "radio_song_history",
+        "Persistent history of recently played radio songs: record each played song with its station, title, artist and start/end times, browse, search, filter and export the history, save songs that already finished playing later when retained recordings or buffer data are available, and prune entries with a user-chosen retention window (status, record, list, search, filter, export, save_audio, prune, remove, clear; workers)",
         "{}",
     ),
     (
@@ -7791,6 +7975,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "color_scopes",
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
+    (
+        "live_private_data_redaction",
+        "Private data redaction for studio preview, recording, streaming and recorded video. Configure live protection, inspect window IDs, preview a frame or export a redacted movie.",
+        r##"{"enabled":false,"emails":true,"phones":true,"cards":true,"protected_windows":[],"regions":[],"style":"solid","color":"#000000","strength":16,"padding":3,"contrast":36,"min_height":5,"tolerance":0.28,"workers":0,"bitrate_kbps":0}"##,
     ),
     (
         "motion_tracking_masks",
@@ -7813,9 +8002,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        // Settings::default preserves the 16-sample minimum from 486cf20d,
+        // src/faded_color_restoration.rs:827.
+        "faded_color_restoration",
+        "Faded color restoration (analyze or restore a recording with per-shot neutral balance, black and white percentiles, chroma recovery, lighting protection, temporal smoothing in seconds, runtime-configurable accelerator policy, min_chroma_tile in chroma samples per axis and decoded read_cache_frames)",
+        r#"{"strength":1.0,"balance_strength":1.0,"contrast_strength":1.0,"color_strength":1.0,"black_percentile":1.0,"white_percentile":99.0,"target_black":0.02,"target_white":0.98,"target_chroma":0.09,"neutral_radius":0.085,"lighting_protection":1.0,"cut_threshold":0.22,"temporal_smoothing":0.4,"drift_tracking":0.5,"workers":0,"read_cache_frames":0,"accelerator":"auto","min_chroma_tile":16,"bitrate_kbps":0}"#,
+    ),
+    (
         "clip_color_match",
         "Clip colour matching against a reference clip or frame (analyze, preview, match, export_lut; reference, targets, output, output_dir, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, match_strength, attributes, consistency, consistency_window, distribution_bins, analysis_frames, iterations, damping, contrast_damping, lut_edge, workers)",
         r#"{"match_strength":1.0,"attributes":["exposure","white_balance","contrast","saturation","color_distribution"],"consistency":"sequence","consistency_window":3,"distribution_bins":12,"analysis_frames":6,"iterations":12,"damping":0.7,"contrast_damping":0.6,"lut_edge":33,"workers":0}"#,
+    ),
+    (
+        "lip_sync_correction",
+        "Lip-sync correction for speech in MP4, MOV, M4V, MKV, WebM, and single- or multi-segment PCM AVI. Analyze mouth motion and speech activity, shift audio by a constant offset, correct gradual drift, or apply per-segment timing for abrupt jumps while preserving pitch and configuring output audio codec, bit depth, and bitrate. fade_ms sets the raised-cosine crossfade applied at internal segment boundaries in milliseconds; zero hard-cuts the seam and the fade never exceeds search_ms.",
+        LIP_SYNC_DEFAULTS,
     ),
     (
         "video_stabilizer",
@@ -7828,14 +8029,29 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"recursive":true,"samples":12,"similarity_percent":90.0,"tagged_percent":78.0,"tolerance_ms":1000,"workers":0}"#,
     ),
     (
+        "library_tag_naming",
+        "Library tag naming rules (list, configure, preview, apply, presets, save_preset, load_preset, delete_preset or reset; with root, rules, folders, collision, case, separator, recursive, workers, template, folder_template and preset)",
+        r#"{"rules":[],"folders":"keep","collision":"rename","case":"as_is","separator":" - ","recursive":true,"workers":0}"#,
+    ),
+    (
+        "portable_device_transfer",
+        "Transfer selected library items, playlists or collections to a connected portable, removable or network destination (scan, plan, transfer, status, profile_save, profile_list or profile_delete; destination, format, height, folder_template, file_template, include_subtitles, include_artwork, collision, verify, workers, reserve_bytes, items, playlist, collection, root, name)",
+        r#"{"format":"source","height":0,"folder_template":"{title}","file_template":"{title}","include_subtitles":true,"include_artwork":true,"collision":"rename","verify":true,"workers":0,"reserve_bytes":0}"#,
+    ),
+    (
         "library_export",
         "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
         "{}",
+    ),
+    (
+        "actor_director_tag_search",
+        "Search library media by actor and director (local catalog default with optional user-triggered online metadata search through configurable sources, streaming matches, and conflict-safe credit application that preserves user edits; search, online_search, apply_credits, edit_credits, list_edits, clear_edits, sources, index, reindex)",
+        r#"{"online":false,"role":"any","match_mode":"contains","conflict_policy":"preserve_user_edits","include_nfo":true,"write_nfo":false,"timeout_ms":15000,"workers":0}"#,
     ),
     (
         "media_metadata",
@@ -7880,6 +8096,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "playback_loops",
         "A-B playback loops (set, list, delete, clear, activate, export). Save and repeat a named span. Export to a new movie or audio file, or set overwrite to replace an existing clip. The source is always protected.",
+        r#"{}"#,
+    ),
+    (
+        "post_save_verification",
+        "Post-save verification of a rip, recording, or conversion against its source and the job requirements (verify, list, review, reverify; source, output, id, job, expected_chapters, expected_runtime_ms, audio_languages, subtitle_languages, expected_audio_tracks, expected_subtitle_tracks, status, note, check_chapters, check_runtime, check_tracks, check_timing, check_languages, check_quality, runtime_tolerance_ms, chapter_tolerance, timing_tolerance_ms, quality_samples, psnr_floor_db, ssim_floor, identify_languages, measure_quality, auto_verify, workers, queue_dir)",
         r#"{}"#,
     ),
 ];
@@ -7932,6 +8153,19 @@ pub const LIVE_AD_SKIP_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
     ("capture.ad_skip_credits_motion_min", "Scrolling credits minimum motion energy", Unit::Level, 2, 0, 765),
 ];
 
+/// Post-save verification runtime knobs. Key, label, value type, unit,
+/// default, inclusive lower bound, and optional inclusive upper bound. These
+/// feed the settings editor, the CLI, the RPC surface, and the operation
+/// request merge, so every check and tolerance is runtime-configurable.
+pub const POST_SAVE_VERIFICATION_THRESHOLDS: &[(&str, &str, ValueType, Unit, f64, f64, Option<f64>)] = &[
+    ("post_save_verification.runtime_tolerance_ms", "Runtime difference allowance (milliseconds)", ValueType::Int, Unit::Milliseconds, 500.0, 0.0, None),
+    ("post_save_verification.chapter_tolerance", "Chapter count difference allowance", ValueType::Int, Unit::Count, 0.0, 0.0, None),
+    ("post_save_verification.timing_tolerance_ms", "Stream timing difference allowance (milliseconds)", ValueType::Int, Unit::Milliseconds, 50.0, 0.0, None),
+    ("post_save_verification.quality_samples", "Quality sample frames", ValueType::Int, Unit::Count, 6.0, 1.0, None),
+    ("post_save_verification.psnr_floor_db", "Minimum mean PSNR (decibels)", ValueType::Float, Unit::Decibels, 30.0, -120.0, None),
+    ("post_save_verification.ssim_floor", "Minimum mean SSIM", ValueType::Float, Unit::Ratio, 0.75, 0.0, Some(1.0)),
+];
+
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 #[inline(never)]
@@ -7953,6 +8187,119 @@ for &(key, label, unit, default, min, max) in AD_THRESHOLDS {
             2,
         ));
     }
+    for &(key, label, value_type, unit, default, min, max) in POST_SAVE_VERIFICATION_THRESHOLDS {
+        let rule = match (value_type, unit, max) {
+            (ValueType::Float, Unit::Ratio, _) => Rule::Fraction,
+            (ValueType::Float, _, _) => Rule::AnyFloat,
+            (_, _, Some(max)) => Rule::BoundedInt {
+                min: min as i64,
+                max: max as i64,
+            },
+            (_, _, None) if min == 0.0 => Rule::NonNegative,
+            (_, _, None) => Rule::MinInt { min: min as i64 },
+        };
+        let value = match value_type {
+            ValueType::Float => SettingValue::Float(default),
+            _ => SettingValue::Int(default as i128),
+        };
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            value,
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, default, rule) in &[
+        (
+            "post_save_verification.identify_languages",
+            "Identify audio and subtitle languages",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.measure_quality",
+            "Measure perceptual picture quality",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.auto_verify",
+            "Verify automatically after every save",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_chapters",
+            "Check the chapter count",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_runtime",
+            "Check the runtime",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_tracks",
+            "Check the selected track presence",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_timing",
+            "Check the stream timing",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_languages",
+            "Check the language identification",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_quality",
+            "Check the perceptual quality",
+            true,
+            Rule::Boolean,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(default),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    entries.push(descriptor(
+        "post_save_verification.workers",
+        "Worker threads for quality decoding (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "post_save_verification.queue_dir",
+        "Review queue folder (empty for the data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
 }
 
 #[inline(never)]
@@ -7992,6 +8339,9 @@ for &(key, label, unit, default, min, max) in LIVE_AD_SKIP_THRESHOLDS {
 
 static STUDIO_SPECS_1: &[DescriptorSpec] = &[
     DescriptorSpec::new("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, DefaultSpec::Text("[]"), Rule::Text, BOTH_MODES, 1),
+    // An empty profile names no published point, so the encoder derives a
+    // quantisation step from the bit rate and the picture instead.
+    DescriptorSpec::new("vc3.profile", "Published VC-3 profile point, empty to derive one", ValueType::Text, Unit::None, DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1),
     DescriptorSpec::new("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, DefaultSpec::Text("side_by_side"), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2),
     DescriptorSpec::new("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, DefaultSpec::Text("first"), Rule::Choice(&["first", "second"]), BOTH_MODES, 2),
     DescriptorSpec::new("ab_compare.alignment", "A/B comparison frame pairing: align video inputs by frame index or presentation time", ValueType::Text, Unit::Choice, DefaultSpec::Text("frame"), Rule::Choice(&["frame", "time"]), BOTH_MODES, 2),
@@ -8289,6 +8639,80 @@ static STUDIO_SPECS_2: &[DescriptorSpec] = &[
         BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
+        "keyframe_restoration.correction_strength", "Overall correction strength", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.denoise", "Median noise reduction", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.75), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.sharpen", "Detail gain", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.15), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.brightness", "Brightness offset", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(0.0), Rule::BoundedFloat { min: -1.0, max: 1.0 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.contrast", "Contrast multiplier", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.decay", "Correction retained per frame", ValueType::Float, Unit::Level,
+        DefaultSpec::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.scene_cut_threshold", "Scene change threshold", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.24), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.consistency", "Round-trip flow tolerance in pixels", ValueType::Float, Unit::Pixels,
+        DefaultSpec::Float(1.5), Rule::NonNegative, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.color_tolerance", "Maximum channel change after alignment", ValueType::Float, Unit::Ratio,
+        DefaultSpec::Float(0.2), Rule::Fraction, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.keyframe_interval", "Automatic spacing in frames (zero for manual or shot starts)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.max_distance", "Propagation distance in frames (zero for entire shot)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.search_radius", "Maximum displacement in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(12), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.window_radius", "Patch radius in pixels", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(3), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.refinements", "Subpixel motion refinements", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.read_cache_frames", "Decoded picture cache in frames", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(2), Rule::MinInt { min: 2 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.workers", "Restoration workers (zero for all available cores)", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.propagation", "Correction propagation", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("bidirectional"),
+        Rule::Choice(&["bidirectional", "forward", "backward", "none"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "keyframe_restoration.accelerator", "Compute route for keyframe restoration", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("auto"),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
         DefaultSpec::Text("source"), Rule::Text, BOTH_MODES, 2,
     ),
@@ -8369,6 +8793,42 @@ static STUDIO_SPECS_4: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "frame_interpolation.preserve_alpha", "Preserve source alpha when supported", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.codec", "Video codec", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("h264"), Rule::Choice(&["h264", "hevc"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.container", "Video container", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("mp4"), Rule::Choice(&["mp4", "mov"]), BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.margin_left", "Left margin", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.margin_right", "Right margin", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.margin_top", "Top margin", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.margin_bottom", "Bottom margin", ValueType::Int, Unit::Pixels,
+        DefaultSpec::Int(48), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.bitrate_kbps", "Video target bitrate", ValueType::Int, Unit::KilobitsPerSecond,
+        DefaultSpec::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.fps", "Frame rate numerator (zero keeps source timing or uses 30 fps live)", ValueType::Int, Unit::FramesPerSecond,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "teleprompter_overlay.fps_den", "Frame rate denominator", ValueType::Int, Unit::Count,
+        DefaultSpec::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
@@ -8912,6 +9372,14 @@ static STUDIO_SPECS_6: &[DescriptorSpec] = &[
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         DefaultSpec::Text(""), Rule::CineonSourcesJson, BOTH_MODES, 2,
     ),
+    DescriptorSpec::new(
+        "save_locations.audio_dir", "Separate save location for audio-only conversion outputs (empty uses the existing output location)", ValueType::Text, Unit::Folder,
+        DefaultSpec::Text(""), Rule::OutputFolder, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "save_locations.video_dir", "Separate save location for video conversion outputs (empty uses the existing output location)", ValueType::Text, Unit::Folder,
+        DefaultSpec::Text(""), Rule::OutputFolder, BOTH_MODES, 2,
+    ),
 ];
 
 #[inline(never)]
@@ -9146,6 +9614,16 @@ static STUDIO_SPECS_7: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "pcx_sequence.overwrite", "Replace a file the operation wrote before", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "pcx_sequence.manifest_write_buffer_bytes",
+        "Manifest write buffer size in bytes (zero selects automatically from the active resource mode; uncapped in YOLO mode)",
+        ValueType::Int,
+        Unit::Bytes,
+        DefaultSpec::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
     ),
     DescriptorSpec::new(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
@@ -10220,6 +10698,14 @@ static STUDIO_SPECS_9: &[DescriptorSpec] = &[
         Rule::ZeroOrAtLeast(6),
         BOTH_MODES,
         1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_search.language", "Subtitle language code", ValueType::Text, Unit::None,
+        DefaultSpec::Text(crate::subtitle_search::DEFAULT_LANGUAGE), Rule::Text, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new(
+        "subtitle_search.service", "Subtitle service URL or local catalog", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 1,
     ),
     DescriptorSpec::new(
         "watch_state.threshold_percent", "Watched threshold (%)", ValueType::Float, Unit::None,
@@ -12570,6 +13056,36 @@ static STUDIO_SPECS_14: &[DescriptorSpec] = &[
         BOTH_MODES,
         2,
     ),
+    DescriptorSpec::new(
+        "radio_song_history.retention_seconds",
+        "Keep recently played radio song entries for this many seconds (0 keeps every entry)",
+        ValueType::Int,
+        Unit::Seconds,
+        DefaultSpec::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "radio_song_history.keep_audio",
+        "Keep a copy of the audio of songs added to the radio song history",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "radio_song_history.workers",
+        "Parallel workers for radio song history scans, audio copies and pruning (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ),
 // Podcast subscription, polling, and episode download defaults.
         DescriptorSpec::new(
         "podcast.output_dir",
@@ -14024,7 +14540,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,
@@ -14140,9 +14656,14 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
                 "dnxhr_444",
                 "dnxhd",
                 "ffv1",
+                "vc3",
+                "vc3_hd",
+                "vc3_hr",
                 "mjpeg",
             ],
         ),
+        ("vc3.family", "VC-3 family", "vc3_hr", &["vc3_hd", "vc3_hr"]),
+        ("vc3.chroma", "VC-3 chroma sampling", "422", &["420", "422", "444", "rgb"]),
         (
             "output.rate_control",
             "Video rate control",
@@ -14554,6 +15075,9 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
                 "animation",
             ],
         ),
+        ("subtitle_search.identity", "Subtitle file identity", "prefer", &["prefer", "require", "off"]),
+        ("subtitle_search.delivery", "Subtitle destination", "sidecar", &["sidecar", "embed"]),
+        ("subtitle_search.resource_mode", "Subtitle resource mode", "auto", &["auto", "standard", "performance", "yolo"]),
         (
             "captions.format",
             "Caption output format",
@@ -14685,6 +15209,7 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
             true,
         ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
+        ("subtitle_search.online", "Allow online subtitle lookup", false),
         (
             "disc.auto_damage_recovery",
             "Automatically repair damaged DVDs (extra time; marks unrecoverable gaps)",
@@ -14692,6 +15217,10 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
+        ("vc3.alpha", "Carry a VC-3 alpha channel", false),
+        ("vc3.lossless_alpha", "Encode the VC-3 alpha channel with lossless RLE (LLA=1)", false),
+        ("vc3.interlaced", "Code the VC-3 picture as interlaced", false),
+        ("vc3.rate_control", "Run the VC-3 closed-loop bit rate search", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
         ("jpeg2000.signed_components", "Encode JPEG 2000 components as signed samples", false),
         ("jpeg2000.yolo", "Lift software thread and memory throttling for JPEG 2000 encoding", false),
@@ -14779,12 +15308,28 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("subtitle_search.workers", "Subtitle workers (zero uses all cores)", 0, Unit::Count, Rule::NonNegative),
+        ("subtitle_search.timeout_ms", "Subtitle service timeout", crate::subtitle_search::DEFAULT_TIMEOUT_MS as i64, Unit::Milliseconds, Rule::Positive),
+        ("subtitle_search.max_bytes", "Subtitle response size (zero follows memory policy)", 0, Unit::Bytes, Rule::NonNegative),
         ("render_delay.delay_ms", "Render delay in milliseconds", 0, Unit::Milliseconds, Rule::NonNegative),
         ("render_delay.delay_frames", "Render delay in frames", 0, Unit::Count, Rule::NonNegative),
         ("render_delay.frame_rate_num", "Render delay frame rate numerator", 30, Unit::FramesPerSecond, Rule::Positive),
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        // 8..=16-bit I/O range per SMPTE ST 2019-1:2026 / Avid DNx FAQ.
+        ("vc3.bit_depth", "VC-3 sample depth in bits (8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 16 }),
+        ("vc3.alpha_bit_depth", "VC-3 independent alpha depth in bits (0 = match bit_depth, or 8 through 16 per ST 2019-1:2026 / Avid DNx FAQ)", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
+        ("vc3.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.frame_rate", "VC-3 frame rate numerator", 25, Unit::FramesPerSecond, Rule::Positive),
+        ("vc3.frame_rate_denominator", "VC-3 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("vc3.quantisation_scale", "VC-3 quantisation scale, zero to derive one", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
+        ("vc3.slice_count", "VC-3 parallel row-band slices, zero for automatic mode-based parallelism", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.workers", "VC-3 parallel worker threads, zero for automatic mode-based scaling", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.max_slice_bytes", "VC-3 optional maximum slice payload in bytes, zero for unbounded", 0, Unit::Bytes, Rule::NonNegative),
         ("web_page.width", "Web page source width", 1280, Unit::Pixels, Rule::Positive),
         ("web_page.height", "Web page source height", 720, Unit::Pixels, Rule::Positive),
         ("web_page.fps", "Web page source frame rate", 30, Unit::FramesPerSecond, Rule::Positive),
@@ -15206,6 +15751,90 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
         3,
     ),
     DescriptorSpec::new(
+        "library.credits.online_enabled",
+        "Default online metadata lookup for actor and director searches (off keeps local catalog default)",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.metadata_source",
+        "Default configured metadata source name or URL template for online actor and director search",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.sources_json",
+        "Configured online metadata sources for actor and director search (JSON array or map)",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::MetadataSourcesJson,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.timeout_ms",
+        "Network timeout in milliseconds for optional online actor and director metadata search",
+        ValueType::Int,
+        Unit::Milliseconds,
+        DefaultSpec::Int(15000),
+        Rule::Positive,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.conflict_policy",
+        "Conflict policy when applying online credits to an item with existing user edits",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("preserve_user_edits"),
+        Rule::Choice(&[
+            "preserve_user_edits",
+            "merge_missing",
+            "overwrite_confirmed",
+        ]),
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.workers",
+        "Parallel workers for actor and director tag indexing and search (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.include_nfo",
+        "Include sibling NFO actor and director credits when indexing local library items",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
+        "library.credits.write_nfo",
+        "Write applied actor and director credits to sibling NFO sidecars",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ),
+    DescriptorSpec::new(
         "web_page.transparent",
         "Draw the web page source over a transparent background",
         ValueType::Bool,
@@ -15606,6 +16235,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
+        || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
         || key == MODE_KEY
@@ -15629,6 +16259,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
+        || key == "keyframe_restoration"
+        || key.starts_with("keyframe_restoration.")
         || key.starts_with("frame_interpolation.")
         || key == "generation_loss_detection"
         || key.starts_with("generation_loss_detection.")
@@ -15683,10 +16315,18 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key == "autopilot"
         || key == "job_notifications"
         || key.starts_with("job_notifications.")
+        || key == "save_locations"
+        || key.starts_with("save_locations.")
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
+        || key == "subtitle_search"
+        || key.starts_with("subtitle_search.")
         || key == "media_version_grouping"
+        || key == "actor_director_tag_search"
+        || key.starts_with("library.credits.")
+        || key == "portable_device_transfer"
+        || key.starts_with("portable_device_transfer.")
         || key == "library_playlists"
         || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")

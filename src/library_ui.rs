@@ -186,6 +186,8 @@ struct Librarian {
     search_genre: String,
     search_collection: String,
     search_person: String,
+    search_actor: String,
+    search_director: String,
     search_artist: String,
     search_album: String,
     search_min_bitrate: String,
@@ -193,6 +195,7 @@ struct Librarian {
     search_min_duration: String,
     search_max_duration: String,
     search_has_duplicate: Option<bool>,
+    search_include_nfo: Option<bool>,
     search_sort_field: String,
     search_sort_desc: bool,
     search_limit: String,
@@ -549,6 +552,8 @@ impl App {
             "library-search-genre" => Some(&mut self.lib.search_genre),
             "library-search-collection" => Some(&mut self.lib.search_collection),
             "library-search-person" => Some(&mut self.lib.search_person),
+            "library-search-actor" => Some(&mut self.lib.search_actor),
+            "library-search-director" => Some(&mut self.lib.search_director),
             "library-search-artist" => Some(&mut self.lib.search_artist),
             "library-search-album" => Some(&mut self.lib.search_album),
             "library-search-min-bitrate" => Some(&mut self.lib.search_min_bitrate),
@@ -670,6 +675,8 @@ impl App {
             &self.lib.search_genre,
             &self.lib.search_collection,
             &self.lib.search_person,
+            &self.lib.search_actor,
+            &self.lib.search_director,
             &self.lib.search_artist,
             &self.lib.search_album,
             &self.lib.search_min_bitrate,
@@ -687,6 +694,9 @@ impl App {
         if self.lib.search_has_duplicate.is_some() {
             count += 1;
         }
+        if self.lib.search_include_nfo.is_some() {
+            count += 1;
+        }
         count
     }
     fn clear_library_search_filters(&mut self) {
@@ -700,6 +710,8 @@ impl App {
         self.lib.search_genre.clear();
         self.lib.search_collection.clear();
         self.lib.search_person.clear();
+        self.lib.search_actor.clear();
+        self.lib.search_director.clear();
         self.lib.search_artist.clear();
         self.lib.search_album.clear();
         self.lib.search_min_bitrate.clear();
@@ -707,6 +719,7 @@ impl App {
         self.lib.search_min_duration.clear();
         self.lib.search_max_duration.clear();
         self.lib.search_has_duplicate = None;
+        self.lib.search_include_nfo = None;
         self.lib.search_sort_field.clear();
         self.lib.search_sort_desc = false;
         self.lib.search_limit.clear();
@@ -754,6 +767,8 @@ impl App {
             ("genre", self.lib.search_genre.trim()),
             ("collection", self.lib.search_collection.trim()),
             ("person", self.lib.search_person.trim()),
+            ("actor", self.lib.search_actor.trim()),
+            ("director", self.lib.search_director.trim()),
             ("artist", self.lib.search_artist.trim()),
             ("album", self.lib.search_album.trim()),
         ] {
@@ -793,6 +808,9 @@ impl App {
         }
         if let Some(dup) = self.lib.search_has_duplicate {
             input["has_duplicate"] = dup.into();
+        }
+        if let Some(include_nfo) = self.lib.search_include_nfo {
+            input["include_nfo"] = include_nfo.into();
         }
         if !self.lib.search_sort_field.trim().is_empty() || self.lib.search_sort_desc {
             let field = self.library_search_sort_field();
@@ -840,22 +858,39 @@ impl App {
             crate::engine_cli::gui_operation("library_search", &input.to_string())?;
         self.lib.search_view = true;
         self.lib.search_active_saved = saved.clone();
+        if saved.is_some() {
+            self.lib.search_include_nfo = self
+                .lib
+                .search_json
+                .get("query")
+                .and_then(|q| q.get("include_nfo"))
+                .and_then(serde_json::Value::as_bool);
+        }
         let matched = self.lib.search_json["matched"].as_u64().unwrap_or(0);
+        let nfo_errs = self.lib.search_json["nfo_errors"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0);
+        let nfo_suffix = if nfo_errs > 0 {
+            format!(" ({nfo_errs} malformed NFO skipped)")
+        } else {
+            String::new()
+        };
         if let Some(name) = saved {
-            self.lib.note = format!("{matched} match(es) for saved search {name:?}.");
+            self.lib.note = format!("{matched} match(es) for saved search {name:?}.{nfo_suffix}");
         } else {
             let query = self.lib.search_query.trim();
             let filters = self.library_search_filter_count();
             if !query.is_empty() && filters == 0 {
                 self.lib.note = format!(
-                    "{matched} match(es) for {query:?}. The index updates incrementally on every search."
+                    "{matched} match(es) for {query:?}. The index updates incrementally on every search.{nfo_suffix}"
                 );
             } else if !query.is_empty() {
                 self.lib.note = format!(
-                    "{matched} match(es) for {query:?} with {filters} filter(s)."
+                    "{matched} match(es) for {query:?} with {filters} filter(s).{nfo_suffix}"
                 );
             } else {
-                self.lib.note = format!("{matched} match(es) with {filters} filter(s).");
+                self.lib.note = format!("{matched} match(es) with {filters} filter(s).{nfo_suffix}");
             }
         }
         Ok(())
@@ -930,6 +965,11 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "subtitles" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:subtitle_search")?;
+            return self.operation_action("op:subtitle:library");
+        }
         if k == "versions" {
             self.page = Page::Operations;
             self.operation_action("op:kind:media_version_grouping")?;
@@ -937,6 +977,11 @@ impl App {
                 self.operation.action = "list";
                 self.operation_action("op:execute")?;
             }
+            return Ok(());
+        }
+        if k == "credits-search" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:actor_director_tag_search")?;
             return Ok(());
         }
         if k == "playlists" {
@@ -1122,14 +1167,7 @@ impl App {
                                 let _ = tx_p.send(ConvertEvent::Progress(f, msg));
                                 Ok(())
                             })
-                            .map(|rep| {
-                                format!(
-                                    "Batch finished: {} converted, {} failed -> {}",
-                                    rep.converted,
-                                    rep.failed,
-                                    out.display()
-                                )
-                            })
+                            .map(|rep| crate::save_locations::format_batch_receipt(&rep))
                         } else {
                             let tx_p = tx.clone();
                             crate::file_convert::convert_file(&req, move |f| {
@@ -1838,6 +1876,15 @@ impl App {
                 "library-filter-dup-no" => {
                     self.lib.search_has_duplicate = Some(false);
                 }
+                "library-filter-nfo-default" => {
+                    self.lib.search_include_nfo = None;
+                }
+                "library-filter-nfo-on" => {
+                    self.lib.search_include_nfo = Some(true);
+                }
+                "library-filter-nfo-off" => {
+                    self.lib.search_include_nfo = Some(false);
+                }
                 "library-sort-field" => {
                     let fields = crate::library_search::SORT_FIELDS;
                     let current = self.library_search_sort_field();
@@ -1865,14 +1912,23 @@ impl App {
                     if let Some(workers) = self.parse_library_search_uint(&self.lib.search_workers, "workers")? {
                         input["workers"] = workers.into();
                     }
+                    if let Some(include_nfo) = self.lib.search_include_nfo {
+                        input["include_nfo"] = include_nfo.into();
+                    }
                     let report = crate::engine_cli::gui_operation(
                         "library_search",
                         &input.to_string(),
                     )?;
                     let docs = report["documents"].as_u64().unwrap_or(0);
                     let workers = report["workers"].as_u64().unwrap_or(1);
+                    let nfo_errs = report["nfo_errors"].as_array().map(Vec::len).unwrap_or(0);
+                    let nfo_suffix = if nfo_errs > 0 {
+                        format!(" ({nfo_errs} malformed NFO skipped)")
+                    } else {
+                        String::new()
+                    };
                     self.lib.note = format!(
-                        "Reindexed {docs} file(s) using {workers} worker(s)."
+                        "Reindexed {docs} file(s) using {workers} worker(s).{nfo_suffix}"
                     );
                 }
                 "library-saved" => {
@@ -3562,6 +3618,23 @@ impl App {
                     self.btn(c, dx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
                     dx += width + 8;
                 }
+                let nfo_label_x = dx + 18;
+                c.txt(nfo_label_x, t + 100, 92, "NFO credits", 13, true, CYAN);
+                let default_nfo_label = if crate::library_search::include_nfo_setting() {
+                    "Setting (On)"
+                } else {
+                    "Setting (Off)"
+                };
+                let mut nx = nfo_label_x + 96;
+                for (val, label, action, width) in [
+                    (None, default_nfo_label, "lib:library-filter-nfo-default", 110),
+                    (Some(true), "Include", "lib:library-filter-nfo-on", 78),
+                    (Some(false), "Exclude", "lib:library-filter-nfo-off", 78),
+                ] {
+                    let active = self.lib.search_include_nfo == val;
+                    self.btn(c, nx, t + 94, width, 30, action, label, if active { 2 } else { 0 });
+                    nx += width + 8;
+                }
                 c.txt(x, t + 136, 96, "Sort by", 13, true, CYAN);
                 let active_sort = self.library_search_sort_field();
                 let mut sx = x + 100;
@@ -3604,6 +3677,8 @@ impl App {
                 let genre = self.lib.search_genre.clone();
                 let collection = self.lib.search_collection.clone();
                 let person = self.lib.search_person.clone();
+                let actor = self.lib.search_actor.clone();
+                let director = self.lib.search_director.clone();
                 let artist = self.lib.search_artist.clone();
                 let album = self.lib.search_album.clone();
                 let min_bitrate = self.lib.search_min_bitrate.clone();
@@ -3637,12 +3712,14 @@ impl App {
                 self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
                 self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
                 self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                self.disc_field(c, col2, t + 500, half_w, "library-search-actor", &actor, "Actor");
+                self.disc_field(c, col2 + half_w + 10, t + 500, half_w, "library-search-director", &director, "Director");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
                 c.txt(
                     col2,
-                    t + 504,
+                    t + 546,
                     col_w,
                     &format!(
                         "{} active filter(s)   ·   effective probe workers: {effective_w}",
@@ -3806,16 +3883,18 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 596,
+                span - 736,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
-            self.btn(c, right - 580, t + 17, 164, 34, "lib:versions", "Media versions", 0);
-            self.btn(c, right - 406, t + 17, 110, 34, "lib:playlists", "Playlists", 1);
-            self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
-            self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
+            self.btn(c, right - 724, t + 17, 90, 34, "lib:credits-search", "Credits", 0);
+            self.btn(c, right - 626, t + 17, 106, 34, "lib:subtitles", "Subtitles", 0);
+            self.btn(c, right - 512, t + 17, 146, 34, "lib:versions", "Media versions", 0);
+            self.btn(c, right - 358, t + 17, 98, 34, "lib:playlists", "Playlists", 1);
+            self.btn(c, right - 252, t + 17, 168, 34, "lib:watch", "Continue Watching", 2);
+            self.btn(c, right - 76, t + 17, 76, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
             self.btn(
                 c,
@@ -5884,6 +5963,87 @@ fn universal_file_converter_gui_layout_and_e2e() {
         crate::file_convert::decode_flac(&fs::read(&expected_flac).unwrap()).unwrap();
     assert_eq!((dsr, dch, dbps), (48_000, 2, 24));
     assert_eq!(dec.len(), frames * 2);
+}
+
+#[test]
+fn batch_convert_gui_receipt_reports_routed_save_location() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("gui-batch-save-locations");
+    let src_dir = data.path.join("src");
+    let requested_out = data.path.join("requested-out");
+    let routed_audio = data.path.join("routed-audio");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&requested_out).unwrap();
+    fs::create_dir_all(&routed_audio).unwrap();
+
+    let sr = 48_000u32;
+    let frames = 4_800usize;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sr);
+        let s =
+            (0.05 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 8_388_607.0).round() as i32;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    crate::file_convert::write_wav(&src_dir.join("Alpha.wav"), sr, 2, 24, &pcm).unwrap();
+    crate::file_convert::write_wav(&src_dir.join("Beta.wav"), sr, 2, 24, &pcm).unwrap();
+
+    let configure = serde_json::json!({
+        "action": "configure",
+        "audio_dir": routed_audio.display().to_string(),
+        "video_dir": "",
+    });
+    crate::engine_cli::run_operation("save_locations", configure.clone(), &configure, None)
+        .unwrap();
+
+    let mut app = App::new(start(true));
+    app.action("open_converter").unwrap();
+    app.lib.convert_src = src_dir.display().to_string();
+    app.action("lib:convert-fmt:3").unwrap(); // FLAC (audio-only)
+    app.lib.convert_out = requested_out.display().to_string();
+
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.lib.convert_job.is_none(),
+        "GUI batch conversion timed out: {}",
+        app.lib.note
+    );
+    let routed_str = routed_audio.display().to_string();
+    let requested_str = requested_out.display().to_string();
+    assert!(
+        app.lib.note.contains(&routed_str) && !app.lib.note.contains(&requested_str),
+        "GUI batch note must report routed save location, not requested folder: {}",
+        app.lib.note
+    );
+    assert!(
+        app.status.contains(&routed_str) && !app.status.contains(&requested_str),
+        "GUI batch status must report routed save location, not requested folder: {}",
+        app.status
+    );
+    assert!(routed_audio.join("Alpha.flac").is_file());
+    assert!(routed_audio.join("Beta.flac").is_file());
+    assert!(fs::read_dir(&requested_out).unwrap().next().is_none());
+
+    // Running the same batch again never overwrites and notes the renames.
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.lib.note.contains(&routed_str) && app.lib.note.contains("(2 renamed)"),
+        "second GUI batch note should report routed folder and renames: {}",
+        app.lib.note
+    );
+    assert!(routed_audio.join("Alpha (2).flac").is_file());
+    assert!(routed_audio.join("Beta (2).flac").is_file());
 }
 
 #[test]

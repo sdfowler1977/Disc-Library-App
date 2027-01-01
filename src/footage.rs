@@ -580,7 +580,7 @@ fn read_mp4_inner(
     let (width, height, fps, frames, rgba_frames) = if let Some(video) = video {
         if !matches!(
             video.codec.as_str(),
-            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
+            "avc1" | "avc3" | "hvc1" | "hev1" | "png " | "v210" | "b64a" | "P016" | "Y216" | "Y416" | "AVdh" | "AVdn" | "apco" | "apcs" | "apcn" | "apch" | "FFV1"
         ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
@@ -590,7 +590,7 @@ fn read_mp4_inner(
         {
             return Err("The movie has an invalid picture clock".into());
         }
-        let channels: usize = if keep_rgba && video.codec == "png " { 4 } else { 3 };
+        let channels: usize = if keep_rgba && matches!(video.codec.as_str(), "png " | "AVdn" | "AVdh") { 4 } else { 3 };
         let clip_frame_bytes = u64::try_from(
             (video.width as usize)
                 .checked_mul(video.height as usize)
@@ -721,18 +721,39 @@ fn read_mp4_inner(
                     return Err("HEVC picture dimensions differ from the track".into());
                 }
                 (pictures, None)
-            } else if video.codec == "AVdh" {
+            } else if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
                 let mut pictures = Vec::with_capacity(video.sizes.len());
+                let mut rgba = keep_rgba.then(|| Vec::with_capacity(video.sizes.len()));
                 for index in 0..video.sizes.len() {
                     let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = crate::media_pipeline::vc3::decode_frame(&sample)?;
-                    if frame.width != video.width as usize || frame.height != video.height as usize {
-                        return Err("DNxHR picture dimensions differ from the track".into());
+                    let resolved = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                        .map(|info| {
+                            let (p, t, m, f) = info.resolved_color_tags(video.color_nclx);
+                            disc_library::time_remap::ColorMetadata {
+                                primaries: p,
+                                transfer_characteristics: t,
+                                matrix_coefficients: m,
+                                full_range: f,
+                            }
+                        })
+                        .unwrap_or(color_meta);
+                    let rgb = disc_library::mezzanine_codecs::decode_vc3_planes(
+                        &sample, video.width as usize, video.height as usize, resolved,
+                    )?.into_rgb();
+                    if let Some(out) = &mut rgba {
+                        let mut frame = Vec::with_capacity(rgb.pixels().len() * 4);
+                        let byte = |s| ((u32::from(s) + 128) / 257) as u8;
+                        for (i, px) in rgb.pixels().iter().enumerate() {
+                            let a = rgb.alpha().map_or(255, |p| byte(p[i]));
+                            frame.extend_from_slice(&[byte(px.r), byte(px.g), byte(px.b), a]);
+                        }
+                        out.push(frame);
+                        pictures.push(Vec::new());
+                    } else {
+                        pictures.push(rgb.to_rgb24());
                     }
-                    let (y, u, v) = frame.to_yuv420p_8bit();
-                    pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
                 }
-                (pictures, None)
+                (pictures, rgba)
             } else if matches!(
                 video.codec.as_str(),
                 "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
@@ -1054,13 +1075,23 @@ fn probe_mp4_png(
     path: &Path,
     video: &mp4::Mp4Track,
 ) -> (u8, bool, Option<disc_library::time_remap::ColorMetadata>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let (Some(&offset), Some(&size)) = (video.offsets.first(), video.sizes.first()) else {
+        return (8, true, None);
+    };
     let Ok(mut file) = std::fs::File::open(path) else {
         return (8, true, None);
     };
-    let Ok(sample) = mp4::read_sample(&mut file, video, 0) else {
-        return (8, true, None);
-    };
-    if sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+    // Read the sample header window in place instead of inflating the whole
+    // sample: a pixel body larger than the conversion memory budget must
+    // still report its true bit depth and alpha, and the ancillary chunks
+    // that carry embedded colour live right behind IHDR.
+    const PNG_HEADER_PROBE_WINDOW: u32 = 1 << 20;
+    let window = size.min(PNG_HEADER_PROBE_WINDOW) as usize;
+    let mut sample = vec![0u8; window];
+    let header_read = file.seek(SeekFrom::Start(offset)).is_ok()
+        && file.read_exact(&mut sample).is_ok();
+    if !header_read || sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return (8, true, None);
     }
     let depth = if sample[24] > 8 { 16 } else { 8 };
@@ -1090,6 +1121,28 @@ fn probe_mp4_png(
     (depth, has_alpha, color)
 }
 
+fn vc3_format(sample: &[u8]) -> Result<(u8, disc_library::time_remap::ChromaSubsampling, bool, bool), String> {
+    use disc_library::media_pipeline::vc3_mezzanine::{probe_vc3_frame, Vc3Chroma};
+    use disc_library::time_remap::ChromaSubsampling;
+    let info = probe_vc3_frame(sample)?;
+    let chroma = match info.chroma {
+        Vc3Chroma::Yuv420 => ChromaSubsampling::Yuv420,
+        Vc3Chroma::Yuv422 => ChromaSubsampling::Yuv422,
+        Vc3Chroma::Yuv444 | Vc3Chroma::Rgb => ChromaSubsampling::Yuv444,
+    };
+    Ok((info.bit_depth, chroma, info.alpha, info.chroma != Vc3Chroma::Rgb))
+}
+
+fn vc3_precision(
+    sample: &[u8], width: usize, height: usize, color: disc_library::time_remap::ColorMetadata,
+) -> Result<PrecisionFrame, String> {
+    use disc_library::mezzanine_codecs::{decode_vc3_planes, Vc3Planes};
+    Ok(match decode_vc3_planes(sample, width, height, color)? {
+        Vc3Planes::Yuv(yuv) => PrecisionFrame::Yuv(yuv),
+        Vc3Planes::Rgb(rgb) => PrecisionFrame::Rgb16(rgb),
+    })
+}
+
 fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
@@ -1102,6 +1155,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 | "hvc1"
                 | "hev1"
                 | "png "
+                | "AVdh" | "AVdn"
                 | "v210"
                 | "b64a"
                 | "apco"
@@ -1129,7 +1183,35 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
             full_range: f,
         });
         let fallback_color = container_color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
-        let (bit_depth, chroma, has_alpha, final_color, raw_frames) = if video.codec == "v210" {
+        let (bit_depth, chroma, has_alpha, final_color, raw_frames) = if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            let mut format = None;
+            let mut resolved_color = fallback_color;
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let current = vc3_format(&sample)?;
+                if format.replace(current).is_some_and(|old| old != current) {
+                    return Err("VC-3 track changes picture format".into());
+                }
+                let frame_color = disc_library::media_pipeline::vc3_mezzanine::probe_vc3_frame(&sample)
+                    .map(|info| {
+                        let (p, t, m, f) = info.resolved_color_tags(video.color_nclx);
+                        disc_library::time_remap::ColorMetadata {
+                            primaries: p,
+                            transfer_characteristics: t,
+                            matrix_coefficients: m,
+                            full_range: f,
+                        }
+                    })
+                    .unwrap_or(fallback_color);
+                if index == 0 {
+                    resolved_color = frame_color;
+                }
+                out.push(vc3_precision(&sample, video.width as usize, video.height as usize, frame_color)?);
+            }
+            let (depth, chroma, alpha, _) = format.ok_or("Empty VC-3 track")?;
+            (depth, chroma, alpha, resolved_color, out)
+        } else if video.codec == "v210" {
             let mut out = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
@@ -2404,6 +2486,13 @@ fn is_mp4_like_extension(path: &Path) -> bool {
 
 fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     let tracks = mp4::read_tracks(path)?;
+    mp4_precision_header(path, &tracks)
+}
+
+pub(crate) fn mp4_precision_header(
+    path: &Path,
+    tracks: &[mp4::Mp4Track],
+) -> Result<PrecisionHeader, String> {
     let video = tracks
         .iter()
         .find(|t| t.is_video())
@@ -2412,9 +2501,11 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         video.codec.as_str(),
         "avc1"
             | "avc3"
+            | "av01"
             | "hvc1"
             | "hev1"
             | "png "
+            | "AVdh" | "AVdn"
             | "v210"
             | "b64a"
             | "apco"
@@ -2443,7 +2534,11 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     });
     let fallback_color =
         container_color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
-    let (bit_depth, chroma, has_alpha, color, color_explicit, is_native_yuv) = if video.codec == "v210" {
+    let (bit_depth, chroma, has_alpha, color, color_explicit, is_native_yuv) = if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let (depth, chroma, alpha, yuv) = vc3_format(&mp4::read_sample(&mut file, video, 0)?)?;
+        (depth, chroma, alpha, fallback_color, container_color.is_some(), yuv)
+    } else if video.codec == "v210" {
         (
             10u8,
             disc_library::time_remap::ChromaSubsampling::Yuv422,
@@ -2490,6 +2585,22 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             fallback_color,
             container_color.is_some(),
             false,
+        )
+    } else if video.codec == "av01" {
+        use disc_library::time_remap::ChromaSubsampling;
+        let cfg = crate::hevc_av1::parse_av1c(&video.avcc_record)?;
+        let chroma = match (cfg.chroma_subsampling_x, cfg.chroma_subsampling_y) {
+            (true, true) => ChromaSubsampling::Yuv420,
+            (true, false) => ChromaSubsampling::Yuv422,
+            _ => ChromaSubsampling::Yuv444,
+        };
+        (
+            cfg.bit_depth,
+            chroma,
+            false,
+            fallback_color,
+            container_color.is_some(),
+            true,
         )
     } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
         let cfg = crate::hevc_av1::parse_hvcc(&video.avcc_record)?;
@@ -3183,6 +3294,50 @@ impl PrecisionVideoReader {
                 let w = video.width as usize;
                 let h = video.height as usize;
                 let col = *color;
+                if video.codec == "av01" {
+                    use disc_library::time_remap::YuvPicture;
+                    let mut picture = None;
+                    crate::media_pipeline::video_track::stream_ordered_av1_frames_from(
+                        file,
+                        video,
+                        display_index,
+                        |_, frame| {
+                            let depth = frame.bit_depth();
+                            if depth != self.header.bit_depth {
+                                return Err("AV1 picture depth differs from its track".into());
+                            }
+                            let planes = if depth > 8 {
+                                YuvPicture::new(
+                                    frame.width as u32,
+                                    frame.height as u32,
+                                    depth,
+                                    self.header.chroma,
+                                    col,
+                                    frame.y16,
+                                    frame.u16_plane,
+                                    frame.v16_plane,
+                                    None,
+                                )
+                            } else {
+                                YuvPicture::from_yuv420p8(
+                                    frame.width,
+                                    frame.height,
+                                    col,
+                                    &frame.y,
+                                    &frame.u,
+                                    &frame.v,
+                                )
+                            };
+                            picture = Some(PrecisionFrame::Yuv(planes.map_err(|e| e.to_string())?));
+                            Ok(false)
+                        },
+                    )?;
+                    return picture.ok_or_else(|| "AV1 decoder returned no picture".into());
+                }
+                if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    return vc3_precision(&sample, w, h, col);
+                }
                 if video.codec == "v210" {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Yuv(unpack_v210(&sample, w, h, col)?));
@@ -5747,7 +5902,7 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
                 mp4::AudioCodec::Pcm { depth } => (
                     match depth {
-                        mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
+                        mp4::PcmDepth::Bits24 | mp4::PcmDepth::Bits32 => "A_PCM/INT/BIG",
                         mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64 => "A_PCM/FLOAT/IEEE",
                         mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },
