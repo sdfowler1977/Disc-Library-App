@@ -894,6 +894,15 @@ pub fn validate_source_filters_json(raw: &str) -> Result<(), String> {
         })?;
         for (field, val) in obj {
             match field.as_str() {
+                "dereverberation" => {
+                    let settings: disc_library::audio_dereverberation::Settings =
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("source filter {source_key:?} dereverberation: {e}")
+                        })?;
+                    settings.validate().map_err(|e| {
+                        format!("source filter {source_key:?} dereverberation: {e}")
+                    })?;
+                }
                 "gain_db" => check_num(source_key, field, val, -60.0, 30.0, false)?,
                 "invert_polarity"
                 | "noise_suppression_enabled"
@@ -7438,7 +7447,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "pcx_sequence",
-        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite)",
+        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite, manifest_write_buffer_bytes)",
         "{}",
     ),
     (
@@ -7583,6 +7592,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "au_import",
+        "Import Sun/NeXT AU audio (.au / .snd) detected by content: G.711 mu-law, A-law, big-endian linear PCM (8/16/24/32-bit) and IEEE float (32/64-bit) samples, preserving sample rate, channel count and sample fidelity with annotation titles, decoded across all CPU cores by default and written to any existing output format (source, output, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"track":0,"format":"auto","bitrate_kbps":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
+    ),
+    (
         "audio_loudness",
         "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
         r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
@@ -7606,6 +7620,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_declipping",
         "Audio declipping for recordings and video soundtracks. Analyze or render a source to output. Thresholds are full-scale magnitudes, sensitivity ranges from exact plateaus (0) to all samples over threshold (1), min_run is in samples and headroom_db reserves peak space. Blank track selects all soundtracks.",
         r#"{"threshold":0.99,"sensitivity":0.0,"min_run":2,"max_lift_db":12.0,"headroom_db":1.0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_dereverberation",
+        "Late room echo suppression for studio sources and recorded soundtracks (action, source, output, source_id, strength, decay_mode, decay_s, early_ms, analysis_ms, smoothing_ms, bands, mix, track, format, bitrate_kbps, overwrite, workers, resource_mode)",
+        r#"{"strength":0.9,"mix":1.0,"decay_mode":"auto","decay_s":0.6,"early_ms":50,"analysis_ms":10,"smoothing_ms":5,"bands":32,"workers":0,"resource_mode":"auto","format":"auto"}"#,
     ),
     (
         "audio_stereo_widening",
@@ -7898,6 +7917,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "composition_outputs",
+        "Name the Studio's compositions and give each one its own streaming destination, recording destination, preview sink and resource budget (status, list, add, remove, rename, enable, disable, bind, unbind, budget, start, stop, restart, check); starting, stopping or restarting one composition leaves the others and the shared preview and program output alone",
+        r#"{}"#,
+    ),
+    (
         "stream_health",
         "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
         "{}",
@@ -8021,7 +8045,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, include_nfo, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, actor, director, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
         "{}",
     ),
     (
@@ -8068,6 +8092,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "tga_sequence_export",
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
+    ),
+    (
+        "copy_repair",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
+        "verified_copy_repair",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, expected_sha256, overwrite, resource_mode)",
+        "{}",
     ),
     (
         "playback_loops",
@@ -9592,6 +9626,16 @@ static STUDIO_SPECS_7: &[DescriptorSpec] = &[
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
+        "pcx_sequence.manifest_write_buffer_bytes",
+        "Manifest write buffer size in bytes (zero selects automatically from the active resource mode; uncapped in YOLO mode)",
+        ValueType::Int,
+        Unit::Bytes,
+        DefaultSpec::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
+    ),
+    DescriptorSpec::new(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
         DefaultSpec::Text("baseline"),
         Rule::Choice(&["baseline", "progressive"]),
@@ -10071,6 +10115,26 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
         DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.block_size", "Comparison block size in bytes (minimum 1 byte, smallest positive partition size; default 2048 per ECMA-119 / ISO/IEC 9660:2023, ECMA-267 DVD-ROM, OSTA UDF 2.60; no upper cap)", ValueType::Int, Unit::Bytes,
+        DefaultSpec::Int(2048), Rule::MinInt { min: 1 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.min_match_percent", "Minimum strict-majority aligned-block overlap percentage (51-100; smallest integer > 50% strict majority per von Neumann 1956 / Lyons & Vanderkulk 1962 / Boyer & Moore 1991, up to 100% unity per ISO 80000-1) required when no source SHA-256 digest matches", ValueType::Int, Unit::None,
+        DefaultSpec::Int(51), Rule::BoundedInt { min: 51, max: 100 }, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.workers", "Threads that scan the candidate copies (zero follows the resource mode)", ValueType::Int, Unit::None,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.overwrite", "Whether an existing different output or the original source may be replaced during copy repair", ValueType::Bool, Unit::None,
+        DefaultSpec::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "copy_repair.resource_mode", "R16 resource mode used to scan candidate copies", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("standard"), Rule::Choice(&["standard", "performance", "yolo"]), BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
@@ -14335,7 +14399,7 @@ static STUDIO_SPECS_18: &[DescriptorSpec] = &[
         "Recognized media extensions (comma-separated)",
         ValueType::Text,
         Unit::None,
-        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd"),
+        DefaultSpec::Text("mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd,pvf"),
         Rule::Text,
         BOTH_MODES,
         4,
@@ -16022,6 +16086,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("radio_song_history.")
         || key.starts_with("podcast.")
         || key.starts_with("dlna.")
+        || key == "composition_outputs"
+        || key.starts_with("composition_outputs.")
         || key == MODE_KEY
     {
         "broadcast_output"

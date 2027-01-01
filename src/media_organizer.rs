@@ -65,7 +65,7 @@ pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
     // Lossless & lossy audio formats
     "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc",
     "ogg", "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr",
-    "pcm", "au", "snd",
+    "pcm", "au", "snd", "pvf",
 ];
 
 /// The recognized container/bitstream signature read directly from file bytes.
@@ -125,6 +125,11 @@ pub enum MediaSignature {
     WavPack,
     /// Monkey's Audio lossless container (`.ape`).
     MonkeysAudio,
+    /// Portable Voice Format voice file (`PVF1` binary or `PVF2` ASCII).
+    Pvf,
+    /// Sun/NeXT AU audio (`.au` / `.snd`): mu-law, A-law, big-endian PCM and
+    /// IEEE float behind the `.snd` magic.
+    Au,
 }
 
 impl MediaSignature {
@@ -158,6 +163,8 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wavpack",
             Self::MonkeysAudio => "ape",
+            Self::Pvf => "pvf",
+            Self::Au => "au",
         }
     }
 
@@ -190,6 +197,8 @@ impl MediaSignature {
             Self::RealMedia => "rm",
             Self::WavPack => "wv",
             Self::MonkeysAudio => "ape",
+            Self::Pvf => "pvf",
+            Self::Au => "au",
         }
     }
 }
@@ -217,6 +226,10 @@ pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
     }
     if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Some(MediaSignature::Matroska);
+    }
+    // Sun/NeXT AU: the `.snd` magic opens both `.au` and `.snd` files.
+    if bytes.len() >= 4 && bytes[..4] == [0x2E, 0x73, 0x6E, 0x64] {
+        return Some(MediaSignature::Au);
     }
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
         return Some(MediaSignature::Avi);
@@ -288,6 +301,11 @@ pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
     }
     if bytes.len() >= 4 && &bytes[..4] == b"MAC " {
         return Some(MediaSignature::MonkeysAudio);
+    }
+    // Portable Voice Format: a text version marker (`PVF1` binary samples or
+    // `PVF2` ASCII samples) followed by a newline.
+    if bytes.len() >= 5 && (&bytes[..5] == b"PVF1\n" || &bytes[..5] == b"PVF2\n") {
+        return Some(MediaSignature::Pvf);
     }
     if bytes.len() >= 3 && &bytes[..3] == b"ID3" {
         return Some(MediaSignature::Mp3);

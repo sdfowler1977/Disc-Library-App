@@ -64,8 +64,7 @@ impl PcmDepth {
         match self {
             Self::Bits16 => 16,
             Self::Bits24 => 24,
-            Self::Bits32 => 32,
-            Self::Float32 => 32,
+            Self::Bits32 | Self::Float32 => 32,
             Self::Float64 => 64,
         }
     }
@@ -304,14 +303,7 @@ impl PcmFormat {
 impl PcmDepth {
     /// Full-scale powers of two make every signed 16/24/32-bit sample round-trip.
     pub fn quantize(self, sample: f32) -> i32 {
-        match self {
-            Self::Bits16 => ((sample * 32768.0).round() as i32).clamp(-32768, 32767),
-            Self::Bits24 => ((sample * 8388608.0).round() as i32).clamp(-8388608, 8388607),
-            Self::Bits32 | Self::Float32 | Self::Float64 => {
-                ((f64::from(sample) * 2147483648.0).round() as i64)
-                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-            }
-        }
+        self.quantize_f64(f64::from(sample))
     }
 
     /// Full-precision quantization directly from `f64` without `f32` downcast.
@@ -2110,7 +2102,7 @@ impl Mp4Writer {
                 let fmt = PcmFormat::output(*depth);
                 let cfg = if matches!(
                     fmt.depth,
-                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+                    PcmDepth::Bits24 | PcmDepth::Bits32 | PcmDepth::Float32 | PcmDepth::Float64
                 ) {
                     let flag = u16::from(fmt.order == PcmOrder::Little);
                     box_wrap(b"enda", &flag.to_be_bytes())

@@ -109,6 +109,28 @@ fn audio_bitcrusher_preferences_round_trip_without_destinations_or_overwrite() {
 }
 
 #[test]
+fn audio_dereverberation_preserves_other_filters_and_rejects_bad_source_controls() {
+    let mut registry = SettingsRegistry::new();
+    let document = r#"{"mic":{"gain_db":2,"dereverberation":{"strength":0.7,"decay_mode":"manual","decay_s":0.45,"mix":0.9,"workers":97,"resource_mode":"yolo"}}}"#;
+    let key = "audio.source_filters_json";
+    registry.set_user(key, SettingValue::Text(document.into())).unwrap();
+    for invalid in [
+        json!({"decay_s":0}), json!({"decay_mode":"oops"}), json!({"mix":1.1}),
+        json!({"strength":-0.1}), json!({"workers":-1}), json!({"unknown":1}),
+        json!({"bands":0}), json!({"analysis_ms":0}), json!({"early_ms":0}),
+        json!({"smoothing_ms":-1}), json!({"resource_mode":"other"}),
+    ] {
+        let raw = json!({"mic":{"dereverberation":invalid}}).to_string();
+        assert!(registry.set_user(key,SettingValue::Text(raw)).is_err());
+        assert_eq!(registry.get_text(key).unwrap(),document);
+    }
+    let defaults: Value = serde_json::from_str(&registry.get_text("audio_dereverberation").unwrap()).unwrap();
+    assert_eq!(defaults["decay_mode"], "auto");
+    assert_eq!(defaults["early_ms"], 50);
+    assert_eq!(defaults["workers"], 0);
+}
+
+#[test]
 fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
     let mut settings = SettingsRegistry::new();
     assert!(settings.get_bool("capture_performance.enabled").unwrap());
@@ -3853,6 +3875,46 @@ fn audio_stereo_widening_settings_retain_band_gains_and_requested_workers() {
 }
 
 #[test]
+fn composition_outputs_registers_one_operation_over_the_saved_show() {
+    let key = "composition_outputs";
+    let registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({}), "the composition show starts out empty");
+    let entry = settings_registry::OPERATIONS
+        .iter()
+        .find(|operation| operation.0 == key)
+        .unwrap_or_else(|| panic!("the {key} operation is registered"));
+    assert_eq!(entry.2, "{}", "the registered defaults are not the empty show");
+    for action in [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check",
+    ] {
+        assert!(
+            entry.1.contains(action),
+            "the {key} description does not name {action}: {}",
+            entry.1
+        );
+    }
+    assert_eq!(
+        settings_registry::setting_category(key),
+        "broadcast_output",
+        "the {key} operation is not filed with the outputs"
+    );
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
@@ -4417,6 +4479,102 @@ fn post_save_verification_tolerances_samples_and_workers_are_uncapped() {
 }
 
 #[test]
+fn pcx_sequence_manifest_write_buffer_bytes_is_wide_persisted_and_validated() {
+    let mut registry = SettingsRegistry::new();
+    let desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "pcx_sequence.manifest_write_buffer_bytes")
+        .expect("pcx_sequence.manifest_write_buffer_bytes descriptor");
+    assert_eq!(desc.rule, Rule::NonNegativeU64);
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        0
+    );
+
+    for accepted in [0u64, 4096, 131_072, 4_294_967_296, u64::MAX] {
+        registry
+            .set_user(
+                "pcx_sequence.manifest_write_buffer_bytes",
+                SettingValue::Int(i128::from(accepted)),
+            )
+            .unwrap_or_else(|e| {
+                panic!("pcx_sequence.manifest_write_buffer_bytes must accept {accepted}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+                .unwrap(),
+            accepted
+        );
+    }
+
+    for rejected in [
+        SettingValue::Int(-1),
+        SettingValue::Text("65536".into()),
+        SettingValue::Float(4096.5),
+    ] {
+        assert!(
+            registry
+                .set_user("pcx_sequence.manifest_write_buffer_bytes", rejected.clone())
+                .is_err(),
+            "pcx_sequence.manifest_write_buffer_bytes must reject {rejected:?}"
+        );
+    }
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // JSON round-trip preserves u64::MAX cleanly.
+    let doc = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(
+        loaded
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // CLI and RPC dispatch accept wide non-negative values.
+    let mut cli_reg = SettingsRegistry::new();
+    let outcome = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "pcx_sequence.manifest_write_buffer_bytes=262144".to_owned(),
+        ],
+        &mut cli_reg,
+    );
+    match outcome {
+        CliOutcome::Set(view) => assert_eq!(view.value, SettingValue::Int(262_144)),
+        other => panic!("CLI must set pcx_sequence.manifest_write_buffer_bytes: {other:?}"),
+    }
+
+    let mut rpc_reg = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut rpc_reg,
+        &json!({
+            "method": "settings.set",
+            "key": "pcx_sequence.manifest_write_buffer_bytes",
+            "value": 131_072u64
+        })
+        .to_string(),
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        rpc_reg
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        131_072
+    );
+}
+
+#[test]
 fn audio_tremolo_preferences_survive_reload_without_request_fields() {
     let mut registry = SettingsRegistry::new();
     let key = "audio_tremolo";
@@ -4933,6 +5091,27 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert_eq!(reg.get_u64("library.credits.workers").unwrap(), 0);
     assert!(reg.get_bool("library.credits.include_nfo").unwrap());
     assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("yes".into())
+        )
+        .is_err());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    let lib_search_desc = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "library_search")
+        .map(|(_, desc, _)| *desc)
+        .expect("library_search operation descriptor");
+    assert!(
+        lib_search_desc.contains("include_nfo"),
+        "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
     let op_defaults: Value =
@@ -5000,6 +5179,73 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
             SettingValue::Text(r#"{"root":"/should/not/persist"}"#.into()),
         )
         .is_err());
+
+    // Plaintext credentials in library.credits.sources_json or operation defaults are refused
+    // and the rejected secret is never echoed in the error message.
+    let secret_probe = "secret_registry_probe_5512";
+    let plaintext_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "auth_header": "X-Catalog-Token",
+        "auth_token": secret_probe,
+        "enabled": true
+    }])
+    .to_string();
+    let err = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(plaintext_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret_probe), "settings error echoed secret: {err}");
+
+    let alias_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "source_auth_token": secret_probe
+    }])
+    .to_string();
+    let err_alias = reg
+        .set_user(
+            "library.credits.sources_json",
+            SettingValue::Text(alias_sources),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err_alias.contains(secret_probe),
+        "settings error echoed source_auth_token: {err_alias}"
+    );
+
+    let default_secret_err = reg
+        .set_user(
+            "actor_director_tag_search",
+            SettingValue::Text(json!({"source_auth_token": secret_probe}).to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !default_secret_err.contains(secret_probe),
+        "operation default error echoed secret: {default_secret_err}"
+    );
+
+    // Protected source metadata references round-trip cleanly without raw tokens.
+    let protected_sources = json!([{
+        "name": "auth_feed",
+        "url_template": "https://metadata.example/auth",
+        "format": "json",
+        "auth_header": "X-Catalog-Token",
+        "has_auth_token": true,
+        "auth_token_ref": "metadata_source:auth_feed",
+        "enabled": true
+    }])
+    .to_string();
+    reg.set_user(
+        "library.credits.sources_json",
+        SettingValue::Text(protected_sources),
+    )
+    .unwrap();
 
     // Round-trip serialization preserves user settings intact.
     let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();

@@ -30,6 +30,15 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
     }
     items
 }
+pub(crate) fn is_secret_operation_field(kind: &str, key: &str) -> bool {
+    widget_list(kind, "fields")
+        .iter()
+        .any(|spec| *spec == format!("{key}:secret"))
+        || matches!(
+            key,
+            "passphrase" | "stream_key" | "backup_stream_key" | "source_auth_token"
+        )
+}
 const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
     "title:text",
     "artist:text",
@@ -6385,6 +6394,41 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
             };
             lines.push(format!("{sink}   ·   {mode}   {gain:+.2} dB{limit}"));
         }
+    }
+    lines
+}
+
+fn dereverberation_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let settings = &response["settings"];
+    if response["action"] == "render" {
+        let origin = if response["estimated_decay_s"].is_number() {
+            "measured"
+        } else if settings["decay_mode"] == "auto" {
+            "initial estimate"
+        } else {
+            "manual"
+        };
+        lines.push(format!("Track {}  ·  {} Hz  ·  {} channels  ·  {} frames",
+            response["track"], response["sample_rate"], response["channels"], response["frames"]));
+        lines.push(format!("Decay {:.3} s ({origin})  ·  {} workers used",
+            response["decay_s"].as_f64().unwrap_or_default(), response["workers_used"]));
+        if response["video_preserved"] == true {
+            lines.push(format!("Video retained with {} audio tracks", response["audio_tracks"]));
+        }
+        push_wrapped(&mut lines, response["output"].as_str().unwrap_or_default().to_owned());
+    } else {
+        let status = if response["enabled"] == true { "enabled" } else { "disabled" };
+        lines.push(format!("{}  ·  Room suppression {status}", response["source_id"].as_str().unwrap_or_default()));
+        if response["active_sessions"] == 0 {
+            lines.push("Saved for the next studio session".into());
+        } else {
+            lines.push(format!("Active studio sessions   {}", response["active_sessions"]));
+        }
+    }
+    if settings.is_object() {
+        lines.push(format!("Strength {}  ·  Wet mix {}  ·  Early sound {} ms",
+            settings["strength"], settings["mix"], settings["early_ms"]));
     }
     lines
 }
@@ -13132,6 +13176,11 @@ fn operation_result_lines(
                         let msg = err["error"].as_str().unwrap_or("error");
                         push_wrapped(&mut lines, format!("Source error ({src}): {msg}"));
                     }
+                    for err in resp["nfo_errors"].as_array().into_iter().flatten() {
+                        let nfo = err["nfo_path"].as_str().unwrap_or("NFO");
+                        let msg = err["error"].as_str().unwrap_or("malformed NFO");
+                        push_wrapped(&mut lines, format!("NFO error ({nfo}): {msg}"));
+                    }
                     for row in resp["results"].as_array().into_iter().flatten() {
                         let title = row["title"].as_str().unwrap_or("(untitled)");
                         let year = row["year"]
@@ -13259,7 +13308,15 @@ fn operation_result_lines(
                         let name = src["name"].as_str().unwrap_or("");
                         let url = src["url_template"].as_str().unwrap_or("");
                         let fmt = src["format"].as_str().unwrap_or("auto");
-                        push_wrapped(&mut lines, format!("{name} ({fmt})   ·   {url}"));
+                        let auth_badge = if src["has_auth_token"] == true {
+                            "   ·   Protected token"
+                        } else {
+                            ""
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("{name} ({fmt})   ·   {url}{auth_badge}"),
+                        );
                     }
                 }
                 "list_edits" => {
@@ -14167,6 +14224,9 @@ fn operation_result_lines(
             }
             return Some((lines, if analyzed { "Analysis" } else { "Delivery" }));
         }
+        if kind == "audio_dereverberation" {
+            return Some((dereverberation_lines(resp), "Sound"));
+        }
         if kind == "audio_vibrato" {
             return Some((vibrato_lines(resp), ""));
         }
@@ -14548,6 +14608,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if matches!(kind, "copy_repair" | "verified_copy_repair") {
+            let lines = format_copy_repair_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Regions"));
+            }
+        }
         if matches!(
             kind,
             "audio_loudness"
@@ -14858,6 +14924,7 @@ fn operation_result_lines(
                 | "audio_declipping"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_dereverberation"
                 | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "audio_vibrato"
@@ -14881,6 +14948,8 @@ fn operation_result_lines(
                 | "motion_blur"
                 | "bloom_effect"
                 | "watercolor_effect"
+                | "copy_repair"
+                | "verified_copy_repair"
                 | "emboss_effect"
         ) {
             let mut lines = Vec::new();
@@ -15065,6 +15134,193 @@ fn format_portable_transfer_lines(resp: &OperationValue) -> Vec<String> {
     }
     for warning in resp["warnings"].as_array().into_iter().flatten() {
         push_wrapped(&mut lines, text(warning));
+    }
+    lines
+}
+
+fn format_copy_repair_media_line(label: &str, media: &OperationValue) -> Option<String> {
+    let kind = media["kind"].as_str()?;
+    let mut parts = vec![format!("{label}: {kind}")];
+    if let Some(file) = media["file"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(file.to_owned());
+    }
+    if let Some(playable) = media["playable"].as_bool() {
+        parts.push(if playable {
+            "playable".to_owned()
+        } else {
+            "damaged".to_owned()
+        });
+    }
+    if let Some(frames) = media["frames"].as_u64() {
+        parts.push(format!("{frames} frames"));
+    }
+    if let Some(repaired_playable) = media["repaired_playable"].as_bool() {
+        let repaired_frames = media["repaired_frames"].as_u64().unwrap_or(0);
+        parts.push(format!(
+            "repaired: {} ({repaired_frames} frames)",
+            if repaired_playable {
+                "playable"
+            } else {
+                "damaged"
+            }
+        ));
+    }
+    let concealed = media["concealed_macroblocks"].as_u64().unwrap_or(0);
+    let damaged_pics = media["damaged_pictures"].as_u64().unwrap_or(0);
+    let skipped = media["skipped_packets"].as_u64().unwrap_or(0);
+    let resynced = media["resynced_packets"].as_u64().unwrap_or(0);
+    if concealed > 0 || damaged_pics > 0 || skipped > 0 || resynced > 0 {
+        parts.push(format!(
+            "damage: {damaged_pics} pics, {concealed} MBs, {skipped} skipped, {resynced} resynced"
+        ));
+    }
+    if let Some(err) = media["error"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("error: {err}"));
+    }
+    if let Some(note) = media["note"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    Some(parts.join("  ·  "))
+}
+
+fn format_copy_repair_copies_and_regions(
+    lines: &mut Vec<String>,
+    container: &OperationValue,
+    indent: &str,
+) {
+    if let Some(copies) = container["copies"].as_array() {
+        for (idx, copy) in copies.iter().enumerate() {
+            let path = copy["path"].as_str().unwrap_or("(unnamed)");
+            let kind = copy["kind"].as_str().unwrap_or("file");
+            let status = if copy["sidecar_verified"].as_bool().unwrap_or(false) {
+                "source SHA-256 verified"
+            } else if copy["same_content"].as_bool().unwrap_or(false) {
+                "matched"
+            } else {
+                "different"
+            };
+            let agreement = copy["agreement_percent"].as_f64().unwrap_or(0.0);
+            let covered = copy["covered_blocks"].as_u64().unwrap_or(0);
+            let reason = copy["reason"].as_str().unwrap_or("");
+            let mut text = format!(
+                "{indent}Copy {} [{status}] ({kind})  ·  {agreement:.1}% ({covered} blocks)  ·  {path}",
+                idx + 1
+            );
+            if !reason.is_empty() {
+                text.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, text);
+        }
+    }
+    if let Some(regions) = container["regions"].as_array() {
+        for (idx, region) in regions.iter().enumerate() {
+            let start = region["start"].as_u64().unwrap_or(0);
+            let end = region["end"].as_u64().unwrap_or(0);
+            let length = region["length"].as_u64().unwrap_or(end.saturating_sub(start));
+            let state = region["state"].as_str().unwrap_or("unknown");
+            let mut detail = format!(
+                "{indent}Region {} [{state}]  ·  {start}..{end} ({length} B)",
+                idx + 1
+            );
+            if let Some(proof) = region["proof"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  proof: {proof}"));
+            }
+            if let Some(donor) = region["from"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  from: {donor}"));
+            }
+            if let Some(reason) = region["reason"].as_str().filter(|s| !s.is_empty()) {
+                detail.push_str(&format!("  ·  {reason}"));
+            }
+            push_wrapped(lines, detail);
+        }
+    }
+}
+
+fn format_copy_repair_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = resp["action"].as_str().unwrap_or("preview");
+    let kind = resp["kind"].as_str().unwrap_or("file");
+    let written = resp["written"].as_bool().unwrap_or(false);
+    let preserved = resp["preserved_original"].as_bool().unwrap_or(true);
+    let blocks = &resp["blocks"];
+    let total = blocks["total"].as_u64().unwrap_or(0);
+    let intact = blocks["intact"].as_u64().unwrap_or(0);
+    let repaired = blocks["repaired"].as_u64().unwrap_or(0);
+    let unrecoverable = blocks["unrecoverable"].as_u64().unwrap_or(0);
+    let recovered = resp["bytes_recovered"].as_u64().unwrap_or(0);
+    let action_label = if action == "repair" { "Repair" } else { "Preview" };
+    let write_label = if written {
+        if preserved {
+            "written (original preserved)"
+        } else {
+            "written (in place)"
+        }
+    } else {
+        "not written"
+    };
+    let mut headline = format!(
+        "{action_label} ({kind})  ·  {write_label}  ·  {repaired} repaired / {intact} intact / {unrecoverable} unrecoverable of {total} blocks  ·  {} recovered",
+        format_byte_count(recovered)
+    );
+    if let Some(files_repaired) = resp["files_repaired"].as_u64() {
+        headline.push_str(&format!("  ·  {files_repaired} file(s) repaired"));
+    }
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = resp["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let block_size = resp["block_size"].as_u64().unwrap_or(0);
+    let min_match = resp["min_match_percent"].as_u64().unwrap_or(0);
+    let workers = resp["workers"].as_u64().unwrap_or(0);
+    let resource_mode = resp["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Settings: sector {block_size} B  ·  min match {min_match}%  ·  {workers} worker(s)  ·  mode {resource_mode}"
+        ),
+    );
+    if let Some(note) = resp["note"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Warning: {note}"));
+    }
+    if let Some(warnings) = resp["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(OperationValue::as_str) {
+            if !warning.is_empty() {
+                push_wrapped(&mut lines, format!("Warning: {warning}"));
+            }
+        }
+    }
+    if let Some(line) = format_copy_repair_media_line("Source media", &resp["media_source"]) {
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(line) = format_copy_repair_media_line("Media", &resp["media"]) {
+        push_wrapped(&mut lines, line);
+    }
+
+    if let Some(files) = resp["files"].as_array() {
+        for (idx, file) in files.iter().enumerate() {
+            let path = file["path"].as_str().unwrap_or("(unnamed)");
+            let size = file["size"].as_u64().unwrap_or(0);
+            let fb = &file["blocks"];
+            let f_intact = fb["intact"].as_u64().unwrap_or(0);
+            let f_repaired = fb["repaired"].as_u64().unwrap_or(0);
+            let f_unrec = fb["unrecoverable"].as_u64().unwrap_or(0);
+            let f_total = fb["total"].as_u64().unwrap_or(0);
+            let f_bytes = file["bytes_recovered"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "File {}: {path} ({size} B)  ·  {f_repaired} repaired / {f_intact} intact / {f_unrec} unrecoverable of {f_total} blocks  ·  {f_bytes} B recovered",
+                    idx + 1
+                ),
+            );
+            format_copy_repair_copies_and_regions(&mut lines, file, "  ");
+        }
+    } else {
+        format_copy_repair_copies_and_regions(&mut lines, resp, "");
     }
     lines
 }
@@ -15719,6 +15975,7 @@ struct OperationPanel {
     gain_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     declipping_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     lip_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    audio_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     subtitle_search_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -15797,6 +16054,9 @@ impl Drop for OperationPanel {
             progress
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.audio_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.tremolo_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
@@ -15961,6 +16221,7 @@ impl Default for OperationPanel {
             tremolo_stop: None,
             silence_stop: None,
             bitcrusher_stop: None,
+            audio_cancel: None,
             vibrato_cancel: None,
             transfer_cancel: None,
             watch_folder_stop: None,
@@ -16073,6 +16334,12 @@ impl OperationPanel {
         }
         if self.kind == "audio_declipping" && self.action == "analyze" {
             fields.retain(|field| !matches!(*field, "output:path" | "overwrite:bool"));
+        }
+        if self.kind == "audio_dereverberation" {
+            fields.retain(|spec| crate::dereverberation::visible(
+                self.action, spec.split(':').next().unwrap_or_default(),
+            ));
+            return fields;
         }
         if self.kind == "media_version_grouping" {
             fields.retain(|spec| match self.action {
@@ -17501,7 +17768,7 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
-        } else if raw.is_empty() && matches!(self.kind, "audio_declipping" | "lip_sync_correction") {
+        } else if raw.is_empty() && matches!(self.kind, "audio_declipping" | "audio_dereverberation" | "lip_sync_correction") {
             self.remap_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_stereo_widening" {
             self.remap_defaults[key].as_str().unwrap_or("")
@@ -17569,6 +17836,7 @@ impl OperationPanel {
                 | "keyframe_restoration"
                 | "audio_bitcrusher"
                 | "audio_declipping"
+                | "audio_dereverberation"
                 | "lip_sync_correction"
                 | "audio_tremolo"
                 | "audio_phaser"
@@ -17629,6 +17897,7 @@ impl OperationPanel {
                 | "intro_credits_markers"
                 | "audio_ducking"
                 | "audio_declipping"
+                | "audio_dereverberation"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "audio_fingerprint"
@@ -17694,6 +17963,8 @@ impl OperationPanel {
                 | "studio_compositor"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "verified_copy_repair"
+                | "copy_repair"
                 | "hdr_metadata"
                 | "generation_loss_detection"
                 | "job_notifications"
@@ -17907,7 +18178,7 @@ impl OperationPanel {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
-                ("actor_director_tag_search", _, "") if kind == "bool" => {
+                ("library_search" | "actor_director_tag_search", _, "") if kind == "bool" => {
                     if self.configured_bools.contains(key) {
                         values.insert(key.to_owned(), self.effective_bool(key).into());
                     }
@@ -19855,6 +20126,12 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-audio" {
+            if let Some(cancel) = &self.operation.audio_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-vibrato" {
             if let Some(cancel) = &self.operation.vibrato_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -20595,7 +20872,9 @@ impl App {
                 "report"
             } else if value == "iso_archive" {
                 "dump"
-            } else if value == "spherical_video" {
+            } else if value == "spherical_video"
+                || matches!(value, "copy_repair" | "verified_copy_repair")
+            {
                 "preview"
             } else if value == "replay_gain_tagging" {
                 self.operation.output.clear();
@@ -20713,6 +20992,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::operation_input(value, "{}", true)?
+            } else if value == "audio_dereverberation" {
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                self.operation.output.clear();
+                crate::engine_cli::operation_input(value, "{}", true)?
             } else if value == "lip_sync_correction" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
@@ -20792,6 +21076,13 @@ impl App {
                     let root = crate::media_version_grouping::normalize_path(&root);
                     self.operation.fields.insert("root".into(), root.display().to_string());
                 }
+            }
+            if value == "library_search" {
+                self.operation.workers.clear();
+                self.operation.bool_defaults.insert(
+                    "include_nfo".into(),
+                    crate::library_search::include_nfo_setting(),
+                );
             }
             if value == "actor_director_tag_search" {
                 self.operation.workers.clear();
@@ -22265,6 +22556,11 @@ impl App {
                 self.operation.result.clear();
                 self.operation.fields.remove("overwrite");
             }
+            if self.operation.kind == "audio_dereverberation" && self.operation.action != value {
+                self.operation.result.clear();
+                self.operation.last_response = None;
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "media_version_grouping" {
                 if !crate::media_version_grouping::ACTIONS.contains(&value) {
                     return Err("Unknown version action".into());
@@ -22664,6 +22960,7 @@ impl App {
                 "photo_slideshow"
                     | "video_stabilizer"
                     | "target_quality_encoding"
+                    | "audio_dereverberation"
                     | "keyframe_restoration"
                     | "lip_sync_correction"
                     | "faded_color_restoration"
@@ -22713,7 +23010,8 @@ impl App {
                 || (self.operation.kind == "media_organizer"
                     && field == "output"
                     && !self.operation.field("source_folder").is_empty());
-            let title = if album_folder {
+            let title = if album_folder || (movie && self.operation.kind == "audio_dereverberation")
+            {
                 "Choose the destination folder".into()
             } else if bitcrusher_folder
                 || declipped
@@ -22744,6 +23042,16 @@ impl App {
                     self.operation.fields.remove("overwrite");
                 } else if declipped {
                     path.push(crate::audio_declipping_media::output_name(&self.operation.source));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "audio_dereverberation" && movie {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Sound");
+                    let format = match self.operation.display_choice("format") {
+                        "auto" | "" => disc_library::audio_codecs::AudioFormat::from_path(source)
+                            .map(|f| f.extension()).unwrap_or("wav"),
+                        selected => selected,
+                    };
+                    path.push(format!("{stem}-dry.{format}"));
                     self.operation.fields.remove("overwrite");
                 } else if vibrato {
                     let source = std::path::Path::new(&self.operation.source);
@@ -22919,6 +23227,7 @@ impl App {
                     | "subtitle_search"
                     | "audio_bitcrusher"
                     | "audio_declipping"
+                    | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "audio_phaser"
                     | "audio_tremolo"
@@ -23029,6 +23338,12 @@ impl App {
                         crate::engine_cli::gui_operation(&name, &payload)
                     });
                     let _ = tx.send(result);
+                });
+            } else if name == "audio_dereverberation" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.audio_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "lip_sync_correction" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -23441,6 +23756,16 @@ impl App {
                 "track" => "All soundtracks".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "audio_dereverberation" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New audio or movie path".into(),
+                "source_id" => "mic, desktop, track:N or ID".into(),
+                "workers" | "bitrate_kbps" if default.is_null() || default == 0 => "Automatic".into(),
+                "track" => "First soundtrack (0)".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "lip_sync_correction" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -23694,6 +24019,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
+        let secret_field = is_secret_operation_field(self.operation.kind, key);
         let browse = path_field
             && (key != "output"
                 || matches!(
@@ -23704,6 +24030,7 @@ impl App {
                         | "keyframe_restoration"
                         | "audio_bitcrusher"
                         | "audio_declipping"
+                        | "audio_dereverberation"
                         | "lip_sync_correction"
                         | "audio_phaser"
                         | "audio_tremolo"
@@ -23785,7 +24112,7 @@ impl App {
                 && value.chars().count() as i32 * 10 > entry_width - 16
             {
                 stereo_filename(&value)
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if secret_field {
                 "••••••••"
             } else if self.operation.kind == "audio_declipping" && path_field && !active
                 && crate::ui_font::measure_width(&value, 13, true) > entry_width - 8 {
@@ -23803,7 +24130,7 @@ impl App {
         if active {
             let shown = if value.is_empty() {
                 ""
-            } else if key == "passphrase" || key == "stream_key" {
+            } else if secret_field {
                 "••••••••"
             } else {
                 &value
@@ -24639,6 +24966,7 @@ impl App {
                 self.operation.gain_cancel = None;
                 self.operation.declipping_stop = None;
                 self.operation.lip_sync_cancel = None;
+                self.operation.audio_cancel = None;
                 self.operation.generation = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -24657,6 +24985,15 @@ impl App {
                                 self.studio_settings = settings;
                             }
                             self.pro_scene_frame_cache.clear();
+                        }
+                        if self.operation.kind == crate::actor_director_tag_search::NAME
+                            && v["action"] == "sources"
+                        {
+                            if let Ok(settings) = crate::engine_cli::runtime_settings() {
+                                self.studio_settings = settings;
+                            }
+                            // Clear typed secret once saved to the encrypted vault.
+                            self.operation.fields.remove("source_auth_token");
                         }
                         if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
                             self.operation.review_source = v["source"].as_str().map(str::to_owned);
@@ -24726,6 +25063,8 @@ impl App {
                             format_remote_lines(&v).join("\n")
                         } else if self.operation.kind == "lip_sync_correction" {
                             format_lip_sync_lines(&v).join("\n")
+                        } else if self.operation.kind == "audio_dereverberation" {
+                            dereverberation_lines(&v).join("\n")
                         } else if self.operation.kind == "generation_loss_detection" {
                             format_generation_loss_lines(&v).join("\n")
                         } else if self.operation.kind == "keyframe_restoration" {
@@ -24766,6 +25105,11 @@ impl App {
                             format_dlna_lines(&v).join("\n")
                         } else if self.operation.kind == "portable_device_transfer" {
                             format_portable_transfer_lines(&v).join("\n")
+                        } else if matches!(
+                            self.operation.kind,
+                            "copy_repair" | "verified_copy_repair"
+                        ) {
+                            format_copy_repair_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -26366,6 +26710,9 @@ impl App {
                 ("jpeg2000", "decode_video") => "Decode vid",
                 ("jpeg2000", "transcode") => "Transcode",
                 ("jpeg2000", "verify") => "Verify",
+                ("audio_dereverberation", "render") => "File",
+                ("audio_dereverberation", "live") => "Studio",
+                ("audio_dereverberation", "disable") => "Disable",
                 _ => *a,
             };
             self.btn(
@@ -26755,6 +27102,8 @@ impl App {
                         _ => key,
                     };
                     format!("{caption}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_dereverberation" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "desktop_audio_loopback" {
                     format!(
                         "{}: {}{}",
@@ -26889,6 +27238,9 @@ impl App {
                         ("audio_bitcrusher", "dither") => "Dither".into(),
                         ("audio_bitcrusher", "low_bit_mode") => "Low-bit mode".into(),
                         ("audio_bitcrusher", "bit_op") => "Bit operation".into(),
+                        ("audio_dereverberation", "resource_mode") => "Resource mode".into(),
+                        ("audio_dereverberation", "decay_mode") => "Decay estimation".into(),
+                        ("audio_dereverberation", "format") => "Output format".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -27114,7 +27466,7 @@ impl App {
                         }
                     } else if matches!(
                         self.operation.kind,
-                        "live_voice_chain" | "audio_tremolo" | "audio_vibrato"
+                        "live_voice_chain" | "audio_dereverberation" | "audio_tremolo" | "audio_vibrato"
                     ) && key == "format"
                     {
                         if current.is_empty() || current == "auto" {
@@ -27624,6 +27976,17 @@ impl App {
                         "max_lift_db" => "Maximum peak lift (dB)",
                         "track" => "Soundtrack (first is 0)",
                         "workers" => "Workers (0 = auto)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "audio_dereverberation" {
+                    match key {
+                        "source" => "Source audio or video", "output" => "Output file",
+                        "source_id" => "Studio source ID", "track" => "Soundtrack (from 0)",
+                        "strength" => "Suppression (0–1)", "mix" => "Wet mix (0–1)",
+                        "early_ms" => "Preserve early sound (ms)", "analysis_ms" => "Analysis window (ms)",
+                        "smoothing_ms" => "Gain smoothing (ms)", "bands" => "Frequency bands",
+                        "decay_s" if self.operation.display_choice("decay_mode") == "auto" => "Initial decay (s)",
+                        "decay_s" => "Room decay RT60 (s)", "workers" => "Workers (0 for auto)",
+                        "bitrate_kbps" => "Audio bitrate (kbps)", _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "lip_sync_correction" {
                     match key {
@@ -28220,6 +28583,7 @@ impl App {
                     | "live_private_data_redaction"
                     | "replay_gain_tagging"
                     | "audio_declipping"
+                    | "audio_dereverberation"
                     | "lip_sync_correction"
                     | "teletext_subtitles"
                     | "faded_color_restoration"
@@ -28369,6 +28733,13 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "audio_declipping" {
                 if self.operation.action == "analyze" { "Analyze clipping" } else { "Repair audio" }
+            } else if self.operation.kind == "audio_dereverberation" {
+                match self.operation.action {
+                    "live" => "Apply filter",
+                    "disable" => "Disable",
+                    "status" => "Check status",
+                    _ => "Render file",
+                }
             } else if self.operation.kind == "lip_sync_correction" {
                 let mode = self.operation.field("mode");
                 if mode == "analyze" || (mode.is_empty() && self.operation.remap_defaults["mode"] == "analyze") {
@@ -28450,6 +28821,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-declipping", "Cancel", 0);
         } else if self.operation.lip_sync_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-lip-sync", "Cancel", 0);
+        } else if self.operation.audio_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-audio", "Cancel", 0);
         } else if self.operation.subtitle_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
         } else if self.operation.vibrato_cancel.is_some() {
@@ -29483,7 +29856,13 @@ impl App {
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
                         let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
-                        let numbered = matches!(self.operation.kind, "audio_vibrato" | "library_tag_naming");
+                        let numbered = matches!(
+                            self.operation.kind,
+                            "audio_vibrato"
+                                | "library_tag_naming"
+                                | "copy_repair"
+                                | "verified_copy_repair"
+                        );
                         if numbered {
                             c.txt(x + width - 307, result_y + 9, 125,
                                 &format!("Page {} of {}", page + 1, lines.len().div_ceil(per_page)),
@@ -29610,6 +29989,8 @@ impl App {
                                     | "speech_boost"
                                     | "live_voice_chain"
                                     | "save_locations"
+                                    | "copy_repair"
+                                    | "verified_copy_repair"
                                     | "playback_loops"
                             )
                         {
@@ -44652,6 +45033,84 @@ mod operation_tests {
     }
 
     #[test]
+    fn audio_dereverberation_panel_renders_cancels_and_controls_studio_sources() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("room-panel");
+        let source = data.path.join("dialogue.flac");
+        let output = data.path.join("dialogue.wav");
+        let samples = (0..24_000).map(|i| {
+            let t = i as f32 / 48_000.0;
+            0.5 * (std::f32::consts::TAU * 800.0 * t).sin() * (-10.0 * (t - 0.1).max(0.0)).exp()
+        }).collect();
+        let track = disc_library::audio_codecs::PcmTrack::new(48_000, 1, samples);
+        fs::write(&source,disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_dereverberation").unwrap();
+        let mut reached = BTreeSet::new();
+        for action in ["render","live","disable","status"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h|h.action.clone()));
+                if let Some(dir) = std::env::var_os("DISC_LIBRARY_PANEL_SNAPSHOTS") {
+                    let path = std::path::PathBuf::from(dir).join(format!("{action}-{page}.png"));
+                    fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+                }
+            }
+        }
+        for action in ["render", "live", "disable", "status"] {
+            assert!(reached.contains(&format!("op:action:{action}")), "{action}");
+        }
+        for spec in widget_list("audio_dereverberation","fields") {
+            let key = spec.split(':').next().unwrap();
+            assert!(reached.iter().any(|h|h==&format!("op:field:{key}") ||
+                h==&format!("op:toggle:{key}") || h.starts_with(&format!("op:choice:{key}:"))),"{key}");
+        }
+        app.action("op:action:render").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()), ("output",output.to_str().unwrap()),
+            ("strength","0.97"),("mix","0.75"),("decay_s","0.41"),("workers","3")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:decay_mode:manual").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("x\u{8}");
+        assert!(!app.operation.effective_bool("overwrite"));
+        fs::write(&output,b"original").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.audio_cancel.is_some());
+        app.action("op:cancel-audio").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancel"),"{}",app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(),b"original");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app,&mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["workers"],3);
+        assert_eq!(response["settings"]["strength"],0.97);
+        assert_eq!(response["settings"]["mix"],0.75);
+        assert!(app.operation.result.contains("0.410 s (manual)"),"{}",app.operation.result);
+        assert_eq!(crate::audio_mastering::read_wave(&output).unwrap().frames(),24_000);
+        app.action("op:action:live").unwrap();
+        app.action("op:field:source_id").unwrap();
+        app.input("mic");
+        for action in ["live","status","disable","status"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            execute(&mut app,&mut canvas);
+            let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(result["source_id"],"mic");
+            assert_eq!(result["action"],action);
+            if action == "live" { assert_eq!(result["settings"]["mix"],0.75); }
+        }
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["enabled"],false);
+    }
+
+    #[test]
     fn audio_vibrato_panel_renders_saved_and_explicit_controls_and_cancels_safely() {
         let _guard = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("vibrato-panel");
@@ -52372,6 +52831,7 @@ mod operation_tests {
     #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
         let source = data.path.join("pcx-source.mov");
         {
@@ -52451,6 +52911,26 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.action("op:choice:pixel_format:rgba32").unwrap();
         app.action("op:choice:alpha:keep").unwrap();
+        // Verify the manifest_write_buffer_bytes field is exposed on the
+        // Operations UI (paged fields) and applied to the export.
+        let mut found_buf_field = app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        if !found_buf_field {
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            found_buf_field = app
+                .hits
+                .iter()
+                .any(|h| h.action == "op:field:manifest_write_buffer_bytes");
+        }
+        assert!(
+            found_buf_field,
+            "the PCX sequence panel must expose manifest_write_buffer_bytes"
+        );
+        app.action("op:field:manifest_write_buffer_bytes").unwrap();
+        app.input("4096");
         execute(&mut app, &mut canvas);
         assert!(
             output.join("frame0001.pcx").is_file(),
@@ -52466,6 +52946,11 @@ mod operation_tests {
         assert_eq!(response["alpha_written"], true);
         assert_eq!(response["pixel_format"], "rgba32");
         assert_eq!(response["frames"], 3);
+        assert!(
+            response["manifest_write_buffer_bytes"].as_u64().unwrap_or(0) > 0
+                && response["manifest_write_buffer_bytes"].as_u64().unwrap_or(u64::MAX) <= 4096,
+            "the GUI manifest_write_buffer_bytes field must govern manifest saving: {response}"
+        );
         assert_eq!(
             response["exact"], false,
             "narrowing 16-bit ProRes samples to 8-bit must not claim exact: true"
@@ -52473,16 +52958,16 @@ mod operation_tests {
 
         let bytes = std::fs::read(output.join("frame0001.pcx")).unwrap();
         let decoded = disc_library::pcx::decode(&bytes).unwrap();
-        assert_eq!(decoded.image.width, 8);
-        assert_eq!(decoded.image.height, 4);
+        assert_eq!(decoded.width(), 8);
+        assert_eq!(decoded.height(), 4);
         assert!(
-            decoded.image.alpha.is_some(),
+            decoded.alpha().is_some(),
             "the written picture carries its alpha plane"
         );
         let red = ((24_000u32 * 255 + 32768) / 65535) as u8;
         for pixel in 0..32usize {
             assert_eq!(
-                decoded.image.rgb[pixel * 3],
+                decoded.rgb()[pixel * 3],
                 red,
                 "the written picture keeps the colour of the source"
             );
@@ -56587,6 +57072,413 @@ mod operation_tests {
     }
 
     #[test]
+    fn library_search_operations_and_library_ui_wire_nfo_only_credits_and_scoped_malformed_nfo() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-nfo-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let nfo_only = lib_root.join("Past Lives (2023).mkv");
+        std::fs::write(&nfo_only, b"untagged-video-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><title>Past Lives</title><year>2023</year><director>Celine Song</director><actor><name>Greta Lee</name><role>Nora</role></actor></movie>",
+        )
+        .unwrap();
+
+        let broken = lib_root.join("Broken NFO (2024).mkv");
+        std::fs::write(&broken, b"untagged-broken-bytes").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Malformed</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // 1. Operations UI for library_search reflects library.credits.include_nfo and toggles it.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        assert_eq!(app.operation.kind, "library_search");
+        assert!(app.operation.effective_bool("include_nfo"));
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Greta Lee".into();
+        let payload_on = app.operation.payload().unwrap();
+        let resp_on = crate::engine_cli::gui_operation("library_search", &payload_on).unwrap();
+        assert_eq!(resp_on["include_nfo"], true);
+        assert_eq!(resp_on["matched"], 1);
+        assert_eq!(resp_on["results"][0]["directors"], json!(["Celine Song"]));
+        assert_eq!(resp_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Toggle include_nfo off in Operations UI -> NFO-only movie is excluded, no NFO errors.
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        let payload_off = app.operation.payload().unwrap();
+        let resp_off = crate::engine_cli::gui_operation("library_search", &payload_off).unwrap();
+        assert_eq!(resp_off["include_nfo"], false);
+        assert_eq!(resp_off["matched"], 0);
+        assert_eq!(resp_off["nfo_errors"], json!([]));
+        app.draw(&mut canvas);
+
+        // 2. Native Library UI search filters popup wires NFO credits segmented controls.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.draw(&mut canvas);
+        for action in [
+            "lib:library-filter-nfo-default",
+            "lib:library-filter-nfo-on",
+            "lib:library-filter-nfo-off",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "Library filters popup missing {action}"
+            );
+        }
+
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Celine Song");
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert!(
+            app.lib.note.contains("1 malformed NFO skipped"),
+            "expected scoped malformed NFO notice in note, got: {}",
+            app.lib.note
+        );
+
+        app.lib.search_filters_open = true;
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 0);
+        assert_eq!(app.lib.search_json["include_nfo"], false);
+    }
+
+    #[test]
+    fn library_search_saved_searches_persist_and_restore_include_nfo_in_operations_and_library_ui() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-nfo-saved-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let nfo_only = lib_root.join("Past Lives (2023).mkv");
+        std::fs::write(&nfo_only, b"untagged-video-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><title>Past Lives</title><year>2023</year><director>Celine Song</director><actor><name>Greta Lee</name></actor></movie>",
+        )
+        .unwrap();
+
+        let broken = lib_root.join("Broken Sidecar (2024).mkv");
+        std::fs::write(&broken, b"untagged-broken-bytes").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Corrupted</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // 1. Operations UI `save` action exposes and persists include_nfo (both false and true).
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:action:save").unwrap();
+        assert!(
+            app.operation.visible_fields().iter().any(|f| *f == "include_nfo:bool"),
+            "Operations save action must expose include_nfo:bool"
+        );
+        *app.operation.field_mut("name").unwrap() = "Ops No NFO".into();
+        *app.operation.field_mut("actor").unwrap() = "Greta Lee".into();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        let save_off_payload = app.operation.payload().unwrap();
+        let save_off_resp =
+            crate::engine_cli::gui_operation("library_search", &save_off_payload).unwrap();
+        assert_eq!(save_off_resp["query"]["include_nfo"], false);
+
+        *app.operation.field_mut("name").unwrap() = "Ops With NFO".into();
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(app.operation.effective_bool("include_nfo"));
+        let save_on_payload = app.operation.payload().unwrap();
+        let save_on_resp =
+            crate::engine_cli::gui_operation("library_search", &save_on_payload).unwrap();
+        assert_eq!(save_on_resp["query"]["include_nfo"], true);
+        app.draw(&mut canvas);
+
+        // Apply both saved searches via a fresh Operations `search` panel (no explicit include_nfo override).
+        app.action("op:kind:library_search").unwrap();
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("saved").unwrap() = "Ops No NFO".into();
+        let run_ops_off = crate::engine_cli::gui_operation(
+            "library_search",
+            &app.operation.payload().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_ops_off["include_nfo"], false);
+        assert_eq!(run_ops_off["matched"], 0);
+        assert_eq!(run_ops_off["nfo_errors"], json!([]));
+
+        // Flip runtime setting to false and confirm "Ops With NFO" still restores true.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=false".to_owned(),
+        ])
+        .unwrap();
+        *app.operation.field_mut("saved").unwrap() = "Ops With NFO".into();
+        let run_ops_on = crate::engine_cli::gui_operation(
+            "library_search",
+            &app.operation.payload().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_ops_on["include_nfo"], true);
+        assert_eq!(run_ops_on["matched"], 1);
+        assert_eq!(run_ops_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Invalid include_nfo value is rejected via gui_operation without altering saved searches.
+        let bad = crate::engine_cli::gui_operation(
+            "library_search",
+            &json!({"action": "save", "name": "Invalid", "include_nfo": "yes"}).to_string(),
+        );
+        assert!(bad.is_err());
+
+        // Restore runtime setting to true for Library UI checks.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "library.credits.include_nfo=true".to_owned(),
+        ])
+        .unwrap();
+
+        // 2. Native Library UI saves and restores include_nfo (true, false, and Setting/legacy).
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Celine Song");
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO Off");
+        app.action("lib:library-saved-save").unwrap();
+
+        app.action("lib:library-filters").unwrap();
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO On");
+        app.action("lib:library-saved-save").unwrap();
+
+        app.action("lib:library-filters").unwrap();
+        app.action("lib:library-filter-nfo-default").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action("lib:edit:library-saved-name").unwrap();
+        app.input("Lib NFO Setting");
+        app.action("lib:library-saved-save").unwrap();
+
+        let idx_off = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO Off")
+            .expect("Lib NFO Off listed");
+        let idx_on = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO On")
+            .expect("Lib NFO On listed");
+        let idx_setting = app
+            .lib
+            .search_saved_list
+            .iter()
+            .position(|item| item["name"] == "Lib NFO Setting")
+            .expect("Lib NFO Setting listed");
+        assert_eq!(app.lib.search_saved_list[idx_off]["query"]["include_nfo"], false);
+        assert_eq!(app.lib.search_saved_list[idx_on]["query"]["include_nfo"], true);
+        assert!(app.lib.search_saved_list[idx_setting]["query"]
+            .get("include_nfo")
+            .is_none());
+        app.draw(&mut canvas);
+
+        // Apply "Lib NFO On" -> restores Some(true) and matches NFO-only movie.
+        app.action("lib:library-search-clear").unwrap();
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_on}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_include_nfo, Some(true));
+
+        // Immediately apply "Lib NFO Off" without clearing -> stale Some(true) must NOT clobber it.
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_off}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], false);
+        assert_eq!(app.lib.search_json["matched"], 0);
+        assert_eq!(app.lib.search_include_nfo, Some(false));
+
+        // Immediately apply "Lib NFO Setting" -> resets UI to None and inherits runtime setting (true).
+        app.action("lib:library-saved").unwrap();
+        app.action(&format!("lib:library-saved-run:{idx_setting}")).unwrap();
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_include_nfo, None);
+        app.draw(&mut canvas);
+    }
+
+    #[test]
+    fn actor_director_tag_search_secret_widget_masks_token_protects_and_uses_credential() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("actor-director-cred-gui");
+        let secret = "gui_meta_secret_7742";
+
+        // Minimal loopback HTTP server verifying the saved protected token header.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_header = format!("X-Catalog-Token: {secret}");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains(&expected_header) {
+                    let body = serde_json::json!({
+                        "results": [{
+                            "title": "Sicario",
+                            "year": 2015,
+                            "directors": ["Denis Villeneuve"],
+                            "actors": [{"name": "Emily Blunt", "role": "Kate Macer"}]
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized",
+                    );
+                }
+            }
+        });
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:actor_director_tag_search").unwrap();
+        app.action("op:action:sources").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(is_secret_operation_field(
+            "actor_director_tag_search",
+            "source_auth_token"
+        ));
+
+        app.action("op:field:source_action").unwrap();
+        app.input("add");
+        app.action("op:field:source_name").unwrap();
+        app.input("gui_auth_source");
+        app.action("op:field:source_url").unwrap();
+        app.input(&format!("http://127.0.0.1:{port}/auth?director={{director}}"));
+        app.action("op:field:source_format").unwrap();
+        app.input("json");
+        app.action("op:field:source_auth_header").unwrap();
+        app.input("X-Catalog-Token");
+        app.action("op:field:source_auth_token").unwrap();
+        app.input(secret);
+
+        // Focused secret field never exposes plaintext to external IMEs.
+        assert!(app.is_sensitive_text_field());
+        assert_eq!(
+            app.focused_surrounding_text(),
+            Some(disc_library::text_input::SurroundingText::empty())
+        );
+        app.draw(&mut canvas);
+
+        // Execute `sources` add through the Operations UI.
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains(secret),
+            "Operations UI result must never echo source_auth_token: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.field("source_auth_token").is_empty(),
+            "source_auth_token field must be cleared from UI memory after saving"
+        );
+        let (lines, _) = operation_result_lines(
+            "actor_director_tag_search",
+            app.operation.last_response.as_ref(),
+            "",
+        )
+        .unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("Protected token")),
+            "sources result should indicate protected token without value: {lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.contains(secret)));
+
+        // Neither studio.json nor the vault file on disk holds the plaintext secret.
+        let studio_on_disk =
+            std::fs::read_to_string(data.path.join("studio.json")).unwrap_or_default();
+        assert!(!studio_on_disk.contains(secret));
+        let vault_on_disk =
+            std::fs::read(data.path.join("secrets").join("metadata_credentials.vault")).unwrap();
+        assert!(!String::from_utf8_lossy(&vault_on_disk).contains(secret));
+
+        // Settings UI editor never echoes the secret and rejects plaintext auth_token writes.
+        app.page = Page::Settings;
+        app.action("cfg:tab:5").unwrap();
+        app.draw(&mut canvas);
+        app.action("cfg:edit:library.credits.sources_json").unwrap();
+        let draft = app
+            .settings_editing
+            .as_ref()
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
+        assert!(!draft.contains(secret), "Settings editor leaked secret: {draft}");
+        app.settings_editing = None;
+        let bad_edit = app.apply_studio_json_setting(
+            "library.credits.sources_json",
+            &serde_json::json!([{
+                "name": "gui_auth_source",
+                "url_template": format!("http://127.0.0.1:{port}/auth"),
+                "auth_token": secret
+            }])
+            .to_string(),
+        );
+        let err = bad_edit.unwrap_err();
+        assert!(!err.contains(secret), "Settings UI error echoed secret: {err}");
+
+        // Execute `online_search` from the Operations UI with empty source_auth_token field:
+        // must authenticate using the saved encrypted credential from the vault.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:actor_director_tag_search").unwrap();
+        app.action("op:action:online_search").unwrap();
+        *app.operation.field_mut("director").unwrap() = "Denis Villeneuve".into();
+        *app.operation.field_mut("metadata_source").unwrap() = "gui_auth_source".into();
+        assert!(app.operation.field("source_auth_token").is_empty());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(resp["matched"], 1, "{resp}");
+        assert_eq!(resp["results"][0]["title"], "Sicario", "{resp}");
+        assert!(!app.operation.result.contains(secret));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn portable_device_transfer_gui_panel_renders_plans_and_transfers_real_audio() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("portable-transfer-gui");
@@ -56643,5 +57535,190 @@ mod operation_tests {
         );
         assert!(dest.join("Track").join("Renamed.wav").is_file());
         assert!(dest.join("Track").join("Renamed.srt").is_file());
+    }
+
+    #[test]
+    fn copy_repair_and_verified_copy_repair_panels_paginate_complete_reports() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("copy-repair-panel");
+
+        // Build a 24-sector source with alternating damaged runs so the report
+        // contains many distinct regions (intact, repaired, and unrecoverable)
+        // that span multiple result pages in the native Operations panel.
+        let mut intact = Vec::with_capacity(24 * 512);
+        for sector in 0..24u8 {
+            intact.extend(std::iter::repeat(sector.wrapping_mul(17).wrapping_add(3)).take(512));
+        }
+        let mut damaged = intact.clone();
+        for sector in [1usize, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23] {
+            damaged[sector * 512..(sector + 1) * 512].fill(0);
+        }
+        let source = data.path.join("source.bin");
+        let copy_a = data.path.join("copy-a.bin");
+        let copy_b = data.path.join("copy-b.bin");
+        let output = data.path.join("repaired.bin");
+        fs::write(&source, &damaged).unwrap();
+        // Truncate donors after sector 22 so sector 23 is unrecoverable.
+        fs::write(&copy_a, &intact[..22 * 512]).unwrap();
+        fs::write(&copy_b, &intact[..22 * 512]).unwrap();
+
+        for kind in ["copy_repair", "verified_copy_repair"] {
+            let mut app = App::new(start(true));
+            let mut canvas = Canvas::new(1440, 900);
+            app.action("operations_page").unwrap();
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            assert_eq!(app.operation.action, "preview");
+
+            let mut reached = BTreeSet::new();
+            for page in 0..3 {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|h| h.action.clone()));
+            }
+            for expected_action in [
+                "op:field:source",
+                "op:list:copies",
+                "op:field:output",
+                "op:field:workers",
+                "op:field:block_size",
+                "op:field:min_match_percent",
+                "op:field:expected_sha256",
+                "op:toggle:overwrite",
+                "op:choice:resource_mode:standard",
+                "op:action:preview",
+                "op:action:repair",
+                "op:execute",
+            ] {
+                assert!(
+                    reached.contains(expected_action),
+                    "{kind} missing control {expected_action}"
+                );
+            }
+
+            app.action("op:fields:0").unwrap();
+            app.action("op:field:source").unwrap();
+            app.input(source.to_str().unwrap());
+            app.action("op:field:output").unwrap();
+            app.input(output.to_str().unwrap());
+            app.action("op:field:block_size").unwrap();
+            app.input("\u{8}\u{8}\u{8}\u{8}512");
+            app.action("op:list:copies").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_a.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:cell:copies").unwrap();
+            app.input(copy_b.to_str().unwrap());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+
+            execute(&mut app, &mut canvas);
+            let response = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            let regions = response["regions"].as_array().unwrap();
+            assert!(
+                regions.len() >= 20,
+                "fixture must produce many regions to exercise pagination: {}",
+                regions.len()
+            );
+
+            let (lines, label) = operation_result_lines(
+                kind,
+                Some(response),
+                &app.operation.result,
+            )
+            .expect("copy repair must use a structured paginated formatter");
+            assert_eq!(label, "Regions");
+            let joined = lines.join("\n");
+            assert!(joined.contains("Preview (file)"), "{joined}");
+            assert!(joined.contains("proof: consensus"), "{joined}");
+            assert!(
+                joined.contains(&format!("Region {} [unrecoverable]", regions.len())),
+                "final region must be present in formatted lines: {joined}"
+            );
+
+            // Page 0 shows Next (`op:jobs:1`) and disables Back on page 0.
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:1"),
+                "{kind} must expose Next pagination button when report exceeds one page"
+            );
+            assert!(
+                !app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} Back button must be disabled on page 0"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        &path,
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Step forward through pages to verify pagination advances and Back activates.
+            app.action("op:jobs:1").unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits.iter().any(|h| h.action == "op:jobs:0"),
+                "{kind} must expose Back pagination button on later pages"
+            );
+            if let Ok(path) = std::env::var("DISC_LIBRARY_COPY_REPAIR_PANEL_PNG") {
+                if kind == "copy_repair" {
+                    fs::write(
+                        std::path::Path::new(&path).with_extension("page2.png"),
+                        crate::snapshot_png::encode(
+                            canvas.w as usize,
+                            canvas.h as usize,
+                            canvas.data(),
+                            &[],
+                        ),
+                    )
+                    .unwrap();
+                }
+            }
+
+            // Scoped refusal error renders cleanly without breaking the panel.
+            let zero_src = data.path.join("zero.bin");
+            let bad_copy = data.path.join("bad.bin");
+            fs::write(&zero_src, vec![0u8; 4 * 2048]).unwrap();
+            let mut bad_bytes = vec![0u8; 4 * 2048];
+            bad_bytes[2048..4096].fill(0xff);
+            fs::write(&bad_copy, &bad_bytes).unwrap();
+            let mut refused_app = App::new(start(true));
+            refused_app.action("operations_page").unwrap();
+            refused_app.action(&format!("op:kind:{kind}")).unwrap();
+            refused_app.action("op:action:repair").unwrap();
+            refused_app.action("op:field:source").unwrap();
+            refused_app.input(zero_src.to_str().unwrap());
+            refused_app.action("op:list:copies").unwrap();
+            refused_app.action("op:cell:copies").unwrap();
+            refused_app.input(bad_copy.to_str().unwrap());
+            refused_app.action("op:row").unwrap();
+            refused_app.action("op:row-close").unwrap();
+            execute(&mut refused_app, &mut canvas);
+            assert!(refused_app.operation.last_response.is_none());
+            assert!(
+                refused_app.operation.result.starts_with("Error:"),
+                "{}",
+                refused_app.operation.result
+            );
+            let (err_lines, err_label) =
+                operation_result_lines(kind, None, &refused_app.operation.result)
+                    .expect("copy repair errors must format cleanly");
+            assert_eq!(err_label, "Details");
+            assert!(
+                err_lines.join(" ").contains("can be verified and repaired"),
+                "{err_lines:?}"
+            );
+        }
     }
 }
