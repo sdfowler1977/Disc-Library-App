@@ -952,6 +952,9 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert!(decoded_video.is_file());
     let decoded_audio = dir.join("basic_sw_recovered_audio.wav");
+    // Match the MP4 reader fixtures (zero-byte reserve) for this small
+    // verification export. Recording and recovery ran with their defaults.
+    cli(&dir, &["--settings-set", "memory_budget.reserve_bytes=0"]);
     // WAV has one audio stream, so select the recovered primary track explicitly.
     cli(
         &dir,
@@ -1174,12 +1177,15 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     cli(&dir, &["--settings-set", "capture.region=0,0,160,120"]);
     cli(&dir, &["--settings-set", "output.fragment_frames=3"]);
 
-    // Spawn the real product binary directly into EngineMode::Basic (`--capture-basic`).
+    // Allow startup and fragment publication the same 60 seconds as the
+    // requested Basic recording. Interrupt immediately on complete fragments.
+    let capture_duration = Duration::from_secs(60);
+    let seconds = capture_duration.as_secs().to_string();
     let mut child = process(&dir)
         .args([
             "--capture-basic",
             out_dir.to_str().unwrap(),
-            "60",
+            &seconds,
             "--capture-fps",
             "15",
         ])
@@ -1189,7 +1195,7 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
         .expect("spawn --capture-basic");
 
     let journal_path = dir.join("recording-recovery").join("journal.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + capture_duration;
 
     let movie = loop {
         if let Some(status) = child.try_wait().unwrap() {

@@ -96,3 +96,12 @@ The application and the integration test use the same target linker.
 The stack reference is the test executable PE SizeOfStackReserve field.
 This avoids assuming one toolchain default for every build. The separate
 registry stress test retains its 256 KiB (262,144 byte) worker stack.
+
+## Desktop interruption and WAV verification
+
+The desktop kill test uses its existing 60-second Basic recording duration
+as the startup and fragment deadline. It interrupts as soon as it sees a
+journal, at least three video samples and a nonempty audio fragment.
+The non-default encoder case leaves capture and recovery budgets unchanged.
+Its subsequent single-track WAV export uses the MP4 reader fixture reserve
+of zero bytes with the Standard ceiling and allocation checks intact.
