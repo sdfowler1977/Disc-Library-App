@@ -5768,6 +5768,24 @@ fn stereo_readout(response: &OperationValue) -> Vec<String> {
       lines
   }
 
+fn ircam_readout(response: &OperationValue) -> Vec<String> {
+    let mut lines = vec![
+        format!("IRCAM import   ·   {}   ·   {} endian   ·   gain {} dB",
+            response["encoding"].as_str().unwrap_or_default(),
+            response["endianness"].as_str().unwrap_or_default(),
+            response["gain_db"].as_f64().unwrap_or_default()),
+        format!("Track {} ch   ·   {} Hz   ·   {} frames   ·   {:.3} s",
+            response["channels"], response["sample_rate"], response["frames"],
+            response["duration_ms"].as_f64().unwrap_or_default() / 1000.0),
+        format!("{} audio tracks   ·   {} workers   ·   {} ms",
+            response["audio_tracks"], response["workers"], response["elapsed_ms"]),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {}", stereo_filename(output)));
+    }
+    lines
+}
+
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = if response["mode"] == "auto_pan" { "Stereo pan" } else { "Tremolo" };
@@ -12016,6 +12034,9 @@ fn operation_result_lines(
         if kind == "audio_stereo_widening" {
             return Some((stereo_readout(resp), "Page"));
         }
+        if kind == "ircam_audio_import" {
+            return Some((ircam_readout(resp), "Page"));
+        }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
@@ -13110,6 +13131,7 @@ struct OperationPanel {
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     generation: Option<std::sync::Arc<crate::generation_loss_operation::Progress>>,
     stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ircam_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -13129,6 +13151,9 @@ impl Drop for OperationPanel {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(cancel) = &self.stereo_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.ircam_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
@@ -13270,6 +13295,7 @@ impl Default for OperationPanel {
             quality: None,
             generation: None,
             stereo_cancel: None,
+            ircam_cancel: None,
             combing: None,
             tremolo_stop: None,
             silence_stop: None,
@@ -14559,6 +14585,8 @@ impl OperationPanel {
             self.remap_defaults[key].as_str().unwrap_or("auto")
         } else if raw.is_empty() && self.kind == "audio_vibrato" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "ircam_audio_import" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else {
             raw
         }
@@ -14597,7 +14625,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "ircam_audio_import") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -16274,6 +16302,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-ircam" {
+            if let Some(cancel) = &self.operation.ircam_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.generation {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16860,6 +16895,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
                 crate::engine_cli::stereo_panel_defaults()?
+            } else if value == "ircam_audio_import" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::ircam_panel_defaults()?
             } else if value == "audio_tremolo" {
                 self.operation.workers.clear();
                 self.operation.bitrate.clear();
@@ -18437,6 +18477,7 @@ impl App {
             let generation_report = self.operation.kind == "generation_loss_detection" && field == "output";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
             let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
+            let ircam_output = self.operation.kind == "ircam_audio_import" && field == "output";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
             let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
@@ -18456,6 +18497,8 @@ impl App {
                 "Choose the output folder".into()
             } else if stereo {
                 "Choose an output folder".into()
+            } else if ircam_output {
+                "Choose the output file".into()
             } else if phaser_output {
                 "Choose the output folder".into()
             } else if tremolo {
@@ -18487,6 +18530,15 @@ impl App {
                     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
                     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
                     path.push(format!("{stem}-stereo.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if ircam_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = match self.operation.display_choice("format") {
+                        "" | "auto" => "wav",
+                        format => format,
+                    };
+                    path.push(format!("{stem}-import.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if phaser_output {
                     let source = std::path::Path::new(&self.operation.source);
@@ -18592,7 +18644,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "ircam_audio_import") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -18654,6 +18706,12 @@ impl App {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|x| crate::stereo_media::operation(&x, &cancel));
                     let _ = tx.send(result);
+                });
+            } else if name == "ircam_audio_import" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.ircam_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
                 });
             } else if name == "audio_phaser" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -18982,6 +19040,15 @@ impl App {
                 "bass_mono_hz" if default == 0 => "Off (0)".into(),
                 _ => format!("Default   {default}"),
             }
+        } else if self.operation.kind == "ircam_audio_import" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "IRCAM sound file (.sf)".into(),
+                "output" => "New file path".into(),
+                "bitrate_kbps" if default == 0 => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "bloom_effect" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -19135,7 +19202,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection" | "silence_splitting" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "ircam_audio_import")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -19178,7 +19245,8 @@ impl App {
                 }
             } else if value.is_empty() {
                 &hint
-            } else if self.operation.kind == "audio_stereo_widening" && path_field && !active
+            } else if matches!(self.operation.kind, "audio_stereo_widening" | "ircam_audio_import")
+                && path_field && !active
                 && value.chars().count() as i32 * 10 > entry_width - 16
             {
                 stereo_filename(&value)
@@ -19721,6 +19789,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.versions.cancel = None;
                 self.operation.stereo_cancel = None;
+                self.operation.ircam_cancel = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
                 self.operation.subtitle_cancel = None;
@@ -21141,7 +21210,10 @@ impl App {
                 } else if self.operation.kind == "audio_stereo_widening" {
                     let caption = if key == "hardware" { "Play on device" } else { "Replace output" };
                     format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
-                } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
+                } else if (self.operation.kind == "audio_phaser"
+                    || self.operation.kind == "ircam_audio_import")
+                    && key == "overwrite"
+                {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "audio_tremolo" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
@@ -21268,6 +21340,7 @@ impl App {
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb" | "audio_phaser", "resource_mode") => "Resource mode".into(),
                         ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
+                        ("ircam_audio_import", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -21674,6 +21747,13 @@ impl App {
                         "workers" => "CPU workers (0 = auto)", "bitrate_kbps" => "Lossy output (kbps)",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "ircam_audio_import" {
+                    match key {
+                        "source" => "Source .sf file", "output" => "Output file",
+                        "format" => "Output format", "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "gain_db" => "Gain (dB)", "workers" => "CPU workers (0 = auto)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "audio_phaser" {
                     match key {
                         "source" => "Source recording",
@@ -22052,7 +22132,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening");
+                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato" | "generation_loss_detection" | "audio_stereo_widening" | "ircam_audio_import");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -22171,6 +22251,8 @@ impl App {
                 "Analyze video"
             } else if self.operation.kind == "audio_stereo_widening" {
                 if self.operation.action == "render" { "Save mix" } else { "Run preview" }
+            } else if self.operation.kind == "ircam_audio_import" {
+                "Import audio"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
@@ -22198,6 +22280,8 @@ impl App {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.stereo_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
+        } else if self.operation.ircam_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-ircam", "Cancel", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
         } else if self.operation.phaser_stop.is_some() {
@@ -34799,6 +34883,133 @@ mod operation_tests {
         assert_eq!(result["monitor"]["mono"], true);
         assert_eq!(result["monitor"]["samples_written"], 48000);
         assert_eq!(fs::read(&out).unwrap(), original);
+    }
+
+    /// One synthetic IRCAM sound file: masked marker pair, the three header
+    /// fields in the file's endianness, then `frames` interleaved 16-bit PCM
+    /// frames that ramp deterministically across every channel.
+    fn build_ircam_file(big: bool, sample_rate: f32, channels: u32, frames: usize) -> Vec<u8> {
+        let mut head = vec![0u8; disc_library::audio_codecs::ircam::HEADER_SIZE];
+        if big {
+            head[0] = 0x64;
+            head[1] = 0xA3;
+            head[2] = 0x02;
+            head[3] = 0x00;
+        } else {
+            head[0] = 0x00;
+            head[1] = 0x03;
+            head[2] = 0xA3;
+            head[3] = 0x64;
+        }
+        let order = |value: u32| if big { value.to_be_bytes() } else { value.to_le_bytes() };
+        head[4..8].copy_from_slice(&order(sample_rate.to_bits()));
+        head[8..12].copy_from_slice(&order(channels));
+        head[12..16].copy_from_slice(&order(0x0000_0002));
+        for frame in 0..frames {
+            for channel in 0..channels as usize {
+                let value = ((((frame * 37 + channel * 101) % 4001) as i32) - 2000) as i16;
+                let bytes = if big { value.to_be_bytes() } else { value.to_le_bytes() };
+                head.extend_from_slice(&bytes);
+            }
+        }
+        head
+    }
+
+    #[test]
+    fn ircam_audio_import_panel_renders_fields_imports_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ircam-panel");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            r#"ircam_audio_import={"gain_db":3,"workers":1}"#.into(),
+        ]).unwrap();
+        let source = data.path.join("field.sf");
+        fs::write(&source, build_ircam_file(true, 44_100.0, 2, 1_000)).unwrap();
+        let out = data.path.join("import.wav");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:ircam_audio_import").unwrap();
+        // The saved controls fill the panel's defaults.
+        assert_eq!(app.operation.remap_defaults["gain_db"], 3);
+        assert_eq!(app.operation.remap_defaults["workers"], 1);
+        assert_eq!(app.operation.remap_defaults["format"], "auto");
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_IRCAM_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        // Every widget field renders, with the choice fields cycling.
+        let mut hits = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            hits.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for key in ["source", "output", "bitrate_kbps", "gain_db", "workers"] {
+            assert!(hits.contains(&format!("op:field:{key}")), "{key}");
+        }
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:format:")));
+        assert!(hits.iter().any(|hit| hit.starts_with("op:choice:resource_mode:")));
+        for action in ["op:toggle:overwrite", "op:execute"] {
+            assert!(hits.contains(action), "{action}");
+        }
+        snapshot(&mut canvas, "ircam-settings.png");
+        // The explicit worker count outranks the saved one; the saved gain
+        // trim applies to the import.
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let result = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["gain_db"], 3.0);
+        assert_eq!(result["format"], "wav");
+        assert_eq!(result["encoding"], "16-bit PCM");
+        assert_eq!(result["endianness"], "big");
+        let (lines, _) = operation_result_lines(
+            "ircam_audio_import",
+            Some(result),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(lines[0].contains("16-bit PCM"), "{lines:?}");
+        assert!(lines.last().unwrap().contains("import.wav"), "{lines:?}");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "ircam-result.png");
+        // A larger import can be cancelled mid-flight: the completed output
+        // stays untouched and the panel recovers.
+        let big_source = data.path.join("big.sf");
+        fs::write(&big_source, build_ircam_file(true, 44_100.0, 2, 2_000_000)).unwrap();
+        let original = fs::read(&out).unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(big_source.to_str().unwrap());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.ircam_cancel.is_some());
+        app.action("op:cancel-ircam").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Cancelled"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(&out).unwrap(), original);
+        // A non-IRCAM source fails cleanly into a new output.
+        let plain = data.path.join("plain.wav");
+        fs::write(&plain, b"RIFF\0\0\0\0WAVEfmt ").unwrap();
+        let plain_out = data.path.join("plain-out.wav");
+        app.action("op:field:source").unwrap();
+        app.input(plain.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(plain_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("not an IRCAM"), "{}", app.operation.result);
+        assert!(!plain_out.exists());
     }
 
     #[test]

@@ -1040,6 +1040,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_reverb"
                 | "audio_vibrato"
                 | "audio_stereo_widening"
+                | "ircam_audio_import"
                 | "surround_upmix"
                 | "library_export"
                 | "media_version_grouping"

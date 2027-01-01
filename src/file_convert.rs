@@ -21,6 +21,7 @@ use crate::quality::Quality;
 use crate::conversion_resources::{self, Profile};
 use crate::media_pipeline::compute::ConversionSchedule;
 use disc_library::audio_codecs::flac::Md5;
+use disc_library::audio_codecs::ircam;
 mod pcm;
 use std::fs::{self, File};
 use std::io::Write;
@@ -343,6 +344,7 @@ pub fn is_convertible_input(path: &Path) -> bool {
             | "flac"
             | "m4a"
             | "ac3"
+            | "sf"
     )
 }
 
@@ -1591,6 +1593,14 @@ enum ExtractedAudio {
         bit_depth: u16,
         samples: Vec<i32>,
     },
+    /// Normalized float samples at full scale 1.0, for sources whose native
+    /// representation is float (IRCAM 32-bit float) or exceeds the integer
+    /// path's 24-bit range (IRCAM 32-bit PCM).
+    Float {
+        sample_rate: u32,
+        channels: u16,
+        samples: Vec<f32>,
+    },
 }
 
 /// Inspect the selected source soundtrack using the same extraction path as
@@ -1598,7 +1608,9 @@ enum ExtractedAudio {
 pub fn source_audio_channels(path: &Path, track_index: Option<usize>) -> R<u16> {
     let extracted = extract_audio_track(path, track_index, None)?;
     Ok(match extracted {
-        ExtractedAudio::Aac { channels, .. } | ExtractedAudio::Pcm { channels, .. } => channels,
+        ExtractedAudio::Aac { channels, .. }
+        | ExtractedAudio::Pcm { channels, .. }
+        | ExtractedAudio::Float { channels, .. } => channels,
         other => decode_audio(other)?.channels,
     })
 }
@@ -1639,6 +1651,37 @@ fn extract_audio_track(
             channels: ch,
             bit_depth: bps,
             samples,
+        });
+    }
+    if ircam::looks_like_ircam(&head) {
+        let bytes = conversion_resources::read(path)?;
+        let (track, header) = ircam::decode_ircam_with_header(&bytes)?;
+        let channels = u16::try_from(header.channels).unwrap_or(1);
+        let job_bytes = (track.samples.len() * 4) as u64;
+        if let Some(job) = job {
+            job.ensure(job_bytes)?;
+        }
+        // 16-bit PCM and G.711 expand to the exact native 16-bit integer
+        // range; float and 32-bit PCM keep the pipeline's float
+        // representation so no precision is invented or dropped early.
+        return Ok(match header.encoding {
+            ircam::IrcamEncoding::Pcm16 | ircam::IrcamEncoding::MuLaw | ircam::IrcamEncoding::Alaw => {
+                ExtractedAudio::Pcm {
+                    sample_rate: header.sample_rate,
+                    channels,
+                    bit_depth: 16,
+                    samples: track
+                        .samples
+                        .iter()
+                        .map(|&s| (s * 32_768.0).round() as i32)
+                        .collect(),
+                }
+            }
+            ircam::IrcamEncoding::Pcm32 | ircam::IrcamEncoding::Float32 => ExtractedAudio::Float {
+                sample_rate: header.sample_rate,
+                channels,
+                samples: track.samples,
+            },
         });
     }
 
@@ -1929,6 +1972,17 @@ fn decode_audio(audio: ExtractedAudio) -> R<DecodedPcm> {
                 float_samples: f32s,
             })
         }
+        ExtractedAudio::Float {
+            sample_rate,
+            channels,
+            samples,
+        } => Ok(DecodedPcm {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            native_bits: 24,
+            native_i32: None,
+            float_samples: samples,
+        }),
     }
 }
 
@@ -3672,6 +3726,7 @@ fn convert_audio_only(
     let extracted = extract_audio_track(&req.source, req.audio_track, Some(job))?;
     let samples = match &extracted {
         ExtractedAudio::Pcm { samples, .. } => samples.len() as u64,
+        ExtractedAudio::Float { samples, .. } => samples.len() as u64,
         ExtractedAudio::Aac { samples, channels, .. } => samples.len() as u64 * u64::from(*channels) * 1024,
         ExtractedAudio::Ac3(raw) if fmt == TargetFormat::Ac3 => raw.len() as u64,
         ExtractedAudio::Ac3(raw) | ExtractedAudio::Mp2(raw) => raw.len() as u64 * 16,

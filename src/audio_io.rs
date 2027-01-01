@@ -1,17 +1,18 @@
 //! Unified pure-Rust multi-format audio and media container I/O.
 //!
 //! Reads and writes the full supported audio and container union (WAV, FLAC,
-//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG Vorbis, Opus, MP4, MKV, MOV,
-//! plus legacy video/audio containers via `footage::read`), preserves all
-//! audio tracks with English ordered first and default, preserves video streams
-//! intact across MP4/MKV/MOV outputs, and verifies every written output's real
-//! container and codec bytes against its requested format and extension.
+//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, IRCAM .sf, OGG Vorbis, Opus,
+//! MP4, MKV, MOV, plus legacy video/audio containers via `footage::read`),
+//! preserves all audio tracks with English ordered first and default,
+//! preserves video streams intact across MP4/MKV/MOV outputs, and verifies
+//! every written output's real container and codec bytes against its
+//! requested format and extension.
 
 use std::fs;
 use std::path::Path;
 
 use disc_library::audio_codecs::{
-    aiff, alac, flac, mpeg_audio, ogg, opus, order_english_first, resample_f32, AudioFormat,
+    aiff, alac, flac, ircam, mpeg_audio, ogg, opus, order_english_first, resample_f32, AudioFormat,
     PcmTrack,
 };
 use disc_library::media_organizer::{probe_magic, MediaSignature};
@@ -615,7 +616,13 @@ fn read_media_inner(
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
-    // 11. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
+    // 11. IRCAM sound file (masked marker pair, big- or little-endian)
+    if ircam::looks_like_ircam(prefix) {
+        let bytes = crate::conversion_resources::read(path)?;
+        return finish_audio(vec![pcm_to_soundtrack(ircam::decode_ircam(&bytes)?)]);
+    }
+
+    // 12. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
     let clip = crate::footage::read(path)?;
     let video_decoded = if !clip.frames.is_empty() && clip.width > 0 && clip.height > 0 {
         Some(DecodedVideo {
