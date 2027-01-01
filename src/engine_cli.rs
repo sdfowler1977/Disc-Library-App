@@ -2777,6 +2777,11 @@ pub(crate) fn validate_strict_operation_fields(
                     return Err("Invalid digest: expected a boolean or null.".into());
                 }
             }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
             if matches!(action.as_str(), "order_collections") {
                 validate_collection_text_list(fields.get("names"), "names")?;
             }
@@ -2804,6 +2809,18 @@ pub(crate) fn validate_strict_operation_fields(
             if let Some(digest) = fields.get("digest") {
                 if !digest.is_boolean() && !digest.is_null() {
                     return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(include_nfo) = fields.get("include_nfo") {
+                if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                    return Err("Invalid include_nfo: expected a boolean or null.".into());
+                }
+            }
+            if let Some(filters) = fields.get("filters").and_then(Value::as_object) {
+                if let Some(include_nfo) = filters.get("include_nfo") {
+                    if !include_nfo.is_boolean() && !include_nfo.is_null() {
+                        return Err("Invalid include_nfo: expected a boolean or null.".into());
+                    }
                 }
             }
             if let Some(workers) = fields.get("workers") {
@@ -10989,6 +11006,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .filter(|text| !text.is_empty())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "search".to_owned());
+        let has_saved = explicit
+            .get("saved")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+        let has_explicit_include_nfo = explicit.contains_key("include_nfo")
+            || explicit
+                .get("filters")
+                .and_then(Value::as_object)
+                .is_some_and(|filters| filters.contains_key("include_nfo"));
+        if action == "save" || (action == "search" && has_saved) {
+            if !explicit.contains_key("include_nfo") {
+                fields.remove("include_nfo");
+            }
+        } else if !has_explicit_include_nfo {
+            if let Ok((saved, origin)) = settings.get_with_origin("library.credits.include_nfo") {
+                if origin != Origin::BuiltInDefault {
+                    fields.insert("include_nfo".into(), saved.to_json());
+                }
+            }
+        }
         let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)

@@ -5052,6 +5052,27 @@ fn actor_director_tag_search_settings_validate_sources_conflict_policy_and_defau
     assert_eq!(reg.get_u64("library.credits.source_workers").unwrap(), 0);
     assert!(reg.get_bool("library.credits.include_nfo").unwrap());
     assert!(!reg.get_bool("library.credits.write_nfo").unwrap());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(false))
+        .unwrap();
+    assert!(!reg.get_bool("library.credits.include_nfo").unwrap());
+    assert!(reg
+        .set_user(
+            "library.credits.include_nfo",
+            SettingValue::Text("yes".into())
+        )
+        .is_err());
+    reg.set_user("library.credits.include_nfo", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("library.credits.include_nfo").unwrap());
+    let lib_search_desc = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "library_search")
+        .map(|(_, desc, _)| *desc)
+        .expect("library_search operation descriptor");
+    assert!(
+        lib_search_desc.contains("include_nfo"),
+        "library_search descriptor must mention include_nfo: {lib_search_desc}"
+    );
 
     // Operation key defaults round-trip and reject unknown or unsafe keys.
     let op_defaults: Value =
