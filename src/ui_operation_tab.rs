@@ -13176,6 +13176,11 @@ fn operation_result_lines(
                         let msg = err["error"].as_str().unwrap_or("error");
                         push_wrapped(&mut lines, format!("Source error ({src}): {msg}"));
                     }
+                    for err in resp["nfo_errors"].as_array().into_iter().flatten() {
+                        let nfo = err["nfo_path"].as_str().unwrap_or("NFO");
+                        let msg = err["error"].as_str().unwrap_or("malformed NFO");
+                        push_wrapped(&mut lines, format!("NFO error ({nfo}): {msg}"));
+                    }
                     for row in resp["results"].as_array().into_iter().flatten() {
                         let title = row["title"].as_str().unwrap_or("(untitled)");
                         let year = row["year"]
@@ -17976,7 +17981,7 @@ impl OperationPanel {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
-                ("actor_director_tag_search", _, "") if kind == "bool" => {
+                ("library_search" | "actor_director_tag_search", _, "") if kind == "bool" => {
                     if self.configured_bools.contains(key) {
                         values.insert(key.to_owned(), self.effective_bool(key).into());
                     }
@@ -20883,6 +20888,13 @@ impl App {
                     let root = crate::media_version_grouping::normalize_path(&root);
                     self.operation.fields.insert("root".into(), root.display().to_string());
                 }
+            }
+            if value == "library_search" {
+                self.operation.workers.clear();
+                self.operation.bool_defaults.insert(
+                    "include_nfo".into(),
+                    crate::library_search::include_nfo_setting(),
+                );
             }
             if value == "actor_director_tag_search" {
                 self.operation.workers.clear();
@@ -56895,6 +56907,92 @@ mod operation_tests {
         assert_eq!(app.lib.search_director, "Denis Villeneuve");
         assert_eq!(app.library_search_filter_count(), 2);
         app.draw(&mut canvas);
+    }
+
+    #[test]
+    fn library_search_operations_and_library_ui_wire_nfo_only_credits_and_scoped_malformed_nfo() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-search-nfo-gui");
+        let lib_root = data.path.join("library");
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let nfo_only = lib_root.join("Past Lives (2023).mkv");
+        std::fs::write(&nfo_only, b"untagged-video-bytes").unwrap();
+        std::fs::write(
+            nfo_only.with_extension("nfo"),
+            "<movie><title>Past Lives</title><year>2023</year><director>Celine Song</director><actor><name>Greta Lee</name><role>Nora</role></actor></movie>",
+        )
+        .unwrap();
+
+        let broken = lib_root.join("Broken NFO (2024).mkv");
+        std::fs::write(&broken, b"untagged-broken-bytes").unwrap();
+        std::fs::write(
+            broken.with_extension("nfo"),
+            "<movie><director>Malformed</actor></movie>",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = lib_root.display().to_string();
+        let mut canvas = Canvas::new(1440, 900);
+
+        // 1. Operations UI for library_search reflects library.credits.include_nfo and toggles it.
+        app.page = Page::Operations;
+        app.action("op:kind:library_search").unwrap();
+        assert_eq!(app.operation.kind, "library_search");
+        assert!(app.operation.effective_bool("include_nfo"));
+        *app.operation.field_mut("root").unwrap() = lib_root.display().to_string();
+        *app.operation.field_mut("actor").unwrap() = "Greta Lee".into();
+        let payload_on = app.operation.payload().unwrap();
+        let resp_on = crate::engine_cli::gui_operation("library_search", &payload_on).unwrap();
+        assert_eq!(resp_on["include_nfo"], true);
+        assert_eq!(resp_on["matched"], 1);
+        assert_eq!(resp_on["results"][0]["directors"], json!(["Celine Song"]));
+        assert_eq!(resp_on["nfo_errors"].as_array().unwrap().len(), 1);
+
+        // Toggle include_nfo off in Operations UI -> NFO-only movie is excluded, no NFO errors.
+        app.action("op:toggle:include_nfo").unwrap();
+        assert!(!app.operation.effective_bool("include_nfo"));
+        let payload_off = app.operation.payload().unwrap();
+        let resp_off = crate::engine_cli::gui_operation("library_search", &payload_off).unwrap();
+        assert_eq!(resp_off["include_nfo"], false);
+        assert_eq!(resp_off["matched"], 0);
+        assert_eq!(resp_off["nfo_errors"], json!([]));
+        app.draw(&mut canvas);
+
+        // 2. Native Library UI search filters popup wires NFO credits segmented controls.
+        app.page = Page::Library;
+        app.lib.library_view = true;
+        app.lib.search_filters_open = true;
+        app.draw(&mut canvas);
+        for action in [
+            "lib:library-filter-nfo-default",
+            "lib:library-filter-nfo-on",
+            "lib:library-filter-nfo-off",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "Library filters popup missing {action}"
+            );
+        }
+
+        app.action("lib:edit:library-search-director").unwrap();
+        app.input("Celine Song");
+        app.action("lib:library-filter-nfo-on").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 1);
+        assert_eq!(app.lib.search_json["include_nfo"], true);
+        assert!(
+            app.lib.note.contains("1 malformed NFO skipped"),
+            "expected scoped malformed NFO notice in note, got: {}",
+            app.lib.note
+        );
+
+        app.lib.search_filters_open = true;
+        app.action("lib:library-filter-nfo-off").unwrap();
+        app.action("lib:library-filters-apply").unwrap();
+        assert_eq!(app.lib.search_json["matched"], 0);
+        assert_eq!(app.lib.search_json["include_nfo"], false);
     }
 
     #[test]

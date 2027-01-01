@@ -9225,6 +9225,7 @@ fn operation_tool_library_search(entry: &mut V) {
         ("min_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("max_duration_seconds", json!({"type": "integer", "minimum": 0})),
         ("has_duplicate", json!({"type": "boolean"})),
+        ("include_nfo", json!({"type": ["boolean", "null"]})),
         ("refresh", json!({"type": ["string", "boolean"]})),
         ("fields", json!({"type": "string"})),
         ("sort", json!({"type": ["string", "array", "object"]})),
@@ -10846,6 +10847,11 @@ fn operation_tool_audio_vibrato(entry: &mut V) {
 #[inline(never)]
 fn operation_tool_audio_stereo_widening(entry: &mut V) {
     entry["inputSchema"] = crate::stereo_media::schema();
+}
+
+#[inline(never)]
+fn operation_tool_au_import(entry: &mut V) {
+    entry["inputSchema"] = crate::au_import::schema();
 }
 
 #[inline(never)]
@@ -12956,6 +12962,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("audio_reverb", operation_tool_audio_reverb),
     ("audio_dereverberation", operation_tool_audio_dereverberation),
     ("audio_stereo_widening", operation_tool_audio_stereo_widening),
+    ("au_import", operation_tool_au_import),
     ("surround_upmix", operation_tool_surround_upmix),
     ("flanger_effect", operation_tool_flanger_effect),
     ("clip_color_match", operation_tool_clip_color_match),
