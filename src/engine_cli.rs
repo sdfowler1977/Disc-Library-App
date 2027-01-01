@@ -3345,6 +3345,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
         }
+        "composition_outputs" => {
+            crate::composition_outputs::validate(fields, false)?;
+        }
         "broadcast_capture" => {
             crate::broadcast_capture::validate_request(fields)?;
         }
@@ -8452,6 +8455,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "ad_breaks"
             | "silence_splitting"
             | "stream_health"
@@ -9260,6 +9264,10 @@ fn operation_defaults_inner(
             text,
             active_streaming_limits(),
         )?;
+        return Ok(values);
+    }
+    if name == "composition_outputs" {
+        crate::composition_outputs::validate(&values, true)?;
         return Ok(values);
     }
     if name == "conversion_profiles" {
@@ -10282,6 +10290,10 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::stereo_media::operation(&x, cancel)
         }
+        "composition_outputs" => {
+            let x = operation_input(name, input, false)?;
+            crate::composition_outputs::operation(&x, Some(cancel))
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -10495,6 +10507,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         "capture_performance"
         | "captions"
         | "streaming_outputs"
+        | "composition_outputs"
         | "recording_pause"
         | "ab_compare"
         | "library_export" => validate_strict_operation_fields(name, fields),
@@ -10812,6 +10825,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "render_delay"
             | "source_scroll"
             | "streaming_outputs"
+            | "composition_outputs"
             | "stream_health"
             | "jpeg2000"
             | "live_chapter_markers"
@@ -10920,6 +10934,18 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "composition_outputs" {
+        // Every composition action reads its own fields, and a saved budget or
+        // destination would otherwise reach an action that never reads one and
+        // be refused there. The fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let allowed = crate::composition_outputs::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -11635,6 +11661,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "library_playlists" => Some("library_playlists."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "copy_repair" => Some("copy_repair."),
+        "verified_copy_repair" => Some("copy_repair."),
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
@@ -12680,6 +12708,8 @@ fn run_operation_inner(
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x).map(|report| report.into_parts().0),
+        "verified_copy_repair" => crate::verified_copy_repair::operation(&x),
+        "copy_repair" => crate::copy_repair::operation(&x),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -12937,6 +12967,7 @@ fn run_operation_inner(
             &crate::media::encoder_families(),
         ),
         "streaming_outputs" => streaming_outputs_operation(&x),
+        "composition_outputs" => crate::composition_outputs::operation(&x, None),
         "stream_health" => stream_health_operation(&x),
         "capture_performance" => capture_performance_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),

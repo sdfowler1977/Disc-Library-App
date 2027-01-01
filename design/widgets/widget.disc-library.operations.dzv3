@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ba5c143ce1fd2f9ff46c33594f167fd717d5a1dd69e3f33678fdaaa6b4d1d73a",
+  "content_digest": "sha256:b633abfb8811b1c537cff6179082d54e40491064c5424c5d247a28981a7dd340",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1682,6 +1682,42 @@
         "pressed:bool",
         "source:path",
         "test_pattern:bool"
+      ]
+    },
+    "composition_outputs": {
+      "label": "Composition outputs",
+      "actions": [
+        "status",
+        "list",
+        "add",
+        "remove",
+        "rename",
+        "enable",
+        "disable",
+        "bind",
+        "unbind",
+        "budget",
+        "start",
+        "stop",
+        "restart",
+        "check"
+      ],
+      "fields": [
+        "id:text",
+        "name:text",
+        "scene:text",
+        "kind:choice:streaming|recording|preview",
+        "target:text",
+        "workers:uint",
+        "width:uint",
+        "height:uint",
+        "frame_rate:uint",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "sample_rate:uint",
+        "buffer_frames:uint",
+        "shared_preview:choice:viewport|multiview|virtual_camera|monitor|program",
+        "shared_program:text"
       ]
     },
     "stream_health": {
@@ -4983,6 +5019,24 @@
         "digits:uint"
       ]
     },
+    "verified_copy_repair": {
+      "label": "Verified copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
+      ]
+    },
     "subtitle_image_recognition": {
       "label": "Subtitle image recognition",
       "fields": [
@@ -5017,6 +5071,24 @@
         "kind:choice:audio|video",
         "output_dir:path",
         "output:path"
+      ]
+    },
+    "copy_repair": {
+      "label": "Copy repair",
+      "actions": [
+        "preview",
+        "repair"
+      ],
+      "fields": [
+        "source:path",
+        "copies:list:copies.path",
+        "output:path",
+        "workers:uint",
+        "block_size:uint",
+        "min_match_percent:uint",
+        "expected_sha256:text",
+        "overwrite:bool",
+        "resource_mode:choice:standard|performance|yolo"
       ]
     },
     "post_save_verification": {
